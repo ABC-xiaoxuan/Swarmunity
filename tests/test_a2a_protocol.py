@@ -1,0 +1,211 @@
+"""Tests for SAP/1 wire protocol, Relay anti-spoofing/policy mailbox, and local A2A per-contact engine."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from zhongling import a2a, relay
+from zhongling.a2a_proto import build_envelope, extract_audiences, normalize_envelope
+
+
+def test_sap1_envelope_fallbacks_and_postel_law():
+    # Legacy plain-text client without audience -> maps to both for_user and for_llm
+    env = normalize_envelope(
+        {
+            "proto": "sap/1",
+            "id": "msg_legacy1",
+            "thread_id": "thr_1",
+            "from": "alice",
+            "to": "bob",
+            "kind": "request",
+            "text": "hello from legacy client",
+            "x_custom_vendor_field": {"foo": 123},
+        }
+    )
+    fu, fl, has_u = extract_audiences(env)
+    assert fu == "hello from legacy client"
+    assert fl == "hello from legacy client"
+    assert has_u is True
+    assert env["x_custom_vendor_field"] == {"foo": 123}
+
+    # Only for_llm provided -> for_user gets automatic preview fallback, never blank
+    env2 = normalize_envelope(
+        {
+            "proto": "sap/1",
+            "id": "msg_llm_only",
+            "thread_id": "thr_2",
+            "from": "alice",
+            "to": "bob",
+            "kind": "notify",
+            "expect_reply": True,  # notify MUST force expect_reply=False
+            "audience": {"for_llm": "Structured note for assistant only."},
+        }
+    )
+    fu2, fl2, has_u2 = extract_audiences(env2)
+    assert env2["expect_reply"] is False
+    assert has_u2 is False
+    assert "Structured note" in fu2
+    assert fl2 == "Structured note for assistant only."
+
+
+def test_relay_a2a_anti_spoofing_policy_and_mailbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    cfg_file = tmp_path / "relay_server.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "nodes": [
+                    {"node_id": "alice", "access_password": "pw1", "tunnel_secret": "sec-alice"},
+                    {"node_id": "bob", "access_password": "pw2", "tunnel_secret": "sec-bob"},
+                    {"node_id": "charlie", "access_password": "pw3", "tunnel_secret": "sec-charlie"},
+                ],
+                "a2a": {
+                    "policy": "allowlist",
+                    "allowlist": [["alice", "bob"]],
+                    "relay_host": "relay.test",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ZHONGLING_RELAY_SERVER_CONFIG", str(cfg_file))
+    relay.relay_state._load_config()
+
+    client = TestClient(relay.app)
+
+    # 1. Sender spoofing MUST be rejected with 403 sender_spoofing
+    spoof_env = build_envelope(
+        from_addr="bob",
+        to_addr="charlie",
+        for_user="Pretending to be bob",
+    )
+    r_spoof = client.post(
+        "/relay/a2a/send",
+        headers={"X-Swarmunity-Node": "alice", "X-Swarmunity-Secret": "sec-alice"},
+        json=spoof_env,
+    )
+    assert r_spoof.status_code == 403
+    assert r_spoof.json()["code"] == "sender_spoofing"
+
+    # 2. Policy denial: alice -> charlie not in allowlist
+    denied_env = build_envelope(
+        from_addr="alice",
+        to_addr="charlie",
+        for_user="Hi charlie",
+    )
+    r_denied = client.post(
+        "/relay/a2a/send",
+        headers={"X-Swarmunity-Node": "alice", "X-Swarmunity-Secret": "sec-alice"},
+        json=denied_env,
+    )
+    assert r_denied.status_code == 403
+    assert r_denied.json()["code"] == "policy_denied"
+
+    # 3. Allowed send: alice -> bob, queued & stamped with canonical verified from
+    ok_env = build_envelope(
+        from_addr="alice",
+        to_addr="bob",
+        for_user="Hi Bob!",
+        for_llm="Alice is greeting Bob. Keep reply brief.",
+    )
+    r_ok = client.post(
+        "/relay/a2a/send",
+        headers={"X-Swarmunity-Node": "alice", "X-Swarmunity-Secret": "sec-alice"},
+        json=ok_env,
+    )
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["from"] == "alice@relay.test"
+    assert body["to"] == "bob@relay.test"
+
+    # 4. Bob pulls inbox & acks
+    r_inbox = client.get(
+        "/relay/a2a/inbox",
+        headers={"X-Swarmunity-Node": "bob", "X-Swarmunity-Secret": "sec-bob"},
+    )
+    assert r_inbox.status_code == 200
+    msgs = r_inbox.json()["messages"]
+    assert len(msgs) == 1
+    assert msgs[0]["from"] == "alice@relay.test"
+    assert msgs[0]["audience"]["for_user"] == "Hi Bob!"
+    assert msgs[0]["audience"]["for_llm"] == "Alice is greeting Bob. Keep reply brief."
+
+    r_ack = client.post(
+        "/relay/a2a/ack",
+        headers={"X-Swarmunity-Node": "bob", "X-Swarmunity-Secret": "sec-bob"},
+        json={"ids": [msgs[0]["id"]]},
+    )
+    assert r_ack.status_code == 200
+    assert r_ack.json()["acked"] == 1
+
+    r_inbox2 = client.get(
+        "/relay/a2a/inbox",
+        headers={"X-Swarmunity-Node": "bob", "X-Swarmunity-Secret": "sec-bob"},
+    )
+    assert r_inbox2.json()["messages"] == []
+
+
+def test_local_a2a_contacts_created_only_on_receive_and_per_contact_policy(tmp_path: Path):
+    store_file = tmp_path / "a2a_mail.json"
+    mgr = a2a.A2AManager(
+        store_path=store_file,
+        relay_cfg_fn=lambda: {"relay_url": "", "node_id": "bob", "secret": ""},
+        enable_bg_sync=False,
+    )
+
+    # Initially no contacts
+    assert mgr.get_state()["contacts"] == []
+
+    # Cannot configure a contact we have never received mail from
+    with pytest.raises(KeyError):
+        mgr.set_contact("alice", reply_mode="auto_readonly")
+
+    # Receiving mail from alice creates contact with default reply_mode="manual" (no auto-reply!)
+    env = build_envelope(
+        from_addr="alice@relay.test",
+        to_addr="bob@relay.test",
+        for_user="周三有空吗？",
+        for_llm="询问周三档期",
+    )
+    res1 = mgr.handle_inbound(env)
+    assert res1["ok"] is True
+    assert res1["duplicate"] is False
+    assert res1["auto_reply_triggered"] is False
+
+    # Duplicate message ID is ignored idempotently
+    res_dup = mgr.handle_inbound(env)
+    assert res_dup["duplicate"] is True
+
+    st = mgr.get_state()
+    assert len(st["contacts"]) == 1
+    assert st["contacts"][0]["contact_key"] == "alice"
+    assert st["contacts"][0]["reply_mode"] == "manual"
+    assert st["unread_count"] == 1
+
+    # Now we can set per-contact policy for alice
+    updated = mgr.set_contact("alice", reply_mode="auto_readonly")
+    assert updated["reply_mode"] == "auto_readonly"
+
+    # Loop limit guard: hop >= max_hops MUST NOT trigger auto-reply even when mode=auto_readonly
+    env_loop = build_envelope(
+        from_addr="alice@relay.test",
+        to_addr="bob@relay.test",
+        for_user="Ping again",
+        hop=6,
+        max_hops=6,
+    )
+    res_loop = mgr.handle_inbound(env_loop)
+    assert res_loop["auto_reply_triggered"] is False
+
+    # Notify MUST NOT trigger auto-reply even when mode=auto_readonly
+    env_notify = build_envelope(
+        from_addr="alice@relay.test",
+        to_addr="bob@relay.test",
+        kind="notify",
+        for_user="FYI done",
+    )
+    res_notify = mgr.handle_inbound(env_notify)
+    assert res_notify["auto_reply_triggered"] is False

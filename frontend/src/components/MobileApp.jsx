@@ -34,6 +34,8 @@ export function MobileApp({
   onConvertManualToAgent,
   onOpenSettings,
   onOpenStyleMirror,
+  onOpenA2A,
+  a2aUnreadCount,
   onOpenPersona,
   usageData,
   onOpenUsage,
@@ -965,6 +967,9 @@ export function MobileApp({
                 📞 语音
               </button>
             )}
+            <button type="button" className="btn btn-xs btn-ghost" onClick={onOpenA2A} title="助理间通信 (SAP/1)">
+              ✉️{a2aUnreadCount > 0 ? ` ${a2aUnreadCount}` : ""}
+            </button>
             <button type="button" className="btn btn-xs btn-ghost" onClick={() => onOpenPersona?.()} title="回复语气风格">
               语气
             </button>

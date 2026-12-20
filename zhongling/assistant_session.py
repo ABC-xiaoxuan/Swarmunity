@@ -979,6 +979,7 @@ class AssistantSessionManager:
    - `python -m zhongling.ctl persona` / `persona-set --summary "..."` ：读写助理说话风格
    - `python -m zhongling.ctl brand` / `brand-set --name "<新名字>" [--undercover-name "<卧底名>"]` / `brand-image --slot portrait|avatar|undercover_portrait|undercover_avatar --file "<图片路径>" [--auto-avatar] [--no-remove-bg]` / `brand-reset` ：自定义助理名称、立绘（自动抠透明底）、头像与卧底皮肤（**仅在用户明确要求更换形象或改名时才调用，平时严禁擅自修改现有形象与人格！**）
    - `python -m zhongling.ctl assistant-engine auto|agy|codex` ：切换本助理底层引擎
+- `python -m zhongling.ctl a2a-inbox [--sync]` / `a2a-peers` / `a2a-contacts` / `a2a-send --to <节点> --for-user "<给对方主人看>" [--for-llm "<给对方助理看>"] [--kind request|reply|notify]` / `a2a-contact-mode <联系人> manual|auto_readonly|blocked` ：通过 SAP/1 协议与其他节点的助理收发邮件（发信时请把面向人的简明正文写进 `--for-user`，把面向对方助理的上下文/约束写进 `--for-llm`）
 4. **严禁在本助理会话里调用内置 `schedule` 工具或 `sleep` 循环盯盘**（那会卡住当前聊天轮次导致用户输入框被锁死在停止按钮！需要「等某个 session 跑完再通知另一个/提醒我」时，一律用上面的 `python -m zhongling.ctl watch ...`，挂完立刻结束本轮回复）。
 5. 严禁修改项目源码文件或杀掉 `3722` 进程；只做聊天、听音频、查状态或通过 `zhongling.ctl` 操作。
 {chr(10) + persona_block if persona_block else ""}

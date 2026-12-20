@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api, appUrl, getBrandAssets, notifyDesktop, playBellChime, setActiveBrandConfig } from "./api";
+import { A2AMailModal } from "./components/A2AMailModal";
 import { DesktopApp } from "./components/DesktopApp";
 import { MobileApp } from "./components/MobileApp";
 import { ManualTaskModal, NewSessionModal, SettingsModal } from "./components/Modals";
@@ -45,6 +46,8 @@ export default function App() {
   const [manualOpen, setManualOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [styleOpen, setStyleOpen] = useState(false);
+  const [a2aOpen, setA2AOpen] = useState(false);
+  const [a2aState, setA2AState] = useState(null);
   const [personaOpen, setPersonaOpen] = useState(false);
   const [personaData, setPersonaData] = useState(null);
   const [usageOpen, setUsageOpen] = useState(false);
@@ -569,6 +572,19 @@ export default function App() {
       applyChatState(data);
     } catch (_) {}
   };
+
+  const refreshA2A = useCallback(async () => {
+    try {
+      const data = await api("/api/a2a/state");
+      setA2AState(data);
+    } catch (_) {}
+  }, []);
+
+  useEffect(() => {
+    refreshA2A();
+    const timer = setInterval(refreshA2A, a2aOpen ? 6000 : 20000);
+    return () => clearInterval(timer);
+  }, [a2aOpen, refreshA2A]);
 
   const loadChatHistory = async () => {
     refreshWatchers();
@@ -1460,6 +1476,11 @@ export default function App() {
     onConvertManualToAgent: handleConvertManualToAgent,
     onOpenSettings: handleOpenSettings,
     onOpenStyleMirror: handleOpenStyleMirror,
+    onOpenA2A: () => {
+      refreshA2A();
+      setA2AOpen(true);
+    },
+    a2aUnreadCount: Number(a2aState?.unread_count || 0),
     onOpenPersona: handleOpenPersona,
     usageData,
     onOpenUsage: handleOpenUsage,
@@ -1656,6 +1677,14 @@ export default function App() {
         onSavePersona={handleSavePersona}
         onResetPersona={handleResetPersona}
         undercover={undercover}
+      />
+
+      <A2AMailModal
+        open={a2aOpen}
+        onClose={() => setA2AOpen(false)}
+        a2aState={a2aState}
+        onRefreshA2A={refreshA2A}
+        toast={toast}
       />
 
       <UsageModal

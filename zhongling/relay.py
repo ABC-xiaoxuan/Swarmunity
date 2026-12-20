@@ -36,6 +36,12 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from pydantic import BaseModel, Field
 
 from . import __version__
+from .a2a_proto import (
+    MAX_ENVELOPE_BYTES,
+    format_address,
+    normalize_envelope,
+    parse_address,
+)
 from .config import BASE_DIR, WEB_DIR
 
 
@@ -99,6 +105,17 @@ class _RelayState:
         # Per-node bounded LRU cache for content-hashed Vite bundles (`dist/*`) fetched over tunnels
         self.dist_cache: OrderedDict[tuple[str, str], tuple[str, bytes]] = OrderedDict()
         self.dist_cache_max_entries: int = 64
+        # SAP/1 A2A post-office state (routing policy + persistent offline mailbox)
+        self.a2a_policy: str = "open"
+        self.a2a_allowlist: set[tuple[str, str]] = set()
+        self.a2a_allow_peer_discovery: bool = True
+        self.a2a_max_queued_per_node: int = 100
+        self.a2a_rate_limit_per_min: int = 30
+        self.a2a_relay_host: str = ""
+        self.a2a_send_times: dict[str, list[float]] = {}
+        self._a2a_lock = threading.Lock()
+        self.a2a_mailbox: dict[str, list[dict[str, Any]]] = {}
+        self.a2a_mailbox_path: Path = BASE_DIR / "data" / "relay_a2a_mailbox.json"
         self._load_config()
 
     def get_cached_dist(self, node_id: str, subpath: str) -> tuple[str, bytes] | None:
@@ -200,6 +217,172 @@ class _RelayState:
             self.cookie_secret = hashlib.sha256(f"zl-relay-cookie::{material}".encode("utf-8")).digest()
         else:
             self.cookie_secret = secrets.token_bytes(32)
+
+        # Load A2A post-office policy & persistent mailbox
+        a2a_cfg = cfg_data.get("a2a") if isinstance(cfg_data.get("a2a"), dict) else {}
+        env_policy = os.environ.get("ZHONGLING_A2A_POLICY", "").strip().lower()
+        pol = env_policy or str(a2a_cfg.get("policy") or "open").strip().lower()
+        self.a2a_policy = pol if pol in ("open", "allowlist", "disabled") else "open"
+        self.a2a_allow_peer_discovery = bool(a2a_cfg.get("allow_peer_discovery", True))
+        self.a2a_max_queued_per_node = max(10, min(int(a2a_cfg.get("max_queued_per_node") or 100), 1000))
+        self.a2a_rate_limit_per_min = max(5, min(int(a2a_cfg.get("rate_limit_per_min") or 30), 600))
+        self.a2a_relay_host = (
+            os.environ.get("ZHONGLING_RELAY_HOST", "").strip().lower()
+            or str(a2a_cfg.get("relay_host") or "").strip().lower()
+        )
+        self.a2a_allowlist.clear()
+        raw_allow = a2a_cfg.get("allowlist")
+        if isinstance(raw_allow, list):
+            for entry in raw_allow:
+                if isinstance(entry, list) and len(entry) == 2:
+                    a, b = str(entry[0]).strip(), str(entry[1]).strip()
+                    if a and b:
+                        self.a2a_allowlist.add((a, b))
+                        self.a2a_allowlist.add((b, a))
+                elif isinstance(entry, dict):
+                    a = str(entry.get("from") or "").strip()
+                    b = str(entry.get("to") or "").strip()
+                    if a and b:
+                        self.a2a_allowlist.add((a, b))
+                elif isinstance(entry, str):
+                    if "<->" in entry:
+                        a, b = [x.strip() for x in entry.split("<->", 1)]
+                        if a and b:
+                            self.a2a_allowlist.add((a, b))
+                            self.a2a_allowlist.add((b, a))
+                    elif "->" in entry:
+                        a, b = [x.strip() for x in entry.split("->", 1)]
+                        if a and b:
+                            self.a2a_allowlist.add((a, b))
+        if self.config_path is not None:
+            self.a2a_mailbox_path = self.config_path.parent / "relay_a2a_mailbox.json"
+        else:
+            self.a2a_mailbox_path = BASE_DIR / "data" / "relay_a2a_mailbox.json"
+        self._load_a2a_mailbox()
+
+    def _load_a2a_mailbox(self) -> None:
+        with self._a2a_lock:
+            self.a2a_mailbox.clear()
+            if not self.a2a_mailbox_path.is_file():
+                return
+            try:
+                raw = json.loads(self.a2a_mailbox_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    now = time.time()
+                    for nid, items in raw.items():
+                        if not isinstance(items, list):
+                            continue
+                        valid = [
+                            it
+                            for it in items
+                            if isinstance(it, dict)
+                            and isinstance(it.get("envelope"), dict)
+                            and float(it.get("expires_at") or 0) > now
+                        ]
+                        if valid:
+                            self.a2a_mailbox[str(nid)] = valid[-self.a2a_max_queued_per_node :]
+            except Exception:
+                self.a2a_mailbox.clear()
+
+    def _save_a2a_mailbox_locked(self) -> None:
+        try:
+            self.a2a_mailbox_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.a2a_mailbox_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.a2a_mailbox, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.a2a_mailbox_path)
+        except Exception:
+            pass
+
+    def check_a2a_rate_limit(self, sender_node: str) -> bool:
+        now = time.time()
+        with self._a2a_lock:
+            win = [t for t in self.a2a_send_times.get(sender_node, []) if now - t < 60.0]
+            if len(win) >= self.a2a_rate_limit_per_min:
+                self.a2a_send_times[sender_node] = win
+                return False
+            win.append(now)
+            self.a2a_send_times[sender_node] = win
+            return True
+
+    def check_a2a_allowed(self, sender_node: str, recipient_node: str) -> bool:
+        if self.a2a_policy == "disabled":
+            return False
+        if self.a2a_policy == "open":
+            return sender_node in self.nodes and recipient_node in self.nodes
+        if self.a2a_policy == "allowlist":
+            return (sender_node, recipient_node) in self.a2a_allowlist or (sender_node, "*") in self.a2a_allowlist or ("*", recipient_node) in self.a2a_allowlist
+        return False
+
+    def enqueue_a2a_message(self, recipient_node: str, envelope: dict[str, Any]) -> None:
+        now = time.time()
+        ttl = int(envelope.get("ttl_sec") or 86400)
+        msg_id = str(envelope.get("id") or "")
+        with self._a2a_lock:
+            q = [it for it in self.a2a_mailbox.get(recipient_node, []) if float(it.get("expires_at") or 0) > now]
+            if any(str(it.get("id") or "") == msg_id for it in q):
+                self.a2a_mailbox[recipient_node] = q
+                return
+            if len(q) >= self.a2a_max_queued_per_node:
+                raise OverflowError(f"目标节点离线信箱已满（上限 {self.a2a_max_queued_per_node} 条）")
+            q.append(
+                {
+                    "id": msg_id,
+                    "queued_at": now,
+                    "expires_at": now + ttl,
+                    "envelope": envelope,
+                }
+            )
+            self.a2a_mailbox[recipient_node] = q
+            self._save_a2a_mailbox_locked()
+
+    def get_a2a_inbox(self, node_id: str) -> list[dict[str, Any]]:
+        now = time.time()
+        with self._a2a_lock:
+            raw_q = self.a2a_mailbox.get(node_id, [])
+            valid = [it for it in raw_q if float(it.get("expires_at") or 0) > now]
+            if len(valid) != len(raw_q):
+                if valid:
+                    self.a2a_mailbox[node_id] = valid
+                else:
+                    self.a2a_mailbox.pop(node_id, None)
+                self._save_a2a_mailbox_locked()
+            return [dict(it["envelope"]) for it in valid]
+
+    def ack_a2a_messages(self, node_id: str, ids: list[str]) -> int:
+        id_set = {str(x).strip() for x in (ids or []) if str(x).strip()}
+        if not id_set:
+            return 0
+        with self._a2a_lock:
+            raw_q = self.a2a_mailbox.get(node_id, [])
+            if not raw_q:
+                return 0
+            remaining = [it for it in raw_q if str(it.get("id") or "") not in id_set]
+            removed = len(raw_q) - len(remaining)
+            if removed > 0:
+                if remaining:
+                    self.a2a_mailbox[node_id] = remaining
+                else:
+                    self.a2a_mailbox.pop(node_id, None)
+                self._save_a2a_mailbox_locked()
+            return removed
+
+    def list_a2a_peers(self, node_id: str) -> list[dict[str, Any]]:
+        if not self.a2a_allow_peer_discovery or self.a2a_policy == "disabled":
+            return []
+        peers: list[dict[str, Any]] = []
+        for other in sorted(self.nodes.keys()):
+            if other == node_id:
+                continue
+            if not self.check_a2a_allowed(node_id, other):
+                continue
+            peers.append(
+                {
+                    "node_id": other,
+                    "address": format_address(other, self.a2a_relay_host),
+                    "online": other in self.tunnels,
+                }
+            )
+        return peers
 
     def check_rate_limit(self, client_ip: str, node_id: str = "") -> bool:
         now = time.time()
@@ -491,6 +674,183 @@ def _require_release_auth(request: Request) -> str:
     if hdr_nid or hdr_sec:
         relay_state.record_failed_login(client_ip)
     raise HTTPException(status_code=401, detail="缺少有效节点凭证或登录会话")
+
+
+def _require_a2a_node(request: Request) -> str:
+    """Authenticate A2A post-office endpoints strictly by verified node tunnel credentials."""
+    client_ip = _get_client_ip(request.headers, request.client)
+    hdr_nid = (
+        request.headers.get("x-swarmunity-node")
+        or request.headers.get("x-zhongling-node-id")
+        or ""
+    ).strip()
+    hdr_sec = (
+        request.headers.get("x-swarmunity-secret")
+        or request.headers.get("x-zhongling-tunnel-secret")
+        or ""
+    )
+    if not relay_state.check_rate_limit(client_ip, hdr_nid):
+        raise HTTPException(status_code=429, detail="鉴权失败次数过多，请 5 分钟后再试")
+    if hdr_nid and hdr_sec and relay_state.verify_tunnel(hdr_nid, hdr_sec):
+        relay_state.clear_failed_logins(client_ip, hdr_nid)
+        return hdr_nid
+    relay_state.record_failed_login(client_ip, hdr_nid)
+    raise HTTPException(status_code=401, detail="节点身份认证失败（需提供有效 X-Swarmunity-Node 与 X-Swarmunity-Secret）")
+
+
+@app.post("/relay/a2a/send")
+async def relay_a2a_send(request: Request):
+    sender_node = _require_a2a_node(request)
+    raw_bytes = await request.body()
+    if len(raw_bytes) > MAX_ENVELOPE_BYTES:
+        return JSONResponse(
+            {"ok": False, "code": "invalid_envelope", "detail": f"单条消息超过 {MAX_ENVELOPE_BYTES // 1024}KB 上限"},
+            status_code=413,
+        )
+    if not relay_state.check_a2a_rate_limit(sender_node):
+        return JSONResponse(
+            {"ok": False, "code": "rate_limited", "detail": "发信频率过高，请稍后再试"},
+            status_code=429,
+        )
+    try:
+        raw_obj = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(raw_obj, dict):
+            raise ValueError("消息体必须是 JSON 对象")
+    except Exception as exc:
+        return JSONResponse(
+            {"ok": False, "code": "invalid_envelope", "detail": f"JSON 解析失败：{exc}"},
+            status_code=400,
+        )
+
+    # Anti-spoofing: strictly verify `from` matches the authenticated node credential!
+    claimed_from = str(raw_obj.get("from") or "").strip()
+    if claimed_from:
+        claimed_node, claimed_host = parse_address(claimed_from)
+        if claimed_node != sender_node:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "code": "sender_spoofing",
+                    "detail": f"发件人身份「{claimed_from}」与已认证节点「{sender_node}」不匹配，已拦截伪造请求",
+                },
+                status_code=403,
+            )
+        if claimed_host and relay_state.a2a_relay_host and claimed_host != relay_state.a2a_relay_host:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "code": "sender_spoofing",
+                    "detail": f"发件人中继域名「{claimed_host}」与当前中继不匹配",
+                },
+                status_code=403,
+            )
+
+    raw_to = str(raw_obj.get("to") or "").strip()
+    to_node, to_host = parse_address(raw_to)
+    if not to_node:
+        return JSONResponse(
+            {"ok": False, "code": "invalid_envelope", "detail": "缺少收件人地址 to"},
+            status_code=400,
+        )
+    if to_host and relay_state.a2a_relay_host and to_host != relay_state.a2a_relay_host:
+        return JSONResponse(
+            {"ok": False, "code": "cross_relay_unsupported", "detail": f"当前中继不支持跨站投递到「{to_host}」"},
+            status_code=400,
+        )
+    if to_node == sender_node:
+        return JSONResponse(
+            {"ok": False, "code": "invalid_envelope", "detail": "不能给自己发送外联邮件"},
+            status_code=400,
+        )
+    if to_node not in relay_state.nodes:
+        return JSONResponse(
+            {"ok": False, "code": "recipient_not_found", "detail": f"未找到目标节点「{to_node}」"},
+            status_code=404,
+        )
+    if not relay_state.check_a2a_allowed(sender_node, to_node):
+        return JSONResponse(
+            {"ok": False, "code": "policy_denied", "detail": f"中继策略不允许「{sender_node}」向「{to_node}」发送消息"},
+            status_code=403,
+        )
+
+    # Stamp canonical verified sender & recipient addresses
+    req_host = (
+        relay_state.a2a_relay_host
+        or str(request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
+        or str(request.headers.get("host") or "").split(":")[0].strip().lower()
+    )
+    stamped = dict(raw_obj)
+    stamped["from"] = format_address(sender_node, req_host)
+    stamped["to"] = format_address(to_node, req_host)
+
+    try:
+        envelope = normalize_envelope(stamped, require_content=True, allow_unknown_proto=True)
+    except ValueError as exc:
+        return JSONResponse(
+            {"ok": False, "code": "invalid_envelope", "detail": str(exc)},
+            status_code=400,
+        )
+
+    try:
+        relay_state.enqueue_a2a_message(to_node, envelope)
+    except OverflowError as exc:
+        return JSONResponse(
+            {"ok": False, "code": "mailbox_full", "detail": str(exc)},
+            status_code=429,
+        )
+
+    # Push in real time if recipient bridge is online (mailbox retains copy until acked!)
+    tunnel = relay_state.tunnels.get(to_node)
+    pushed = False
+    if tunnel is not None:
+        try:
+            await tunnel.send_json({"type": "a2a_deliver", "envelope": envelope})
+            pushed = True
+        except Exception:
+            pushed = False
+
+    return {
+        "ok": True,
+        "id": envelope["id"],
+        "thread_id": envelope["thread_id"],
+        "from": envelope["from"],
+        "to": envelope["to"],
+        "recipient_online": tunnel is not None,
+        "pushed": pushed,
+        "queued": True,
+    }
+
+
+@app.get("/relay/a2a/inbox")
+async def relay_a2a_inbox(request: Request):
+    nid = _require_a2a_node(request)
+    msgs = relay_state.get_a2a_inbox(nid)
+    return {"ok": True, "node_id": nid, "messages": msgs}
+
+
+@app.post("/relay/a2a/ack")
+async def relay_a2a_ack(request: Request):
+    nid = _require_a2a_node(request)
+    try:
+        body = await request.json()
+        ids = body.get("ids") if isinstance(body, dict) else []
+    except Exception:
+        ids = []
+    if not isinstance(ids, list):
+        raise HTTPException(status_code=400, detail="ids 必须是字符串数组")
+    acked = relay_state.ack_a2a_messages(nid, [str(x) for x in ids])
+    return {"ok": True, "node_id": nid, "acked": acked}
+
+
+@app.get("/relay/a2a/peers")
+async def relay_a2a_peers(request: Request):
+    nid = _require_a2a_node(request)
+    return {
+        "ok": True,
+        "node_id": nid,
+        "policy": relay_state.a2a_policy,
+        "peers": relay_state.list_a2a_peers(nid),
+    }
 
 
 @app.get("/relay/health")
@@ -832,6 +1192,13 @@ async def tunnel_websocket(ws: WebSocket):
         relay_state.clear_node_dist_cache(node_id)
         await tunnel.send_json({"type": "auth_ok", "node_id": node_id, "server_version": __version__})
 
+        # Flush any queued offline A2A messages immediately upon bridge reconnect
+        for pending_env in relay_state.get_a2a_inbox(node_id):
+            try:
+                await tunnel.send_json({"type": "a2a_deliver", "envelope": pending_env})
+            except Exception:
+                break
+
         async def _heartbeat() -> None:
             while True:
                 await asyncio.sleep(20.0)
@@ -850,6 +1217,11 @@ async def tunnel_websocket(ws: WebSocket):
                 continue
             if mtype == "ping":
                 await tunnel.send_json({"type": "pong", "ts": msg.get("ts")})
+                continue
+            if mtype == "a2a_ack":
+                raw_ids = msg.get("ids")
+                if isinstance(raw_ids, list):
+                    relay_state.ack_a2a_messages(node_id, [str(x) for x in raw_ids])
                 continue
             if mtype == "http_resp":
                 req_id = str(msg.get("id") or "")

@@ -380,6 +380,79 @@ def _cmd_assistant_engine(args: argparse.Namespace) -> None:
         print(json.dumps(_req("GET", "/api/chat/config"), ensure_ascii=False, indent=2))
 
 
+def _cmd_a2a(args: argparse.Namespace) -> None:
+    if args.cmd == "a2a-inbox":
+        if args.sync:
+            _req("POST", "/api/a2a/sync")
+        st = _req("GET", "/api/a2a/state")
+        out = {
+            "configured": st.get("configured"),
+            "self_node": st.get("self_node"),
+            "unread_count": st.get("unread_count"),
+            "contacts_count": len(st.get("contacts") or []),
+            "threads": [
+                {
+                    "thread_id": t.get("thread_id"),
+                    "peer": t.get("peer_address"),
+                    "unread": t.get("unread_count"),
+                    "count": t.get("message_count"),
+                    "last_at": t.get("last_at"),
+                    "last_kind": t.get("last_kind"),
+                    "last_preview": t.get("last_preview"),
+                    "messages": [
+                        {
+                            "id": m.get("id"),
+                            "direction": m.get("direction"),
+                            "kind": (m.get("envelope") or {}).get("kind"),
+                            "hop": (m.get("envelope") or {}).get("hop"),
+                            "expect_reply": (m.get("envelope") or {}).get("expect_reply"),
+                            "for_user": m.get("for_user"),
+                            "for_llm": m.get("for_llm"),
+                            "local_status": m.get("local_status"),
+                        }
+                        for m in (t.get("messages") or [])[-6:]
+                    ],
+                }
+                for t in (st.get("threads") or [])[: args.limit]
+            ],
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+    if args.cmd == "a2a-contacts":
+        st = _req("GET", "/api/a2a/state")
+        print(json.dumps({"contacts": st.get("contacts") or []}, ensure_ascii=False, indent=2))
+        return
+    if args.cmd == "a2a-peers":
+        print(json.dumps(_req("GET", "/api/a2a/peers"), ensure_ascii=False, indent=2))
+        return
+    if args.cmd == "a2a-send":
+        payload: dict[str, Any] = {
+            "to": args.to,
+            "for_user": args.for_user or "",
+            "for_llm": args.for_llm or "",
+            "kind": args.kind,
+        }
+        if args.thread_id:
+            payload["thread_id"] = args.thread_id
+        if args.reply_to:
+            payload["reply_to"] = args.reply_to
+        if args.no_expect_reply:
+            payload["expect_reply"] = False
+        elif args.expect_reply:
+            payload["expect_reply"] = True
+        print(json.dumps(_req("POST", "/api/a2a/send", payload), ensure_ascii=False, indent=2))
+        return
+    if args.cmd == "a2a-contact-mode":
+        patch: dict[str, Any] = {"reply_mode": args.mode}
+        if args.note is not None:
+            patch["note"] = args.note
+        print(json.dumps(_req("PATCH", f"/api/a2a/contacts/{args.contact}", patch), ensure_ascii=False, indent=2))
+        return
+    if args.cmd == "a2a-draft":
+        print(json.dumps(_req("POST", "/api/a2a/draft", {"msg_id": args.msg_id}), ensure_ascii=False, indent=2))
+        return
+
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         try:
@@ -532,6 +605,35 @@ def main() -> None:
     ps.add_argument("--address-user", default=None)
     ps.add_argument("--enabled", default=None)
     ps.set_defaults(func=_cmd_persona)
+
+    ai = sub.add_parser("a2a-inbox")
+    ai.add_argument("--sync", action="store_true")
+    ai.add_argument("--limit", type=int, default=15)
+    ai.set_defaults(func=_cmd_a2a)
+
+    sub.add_parser("a2a-contacts").set_defaults(func=_cmd_a2a)
+    sub.add_parser("a2a-peers").set_defaults(func=_cmd_a2a)
+
+    asend = sub.add_parser("a2a-send")
+    asend.add_argument("--to", required=True)
+    asend.add_argument("--for-user", dest="for_user", default="")
+    asend.add_argument("--for-llm", dest="for_llm", default="")
+    asend.add_argument("--kind", default="request", choices=["request", "reply", "notify"])
+    asend.add_argument("--thread-id", dest="thread_id", default="")
+    asend.add_argument("--reply-to", dest="reply_to", default="")
+    asend.add_argument("--expect-reply", dest="expect_reply", action="store_true")
+    asend.add_argument("--no-expect-reply", dest="no_expect_reply", action="store_true")
+    asend.set_defaults(func=_cmd_a2a)
+
+    acm = sub.add_parser("a2a-contact-mode")
+    acm.add_argument("contact")
+    acm.add_argument("mode", choices=["manual", "auto_readonly", "blocked"])
+    acm.add_argument("--note", default=None)
+    acm.set_defaults(func=_cmd_a2a)
+
+    ad = sub.add_parser("a2a-draft")
+    ad.add_argument("msg_id")
+    ad.set_defaults(func=_cmd_a2a)
 
     args = p.parse_args()
     try:

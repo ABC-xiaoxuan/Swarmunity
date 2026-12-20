@@ -147,6 +147,8 @@ export function DesktopApp({
   onConvertManualToAgent,
   onOpenSettings,
   onOpenStyleMirror,
+  onOpenA2A,
+  a2aUnreadCount,
   onOpenPersona,
   usageData,
   onOpenUsage,
@@ -502,6 +504,9 @@ export function DesktopApp({
 
           <button type="button" className="topbar-flat-btn" onClick={onOpenChat} title={`${brand.assistantName} (Ctrl+K)`}>
             💬 助理
+          </button>
+          <button type="button" className="topbar-flat-btn" onClick={onOpenA2A} title="SAP/1 助理间通信信箱">
+            ✉️ 外联{a2aUnreadCount > 0 ? <span className="topbar-ver">{a2aUnreadCount}</span> : null}
           </button>
           <button type="button" className="topbar-flat-btn" onClick={onOpenStyleMirror} title="思维镜像：个人办事风格与预测">
             🧠 镜像{predictionsState?.profile_version ? <span className="topbar-ver">v{predictionsState.profile_version}</span> : null}

@@ -35,9 +35,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
+from .a2a import A2AManager
 from .agentic import chat_with_zhongling, generate_briefing
 from .assistant_session import AssistantSessionManager, is_assistant_internal_text, UPLOADS_DIR, save_assistant_upload
 from .brand import BrandManager
+from .bridge import load_bridge_config
 from .character_pack import export_character_pack, import_character_pack
 from .config import BASE_DIR, DAEMON_URL, DEFAULT_AGENTIC_MODEL, DEFAULT_HOST, DEFAULT_PORT, WEB_DIR
 from .drain import DaemonDrainManager
@@ -146,6 +148,26 @@ class DistillReq(BaseModel):
 class LocalOpenReq(BaseModel):
     url: str = Field(min_length=1)
     reveal: bool = False
+
+
+class A2ASendReq(BaseModel):
+    to: str = Field(min_length=1, max_length=192)
+    for_user: str = Field(default="", max_length=4000)
+    for_llm: str = Field(default="", max_length=8000)
+    kind: str = Field(default="request")
+    thread_id: str | None = None
+    reply_to: str | None = None
+    expect_reply: bool | None = None
+    max_hops: int = 6
+
+
+class A2ADraftReq(BaseModel):
+    msg_id: str = Field(min_length=1, max_length=128)
+
+
+class A2AContactPatchReq(BaseModel):
+    reply_mode: str | None = None
+    note: str | None = None
 
 
 _EXEC_SUFFIXES = {".bat", ".cmd", ".exe", ".msi", ".ps1", ".vbs", ".com", ".scr", ".reg"}
@@ -504,6 +526,7 @@ assistant_mgr: AssistantSessionManager | None = None
 voice_mgr: VoiceManager | None = None
 watcher_mgr: WatcherManager | None = None
 brand_mgr: BrandManager | None = None
+a2a_mgr: A2AManager | None = None
 node_updater: Any = None
 
 
@@ -551,7 +574,7 @@ def _get_daemon_url() -> str:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global http_client, radar_mgr, style_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, brand_mgr, node_updater
+    global http_client, radar_mgr, style_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, brand_mgr, a2a_mgr, node_updater
     http_client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0))
     radar_mgr = RadarManager()
     persona_mgr = PersonaManager()
@@ -572,6 +595,13 @@ async def lifespan(_app: FastAPI):
         daemon_url_fn=_get_daemon_url,
         notify_cb=lambda txt: assistant_mgr.append_system_notice(txt) if assistant_mgr else None,
     )
+    a2a_mgr = A2AManager(
+        daemon_url_fn=_get_daemon_url,
+        engine_cfg_fn=lambda: assistant_mgr.get_engine_config() if assistant_mgr else {},
+        brand_mgr=brand_mgr,
+        persona_mgr=persona_mgr,
+        notify_cb=lambda txt: assistant_mgr.append_system_notice(txt) if assistant_mgr else None,
+    )
     if NodeUpdater is not None:
         node_updater = NodeUpdater(
             is_idle_fn=_is_node_idle_for_ota,
@@ -589,6 +619,9 @@ async def lifespan(_app: FastAPI):
         if watcher_mgr:
             watcher_mgr.shutdown()
             watcher_mgr = None
+        if a2a_mgr:
+            a2a_mgr.shutdown()
+            a2a_mgr = None
         voice_mgr = None
         brand_mgr = None
         if assistant_mgr:
@@ -1670,6 +1703,105 @@ async def sse_multiplex(request: Request):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
     )
+
+
+# --- SAP/1 Assistant-to-Assistant (A2A) Mail Endpoints ---
+
+
+@app.post("/api/a2a/inbound")
+async def api_a2a_inbound(request: Request):
+    assert a2a_mgr is not None
+    import hmac
+
+    cfg = load_bridge_config()
+    expected_secret = str(cfg.get("secret") or "")
+    provided_secret = str(request.headers.get("x-swarmunity-bridge-push") or "")
+    if expected_secret:
+        if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
+            raise HTTPException(status_code=403, detail="仅允许本机桥接推送入站邮件")
+    try:
+        envelope = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"JSON 解析失败：{exc}") from exc
+    try:
+        return await asyncio.to_thread(a2a_mgr.handle_inbound, envelope)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/a2a/state")
+async def api_a2a_state():
+    assert a2a_mgr is not None
+    return await asyncio.to_thread(a2a_mgr.get_state)
+
+
+@app.get("/api/a2a/peers")
+async def api_a2a_peers():
+    assert a2a_mgr is not None
+    return await asyncio.to_thread(a2a_mgr.list_relay_peers)
+
+
+@app.post("/api/a2a/sync")
+async def api_a2a_sync():
+    assert a2a_mgr is not None
+    return await asyncio.to_thread(a2a_mgr.sync_from_relay)
+
+
+@app.post("/api/a2a/send")
+async def api_a2a_send(body: A2ASendReq):
+    assert a2a_mgr is not None
+    try:
+        return await asyncio.to_thread(
+            a2a_mgr.send_message,
+            to=body.to,
+            for_user=body.for_user,
+            for_llm=body.for_llm,
+            kind=body.kind,
+            thread_id=body.thread_id,
+            reply_to=body.reply_to,
+            expect_reply=body.expect_reply,
+            max_hops=body.max_hops,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/a2a/draft")
+async def api_a2a_draft(body: A2ADraftReq):
+    assert a2a_mgr is not None
+    try:
+        draft = await asyncio.to_thread(a2a_mgr.draft_reply, body.msg_id)
+        return {"ok": True, "draft": draft}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"生成草稿失败：{exc}") from exc
+
+
+@app.patch("/api/a2a/contacts/{contact_key}")
+async def api_a2a_patch_contact(contact_key: str, body: A2AContactPatchReq):
+    assert a2a_mgr is not None
+    try:
+        c = await asyncio.to_thread(
+            a2a_mgr.set_contact,
+            contact_key,
+            reply_mode=body.reply_mode,
+            note=body.note,
+        )
+        return {"ok": True, "contact": c}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/a2a/threads/{thread_id}/read")
+async def api_a2a_mark_read(thread_id: str):
+    assert a2a_mgr is not None
+    changed = await asyncio.to_thread(a2a_mgr.mark_thread_read, thread_id)
+    return {"ok": True, "changed": changed}
 
 
 # --- OTA Self-Update Endpoints (active only when updater module is installed) ---

@@ -134,6 +134,24 @@ async def run_bridge_forever(
                         flush=True,
                     )
 
+                    async def _handle_a2a_deliver(msg: dict[str, Any]) -> None:
+                        env = msg.get("envelope")
+                        if not isinstance(env, dict):
+                            return
+                        msg_id = str(env.get("id") or "").strip()
+                        try:
+                            resp = await http_client.post(
+                                f"{local_base}/api/a2a/inbound",
+                                json=env,
+                                headers={"X-Swarmunity-Bridge-Push": secret},
+                                timeout=20.0,
+                            )
+                            if resp.status_code == 200 and msg_id:
+                                await _send_json({"type": "a2a_ack", "ids": [msg_id]})
+                        except Exception:
+                            # Leave unacked on Relay so it is redelivered once local 3721 is ready
+                            pass
+
                     async def _handle_http_req(msg: dict[str, Any]) -> None:
                         req_id = str(msg.get("id") or "")
                         method = str(msg.get("method") or "GET").upper()
@@ -227,6 +245,10 @@ async def run_bridge_forever(
                             continue
                         elif mtype == "http_req":
                             t = asyncio.create_task(_handle_http_req(msg))
+                            req_tasks.add(t)
+                            t.add_done_callback(req_tasks.discard)
+                        elif mtype == "a2a_deliver":
+                            t = asyncio.create_task(_handle_a2a_deliver(msg))
                             req_tasks.add(t)
                             t.add_done_callback(req_tasks.discard)
                         elif mtype == "sse_open":
