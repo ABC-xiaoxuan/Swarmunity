@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { api, fmtRelative } from "../api";
+import { api, fmtRelative, getBrandAssets } from "../api";
 
 const MODE_LABELS = {
   manual: "先审后发（默认）",
@@ -16,9 +16,9 @@ const KIND_LABELS = {
 };
 
 const ACTIVITY_META = {
-  auto_replied: { label: "🤖 自动回复", color: "var(--jade)" },
+  auto_replied: { label: "⚡ 自动回复", color: "var(--jade)" },
   policy_held: { label: "🛡️ 放行拦截", color: "var(--coral)" },
-  handoff: { label: "🤖 转交助理", color: "var(--indigo)" },
+  handoff: { label: "✨ 转交助理", color: "var(--indigo)" },
   sent: { label: "📤 已发邮件", color: "var(--amber)" },
   drafted: { label: "📝 助理拟稿", color: "var(--indigo)" },
   received: { label: "📥 收到来信", color: "var(--text)" },
@@ -33,14 +33,16 @@ const ALLOW_RULE_PRESETS = [
 ];
 
 const ACTOR_LABELS = {
-  auto_assistant: "🤖 助理自动执行",
+  auto_assistant: "⚡ 助理自动执行",
   assistant_ctl: "💬 助理按要求执行",
   user: "👤 主人手动操作",
   peer: "📨 对端来信",
   system: "⚙️ 协议系统",
 };
 
-export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffToAssistant, toast }) {
+export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffToAssistant, undercover = false, brandConfig = null, toast }) {
+  const brand = getBrandAssets(undercover, brandConfig);
+  const assistantLabel = undercover || !brand?.name || brand.name === "Swarmunity" ? "助理" : brand.name;
   const [tab, setTab] = useState("inbox"); // "inbox" | "compose" | "contacts" | "activity"
   const [selectedThreadId, setSelectedThreadId] = useState("");
   const [expandedLlmIds, setExpandedLlmIds] = useState({});
@@ -206,7 +208,7 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
       setHandoffMsgId("");
       setHandoffInstruction("");
       await onRefreshA2A?.();
-      toast?.("🤖 已转交助理处理，正在打开助理窗口…");
+      toast?.(`✨ 已转交${assistantLabel}处理，正在打开对话窗口…`);
       onHandoffToAssistant?.(res.chat);
     } catch (err) {
       toast?.(`转助理失败：${err.message}`, "error");
@@ -442,9 +444,9 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
                                 <strong style={{ color: "var(--text)" }}>
                                   {isOut
                                     ? m.source === "auto_assistant"
-                                      ? "🤖 助理自动回复"
+                                      ? `⚡ ${assistantLabel}自动回复`
                                       : m.source === "assistant_ctl"
-                                      ? "💬 助理代发"
+                                      ? `💬 ${assistantLabel}代发`
                                       : "👤 我方发信"
                                     : `📨 来自 ${env.from || m.contact_key}`}
                                 </strong>
@@ -452,7 +454,7 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
                                 <span className="tag-chip">hop {env.hop || 1}</span>
                                 {env.meta?.status && <span className="tag-chip">{env.meta.status}</span>}
                                 {m.local_status === "policy_held" && <span className="tag-chip" style={{ color: "var(--coral)" }}>🛡️ 放行拦截</span>}
-                                {m.local_status === "handed_off" && <span className="tag-chip" style={{ color: "var(--indigo)" }}>🤖 已转助理</span>}
+                                {m.local_status === "handed_off" && <span className="tag-chip" style={{ color: "var(--indigo)" }}>✨ 已转{assistantLabel}</span>}
                                 {m.local_status === "blocked" && <span className="tag-chip">🚫 已拦截</span>}
                               </div>
                               <span style={{ color: "var(--text-muted)" }}>{m.received_at ? fmtRelative(m.received_at) : ""}</span>
@@ -476,7 +478,7 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
                             <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
                               {(hasSeparateLlm || !m.has_explicit_for_user) && m.for_llm && (
                                 <button type="button" className="btn btn-xs btn-ghost" onClick={() => toggleLlm(m.id)}>
-                                  {llmOpen ? "▾ 收起 for_llm 原文" : "▸ 🤖 查看发给助理原文 (for_llm)"}
+                                  {llmOpen ? "▾ 收起 for_llm 原文" : "▸ 📎 查看发给助理原文 (for_llm)"}
                                 </button>
                               )}
                               {!isOut && m.local_status !== "blocked" && (
@@ -492,7 +494,7 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
                                     }
                                   }}
                                 >
-                                  {handoffMsgId === m.id ? "收起转助理" : "🤖 转助理"}
+                                  {handoffMsgId === m.id ? "收起" : `✨ 转给${assistantLabel}`}
                                 </button>
                               )}
                             </div>
@@ -542,7 +544,7 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
                                     disabled={handingOff}
                                     onClick={() => handleHandoffToAssistant(m.id)}
                                   >
-                                    {handingOff ? "转交中…" : "🚀 转给助理"}
+                                    {handingOff ? "转交中…" : `✨ 转给${assistantLabel}`}
                                   </button>
                                 </div>
                               </div>
@@ -845,7 +847,7 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
                       <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
                         {hasSeparateLlm && (
                           <button type="button" className="btn btn-xs btn-ghost" onClick={() => toggleLlm(item.id)}>
-                            {llmOpen ? "▾ 收起 for_llm" : "▸ 🤖 查看 for_llm"}
+                            {llmOpen ? "▾ 收起 for_llm" : "▸ 📎 查看 for_llm"}
                           </button>
                         )}
                         {item.thread_id && (

@@ -1686,6 +1686,8 @@ export default function App() {
         onClose={() => setA2AOpen(false)}
         a2aState={a2aState}
         onRefreshA2A={refreshA2A}
+        undercover={undercover}
+        brandConfig={brandConfig}
         onHandoffToAssistant={(chatSnap) => {
           if (chatSnap) applyChatState(chatSnap);
           setA2AOpen(false);

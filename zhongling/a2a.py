@@ -606,7 +606,7 @@ class A2AManager:
                 peer_short = normalize_node_id(envelope["to"]) or envelope["to"]
                 delivery_txt = "已实时送达" if delivery == "pushed" else "已存中继离线信箱"
                 actor_label = {
-                    "auto_assistant": "🤖 外联自动回复",
+                    "auto_assistant": "⚡ 外联自动回复",
                     "assistant_ctl": "💬 助理代发外联邮件",
                     "user": "📤 已发送外联邮件",
                     "system": "⚠️ 外联协议回执",
