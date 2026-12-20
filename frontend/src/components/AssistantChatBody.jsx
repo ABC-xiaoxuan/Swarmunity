@@ -213,11 +213,17 @@ export function AssistantChatTimeline({
       ))}
       {(running || streamingMessage) && (
         <div className="chat-bubble assistant is-streaming">
-          {streamingMessage?.tools?.length > 0 && (
-            <div className="chat-streaming-status">{statusDetail || summarizeTools(streamingMessage.tools)}</div>
-          )}
           {streamingMessage?.content ? (
-            <div className="md-body" dangerouslySetInnerHTML={{ __html: renderMarkdown(streamingMessage.content) }} />
+            <>
+              {streamingMessage?.tools?.length > 0 && (
+                <div className="chat-streaming-status">
+                  {undercover
+                    ? String(statusDetail || summarizeTools(streamingMessage.tools)).replaceAll(brand.name, "系统")
+                    : statusDetail || summarizeTools(streamingMessage.tools)}
+                </div>
+              )}
+              <div className="md-body" dangerouslySetInnerHTML={{ __html: renderMarkdown(streamingMessage.content) }} />
+            </>
           ) : (
             <div className="chat-streaming-status">
               {undercover
