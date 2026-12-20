@@ -48,6 +48,7 @@ export default function App() {
   const [styleOpen, setStyleOpen] = useState(false);
   const [a2aOpen, setA2AOpen] = useState(false);
   const [a2aState, setA2AState] = useState(null);
+  const [jumpAssistantSeq, setJumpAssistantSeq] = useState(0);
   const [personaOpen, setPersonaOpen] = useState(false);
   const [personaData, setPersonaData] = useState(null);
   const [usageOpen, setUsageOpen] = useState(false);
@@ -1481,6 +1482,7 @@ export default function App() {
       setA2AOpen(true);
     },
     a2aUnreadCount: Number(a2aState?.unread_count || 0),
+    jumpAssistantSeq,
     onOpenPersona: handleOpenPersona,
     usageData,
     onOpenUsage: handleOpenUsage,
@@ -1684,6 +1686,15 @@ export default function App() {
         onClose={() => setA2AOpen(false)}
         a2aState={a2aState}
         onRefreshA2A={refreshA2A}
+        onHandoffToAssistant={(chatSnap) => {
+          if (chatSnap) applyChatState(chatSnap);
+          setA2AOpen(false);
+          if (isMobile) {
+            setJumpAssistantSeq((s) => s + 1);
+          } else {
+            openChat();
+          }
+        }}
         toast={toast}
       />
 

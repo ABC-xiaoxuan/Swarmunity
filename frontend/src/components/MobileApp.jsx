@@ -36,6 +36,7 @@ export function MobileApp({
   onOpenStyleMirror,
   onOpenA2A,
   a2aUnreadCount,
+  jumpAssistantSeq,
   onOpenPersona,
   usageData,
   onOpenUsage,
@@ -94,6 +95,13 @@ export function MobileApp({
   toast,
 }) {
   const [navTab, setNavTab] = useState("inbox"); // "inbox" | "radar" | "assistant"
+  useEffect(() => {
+    if (jumpAssistantSeq > 0) {
+      onCloseWork?.();
+      setNavTab("assistant");
+      onOpenChatTab?.();
+    }
+  }, [jumpAssistantSeq]);
   const [filterTab, setFilterTab] = useState("all"); // "attention" | "all" | "running" | "hibernated" | "ideas"
   const [search, setSearch] = useState("");
   const [showManual, setShowManual] = useState(() => {

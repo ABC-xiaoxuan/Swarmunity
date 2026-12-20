@@ -18,6 +18,7 @@ const KIND_LABELS = {
 const ACTIVITY_META = {
   auto_replied: { label: "🤖 自动回复", color: "var(--jade)" },
   policy_held: { label: "🛡️ 放行拦截", color: "var(--coral)" },
+  handoff: { label: "🤖 转交助理", color: "var(--indigo)" },
   sent: { label: "📤 已发邮件", color: "var(--amber)" },
   drafted: { label: "📝 助理拟稿", color: "var(--indigo)" },
   received: { label: "📥 收到来信", color: "var(--text)" },
@@ -39,7 +40,7 @@ const ACTOR_LABELS = {
   system: "⚙️ 协议系统",
 };
 
-export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, toast }) {
+export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffToAssistant, toast }) {
   const [tab, setTab] = useState("inbox"); // "inbox" | "compose" | "contacts" | "activity"
   const [selectedThreadId, setSelectedThreadId] = useState("");
   const [expandedLlmIds, setExpandedLlmIds] = useState({});
@@ -60,7 +61,9 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, toast }) {
   const [replyForLlm, setReplyForLlm] = useState("");
   const [replyExpectReply, setReplyExpectReply] = useState(false);
   const [replyTargetMsgId, setReplyTargetMsgId] = useState("");
-  const [draftingId, setDraftingId] = useState("");
+  const [handoffMsgId, setHandoffMsgId] = useState("");
+  const [handoffInstruction, setHandoffInstruction] = useState("");
+  const [handingOff, setHandingOff] = useState(false);
   const [updatingContact, setUpdatingContact] = useState("");
   const [ruleDrafts, setRuleDrafts] = useState({});
 
@@ -190,24 +193,25 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, toast }) {
     }
   };
 
-  const handleDraftReply = async (msgId) => {
-    setDraftingId(msgId);
+  const handleHandoffToAssistant = async (msgId) => {
+    setHandingOff(true);
     try {
-      const res = await api("/api/a2a/draft", {
+      const res = await api("/api/a2a/handoff", {
         method: "POST",
-        body: JSON.stringify({ msg_id: msgId, source: "user" }),
+        body: JSON.stringify({
+          msg_id: msgId,
+          instruction: handoffInstruction.trim(),
+        }),
       });
-      const d = res.draft || {};
-      setReplyTargetMsgId(msgId);
-      setReplyForUser(d.for_user || "");
-      setReplyForLlm(d.for_llm || "");
-      setReplyExpectReply(Boolean(d.expect_reply));
+      setHandoffMsgId("");
+      setHandoffInstruction("");
       await onRefreshA2A?.();
-      toast?.("✨ 助理已生成回复草稿，确认或修改后点击发送");
+      toast?.("🤖 已转交助理处理，正在打开助理窗口…");
+      onHandoffToAssistant?.(res.chat);
     } catch (err) {
-      toast?.(`拟稿失败：${err.message}`, "error");
+      toast?.(`转助理失败：${err.message}`, "error");
     } finally {
-      setDraftingId("");
+      setHandingOff(false);
     }
   };
 
@@ -447,7 +451,8 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, toast }) {
                                 <span className="tag-chip">{KIND_LABELS[env.kind] || env.kind}</span>
                                 <span className="tag-chip">hop {env.hop || 1}</span>
                                 {env.meta?.status && <span className="tag-chip">{env.meta.status}</span>}
-                                {m.local_status === "policy_held" && <span className="tag-chip" style={{ color: "var(--coral)" }}>🛡️ 放行拦截·已留草稿</span>}
+                                {m.local_status === "policy_held" && <span className="tag-chip" style={{ color: "var(--coral)" }}>🛡️ 放行拦截</span>}
+                                {m.local_status === "handed_off" && <span className="tag-chip" style={{ color: "var(--indigo)" }}>🤖 已转助理</span>}
                                 {m.local_status === "blocked" && <span className="tag-chip">🚫 已拦截</span>}
                               </div>
                               <span style={{ color: "var(--text-muted)" }}>{m.received_at ? fmtRelative(m.received_at) : ""}</span>
@@ -478,13 +483,70 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, toast }) {
                                 <button
                                   type="button"
                                   className="btn btn-xs btn-accent"
-                                  disabled={draftingId === m.id}
-                                  onClick={() => handleDraftReply(m.id)}
+                                  onClick={() => {
+                                    if (handoffMsgId === m.id) {
+                                      setHandoffMsgId("");
+                                    } else {
+                                      setHandoffMsgId(m.id);
+                                      setHandoffInstruction("");
+                                    }
+                                  }}
                                 >
-                                  {draftingId === m.id ? "拟稿中…" : "✨ 让助理拟稿"}
+                                  {handoffMsgId === m.id ? "收起转助理" : "🤖 转助理"}
                                 </button>
                               )}
                             </div>
+
+                            {handoffMsgId === m.id && (
+                              <div
+                                style={{
+                                  marginTop: 8,
+                                  padding: "10px 11px",
+                                  borderRadius: 8,
+                                  background: "var(--bg-subtle)",
+                                  border: "1px solid var(--amber-border)",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 8,
+                                }}
+                              >
+                                <div style={{ fontSize: 12, color: "var(--text-soft)" }}>
+                                  交代助理怎么处理这封信（助理会结合本机真实会话/资料处理并回复，留空则默认查核后处理）：
+                                </div>
+                                <textarea
+                                  rows={2}
+                                  autoFocus
+                                  value={handoffInstruction}
+                                  onChange={(e) => setHandoffInstruction(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                                      e.preventDefault();
+                                      handleHandoffToAssistant(m.id);
+                                    }
+                                  }}
+                                  placeholder="例如：帮我查一下 xx 会话跑完没，把最新结果礼貌回复对方 / 先别发，查完给我汇报"
+                                  style={{ width: "100%", resize: "vertical", fontSize: 12 }}
+                                />
+                                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                                  <button
+                                    type="button"
+                                    className="btn btn-xs btn-ghost"
+                                    disabled={handingOff}
+                                    onClick={() => setHandoffMsgId("")}
+                                  >
+                                    取消
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-xs btn-primary"
+                                    disabled={handingOff}
+                                    onClick={() => handleHandoffToAssistant(m.id)}
+                                  >
+                                    {handingOff ? "转交中…" : "🚀 转给助理"}
+                                  </button>
+                                </div>
+                              </div>
+                            )}
 
                             {llmOpen && m.for_llm && (
                               <pre

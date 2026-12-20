@@ -167,6 +167,11 @@ class A2ADraftReq(BaseModel):
     source: str = Field(default="user")
 
 
+class A2AHandoffReq(BaseModel):
+    msg_id: str = Field(min_length=1, max_length=128)
+    instruction: str = Field(default="", max_length=2000)
+
+
 class A2AContactPatchReq(BaseModel):
     reply_mode: str | None = None
     allow_rule: str | None = None
@@ -1770,6 +1775,31 @@ async def api_a2a_send(body: A2ASendReq):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/a2a/handoff")
+async def api_a2a_handoff(body: A2AHandoffReq):
+    assert a2a_mgr is not None
+    assert assistant_mgr is not None
+    try:
+        handoff = await asyncio.to_thread(a2a_mgr.build_handoff_prompt, body.msg_id, body.instruction)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    try:
+        chat_snap = await asyncio.to_thread(
+            assistant_mgr.send_message,
+            message=handoff["prompt"],
+            attachments=[],
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "msg_id": handoff["msg_id"],
+        "thread_id": handoff["thread_id"],
+        "peer": handoff["peer"],
+        "chat": chat_snap,
+    }
 
 
 @app.post("/api/a2a/draft")

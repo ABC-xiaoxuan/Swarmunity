@@ -270,3 +270,12 @@ def test_per_contact_allow_rule_blocks_auto_send_when_policy_fails(tmp_path: Pat
     assert in_msg["draft"] is not None
     assert any(a["action"] == "policy_held" for a in st["activity_log"])
     assert any("已拦截" in n for n in notices)
+
+    # Owner can hand off the held mail directly to the main assistant with explicit instruction
+    handoff = mgr.build_handoff_prompt(env["id"], "帮我核查一下情况，礼貌拒绝对方")
+    assert "帮我核查一下情况，礼貌拒绝对方" in handoff["prompt"]
+    assert "<EXTERNAL_PEER_MAIL>" in handoff["prompt"]
+    assert f'--reply-to "{env["id"]}"' in handoff["prompt"]
+    st2 = mgr.get_state()
+    assert st2["threads"][0]["messages"][0]["local_status"] == "handed_off"
+    assert any(a["action"] == "handoff" for a in st2["activity_log"])
