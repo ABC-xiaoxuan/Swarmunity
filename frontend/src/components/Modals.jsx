@@ -1,0 +1,1142 @@
+import React, { useEffect, useRef, useState } from "react";
+import { api, appUrl, fmtRelative, getBrandAssets, getEngineModels, getEngineModes } from "../api";
+import { SingleMessage } from "./MessageList";
+
+export function NewSessionModal({
+  open,
+  initialTab = "fresh",
+  prefill = null,
+  snapshot,
+  onClose,
+  onCreated,
+  onOpenExisting,
+  toast,
+  onCopyText,
+  onLocalLink,
+}) {
+  const [tab, setTab] = useState(initialTab);
+  const [engine, setEngine] = useState("agy");
+  const [cwd, setCwd] = useState("");
+  const [title, setTitle] = useState("");
+  const [project, setProject] = useState("");
+  const [model, setModel] = useState("");
+  const [mode, setMode] = useState("auto");
+  const [prompt, setPrompt] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  // Directory browser
+  const [showBrowser, setShowBrowser] = useState(false);
+  const [dirData, setDirData] = useState({ current: "", parent: "", entries: [], recent: [] });
+
+  // Adopt / Discover list
+  const [discovered, setDiscovered] = useState([]);
+  const [loadingDisc, setLoadingDisc] = useState(false);
+  const [discQuery, setDiscQuery] = useState("");
+  const [discEngine, setDiscEngine] = useState("all");
+  const [confirmDelSid, setConfirmDelSid] = useState(null);
+  const [confirmForceSid, setConfirmForceSid] = useState(null);
+  const [busySid, setBusySid] = useState(null);
+
+  // Read-only preview modal inside adopt
+  const [previewData, setPreviewData] = useState(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setTab(initialTab);
+    setConfirmDelSid(null);
+    setConfirmForceSid(null);
+    setPreviewData(null);
+    if (prefill) {
+      setTitle(prefill.title || "");
+      setProject(prefill.project || "");
+      setPrompt(prefill.prompt || "");
+      if (prefill.cwd) setCwd(prefill.cwd);
+      if (prefill.engine) setEngine(prefill.engine);
+    } else {
+      setTitle("");
+      setProject("");
+      setPrompt("");
+    }
+    if (initialTab === "adopt") {
+      loadDiscovered();
+    }
+  }, [open, initialTab, prefill]);
+
+  useEffect(() => {
+    if (open && tab === "adopt" && discovered.length === 0 && !loadingDisc) {
+      loadDiscovered();
+    }
+  }, [open, tab]);
+
+  if (!open) return null;
+
+  const models = getEngineModels(snapshot, engine);
+  const modes = getEngineModes(snapshot, engine);
+
+  async function loadDir(path = "") {
+    try {
+      const data = await api(`/api/fs/dirs?path=${encodeURIComponent(path)}`);
+      setDirData(data);
+    } catch (err) {
+      toast(`读取目录失败: ${err.message}`, "warn");
+    }
+  }
+
+  async function loadDiscovered() {
+    setLoadingDisc(true);
+    try {
+      const data = await api("/api/discover/sessions?limit=60&engine=all");
+      setDiscovered(data.sessions || []);
+    } catch (err) {
+      toast(`扫描历史 session 失败: ${err.message}`, "warn");
+    } finally {
+      setLoadingDisc(false);
+    }
+  }
+
+  async function handleCreateFresh(e) {
+    e.preventDefault();
+    if (!cwd.trim()) return;
+    setSubmitting(true);
+    try {
+      const rec = await api("/api/managed/new", {
+        method: "POST",
+        body: JSON.stringify({
+          engine,
+          cwd: cwd.trim(),
+          title: title.trim(),
+          project: project.trim(),
+          model: model || null,
+          mode,
+          prompt: prompt.trim() || null,
+          auto_approve: true,
+        }),
+      });
+      setTitle("");
+      setProject("");
+      setPrompt("");
+      onClose();
+      await onCreated(rec.work_id);
+      toast(engine === "codex" ? "⚡ Codex 全自动会话已就绪" : "🐝 agy 会话已创建并热连接");
+    } catch (err) {
+      toast(`创建失败: ${err.message}`, "warn");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handlePreview(s) {
+    setPreviewLoading(true);
+    setPreviewData({ loading: true, session_id: s.session_id, title: s.title });
+    try {
+      const pv = await api(`/api/sessions/${encodeURIComponent(s.session_id)}/preview?engine=${encodeURIComponent(s.engine || "")}&limit=30`);
+      setPreviewData(pv);
+    } catch (err) {
+      setPreviewData({ error: err.message, session_id: s.session_id, title: s.title });
+    } finally {
+      setPreviewLoading(false);
+    }
+  }
+
+  async function handleAdopt(s, releasePid = null) {
+    if (s.external_pid && s.external_active && releasePid && confirmForceSid !== s.session_id) {
+      setConfirmForceSid(s.session_id);
+      setTimeout(() => setConfirmForceSid((cur) => (cur === s.session_id ? null : cur)), 3500);
+      return;
+    }
+    setBusySid(s.session_id);
+    try {
+      const rec = await api("/api/managed/adopt", {
+        method: "POST",
+        body: JSON.stringify({
+          session_id: s.session_id,
+          engine: s.engine || "agy",
+          cwd: s.cwd || "",
+          title: s.title || "",
+          project: s.project || "",
+          auto_approve: true,
+          release_pid: releasePid,
+        }),
+      });
+      onClose();
+      await onCreated(rec.work_id);
+      toast(releasePid ? `🐝 已关闭旧终端 PID ${releasePid} 并接入` : "✓ 已接入托管列表");
+    } catch (err) {
+      toast(`接入失败: ${err.message}`, "warn");
+    } finally {
+      setBusySid(null);
+      setConfirmForceSid(null);
+    }
+  }
+
+  async function handleFork(s) {
+    setBusySid(s.session_id);
+    try {
+      const rec = await api("/api/managed/fork", {
+        method: "POST",
+        body: JSON.stringify({
+          session_id: s.session_id,
+          engine: s.engine || "agy",
+          cwd: s.cwd || "",
+          title: s.title || "",
+          project: s.project || "",
+          auto_approve: true,
+        }),
+      });
+      onClose();
+      await onCreated(rec.work_id);
+      toast("🔀 已 Fork 独立会话并接入托管");
+    } catch (err) {
+      toast(`Fork 失败: ${err.message}`, "warn");
+    } finally {
+      setBusySid(null);
+    }
+  }
+
+  async function handleDelete(s) {
+    if (confirmDelSid !== s.session_id) {
+      setConfirmDelSid(s.session_id);
+      setTimeout(() => setConfirmDelSid((cur) => (cur === s.session_id ? null : cur)), 3500);
+      return;
+    }
+    setBusySid(s.session_id);
+    try {
+      await api(`/api/sessions/${encodeURIComponent(s.session_id)}?engine=${encodeURIComponent(s.engine || "agy")}`, {
+        method: "DELETE",
+      });
+      setDiscovered((prev) => prev.filter((x) => x.session_id !== s.session_id));
+      toast("🗑 已永久删除该会话");
+    } catch (err) {
+      toast(`删除失败: ${err.message}`, "warn");
+    } finally {
+      setBusySid(null);
+      setConfirmDelSid(null);
+    }
+  }
+
+  const filteredDisc = discovered.filter((s) => {
+    const eng = s.engine || "agy";
+    if (discEngine !== "all" && eng !== discEngine) return false;
+    const q = discQuery.trim().toLowerCase();
+    if (!q) return true;
+    return [s.title, s.project, s.cwd, s.preview, s.session_id, eng].join(" ").toLowerCase().includes(q);
+  });
+
+  return (
+    <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="modal modal-wide">
+        <div className="modal-head">
+          <h3>{prefill?.convertManualItem ? "🚀 将手动卡转为 Agent 会话" : "+ 新建 / 接入托管会话"}</h3>
+          <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
+            ✕
+          </button>
+        </div>
+        {prefill?.convertManualItem && (
+          <div className="convert-banner">
+            正在把手动卡 <strong>「{prefill.convertManualItem.title}」</strong> 转为活跃 Agent 会话——选好引擎和目录即可，原卡片的前情记忆与草稿会自动继承并替换原手动卡。
+          </div>
+        )}
+        <div className="modal-tabs">
+          <button type="button" className={`mtab ${tab === "fresh" ? "active" : ""}`} onClick={() => setTab("fresh")}>
+            🚀 新建全新会话
+          </button>
+          <button type="button" className={`mtab ${tab === "adopt" ? "active" : ""}`} onClick={() => setTab("adopt")}>
+            📂 从已有 session 继续
+          </button>
+        </div>
+
+        {tab === "fresh" ? (
+          <form className="modal-body" onSubmit={handleCreateFresh}>
+            <label className="field-label">Agent 引擎</label>
+            <div className="engine-switch-row">
+              <button
+                type="button"
+                className={`engine-opt ${engine === "agy" ? "active" : ""}`}
+                onClick={() => {
+                  setEngine("agy");
+                  setModel("");
+                  setMode("auto");
+                }}
+              >
+                🐝 agy (Antigravity)
+              </button>
+              <button
+                type="button"
+                className={`engine-opt ${engine === "codex" ? "active" : ""}`}
+                onClick={() => {
+                  setEngine("codex");
+                  setModel("");
+                  setMode("auto");
+                }}
+              >
+                ⚡ Codex (全自动无头)
+              </button>
+            </div>
+
+            <label className="field-label">工作目录路径（必填）</label>
+            <div className="path-input-row">
+              <input
+                type="text"
+                required
+                value={cwd}
+                onChange={(e) => setCwd(e.target.value)}
+                placeholder={dirData?.recent?.[0] ? `例如：${dirData.recent[0]}` : "输入项目目录路径，或点右侧「浏览」选择"}
+              />
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => {
+                  const next = !showBrowser;
+                  setShowBrowser(next);
+                  if (next) loadDir(cwd);
+                }}
+              >
+                📁 浏览
+              </button>
+            </div>
+
+            {showBrowser && (
+              <div className="dir-browser">
+                <div className="dir-browser-head">
+                  <span className="mono muted-sm">{dirData.current || "选择目录"}</span>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost"
+                    disabled={!dirData.current}
+                    onClick={() => loadDir(dirData.parent || "")}
+                  >
+                    ⬆ 上一级
+                  </button>
+                </div>
+                {(dirData.recent || []).length > 0 && (
+                  <div className="dir-recent-bar">
+                    {dirData.recent.map((p) => (
+                      <button
+                        key={p}
+                        type="button"
+                        className="dir-chip"
+                        onClick={() => {
+                          setCwd(p);
+                          loadDir(p);
+                        }}
+                      >
+                        ⭐ {p}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div className="dir-entries">
+                  {(dirData.entries || []).map((p) => (
+                    <div
+                      key={p}
+                      className="dir-entry"
+                      onClick={() => {
+                        setCwd(p);
+                        loadDir(p);
+                      }}
+                    >
+                      📁 {p}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="two-col">
+              <div>
+                <label className="field-label">标题（可选）</label>
+                <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="留空自动命名" />
+              </div>
+              <div>
+                <label className="field-label">项目归类（可选）</label>
+                <input type="text" value={project} onChange={(e) => setProject(e.target.value)} placeholder="默认取目录名" />
+              </div>
+            </div>
+
+            <div className="two-col">
+              <div>
+                <label className="field-label">模型</label>
+                <select value={model} onChange={(e) => setModel(e.target.value)}>
+                  <option value="">默认（跟随 {engine === "codex" ? "Codex" : "agy"} 设置）</option>
+                  {models.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="field-label">执行模式</label>
+                <select value={mode} onChange={(e) => setMode(e.target.value)}>
+                  {modes.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <label className="field-label">首条消息（可选，留空先创建空白对话）</label>
+            <textarea rows={3} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="可选：输入第一句话…" />
+
+            <div className="modal-actions">
+              <button type="button" className="btn btn-ghost" onClick={onClose}>
+                取消
+              </button>
+              <button type="submit" className="btn btn-primary" disabled={submitting}>
+                {submitting ? "启动中…" : prefill?.convertManualItem ? "🚀 转换并打开" : "🚀 创建并打开"}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <div className="modal-body">
+            <div className="adopt-search-row">
+              <input
+                type="search"
+                value={discQuery}
+                onChange={(e) => setDiscQuery(e.target.value)}
+                placeholder="搜索本机 agy / Codex 历史…"
+              />
+              <select value={discEngine} onChange={(e) => setDiscEngine(e.target.value)} style={{ width: "auto", minWidth: 100 }}>
+                <option value="all">全部引擎</option>
+                <option value="agy">🐝 agy</option>
+                <option value="codex">⚡ Codex</option>
+              </select>
+              <button type="button" className="btn btn-sm btn-ghost" onClick={loadDiscovered}>
+                ↻
+              </button>
+            </div>
+
+            <div className="discover-list">
+              {loadingDisc ? (
+                <div className="muted-sm">正在扫描本机历史 session…</div>
+              ) : filteredDisc.length === 0 ? (
+                <div className="muted-sm">没有匹配的历史 session。</div>
+              ) : (
+                filteredDisc.map((s) => {
+                  const sEng = s.engine || "agy";
+                  const busy = busySid === s.session_id;
+                  return (
+                    <div key={s.session_id} className="discover-row">
+                      <div className="discover-info">
+                        <div className="discover-title">
+                          <span className={`tag-chip ${sEng === "codex" ? "engine-codex" : "engine-agy"}`}>
+                            {sEng === "codex" ? "⚡ Codex" : "🐝 agy"}
+                          </span>
+                          {s.is_subagent ? <span className="tag-chip">🤖 子Agent</span> : null}
+                          <span>{s.title}</span>
+                          {s.external_pid ? (
+                            <span className={`discover-ext-badge ${s.external_active ? "hot" : ""}`}>
+                              {s.external_active ? `⚡ PID ${s.external_pid} 运行中` : `💻 PID ${s.external_pid} 待机`}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="discover-meta">
+                          {s.project} {s.cwd ? `· ${s.cwd}` : ""} · {fmtRelative(s.updated_at)}
+                          {s.message_count ? ` · ${s.message_count} 条消息` : s.step_count ? ` · ${s.step_count} 步` : ""}
+                        </div>
+                        {s.preview ? <div className="discover-preview">{s.preview}</div> : null}
+                      </div>
+                      <div className="card-quick-actions">
+                        <button type="button" className="btn btn-xs btn-ghost" onClick={() => handlePreview(s)}>
+                          👁 预览
+                        </button>
+                        {s.already_managed ? (
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-ghost"
+                            onClick={() => {
+                              onClose();
+                              onOpenExisting(s.session_id);
+                            }}
+                          >
+                            已托管 · 打开
+                          </button>
+                        ) : s.external_pid && s.external_active ? (
+                          <>
+                            <button type="button" className="btn btn-xs btn-primary" disabled={busy} onClick={() => handleFork(s)}>
+                              🔀 Fork
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-danger"
+                              disabled={busy}
+                              onClick={() => handleAdopt(s, s.external_pid)}
+                            >
+                              {confirmForceSid === s.session_id ? "确认关终端?" : "强制接管"}
+                            </button>
+                          </>
+                        ) : s.external_pid ? (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-primary"
+                              disabled={busy}
+                              onClick={() => handleAdopt(s, s.external_pid)}
+                            >
+                              关旧终端接管
+                            </button>
+                            <button type="button" className="btn btn-xs btn-ghost" disabled={busy} onClick={() => handleFork(s)}>
+                              🔀 Fork
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button type="button" className="btn btn-xs btn-primary" disabled={busy} onClick={() => handleAdopt(s, null)}>
+                              接入继续
+                            </button>
+                            <button type="button" className="btn btn-xs btn-ghost" disabled={busy} onClick={() => handleFork(s)}>
+                              🔀 Fork
+                            </button>
+                          </>
+                        )}
+                        <button type="button" className="btn btn-xs btn-danger" disabled={busy} onClick={() => handleDelete(s)}>
+                          {confirmDelSid === s.session_id ? "确认删除?" : "🗑"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Nested Read-Only Preview Modal */}
+      {previewData && (
+        <div className="modal-backdrop" style={{ zIndex: 75 }} onClick={(e) => e.target === e.currentTarget && setPreviewData(null)}>
+          <div className="modal modal-wide">
+            <div className="modal-head">
+              <h3>👁 {previewData.title || previewData.session_id?.slice(0, 8)}</h3>
+              <button type="button" className="btn btn-sm btn-icon" onClick={() => setPreviewData(null)}>
+                ✕
+              </button>
+            </div>
+            <div className="modal-body">
+              {previewLoading || previewData.loading ? (
+                <div className="muted-sm">正在只读读取会话记录…</div>
+              ) : previewData.error ? (
+                <div className="msg-bubble-error">{previewData.error}</div>
+              ) : (
+                <>
+                  <div className="card-meta-tags">
+                    <span className={`tag-chip ${previewData.engine === "codex" ? "engine-codex" : "engine-agy"}`}>
+                      {previewData.engine === "codex" ? "⚡ Codex" : "🐝 agy"}
+                    </span>
+                    {previewData.is_subagent ? <span className="tag-chip">🤖 子Agent</span> : null}
+                    <span className="tag-chip">{previewData.project || "未归类"}</span>
+                    {previewData.cwd ? <span className="tag-chip mono">{previewData.cwd}</span> : null}
+                    <span className="tag-chip">{previewData.message_count || 0} 条消息</span>
+                  </div>
+                  <div
+                    className="preview-messages-box"
+                    onClick={(e) => {
+                      const localLink = e.target.closest("a.md-local-link, a[href^='file:']");
+                      if (localLink) {
+                        e.preventDefault();
+                        onLocalLink?.(localLink.dataset.localUrl || localLink.getAttribute("href"), Boolean(e.shiftKey));
+                      }
+                    }}
+                  >
+                    {(previewData.messages || []).length === 0 ? (
+                      <div className="empty-state">该会话暂无可展示的文本消息。</div>
+                    ) : (
+                      previewData.messages.map((m, idx) => <SingleMessage key={m.id || idx} msg={m} onCopyText={onCopyText} />)
+                    )}
+                  </div>
+                </>
+              )}
+              <div className="modal-actions">
+                <button type="button" className="btn btn-primary" onClick={() => setPreviewData(null)}>
+                  关闭预览
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ManualTaskModal({ open, onClose, onCreated, toast }) {
+  const [title, setTitle] = useState("");
+  const [project, setProject] = useState("");
+  const [priority, setPriority] = useState("normal");
+  const [note, setNote] = useState("");
+  const [idea, setIdea] = useState("");
+  if (!open) return null;
+
+  async function handleSubmit(e) {
+    e.preventDefault();
+    if (!title.trim()) return;
+    try {
+      const rec = await api("/api/manual-tasks", {
+        method: "POST",
+        body: JSON.stringify({
+          title: title.trim(),
+          project: project.trim() || "个人计划",
+          priority,
+          current_status_note: note.trim(),
+          first_idea: idea.trim(),
+        }),
+      });
+      setTitle("");
+      setProject("");
+      setNote("");
+      setIdea("");
+      onClose();
+      await onCreated(rec.work_id);
+      toast("📝 已新建手动任务卡");
+    } catch (err) {
+      toast(`创建失败: ${err.message}`, "warn");
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="modal">
+        <div className="modal-head">
+          <h3>📝 新建手动任务卡（无 Agent）</h3>
+          <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
+            ✕
+          </button>
+        </div>
+        <form className="modal-body" onSubmit={handleSubmit}>
+          <label className="field-label">标题</label>
+          <input type="text" required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="例如：规划下周渲染管线评审" />
+          <div className="two-col">
+            <div>
+              <label className="field-label">项目</label>
+              <input type="text" value={project} onChange={(e) => setProject(e.target.value)} placeholder="个人计划" />
+            </div>
+            <div>
+              <label className="field-label">优先级</label>
+              <select value={priority} onChange={(e) => setPriority(e.target.value)}>
+                <option value="normal">普通</option>
+                <option value="high">高</option>
+                <option value="low">低</option>
+              </select>
+            </div>
+          </div>
+          <label className="field-label">现状 / 备注</label>
+          <textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} />
+          <label className="field-label">第一条想法</label>
+          <textarea rows={2} value={idea} onChange={(e) => setIdea(e.target.value)} />
+          <div className="modal-actions">
+            <button type="button" className="btn btn-ghost" onClick={onClose}>
+              取消
+            </button>
+            <button type="submit" className="btn btn-primary">
+              创建
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+export function SettingsModal({
+  open,
+  onClose,
+  snapshot,
+  agenticModel,
+  onChangeAgenticModel,
+  assistantEngineCfg,
+  onChangeAssistantEngine,
+  healthInfo,
+  onStopDaemon,
+  onOpenStyleMirror,
+  drainState,
+  onArmDrain,
+  onCancelDrain,
+  remoteMode,
+  undercover = false,
+  onPackApplied,
+}) {
+  const [otaInfo, setOtaInfo] = useState(null);
+  const [otaBusy, setOtaBusy] = useState(false);
+  const [otaMsg, setOtaMsg] = useState("");
+  const [packBusy, setPackBusy] = useState(false);
+  const [packMsg, setPackMsg] = useState({ ok: false, text: "" });
+  const packInputRef = useRef(null);
+  const [pwOpen, setPwOpen] = useState(false);
+  const [curPw, setCurPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [confirmPw, setConfirmPw] = useState("");
+  const [pwBusy, setPwBusy] = useState(false);
+  const [pwMsg, setPwMsg] = useState({ ok: false, text: "" });
+
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    setOtaMsg("");
+    setPackMsg({ ok: false, text: "" });
+    setPwOpen(false);
+    setCurPw("");
+    setNewPw("");
+    setConfirmPw("");
+    setPwMsg({ ok: false, text: "" });
+    api("/api/update/status")
+      .then((res) => {
+        if (alive) setOtaInfo(res);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [open]);
+
+  if (!open) return null;
+
+  const handleCheckUpdate = async () => {
+    setOtaBusy(true);
+    setOtaMsg("");
+    try {
+      const res = await api("/api/update/check", { method: "POST" });
+      setOtaInfo(res);
+      if (res?.last_error) {
+        setOtaMsg(`检查失败：${res.last_error}`);
+      } else if (res?.update_available) {
+        setOtaMsg(`发现新版本 ${res.remote?.version || ""}`);
+      } else if (res?.remote && res.remote.available === false) {
+        setOtaMsg("公网中继尚未发布代码包");
+      } else {
+        setOtaMsg("当前已是最新版本");
+      }
+    } catch (err) {
+      setOtaMsg(`检查失败：${err.message}`);
+    } finally {
+      setOtaBusy(false);
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    setOtaBusy(true);
+    setOtaMsg("正在下载、校验并更新代码包…");
+    try {
+      const res = await api("/api/update/apply", {
+        method: "POST",
+        body: JSON.stringify({ force: false }),
+      });
+      if (res?.status) setOtaInfo(res.status);
+      setOtaMsg(res?.detail || (res?.ok ? "更新完成" : "更新未执行"));
+      if (res?.ok) {
+        setTimeout(() => {
+          window.location.reload();
+        }, res?.restarting ? 5500 : 1200);
+      }
+    } catch (err) {
+      setOtaMsg(`更新失败：${err.message}`);
+    } finally {
+      setOtaBusy(false);
+    }
+  };
+
+  const handleChangePassword = async (e) => {
+    e?.preventDefault?.();
+    setPwMsg({ ok: false, text: "" });
+    if (!curPw) {
+      setPwMsg({ ok: false, text: "请输入当前连接密码" });
+      return;
+    }
+    if (newPw.trim().length < 6) {
+      setPwMsg({ ok: false, text: "新密码至少需要 6 位字符" });
+      return;
+    }
+    if (newPw !== confirmPw) {
+      setPwMsg({ ok: false, text: "两次输入的新密码不一致" });
+      return;
+    }
+    setPwBusy(true);
+    try {
+      const res = await api("/api/auth/change-password", {
+        method: "POST",
+        body: JSON.stringify({
+          current_password: curPw,
+          new_password: newPw.trim(),
+        }),
+      });
+      setCurPw("");
+      setNewPw("");
+      setConfirmPw("");
+      setPwOpen(false);
+      setPwMsg({ ok: true, text: res?.detail || "连接密码已修改" });
+    } catch (err) {
+      setPwMsg({ ok: false, text: err.message || "修改密码失败" });
+    } finally {
+      setPwBusy(false);
+    }
+  };
+
+  const handleExportPack = () => {
+    setPackMsg({ ok: true, text: "正在打包下载角色包（不含任何 API Key 或聊天记录）…" });
+    const a = document.createElement("a");
+    a.href = appUrl("/api/character-pack/export");
+    a.download = "";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
+  const handleImportPackFile = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (file.size > 25 * 1024 * 1024) {
+      setPackMsg({ ok: false, text: "角色包不能超过 25MB" });
+      return;
+    }
+    setPackBusy(true);
+    setPackMsg({ ok: false, text: "" });
+    try {
+      const buf = await file.arrayBuffer();
+      const res = await fetch(appUrl("/api/character-pack/import"), {
+        method: "POST",
+        headers: { "Content-Type": "application/zip" },
+        body: buf,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || `导入失败 (HTTP ${res.status})`);
+      }
+      setPackMsg({ ok: true, text: data.summary || "角色包导入成功" });
+      onPackApplied?.(data);
+    } catch (err) {
+      setPackMsg({ ok: false, text: err.message || "导入失败" });
+    } finally {
+      setPackBusy(false);
+    }
+  };
+
+  const handleResetPack = async () => {
+    if (!window.confirm("确定恢复为纯净默认 Swarmunity 工作台（无立绘 + 默认助理风格）吗？")) return;
+    setPackBusy(true);
+    setPackMsg({ ok: false, text: "" });
+    try {
+      const res = await api("/api/character-pack/reset", { method: "POST" });
+      setPackMsg({ ok: true, text: res?.summary || "已恢复默认工作台" });
+      onPackApplied?.(res);
+    } catch (err) {
+      setPackMsg({ ok: false, text: err.message || "恢复失败" });
+    } finally {
+      setPackBusy(false);
+    }
+  };
+
+  const models = snapshot?.available_models || [];
+  const codexModels = snapshot?.codex_models || [];
+  const brand = getBrandAssets(undercover);
+  const d = healthInfo?.daemon || {};
+  const drainArmed = Boolean(drainState?.armed);
+  const drainRestarting = drainState?.phase === "restarting";
+  const effEng = assistantEngineCfg?.effective_engine || "agy";
+  return (
+    <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="modal">
+        <div className="modal-head">
+          <h3>⚙️ {brand.name}设置</h3>
+          <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
+            ✕
+          </button>
+        </div>
+        <div className="modal-body">
+          <label className="field-label">助理对话底层引擎（支持 agy + Codex 双引擎）</label>
+          <select
+            value={assistantEngineCfg?.engine || "auto"}
+            onChange={(e) => onChangeAssistantEngine?.({ engine: e.target.value })}
+          >
+            <option value="auto">
+              自动选择（当前生效：{effEng === "codex" ? "⚡ Codex" : "🐝 agy"}）
+            </option>
+            <option value="agy">🐝 agy（支持原生听歌与直传语音）</option>
+            <option value="codex">⚡ Codex（无 agy 环境也能开箱即用）</option>
+          </select>
+
+          {effEng === "codex" ? (
+            <>
+              <label className="field-label" style={{ marginTop: 8 }}>Codex 助理所用模型</label>
+              <select
+                value={assistantEngineCfg?.codex_model || ""}
+                onChange={(e) => onChangeAssistantEngine?.({ codex_model: e.target.value })}
+              >
+                <option value="">默认（跟随 Codex 设置）</option>
+                {codexModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name}
+                  </option>
+                ))}
+              </select>
+            </>
+          ) : (
+            <>
+              <label className="field-label" style={{ marginTop: 8 }}>
+                {brand.name}「提炼前情 / 巡检简报 / 助理对话」所用模型
+              </label>
+              <select value={agenticModel} onChange={(e) => onChangeAgenticModel(e.target.value)}>
+                <option value="">默认（跟随 agy 设置）</option>
+                {models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name}
+                  </option>
+                ))}
+              </select>
+            </>
+          )}
+          <p className="muted-sm" style={{ margin: 0 }}>
+            提示：想更换助理名字、立绘、头像或说话性格时，直接拖图或在对话框里跟{brand.name}说，或直接导入/导出角色包即可实时生效。
+          </p>
+
+          <div className="card-block subtle" style={{ marginTop: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 160 }}>
+                <img
+                  src={brand.avatar}
+                  alt={brand.name}
+                  style={{ width: 34, height: 34, borderRadius: 8, objectFit: "cover", flexShrink: 0 }}
+                />
+                <div>
+                  <strong>🎭 角色包（{brand.name}）</strong>
+                  <div className="muted-sm" style={{ marginTop: 2 }}>
+                    打包名称、立绘/头像、卧底皮肤、说话风格与音色（零密钥零聊天记录，可一键分享）
+                  </div>
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", flexShrink: 0 }}>
+                <button type="button" className="btn btn-xs btn-ghost" disabled={packBusy} onClick={handleExportPack}>
+                  📤 导出
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-primary"
+                  disabled={packBusy}
+                  onClick={() => packInputRef.current?.click()}
+                >
+                  {packBusy ? "导入中…" : "📥 导入"}
+                </button>
+                <button type="button" className="btn btn-xs btn-ghost" disabled={packBusy} onClick={handleResetPack}>
+                  ↺ 恢复纯净
+                </button>
+                <input
+                  ref={packInputRef}
+                  type="file"
+                  accept=".zip,.swarmpack.zip,application/zip"
+                  style={{ display: "none" }}
+                  onChange={handleImportPackFile}
+                />
+              </div>
+            </div>
+            {packMsg.text && (
+              <div
+                className="muted-sm"
+                style={{
+                  marginTop: 6,
+                  color: packMsg.ok ? "var(--green, #4ade80)" : "var(--red, #f87171)",
+                }}
+              >
+                {packMsg.ok ? "✓ " : "⚠ "}
+                {packMsg.text}
+              </div>
+            )}
+          </div>
+
+          <div className="card-block subtle" style={{ marginTop: 4 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <span>🧠 个人思维镜像与静默预测</span>
+              <button type="button" className="btn btn-xs btn-accent" onClick={onOpenStyleMirror}>
+                打开思维镜像
+              </button>
+            </div>
+          </div>
+
+          <div className="card-block subtle" style={{ marginTop: 4 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <div>
+                <strong>🕒 跑完自动重启底层（3722）</strong>
+                <div className="muted-sm" style={{ marginTop: 2 }}>
+                  {drainRestarting
+                    ? "正在无感重启 3722 Daemon…"
+                    : drainArmed
+                    ? `已预约 · 当前 ${drainState?.busy_count || 0} 个任务运行中${drainState?.queued_count ? `，${drainState.queued_count} 条排队` : ""}，全员空闲 12 秒后自动重启`
+                    : "不打断当前在跑的长任务，等所有任务与排队自然结束后自动重启生效（支持手机远程预约）"}
+                </div>
+                {drainState?.last_result && !drainArmed && !drainRestarting && (
+                  <div className="muted-sm" style={{ marginTop: 3, color: "var(--green, #4ade80)" }}>
+                    ✓ {drainState.last_result}
+                  </div>
+                )}
+                {drainState?.last_error && (
+                  <div className="muted-sm" style={{ marginTop: 3, color: "var(--red, #f87171)" }}>
+                    ⚠ {drainState.last_error}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                className={`btn btn-xs ${drainArmed ? "btn-danger" : "btn-primary"}`}
+                disabled={drainRestarting}
+                onClick={() => (drainArmed ? onCancelDrain?.() : onArmDrain?.())}
+              >
+                {drainRestarting ? "重启中…" : drainArmed ? "取消预约" : "预约重启"}
+              </button>
+            </div>
+          </div>
+
+          {otaInfo && (
+            <div className="card-block subtle" style={{ marginTop: 4 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <div style={{ flex: 1, minWidth: 180 }}>
+                  <strong>📦 公网代码包热更新</strong>
+                  <div className="muted-sm" style={{ marginTop: 2 }}>
+                    当前版本：<code>{otaInfo?.current?.version || "本地开发版"}</code>
+                    {otaInfo?.remote?.version ? (
+                      <>
+                        {" "}· 公网最新：<code>{otaInfo.remote.version}</code>
+                      </>
+                    ) : null}
+                    {otaInfo?.auto_update ? " · 空闲自动更新已开" : ""}
+                  </div>
+                  {otaInfo?.remote?.notes && (
+                    <div className="muted-sm" style={{ marginTop: 2 }}>
+                      更新说明：{otaInfo.remote.notes}
+                    </div>
+                  )}
+                  {(otaMsg || otaInfo?.last_result || otaInfo?.last_error) && (
+                    <div
+                      className="muted-sm"
+                      style={{
+                        marginTop: 3,
+                        color: otaInfo?.last_error ? "var(--red, #f87171)" : "var(--green, #4ade80)",
+                      }}
+                    >
+                      {otaMsg || otaInfo?.last_error || otaInfo?.last_result}
+                    </div>
+                  )}
+                </div>
+                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost"
+                    disabled={otaBusy || !otaInfo?.configured}
+                    onClick={handleCheckUpdate}
+                  >
+                    {otaBusy ? "处理中…" : "检查更新"}
+                  </button>
+                  {otaInfo?.update_available && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-primary"
+                      disabled={otaBusy}
+                      onClick={handleApplyUpdate}
+                    >
+                      ⬇️ 立即更新
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {remoteMode && (
+            <div className="card-block subtle" style={{ marginTop: 4 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <div>
+                  <strong>🔐 远程连接密码</strong>
+                  <div className="muted-sm" style={{ marginTop: 2 }}>
+                    仅修改网页登录密码（不影响后台隧道连接）；修改后其他旧设备需重新登录
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={() => {
+                    setPwOpen((v) => !v);
+                    setPwMsg({ ok: false, text: "" });
+                  }}
+                >
+                  {pwOpen ? "收起" : "修改密码"}
+                </button>
+              </div>
+              {pwOpen && (
+                <form onSubmit={handleChangePassword} style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 10 }}>
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    value={curPw}
+                    onChange={(e) => setCurPw(e.target.value)}
+                    placeholder="当前连接密码"
+                    disabled={pwBusy}
+                  />
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={newPw}
+                    onChange={(e) => setNewPw(e.target.value)}
+                    placeholder="新密码（至少 6 位）"
+                    disabled={pwBusy}
+                  />
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={confirmPw}
+                    onChange={(e) => setConfirmPw(e.target.value)}
+                    placeholder="再次输入新密码"
+                    disabled={pwBusy}
+                  />
+                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                    <button type="button" className="btn btn-xs btn-ghost" disabled={pwBusy} onClick={() => setPwOpen(false)}>
+                      取消
+                    </button>
+                    <button type="submit" className="btn btn-xs btn-primary" disabled={pwBusy}>
+                      {pwBusy ? "保存中…" : "💾 保存新密码"}
+                    </button>
+                  </div>
+                </form>
+              )}
+              {pwMsg.text && (
+                <div
+                  className="muted-sm"
+                  style={{
+                    marginTop: 6,
+                    color: pwMsg.ok ? "var(--green, #4ade80)" : "var(--red, #f87171)",
+                  }}
+                >
+                  {pwMsg.ok ? "✓ " : "⚠ "}
+                  {pwMsg.text}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="card-block subtle" style={{ marginTop: 4 }}>
+            <div>
+              <strong>运行状态</strong>：
+              {remoteMode
+                ? `🌐 远程接入 (${healthInfo?.node_id || ""}) · ${healthInfo?.node_online ? "家里主机在线" : "离线"}`
+                : healthInfo?.daemon_ok
+                ? `在线 (Daemon PID ${d.pid || "?"} · agy ${d.acp_alive ? "在线" : "待机"} · Codex ${d.codex_alive ? "在线" : "待机"})`
+                : "连接中…"}
+            </div>
+            {!remoteMode && (
+              <div className="block-actions" style={{ marginTop: 6 }}>
+                <button type="button" className="btn btn-sm btn-danger" onClick={onStopDaemon}>
+                  关闭底层 Swarm Daemon
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="modal-actions">
+            <button type="button" className="btn btn-primary" onClick={onClose}>
+              完成
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

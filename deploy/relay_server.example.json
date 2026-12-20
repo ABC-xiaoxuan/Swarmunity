@@ -1,0 +1,10 @@
+{
+  "cookie_secret": "replace-with-random-32-char-secret",
+  "nodes": [
+    {
+      "node_id": "my-home-pc",
+      "access_password": "change-me-web-login-password",
+      "tunnel_secret": "change-me-bridge-secret-or-same-as-password"
+    }
+  ]
+}

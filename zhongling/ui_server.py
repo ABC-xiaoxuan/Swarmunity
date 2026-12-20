@@ -1,0 +1,1752 @@
+"""Hot-reloadable Web UI & Agentic BFF Server for Zhongling (钟灵) — Port 3721.
+
+Completely decoupled from `zhongling.daemon` (port 3722):
+- Serves `web/` with zero browser cache + live file-watcher hot-reload over SSE
+  (CSS hot-swaps in place without refreshing; HTML/JS triggers smart reload)
+- Runs semi-agentic distillation / briefing / chat using the user's configured
+  `preferences.agentic_model`, so editing `agentic.py` or `ui_server.py`
+  hot-reloads cleanly via `uvicorn --reload` with ZERO interruption to running
+  `agy` workers in the Swarm Daemon!
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import py_compile
+import re
+import shutil
+import subprocess
+import threading
+import time
+import webbrowser
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+import httpx
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import __version__
+from .agentic import chat_with_zhongling, generate_briefing
+from .assistant_session import AssistantSessionManager, is_assistant_internal_text, UPLOADS_DIR, save_assistant_upload
+from .brand import BrandManager
+from .character_pack import export_character_pack, import_character_pack
+from .config import BASE_DIR, DAEMON_URL, DEFAULT_AGENTIC_MODEL, DEFAULT_HOST, DEFAULT_PORT, WEB_DIR
+from .drain import DaemonDrainManager
+from .media_viewer import (
+    RangeNotSatisfiableError,
+    compute_diff_stats,
+    inspect_media,
+    list_directory_media,
+    parse_media_path,
+    read_raw_media,
+    read_raw_media_range,
+    render_diff_image,
+    render_media_image,
+    resolve_site_asset,
+)
+from .models import ChatMessage, DashboardSnapshot, ManagedRecord, ManagedWorkSnapshot
+from .persona import PersonaManager
+from .radar import RadarManager
+from .style_memory import StyleMemoryManager
+from .swarm import load_messages_from_transcript
+try:
+    from .updater import NodeUpdater, OTA_FULL_RESTART_CODE
+except ImportError:  # Standalone node deployment kits omit OTA updater cleanly
+    NodeUpdater = None  # type: ignore[assignment]
+    OTA_FULL_RESTART_CODE = 76
+from .usage_monitor import UsageMonitor
+from .voice import VoiceManager, pick_fast_voice_model
+from .watchers import WatcherManager
+
+UI_RELOAD_EXIT_CODE = 75
+
+
+class UpdateApplyReq(BaseModel):
+    force: bool = False
+
+
+class ChatReq(BaseModel):
+    message: str = ""
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
+    model: str | None = None
+    voice_mode: bool = False
+    interrupt_if_running: bool = False
+
+
+class VoiceTtsReq(BaseModel):
+    text: str = Field(min_length=1)
+    voice: str | None = None
+    rate: str | None = None
+    pitch: str | None = None
+
+
+class VoiceConfigPatchReq(BaseModel):
+    tts_provider: str | None = None
+    voice: str | None = None
+    rate: str | None = None
+    pitch: str | None = None
+    voice_model: str | None = None
+    input_mode: str | None = None
+    beep_enabled: bool | None = None
+    stt_provider: str | None = None
+    stt_api_url: str | None = None
+    stt_api_key: str | None = None
+    stt_model: str | None = None
+    tts_api_url: str | None = None
+    tts_api_key: str | None = None
+    tts_api_model: str | None = None
+    tts_api_voice: str | None = None
+
+
+class WatcherCreateReq(BaseModel):
+    source_work_id: str = Field(min_length=1)
+    target_work_id: str = ""
+    prompt: str = ""
+    note: str = ""
+
+
+class ChatConfigPatchReq(BaseModel):
+    engine: str | None = None
+    codex_model: str | None = None
+
+
+class BrandPatchReq(BaseModel):
+    name: str | None = None
+    assistant_name: str | None = None
+    short_tab: str | None = None
+    rail_tag: str | None = None
+    doc_title: str | None = None
+    undercover_name: str | None = None
+    undercover_assistant_name: str | None = None
+    undercover_short_tab: str | None = None
+    undercover_rail_tag: str | None = None
+    undercover_doc_title: str | None = None
+
+
+class BrandImagePathReq(BaseModel):
+    slot: str = Field(min_length=1)
+    file: str = Field(min_length=1)
+    remove_bg: bool = True
+    auto_avatar: bool = False
+
+
+class DistillReq(BaseModel):
+    model: str | None = None
+
+
+class LocalOpenReq(BaseModel):
+    url: str = Field(min_length=1)
+    reveal: bool = False
+
+
+_EXEC_SUFFIXES = {".bat", ".cmd", ".exe", ".msi", ".ps1", ".vbs", ".com", ".scr", ".reg"}
+_BROWSER_SUFFIXES = {".html", ".htm"}
+_CODE_SUFFIXES = {
+    ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".scss",
+    ".json", ".jsonl", ".md", ".markdown", ".txt", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+    ".conf", ".sh", ".bash", ".zsh", ".sql", ".xml", ".csv", ".tsv", ".log", ".env",
+    ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".rs", ".go", ".java", ".kt",
+    ".cs", ".rb", ".php", ".lua", ".r", ".cu", ".cuh", ".glsl", ".hlsl", ".slang", ".wgsl",
+}
+
+
+def _parse_local_target(raw_url: str) -> tuple[Path, int | None]:
+    s = raw_url.strip()
+    line_num: int | None = None
+
+    if s.lower().startswith("file:"):
+        parsed = urlparse(s)
+        frag = parsed.fragment or ""
+        m_line = re.search(r"L?(\d+)", frag)
+        if m_line:
+            line_num = int(m_line.group(1))
+        path_part = unquote(parsed.path or "")
+        # file:///C:/workspace/app/run.py -> /C:/workspace/app/run.py -> C:/workspace/app/run.py
+        if os.name == "nt" and len(path_part) >= 3 and path_part[0] == "/" and path_part[2] == ":":
+            path_part = path_part[1:]
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            if os.name == "nt":
+                win_tail = path_part.replace("/", "\\")
+                path_part = f"\\\\{parsed.netloc}{win_tail}"
+            else:
+                path_part = f"//{parsed.netloc}{path_part}"
+        return Path(path_part), line_num
+
+    # Raw local path, optionally ending with #L123 or :123
+    m_frag = re.search(r"#L?(\d+)(?:-L?\d+)?$", s, re.IGNORECASE)
+    if m_frag:
+        line_num = int(m_frag.group(1))
+        s = s[: m_frag.start()]
+    else:
+        m_colon = re.search(r":(\d+)(?::\d+)?$", s)
+        if m_colon and not (len(s) == 2 and s[1] == ":"):
+            line_num = int(m_colon.group(1))
+            s = s[: m_colon.start()]
+    return Path(unquote(s)), line_num
+
+
+def _open_local_path_sync(target: Path, line_num: int | None, reveal: bool) -> dict[str, Any]:
+    if not target.exists():
+        raise FileNotFoundError(f"本地路径不存在：{target}")
+
+    resolved = target.resolve()
+    suffix = resolved.suffix.lower()
+
+    if os.name == "nt":
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if reveal or (resolved.is_file() and suffix in _EXEC_SUFFIXES):
+            subprocess.Popen(["explorer", f"/select,{resolved}"], creationflags=no_win)
+            return {
+                "ok": True,
+                "path": str(resolved),
+                "name": resolved.name,
+                "line": line_num,
+                "action": "explorer",
+            }
+        if resolved.is_dir():
+            os.startfile(str(resolved))  # type: ignore[attr-defined]
+            return {
+                "ok": True,
+                "path": str(resolved),
+                "name": resolved.name or str(resolved),
+                "line": None,
+                "action": "folder",
+            }
+        if suffix in _BROWSER_SUFFIXES and line_num is None:
+            webbrowser.open_new_tab(resolved.as_uri())
+            return {
+                "ok": True,
+                "path": str(resolved),
+                "name": resolved.name,
+                "line": None,
+                "action": "browser",
+            }
+        code_bin = shutil.which("code")
+        if code_bin and (suffix in _CODE_SUFFIXES or line_num is not None):
+            arg = f"{resolved}:{line_num}" if line_num else str(resolved)
+            subprocess.Popen(
+                [code_bin, "--goto", arg] if line_num else [code_bin, arg],
+                creationflags=no_win,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return {
+                "ok": True,
+                "path": str(resolved),
+                "name": resolved.name,
+                "line": line_num,
+                "action": "vscode",
+            }
+        os.startfile(str(resolved))  # type: ignore[attr-defined]
+        return {
+            "ok": True,
+            "path": str(resolved),
+            "name": resolved.name,
+            "line": line_num,
+            "action": "startfile",
+        }
+
+    # Non-Windows fallback
+    opener = shutil.which("open") or shutil.which("xdg-open")
+    if opener:
+        subprocess.Popen([opener, str(resolved)])
+    return {"ok": True, "path": str(resolved), "name": resolved.name, "line": line_num, "action": "open"}
+
+
+class _DaemonStoreProxy:
+    """Thin sync adapter implementing the ManagedStore methods used by agentic.py over HTTP."""
+
+    def __init__(self, daemon_url: str) -> None:
+        self._base = daemon_url.rstrip("/")
+
+    def _req(self, method: str, path: str, json_body: dict[str, Any] | None = None) -> Any:
+        with httpx.Client(base_url=self._base, timeout=60.0) as c:
+            r = c.request(method, path, json=json_body)
+            if r.status_code >= 400:
+                raise RuntimeError(f"Daemon HTTP {r.status_code}: {r.text[:240]}")
+            return r.json()
+
+    def add_internal_id(self, conv_id: str) -> None:
+        try:
+            self._req("POST", "/daemon/internal-id", {"conv_id": conv_id})
+        except Exception:
+            pass
+
+    def get_chat_history(self, limit: int = 40) -> list[dict[str, Any]]:
+        data = self._req("GET", "/api/chat")
+        return list((data.get("messages") or [])[-limit:])
+
+    def append_chat(
+        self,
+        role: str,
+        content: str,
+        actions: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        return self._req("POST", "/daemon/chat/append", {"role": role, "content": content, "actions": actions or []})
+
+    def patch_record(self, work_id: str, patch: dict[str, Any]) -> ManagedRecord | None:
+        data = self._req("PATCH", f"/api/managed/{work_id}/memory", patch)
+        return ManagedRecord.model_validate(data)
+
+    def add_idea(self, work_id: str, text: str, status: str = "draft") -> tuple[ManagedRecord, Any] | None:
+        data = self._req("POST", f"/api/managed/{work_id}/ideas", {"text": text, "status": status})
+        return ManagedRecord.model_validate(data["memory"]), data["idea"]
+
+    def create_manual_task(
+        self,
+        title: str,
+        project: str = "个人计划",
+        current_status_note: str = "",
+        first_idea: str = "",
+        priority: str = "normal",
+    ) -> ManagedRecord:
+        data = self._req(
+            "POST",
+            "/api/manual-tasks",
+            {
+                "title": title,
+                "project": project,
+                "current_status_note": current_status_note,
+                "first_idea": first_idea,
+                "priority": priority,
+            },
+        )
+        return ManagedRecord.model_validate(data)
+
+    # --- Full Session Lifecycle Management (Managed + Unmanaged) ---
+
+    def discover_sessions(self, limit: int = 40) -> list[dict[str, Any]]:
+        data = self._req("GET", f"/api/discover/sessions?limit={int(limit)}&engine=all")
+        return list(data.get("sessions") or [])
+
+    def create_session(
+        self,
+        cwd: str,
+        title: str = "",
+        project: str = "",
+        initial_prompt: str = "",
+        mode: str = "auto",
+        model: str = "",
+        auto_approve: bool = True,
+        engine: str = "agy",
+    ) -> dict[str, Any]:
+        return self._req(
+            "POST",
+            "/api/managed/new",
+            {
+                "cwd": cwd,
+                "engine": engine or "agy",
+                "title": title,
+                "project": project,
+                "prompt": initial_prompt,
+                "mode": mode,
+                "model": model or None,
+                "auto_approve": auto_approve,
+            },
+        )
+
+    def adopt_session(
+        self,
+        session_id: str,
+        cwd: str = "",
+        title: str = "",
+        project: str = "",
+        release_pid: int | None = None,
+        engine: str = "agy",
+    ) -> dict[str, Any]:
+        return self._req(
+            "POST",
+            "/api/managed/adopt",
+            {
+                "session_id": session_id,
+                "engine": engine or "agy",
+                "cwd": cwd,
+                "title": title,
+                "project": project,
+                "auto_approve": True,
+                "mode": "auto",
+                "release_pid": release_pid,
+            },
+        )
+
+    def fork_session(
+        self,
+        session_id: str,
+        cwd: str = "",
+        title: str = "",
+        project: str = "",
+        engine: str = "agy",
+    ) -> dict[str, Any]:
+        return self._req(
+            "POST",
+            "/api/managed/fork",
+            {
+                "session_id": session_id,
+                "engine": engine or "agy",
+                "cwd": cwd,
+                "title": title,
+                "project": project,
+                "auto_approve": True,
+                "mode": "auto",
+            },
+        )
+
+    def wake_session(self, work_id: str) -> dict[str, Any]:
+        return self._req("POST", f"/api/managed/{work_id}/wake")
+
+    def hibernate_session(self, work_id: str) -> dict[str, Any]:
+        return self._req("POST", f"/api/managed/{work_id}/hibernate")
+
+    def interrupt_session(self, work_id: str) -> dict[str, Any]:
+        return self._req("POST", f"/api/managed/{work_id}/cancel")
+
+    def send_prompt(self, work_id: str, prompt: str) -> dict[str, Any]:
+        return self._req("POST", f"/api/managed/{work_id}/send", {"prompt": prompt})
+
+    def remove_managed(self, work_id: str) -> dict[str, Any]:
+        return self._req("DELETE", f"/api/managed/{work_id}")
+
+    def delete_session_permanently(self, session_id: str, engine: str = "") -> dict[str, Any]:
+        qs = f"?engine={engine}" if engine else ""
+        return self._req("DELETE", f"/api/sessions/{session_id}{qs}")
+
+    def preview_session(self, session_id: str, engine: str = "", limit: int = 20) -> dict[str, Any]:
+        params = [f"limit={int(limit)}"]
+        if engine:
+            params.append(f"engine={engine}")
+        return self._req("GET", f"/api/sessions/{session_id}/preview?{'&'.join(params)}")
+
+
+class RadarConfigPatchReq(BaseModel):
+    targets: list[str] | None = None
+    auto_enabled: bool | None = None
+    interval_minutes: int | None = None
+    idle_minutes: int | None = None
+    filter_rules: str | None = None
+    model: str | None = None
+
+
+class RadarScanReq(BaseModel):
+    targets: list[str] | None = None
+
+
+class RadarItemPatchReq(BaseModel):
+    status: str | None = None
+    linked_work_id: str | None = None
+
+
+class StyleConfigPatchReq(BaseModel):
+    auto_predict: bool | None = None
+    auto_learn: bool | None = None
+    learn_interval_hours: int | None = None
+    predict_model: str | None = None
+
+
+class StyleRuleCreateReq(BaseModel):
+    category: str = "个人偏好"
+    trigger: str = Field(min_length=1)
+    pattern: str = Field(min_length=1)
+    locked: bool = True
+
+
+class StyleRulePatchReq(BaseModel):
+    category: str | None = None
+    trigger: str | None = None
+    pattern: str | None = None
+    locked: bool | None = None
+    confidence: float | None = None
+
+
+class StyleSummaryPatchReq(BaseModel):
+    text: str
+
+
+class StyleFeedbackReq(BaseModel):
+    work_id: str = Field(min_length=1)
+    outcome: str = Field(min_length=1)
+    actual_user_text: str = ""
+    chosen_text: str = ""
+    title: str = ""
+    project: str = ""
+
+
+class StyleLearnReq(BaseModel):
+    force_full: bool = False
+
+
+class PersonaUpdateReq(BaseModel):
+    enabled: bool | None = None
+    summary: str | None = None
+    address_user: str | None = None
+    tone_rules: list[str] | None = None
+    catchphrases: list[str] | None = None
+    avoid_rules: list[str] | None = None
+    sample_dialogues: list[dict[str, str]] | None = None
+
+
+http_client: httpx.AsyncClient | None = None
+radar_mgr: RadarManager | None = None
+style_mgr: StyleMemoryManager | None = None
+persona_mgr: PersonaManager | None = None
+usage_mgr: UsageMonitor | None = None
+drain_mgr: DaemonDrainManager | None = None
+assistant_mgr: AssistantSessionManager | None = None
+voice_mgr: VoiceManager | None = None
+watcher_mgr: WatcherManager | None = None
+brand_mgr: BrandManager | None = None
+node_updater: Any = None
+
+
+def _is_node_idle_for_ota() -> tuple[bool, str]:
+    """Return (True, '') only when assistant, voice, and all managed sessions are idle."""
+    try:
+        if assistant_mgr is not None:
+            ast = assistant_mgr.get_state()
+            if ast.get("running"):
+                return False, "助理正在回复中，稍后空闲时自动更新"
+            vst = assistant_mgr.get_voice_state()
+            if vst.get("running"):
+                return False, "语音通话进行中，稍后空闲时自动更新"
+    except Exception:
+        pass
+    try:
+        with httpx.Client(timeout=3.0, trust_env=False) as c:
+            r = c.get(f"{_get_daemon_url()}/api/snapshot")
+            if r.status_code == 200:
+                running = int((r.json().get("counts") or {}).get("running") or 0)
+                if running > 0:
+                    return False, f"当前有 {running} 个托管会话正在运行，稍后空闲时更新"
+    except Exception:
+        pass
+    return True, ""
+
+
+def _schedule_ota_full_restart() -> None:
+    """Gracefully shut down daemon and exit UI with code 76 so run.py/systemd respawns fresh code."""
+    time.sleep(0.8)
+    if os.environ.get("ZHONGLING_UI_SUPERVISED") != "1":
+        return
+    try:
+        with httpx.Client(timeout=3.0, trust_env=False) as c:
+            c.post(f"{_get_daemon_url()}/daemon/shutdown")
+    except Exception:
+        pass
+    time.sleep(0.5)
+    os._exit(OTA_FULL_RESTART_CODE)
+
+
+def _get_daemon_url() -> str:
+    return os.environ.get("ZHONGLING_DAEMON_URL", DAEMON_URL).rstrip("/")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global http_client, radar_mgr, style_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, brand_mgr, node_updater
+    http_client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0))
+    radar_mgr = RadarManager()
+    persona_mgr = PersonaManager()
+    brand_mgr = BrandManager()
+    usage_mgr = UsageMonitor()
+    drain_mgr = DaemonDrainManager(daemon_url=_get_daemon_url())
+    assistant_mgr = AssistantSessionManager(
+        daemon_url_fn=_get_daemon_url,
+        persona_mgr=persona_mgr,
+        brand_mgr=brand_mgr,
+    )
+    style_mgr = StyleMemoryManager(
+        daemon_url_fn=_get_daemon_url,
+        engine_cfg_fn=lambda: assistant_mgr.get_engine_config() if assistant_mgr else {},
+    )
+    voice_mgr = VoiceManager()
+    watcher_mgr = WatcherManager(
+        daemon_url_fn=_get_daemon_url,
+        notify_cb=lambda txt: assistant_mgr.append_system_notice(txt) if assistant_mgr else None,
+    )
+    if NodeUpdater is not None:
+        node_updater = NodeUpdater(
+            is_idle_fn=_is_node_idle_for_ota,
+            on_full_restart_fn=_schedule_ota_full_restart,
+        )
+        node_updater.start_background_loop()
+    else:
+        node_updater = None
+    try:
+        yield
+    finally:
+        if node_updater:
+            node_updater.stop_background_loop()
+            node_updater = None
+        if watcher_mgr:
+            watcher_mgr.shutdown()
+            watcher_mgr = None
+        voice_mgr = None
+        brand_mgr = None
+        if assistant_mgr:
+            assistant_mgr.shutdown()
+            assistant_mgr = None
+        if drain_mgr:
+            drain_mgr.shutdown()
+            drain_mgr = None
+        usage_mgr = None
+        if persona_mgr:
+            persona_mgr.shutdown()
+            persona_mgr = None
+        if style_mgr:
+            style_mgr.shutdown()
+            style_mgr = None
+        if radar_mgr:
+            radar_mgr.shutdown()
+            radar_mgr = None
+        if http_client:
+            await http_client.aclose()
+            http_client = None
+
+
+app = FastAPI(title="钟灵 Web UI", version=__version__, lifespan=lifespan)
+
+
+@app.middleware("http")
+async def _no_cache_frontend(request: Request, call_next):
+    resp = await call_next(request)
+    p = request.url.path
+    if p == "/" or p.endswith((".js", ".css", ".html")):
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        resp.headers["Pragma"] = "no-cache"
+    return resp
+
+
+if WEB_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+
+@app.get("/")
+async def index():
+    index_file = WEB_DIR / "index.html"
+    if not index_file.exists():
+        raise HTTPException(status_code=404, detail="Web UI not found")
+    return FileResponse(str(index_file))
+
+
+@app.get("/api/health")
+async def health():
+    daemon_ok = False
+    daemon_info: dict[str, Any] = {}
+    try:
+        assert http_client is not None
+        r = await http_client.get(f"{_get_daemon_url()}/daemon/health", timeout=2.0)
+        if r.status_code == 200:
+            daemon_ok = True
+            daemon_info = r.json()
+    except Exception:
+        pass
+    return {
+        "status": "ok",
+        "role": "ui_server",
+        "ui_pid": os.getpid(),
+        "version": __version__,
+        "daemon_url": _get_daemon_url(),
+        "daemon_ok": daemon_ok,
+        "daemon": daemon_info,
+    }
+
+
+async def _resolve_agentic_model(explicit: str | None) -> str:
+    if explicit is not None and explicit.strip():
+        return explicit.strip()
+    try:
+        assert http_client is not None
+        r = await http_client.get(f"{_get_daemon_url()}/api/preferences", timeout=3.0)
+        if r.status_code == 200:
+            pref_model = str(r.json().get("agentic_model") or "").strip()
+            if pref_model:
+                return pref_model
+    except Exception:
+        pass
+    return DEFAULT_AGENTIC_MODEL
+
+
+async def _resolve_voice_model(explicit: str | None) -> str:
+    if explicit is not None and explicit.strip():
+        return explicit.strip()
+    configured = voice_mgr.get_voice_model_setting() if voice_mgr else ""
+    if configured:
+        return configured
+    avail: list[dict[str, Any]] = []
+    try:
+        assert http_client is not None
+        r = await http_client.get(f"{_get_daemon_url()}/api/snapshot", timeout=2.0)
+        if r.status_code == 200:
+            avail = list(r.json().get("available_models") or [])
+    except Exception:
+        pass
+    picked = pick_fast_voice_model(avail, configured="")
+    if picked:
+        return picked
+    return await _resolve_agentic_model(None)
+
+
+@app.post("/api/ui/reload")
+async def ui_safe_reload():
+    """Validate UI Python syntax first, then ask run.py supervisor to cleanly respawn UI (Daemon untouched)."""
+    pkg_dir = BASE_DIR / "zhongling"
+    for fname in ("config.py", "models.py", "agentic.py", "assistant_codex.py", "assistant_session.py", "brand.py", "voice.py", "watchers.py", "media_viewer.py", "style_memory.py", "persona.py", "usage_monitor.py", "drain.py", "ui_server.py"):
+        fpath = pkg_dir / fname
+        if not fpath.exists():
+            continue
+        try:
+            py_compile.compile(str(fpath), doraise=True)
+        except py_compile.PyCompileError as exc:
+            raise HTTPException(status_code=400, detail=f"语法检查未通过，已拒绝重载以保护当前界面：{exc.msg}") from exc
+
+    if os.environ.get("ZHONGLING_UI_SUPERVISED") != "1":
+        return {"ok": True, "reloading": False, "old_pid": os.getpid()}
+
+    def _exit_for_reload() -> None:
+        time.sleep(0.2)
+        os._exit(UI_RELOAD_EXIT_CODE)
+
+    threading.Thread(target=_exit_for_reload, daemon=True).start()
+    return {"ok": True, "reloading": True, "old_pid": os.getpid()}
+
+
+@app.post("/api/local/open")
+async def ui_open_local_file(body: LocalOpenReq):
+    try:
+        target, line_num = _parse_local_target(body.url)
+        return await asyncio.to_thread(_open_local_path_sync, target, line_num, body.reveal)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"打开本地文件失败：{exc}") from exc
+
+
+def _enrich_agy_messages_with_progress(work_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Attach true `progress_logs` vs final report split from disk transcript (zero 3722 restart needed)."""
+    mem = payload.get("memory") or {}
+    if mem.get("source_type") != "agy":
+        return payload
+    msgs = payload.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return payload
+
+    disk_msgs = load_messages_from_transcript(work_id, limit=120)
+    if not disk_msgs:
+        return payload
+    disk_asst = [dm for dm in disk_msgs if dm.role == "assistant" and dm.progress_logs]
+    if not disk_asst:
+        return payload
+
+    def _compact(s: str) -> str:
+        return re.sub(r"\s+", "", s or "")
+
+    by_id = {dm.id: dm for dm in disk_asst}
+    by_compact: dict[str, Any] = {}
+    disk_entries: list[tuple[Any, str, str]] = []
+    for dm in disk_asst:
+        joined = "\n\n".join([*dm.progress_logs, dm.text] if dm.text else dm.progress_logs).strip()
+        cj = _compact(joined)
+        if cj:
+            by_compact[cj] = dm
+        p0 = _compact(dm.progress_logs[0])[:48]
+        t_end = _compact(dm.text)[-48:] if dm.text else ""
+        disk_entries.append((dm, p0, t_end))
+
+    for m in msgs:
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        if m.get("progress_logs"):
+            continue
+        raw_txt = str(m.get("text") or "").strip()
+        if not raw_txt:
+            continue
+        c_raw = _compact(raw_txt)
+        dm = by_id.get(str(m.get("id") or "")) or by_compact.get(c_raw)
+        if dm is None:
+            # Fuzzy whitespace-tolerant match for live-streamed turns whose chunks concatenated without \n\n
+            for cand, p0, t_end in reversed(disk_entries):
+                if p0 and c_raw.startswith(p0) and (not t_end or c_raw.endswith(t_end)):
+                    dm = cand
+                    break
+        if dm is not None:
+            m["progress_logs"] = list(dm.progress_logs)
+            m["text"] = dm.text
+            continue
+        # Live in-progress turn fallback: strip completed progress_logs prefix from streaming text
+        if m.get("streaming") and disk_asst:
+            latest = disk_asst[-1]
+            p0 = _compact(latest.progress_logs[0])[:48]
+            if p0 and c_raw.startswith(p0):
+                rem = raw_txt
+                matched_logs: list[str] = []
+                for seg in latest.progress_logs:
+                    seg_s = seg.strip()
+                    if seg_s and rem.lstrip().startswith(seg_s):
+                        rem = rem.lstrip()[len(seg_s):].lstrip()
+                        matched_logs.append(seg_s)
+                    else:
+                        break
+                if matched_logs:
+                    m["progress_logs"] = matched_logs
+                    m["text"] = rem
+    return payload
+
+
+@app.get("/api/managed/{work_id}/messages")
+async def ui_get_managed_messages(work_id: str):
+    assert http_client is not None
+    r = await http_client.get(f"{_get_daemon_url()}/api/managed/{work_id}/messages")
+    if r.status_code >= 400:
+        raise HTTPException(status_code=r.status_code, detail=r.text)
+    data = r.json()
+    try:
+        data = await asyncio.to_thread(_enrich_agy_messages_with_progress, work_id, data)
+    except Exception:
+        pass
+    return data
+
+
+# --- Agentic Routes (live in UI Server so prompt/agentic edits hot-reload freely!) ---
+
+
+@app.get("/api/discover/sessions")
+async def ui_discover_sessions(limit: int = 60, engine: str = "all"):
+    """Proxy session discovery from daemon while guaranteeing assistant-internal sessions are always filtered."""
+    assert http_client is not None
+    base = _get_daemon_url()
+    r = await http_client.get(f"{base}/api/discover/sessions", params={"limit": limit, "engine": engine}, timeout=30.0)
+    if r.status_code >= 400:
+        raise HTTPException(status_code=r.status_code, detail=r.text)
+    data = r.json()
+    sessions = data.get("sessions") or []
+    internal_ids = assistant_mgr.get_known_internal_ids() if assistant_mgr is not None else set()
+    filtered = []
+    for s in sessions:
+        if not isinstance(s, dict):
+            continue
+        sid = str(s.get("session_id") or "")
+        if sid and sid in internal_ids:
+            continue
+        if is_assistant_internal_text(str(s.get("preview") or "")) or is_assistant_internal_text(str(s.get("title") or "")):
+            continue
+        filtered.append(s)
+    return {"sessions": filtered}
+
+
+@app.get("/api/chat")
+async def ui_get_chat():
+    assert assistant_mgr is not None
+    return assistant_mgr.get_state()
+
+
+@app.get("/api/chat/config")
+async def ui_get_chat_config():
+    assert assistant_mgr is not None
+    return assistant_mgr.get_engine_config()
+
+
+@app.patch("/api/chat/config")
+async def ui_patch_chat_config(body: ChatConfigPatchReq):
+    assert assistant_mgr is not None
+    try:
+        return assistant_mgr.set_engine_config(engine=body.engine, codex_model=body.codex_model)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/character-pack/export")
+async def api_export_character_pack():
+    assert brand_mgr is not None
+    from urllib.parse import quote
+
+    zip_bytes, filename = await asyncio.to_thread(
+        export_character_pack,
+        brand_mgr,
+        persona_mgr,
+        voice_mgr,
+    )
+    ascii_fallback = "character.swarmpack.zip"
+    disp = f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(filename)}"
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": disp,
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.post("/api/character-pack/import")
+async def api_import_character_pack(request: Request):
+    assert brand_mgr is not None
+    raw = await request.body()
+    try:
+        return await asyncio.to_thread(
+            import_character_pack,
+            raw,
+            brand_mgr,
+            persona_mgr,
+            voice_mgr,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"导入角色包失败：{exc}") from exc
+
+
+@app.post("/api/character-pack/reset")
+async def api_reset_character_pack():
+    assert brand_mgr is not None
+    b = brand_mgr.reset_brand()
+    p = persona_mgr.reset_persona() if persona_mgr is not None else None
+    return {"ok": True, "brand": b, "persona": p, "summary": "已恢复为纯净默认 Swarmunity 工作台"}
+
+
+# --- Dynamic Brand Name & Visual Identity (Custom Portrait / Avatar / Undercover Skin) ---
+
+
+@app.get("/api/brand")
+async def api_get_brand():
+    assert brand_mgr is not None
+    return brand_mgr.get_config()
+
+
+@app.patch("/api/brand")
+async def api_patch_brand(body: BrandPatchReq):
+    assert brand_mgr is not None
+    return brand_mgr.update_brand(body.model_dump(exclude_none=True))
+
+
+@app.post("/api/brand/image")
+async def api_set_brand_image_path(body: BrandImagePathReq):
+    assert brand_mgr is not None
+    try:
+        return await asyncio.to_thread(
+            brand_mgr.set_image_from_path,
+            body.slot,
+            body.file,
+            body.remove_bg,
+            body.auto_avatar,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"处理形象图片失败：{exc}") from exc
+
+
+@app.post("/api/brand/upload")
+async def api_upload_brand_image(
+    request: Request,
+    slot: str = "portrait",
+    filename: str = "image.png",
+    remove_bg: bool = True,
+    auto_avatar: bool = False,
+):
+    assert brand_mgr is not None
+    raw = await request.body()
+    try:
+        return await asyncio.to_thread(
+            brand_mgr.set_image_from_bytes,
+            slot,
+            raw,
+            filename,
+            remove_bg,
+            auto_avatar,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"上传形象图片失败：{exc}") from exc
+
+
+@app.post("/api/brand/reset")
+async def api_reset_brand():
+    assert brand_mgr is not None
+    return brand_mgr.reset_brand()
+
+
+@app.get("/api/brand/assets/{filename}")
+async def api_get_brand_asset(filename: str):
+    assert brand_mgr is not None
+    target = brand_mgr.resolve_asset_path(filename)
+    if target is None:
+        raise HTTPException(status_code=404, detail="形象素材不存在")
+    return FileResponse(str(target), headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+
+@app.post("/api/chat")
+async def ui_post_chat(body: ChatReq):
+    assert assistant_mgr is not None
+    model = await (_resolve_voice_model(body.model) if body.voice_mode else _resolve_agentic_model(body.model))
+    try:
+        st = await asyncio.to_thread(
+            assistant_mgr.send_message,
+            body.message,
+            body.attachments,
+            model,
+            body.voice_mode,
+            body.interrupt_if_running or body.voice_mode,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {**st, "model_used": model or "(跟随 agy 默认)"}
+
+
+# --- Car-Ready Cloud Voice Chat (Zero-VRAM TTS / Optional Cloud STT) ---
+
+
+@app.get("/api/voice/config")
+async def api_get_voice_config():
+    assert voice_mgr is not None
+    cfg = voice_mgr.get_public_config()
+    cfg["effective_voice_model"] = await _resolve_voice_model(None)
+    return cfg
+
+
+@app.patch("/api/voice/config")
+async def api_patch_voice_config(body: VoiceConfigPatchReq):
+    assert voice_mgr is not None
+    cfg = voice_mgr.update_config(body.model_dump(exclude_none=True))
+    cfg["effective_voice_model"] = await _resolve_voice_model(None)
+    return cfg
+
+
+@app.post("/api/voice/warm")
+async def api_voice_warm():
+    assert assistant_mgr is not None
+    model = await _resolve_voice_model(None)
+    try:
+        res = await asyncio.to_thread(assistant_mgr.warm_voice_session, model)
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"语音预热失败：{exc}") from exc
+
+
+@app.get("/api/voice/state")
+async def api_voice_state():
+    assert assistant_mgr is not None
+    return assistant_mgr.get_voice_state()
+
+
+@app.post("/api/voice/cancel")
+async def api_voice_cancel():
+    assert assistant_mgr is not None
+    return assistant_mgr.cancel_voice()
+
+
+@app.post("/api/voice/end")
+async def api_voice_end():
+    assert assistant_mgr is not None
+    model = await _resolve_voice_model(None)
+    res = await asyncio.to_thread(assistant_mgr.end_voice_call, model)
+    return {**res, "chat": assistant_mgr.get_state()}
+
+
+@app.post("/api/voice/turn")
+async def api_voice_turn(request: Request, filename: str = "speech.wav"):
+    """Single-roundtrip isolated voice turn (no raw WAV cards or per-turn clutter in main text chat!)."""
+    assert assistant_mgr is not None
+    assert voice_mgr is not None
+    ctype = (request.headers.get("content-type") or "").lower()
+    model = await _resolve_voice_model(None)
+
+    if "application/json" in ctype:
+        body = await request.json()
+        text = str((body or {}).get("text") or "").strip()
+        if not text:
+            return {"ok": False, "empty": True}
+        st = await asyncio.to_thread(assistant_mgr.send_voice_turn, text, None, "audio/wav", model)
+        return {**st, "ok": True, "transcribed_text": text, "model_used": model}
+
+    raw = await request.body()
+    mime = ctype.split(";", 1)[0].strip() or "audio/wav"
+    if not raw:
+        raise HTTPException(status_code=400, detail="语音内容为空")
+    cfg = voice_mgr.get_public_config()
+    if cfg.get("has_stt_key") and cfg.get("stt_provider") == "openai_compat":
+        try:
+            text = await voice_mgr.transcribe_audio(raw, filename=filename, mime_type=mime)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"云端识别失败：{exc}") from exc
+        if not text:
+            return {"ok": False, "empty": True}
+        st = await asyncio.to_thread(assistant_mgr.send_voice_turn, text, None, mime, model)
+        return {**st, "ok": True, "transcribed_text": text, "model_used": model}
+
+    try:
+        st = await asyncio.to_thread(assistant_mgr.send_voice_turn, "", raw, mime, model)
+        return {**st, "ok": True, "model_used": model}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"语音发送失败：{exc}") from exc
+
+
+@app.get("/api/voice/tts.mp3")
+async def api_voice_tts_stream(text: str, voice: str | None = None, rate: str | None = None, pitch: str | None = None):
+    assert voice_mgr is not None
+    if not (text or "").strip():
+        raise HTTPException(status_code=400, detail="没有可朗读的文本")
+    return StreamingResponse(
+        voice_mgr.stream_speech_chunks(text, voice=voice, rate=rate, pitch=pitch),
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/voice/tts")
+async def api_voice_tts(body: VoiceTtsReq):
+    assert voice_mgr is not None
+    try:
+        audio_bytes, mime = await voice_mgr.synthesize_speech(
+            body.text, voice=body.voice, rate=body.rate, pitch=body.pitch
+        )
+        return Response(
+            content=audio_bytes,
+            media_type=mime,
+            headers={"Cache-Control": "no-store"},
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"语音合成失败：{exc}") from exc
+
+
+@app.post("/api/voice/stt")
+async def api_voice_stt(request: Request, filename: str = "speech.webm"):
+    assert voice_mgr is not None
+    raw = await request.body()
+    mime = request.headers.get("content-type") or "audio/webm"
+    try:
+        text = await voice_mgr.transcribe_audio(raw, filename=filename, mime_type=mime)
+        return {"ok": True, "text": text}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"语音识别失败：{exc}") from exc
+
+
+# --- Non-Blocking Background Session Watchers (Handoffs without locking chat!) ---
+
+
+@app.get("/api/watchers")
+async def api_list_watchers(include_done: bool = False):
+    assert watcher_mgr is not None
+    return {"watchers": watcher_mgr.list_watchers(include_done=include_done)}
+
+
+@app.post("/api/watchers")
+async def api_create_watcher(body: WatcherCreateReq):
+    assert watcher_mgr is not None
+    try:
+        w = await asyncio.to_thread(
+            watcher_mgr.add_watcher,
+            body.source_work_id,
+            body.target_work_id,
+            body.prompt,
+            body.note,
+        )
+        return {"ok": True, "watcher": w}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/watchers/{watcher_id}")
+async def api_delete_watcher(watcher_id: str):
+    assert watcher_mgr is not None
+    ok = watcher_mgr.cancel_watcher(watcher_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="未找到活跃盯盘任务")
+    return {"ok": True, "cancelled": True}
+
+
+@app.post("/api/chat/cancel")
+async def ui_cancel_chat():
+    assert assistant_mgr is not None
+    return assistant_mgr.cancel()
+
+
+@app.delete("/api/chat")
+async def ui_clear_chat():
+    assert assistant_mgr is not None
+    return await asyncio.to_thread(assistant_mgr.clear)
+
+
+@app.post("/api/chat/upload")
+async def ui_upload_chat_media(request: Request, filename: str = "upload.bin"):
+    raw = await request.body()
+    mime = request.headers.get("content-type") or ""
+    try:
+        att = await asyncio.to_thread(save_assistant_upload, raw, filename, mime)
+        return {"ok": True, "attachment": att}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"上传失败：{exc}") from exc
+
+
+@app.api_route("/api/uploads/{filename}", methods=["GET", "HEAD"])
+async def ui_serve_upload(request: Request, filename: str):
+    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(status_code=400, detail="非法文件名")
+    target = UPLOADS_DIR / filename
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+    try:
+        range_hdr = request.headers.get("range")
+        head_only = request.method == "HEAD"
+        status_code, data, mime, headers = await asyncio.to_thread(
+            read_raw_media_range, str(target), range_hdr, head_only
+        )
+        return Response(content=data, status_code=status_code, media_type=mime, headers=headers)
+    except RangeNotSatisfiableError as exc:
+        return Response(
+            status_code=416,
+            headers={"Content-Range": f"bytes */{exc.total_size}", "Accept-Ranges": "bytes"},
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取附件失败：{exc}") from exc
+
+
+@app.post("/api/briefing")
+async def ui_post_briefing(body: DistillReq | None = None):
+    assert assistant_mgr is not None
+    model = await _resolve_agentic_model(body.model if body else None)
+    try:
+        st = assistant_mgr.run_briefing(model=model)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {**st, "model_used": model or "(跟随 agy 默认)"}
+
+
+# --- Radar Notice Board (Ephemeral Codex Computer-Use Patrol) ---
+
+
+@app.get("/api/radar")
+async def get_radar():
+    assert radar_mgr is not None
+    return radar_mgr.get_snapshot()
+
+
+@app.patch("/api/radar/config")
+async def patch_radar_config(body: RadarConfigPatchReq):
+    assert radar_mgr is not None
+    return radar_mgr.update_config(body.model_dump(exclude_none=True))
+
+
+@app.post("/api/radar/scan")
+async def post_radar_scan(body: RadarScanReq | None = None):
+    assert radar_mgr is not None
+    return radar_mgr.trigger_scan(targets_override=body.targets if body else None, trigger="manual")
+
+
+@app.post("/api/radar/cancel")
+async def post_radar_cancel():
+    assert radar_mgr is not None
+    ok = radar_mgr.cancel_scan()
+    return {"ok": ok, "radar": radar_mgr.get_snapshot()}
+
+
+@app.patch("/api/radar/items/{item_id}")
+async def patch_radar_item(item_id: str, body: RadarItemPatchReq):
+    assert radar_mgr is not None
+    updated = radar_mgr.update_item(item_id, status=body.status, linked_work_id=body.linked_work_id)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="提示板条目不存在")
+    return {"item": updated, "radar": radar_mgr.get_snapshot()}
+
+
+@app.delete("/api/radar/items/{item_id}")
+async def delete_radar_item(item_id: str):
+    assert radar_mgr is not None
+    if not radar_mgr.delete_item(item_id):
+        raise HTTPException(status_code=404, detail="提示板条目不存在")
+    return {"ok": True, "radar": radar_mgr.get_snapshot()}
+
+
+@app.post("/api/radar/clear-watermarks")
+async def post_radar_clear_watermarks():
+    assert radar_mgr is not None
+    return radar_mgr.clear_watermarks()
+
+
+# --- Long-Term Style Memory & Silent Next-Move Prediction ---
+
+
+@app.get("/api/style")
+async def get_style_snapshot():
+    assert style_mgr is not None
+    return style_mgr.get_snapshot()
+
+
+@app.get("/api/style/predictions")
+async def get_style_predictions():
+    assert style_mgr is not None
+    return style_mgr.get_predictions_map()
+
+
+@app.post("/api/style/predict/{work_id}")
+async def post_style_predict(work_id: str):
+    assert style_mgr is not None
+    return style_mgr.trigger_predict_session(work_id, force=True)
+
+
+@app.post("/api/style/feedback")
+async def post_style_feedback(body: StyleFeedbackReq):
+    assert style_mgr is not None
+    try:
+        entry = style_mgr.record_feedback(
+            work_id=body.work_id,
+            outcome=body.outcome,
+            actual_user_text=body.actual_user_text,
+            chosen_text=body.chosen_text,
+            title=body.title,
+            project=body.project,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"entry": entry, "predictions": style_mgr.get_predictions_map()}
+
+
+@app.post("/api/style/learn")
+async def post_style_learn(body: StyleLearnReq | None = None):
+    assert style_mgr is not None
+    return style_mgr.trigger_learn(force_full=bool(body.force_full) if body else False)
+
+
+@app.post("/api/style/rollup")
+async def post_style_rollup():
+    assert style_mgr is not None
+    return style_mgr.trigger_deep_rollup()
+
+
+@app.get("/api/style/reviews")
+async def get_style_reviews(limit: int = 30, offset: int = 0):
+    assert style_mgr is not None
+    return style_mgr.list_reviews(limit=limit, offset=offset)
+
+
+@app.get("/api/style/feedback")
+async def get_style_feedback(outcome: str = "", project: str = "", q: str = "", limit: int = 40, offset: int = 0):
+    assert style_mgr is not None
+    return style_mgr.list_feedback(outcome=outcome, project=project, query=q, limit=limit, offset=offset)
+
+
+@app.post("/api/style/rules/{rule_id}/restore")
+async def restore_style_rule(rule_id: str):
+    assert style_mgr is not None
+    restored = style_mgr.restore_archived_rule(rule_id)
+    if restored is None:
+        raise HTTPException(status_code=404, detail="归档规则不存在")
+    return {"rule": restored, "style": style_mgr.get_snapshot()}
+
+
+@app.patch("/api/style/config")
+async def patch_style_config(body: StyleConfigPatchReq):
+    assert style_mgr is not None
+    return style_mgr.update_config(body.model_dump(exclude_none=True))
+
+
+@app.patch("/api/style/summary")
+async def patch_style_summary(body: StyleSummaryPatchReq):
+    assert style_mgr is not None
+    return style_mgr.update_summary(body.text)
+
+
+@app.post("/api/style/rules")
+async def post_style_rule(body: StyleRuleCreateReq):
+    assert style_mgr is not None
+    try:
+        rule = style_mgr.add_rule(
+            trigger=body.trigger,
+            pattern=body.pattern,
+            category=body.category,
+            locked=body.locked,
+            source="user",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"rule": rule, "style": style_mgr.get_snapshot()}
+
+
+@app.patch("/api/style/rules/{rule_id}")
+async def patch_style_rule(rule_id: str, body: StyleRulePatchReq):
+    assert style_mgr is not None
+    rule = style_mgr.update_rule(rule_id, body.model_dump(exclude_none=True))
+    if rule is None:
+        raise HTTPException(status_code=404, detail="风格规则不存在")
+    return {"rule": rule, "style": style_mgr.get_snapshot()}
+
+
+@app.delete("/api/style/rules/{rule_id}")
+async def delete_style_rule(rule_id: str):
+    assert style_mgr is not None
+    if not style_mgr.delete_rule(rule_id):
+        raise HTTPException(status_code=404, detail="风格规则不存在")
+    return {"ok": True, "style": style_mgr.get_snapshot()}
+
+
+@app.delete("/api/style/exemplars/{ex_id}")
+async def delete_style_exemplar(ex_id: str):
+    assert style_mgr is not None
+    if not style_mgr.delete_exemplar(ex_id):
+        raise HTTPException(status_code=404, detail="范例不存在")
+    return {"ok": True, "style": style_mgr.get_snapshot()}
+
+
+# --- Read-Only Graphics & Media Preview API (works locally & remotely over WSS tunnel!) ---
+
+
+@app.get("/api/media/inspect")
+async def api_media_inspect(path: str):
+    try:
+        return await asyncio.to_thread(inspect_media, path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取结果信息失败：{exc}") from exc
+
+
+@app.get("/api/media/list")
+async def api_media_list(path: str):
+    try:
+        return await asyncio.to_thread(list_directory_media, path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取目录画廊失败：{exc}") from exc
+
+
+@app.get("/api/media/render")
+async def api_media_render(
+    path: str,
+    ev: float = 0.0,
+    tm: str = "aces",
+    max_dim: int = 1600,
+    fmt: str = "webp",
+):
+    try:
+        data, mime = await asyncio.to_thread(render_media_image, path, ev, tm, max_dim, fmt)
+        return Response(content=data, media_type=mime, headers={"Cache-Control": "private, max-age=15"})
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"图像渲染失败：{exc}") from exc
+
+
+@app.get("/api/media/diff")
+async def api_media_diff(
+    path_a: str,
+    path_b: str,
+    ev: float = 0.0,
+    gain: float = 4.0,
+    mode: str = "abs",
+    max_dim: int = 1600,
+    fmt: str = "webp",
+):
+    try:
+        data, mime = await asyncio.to_thread(render_diff_image, path_a, path_b, ev, gain, mode, max_dim, fmt)
+        return Response(content=data, media_type=mime, headers={"Cache-Control": "private, max-age=15"})
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"对比图生成失败：{exc}") from exc
+
+
+@app.get("/api/media/diff-stats")
+async def api_media_diff_stats(path_a: str, path_b: str, ev: float = 0.0):
+    try:
+        return await asyncio.to_thread(compute_diff_stats, path_a, path_b, ev)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"误差统计失败：{exc}") from exc
+
+
+@app.api_route("/api/media/raw", methods=["GET", "HEAD"])
+async def api_media_raw(request: Request, path: str):
+    try:
+        range_hdr = request.headers.get("range")
+        head_only = request.method == "HEAD"
+        if not range_hdr and not head_only:
+            p = await asyncio.to_thread(parse_media_path, path)
+            if p.is_file() and p.stat().st_size > 16 * 1024 * 1024:
+                return FileResponse(str(p), headers={"Accept-Ranges": "bytes", "Cache-Control": "private, max-age=60"})
+        status_code, data, mime, headers = await asyncio.to_thread(
+            read_raw_media_range, path, range_hdr, head_only
+        )
+        return Response(content=data, status_code=status_code, media_type=mime, headers=headers)
+    except RangeNotSatisfiableError as exc:
+        return Response(
+            status_code=416,
+            headers={"Content-Range": f"bytes */{exc.total_size}", "Accept-Ranges": "bytes"},
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取文件失败：{exc}") from exc
+
+
+@app.api_route("/api/media/site/{token}/{rel_path:path}", methods=["GET", "HEAD"])
+async def api_media_site(request: Request, token: str, rel_path: str):
+    try:
+        target = await asyncio.to_thread(resolve_site_asset, token, rel_path)
+        range_hdr = request.headers.get("range")
+        head_only = request.method == "HEAD"
+        if not range_hdr and not head_only and target.is_file() and target.stat().st_size > 16 * 1024 * 1024:
+            return FileResponse(str(target), headers={"Accept-Ranges": "bytes", "Cache-Control": "no-store"})
+        status_code, data, mime, headers = await asyncio.to_thread(
+            read_raw_media_range, str(target), range_hdr, head_only
+        )
+        headers["Cache-Control"] = "no-store"
+        return Response(content=data, status_code=status_code, media_type=mime, headers=headers)
+    except RangeNotSatisfiableError as exc:
+        return Response(
+            status_code=416,
+            headers={"Content-Range": f"bytes */{exc.total_size}", "Accept-Ranges": "bytes"},
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取报告资源失败：{exc}") from exc
+
+
+# --- Zhongling Speaking-Style Persona ---
+
+
+@app.get("/api/persona")
+async def api_get_persona():
+    assert persona_mgr is not None
+    return persona_mgr.get_snapshot()
+
+
+@app.put("/api/persona")
+async def api_put_persona(body: PersonaUpdateReq):
+    assert persona_mgr is not None
+    patch = body.model_dump(exclude_none=True)
+    return persona_mgr.update_persona(patch, source_label="手动定义")
+
+
+@app.post("/api/persona/reset")
+async def api_reset_persona():
+    assert persona_mgr is not None
+    return persona_mgr.reset_persona()
+
+
+# --- Cached Usage & Quota Monitor (agy + Codex) ---
+
+
+@app.get("/api/usage")
+async def api_get_usage():
+    assert usage_mgr is not None
+    return await asyncio.to_thread(usage_mgr.get_usage, False)
+
+
+@app.post("/api/usage/refresh")
+async def api_refresh_usage():
+    assert usage_mgr is not None
+    return await asyncio.to_thread(usage_mgr.get_usage, True)
+
+
+# --- Graceful Idle Auto-Restart (Drain 3722 Daemon when all tasks finish) ---
+
+
+class DrainArmReq(BaseModel):
+    quiet_window_sec: float | None = None
+
+
+@app.get("/api/daemon/drain")
+async def api_get_daemon_drain():
+    assert drain_mgr is not None
+    return drain_mgr.get_status()
+
+
+@app.post("/api/daemon/drain/arm")
+async def api_arm_daemon_drain(body: DrainArmReq | None = None):
+    assert drain_mgr is not None
+    quiet = body.quiet_window_sec if body is not None else None
+    return await asyncio.to_thread(drain_mgr.arm, quiet)
+
+
+@app.post("/api/daemon/drain/cancel")
+async def api_cancel_daemon_drain():
+    assert drain_mgr is not None
+    return await asyncio.to_thread(drain_mgr.cancel)
+
+
+# --- SSE Proxy: Forward Daemon State Events ---
+
+
+@app.get("/api/events")
+async def sse_multiplex(request: Request):
+    out_q: asyncio.Queue[str] = asyncio.Queue(maxsize=16)
+    stop_evt = asyncio.Event()
+
+    async def pump_daemon_sse() -> None:
+        base = _get_daemon_url()
+        while not stop_evt.is_set():
+            try:
+                async with httpx.AsyncClient(timeout=None) as stream_client:
+                    async with stream_client.stream("GET", f"{base}/api/events") as resp:
+                        buf: list[str] = []
+                        async for line in resp.aiter_lines():
+                            if stop_evt.is_set():
+                                break
+                            if line == "":
+                                if buf:
+                                    chunk = "\n".join(buf) + "\n\n"
+                                    buf.clear()
+                                    if out_q.full():
+                                        try:
+                                            out_q.get_nowait()
+                                        except asyncio.QueueEmpty:
+                                            pass
+                                    await out_q.put(chunk)
+                            else:
+                                buf.append(line)
+            except Exception:
+                if stop_evt.is_set():
+                    break
+                await out_q.put(
+                    f"event: daemon_status\ndata: {json.dumps({'alive': False})}\n\n"
+                )
+                await asyncio.sleep(2.0)
+
+    t_daemon = asyncio.create_task(pump_daemon_sse())
+
+    async def gen():
+        last_keepalive = time.monotonic()
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    chunk = await asyncio.wait_for(out_q.get(), timeout=1.0)
+                    last_keepalive = time.monotonic()
+                    yield chunk
+                except asyncio.TimeoutError:
+                    now = time.monotonic()
+                    if now - last_keepalive >= 15.0:
+                        last_keepalive = now
+                        yield ": keepalive\n\n"
+        except asyncio.CancelledError:
+            pass
+        finally:
+            stop_evt.set()
+            t_daemon.cancel()
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
+
+
+# --- OTA Self-Update Endpoints (active only when updater module is installed) ---
+
+
+@app.get("/api/update/status")
+async def api_update_status():
+    if node_updater is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+    return await asyncio.to_thread(node_updater.get_status)
+
+
+@app.post("/api/update/check")
+async def api_update_check():
+    if node_updater is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+    return await asyncio.to_thread(node_updater.check_update)
+
+
+@app.post("/api/update/apply")
+async def api_update_apply(body: UpdateApplyReq | None = None):
+    if node_updater is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+    force = bool(body.force) if body else False
+    return await asyncio.to_thread(node_updater.apply_update, force)
+
+
+# --- Transparent Proxy for all remaining /api/* and /daemon/* routes ---
+
+
+@app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+@app.api_route("/daemon/{path:path}", methods=["GET", "POST"])
+async def proxy_to_daemon(request: Request, path: str):
+    assert http_client is not None
+    target_path = request.url.path
+    query = request.url.query
+    url = f"{_get_daemon_url()}{target_path}" + (f"?{query}" if query else "")
+    body = await request.body()
+    headers = {}
+    if "content-type" in request.headers:
+        headers["content-type"] = request.headers["content-type"]
+
+    try:
+        upstream = await http_client.request(
+            method=request.method,
+            url=url,
+            content=body if body else None,
+            headers=headers,
+        )
+    except httpx.ConnectError:
+        raise HTTPException(
+            status_code=503,
+            detail=f"底层 Swarm Daemon ({_get_daemon_url()}) 未启动或正在重连",
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"代理到守护进程失败：{exc}") from exc
+
+    resp_headers = {}
+    ct = upstream.headers.get("content-type")
+    if ct:
+        resp_headers["content-type"] = ct
+    return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="钟灵 Web UI 服务")
+    parser.add_argument("--host", default=DEFAULT_HOST)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    args = parser.parse_args()
+    uvicorn.run(
+        "zhongling.ui_server:app",
+        host=args.host,
+        port=args.port,
+        timeout_graceful_shutdown=1,
+        log_level="info",
+    )
+
+
+if __name__ == "__main__":
+    main()

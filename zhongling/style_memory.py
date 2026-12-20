@@ -1,0 +1,1959 @@
+"""Long-Term Cognitive Style Memory, Pyramidal Rollup & Silent Next-Move Predictor for Zhongling (钟灵).
+
+4-Tier Non-Truncating Persistent Memory under `data/style_memory/`:
+1. `feedback.jsonl`       — Append-only full ground-truth behavioral log (never truncated).
+2. `reviews.jsonl`        — Append-only full log of every incremental & deep review cycle.
+3. `session_digests.json` — Unlimited per-session/project rolling decision chronicles.
+4. `profile.json`         — Curated Decision Playbook:
+                            - `identity_summary` + `long_term_chronicle`
+                            - `rules` (up to 60 active) + `archived_rules` (merged/dormant, never hard-dropped!)
+                            - `exemplars` (up to 30 active) + `archived_exemplars`
+                            - `milestone_reviews` (pyramidal stage rollups consolidating older reviews)
+5. `predictions.json`     — Persistent per-session pre-computed suggestions.
+6. `snapshots/`           — Rolling versioned backups (`profile_v{N}.json`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from .agentic import _has_agy_exe, run_structured_llm
+from .config import DAEMON_URL, DATA_DIR, DEFAULT_AGENTIC_MODEL, ensure_data_dirs
+
+STYLE_DIR = DATA_DIR / "style_memory"
+PROFILE_FILE = STYLE_DIR / "profile.json"
+FEEDBACK_FILE = STYLE_DIR / "feedback.jsonl"
+REVIEWS_FILE = STYLE_DIR / "reviews.jsonl"
+SESSION_DIGESTS_FILE = STYLE_DIR / "session_digests.json"
+PREDICTIONS_FILE = STYLE_DIR / "predictions.json"
+SNAPSHOTS_DIR = STYLE_DIR / "snapshots"
+
+MAX_ACTIVE_RULES = 60
+MAX_ACTIVE_EXEMPLARS = 30
+AUTO_MILESTONE_EVERY_REVIEWS = 6
+
+DEFAULT_STYLE_CONFIG: dict[str, Any] = {
+    "auto_predict": True,
+    "auto_learn": True,
+    "learn_interval_hours": 6,
+    "predict_model": "",
+}
+
+LEARN_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "identity_summary": {
+            "type": "string",
+            "description": "可选：仅在档案当前无总体风格时填写；已有总体风格时请留空字符串（避免单批增量覆写导致金鱼记忆）",
+        },
+        "learn_summary": {
+            "type": "string",
+            "description": "一句话说明本轮从新对话和预测偏差中学到了什么核心升级",
+        },
+        "hits_analysis": {
+            "type": "string",
+            "description": "本轮复盘：猜中或高价值推进的共性规律（<=120字，无则简述）",
+        },
+        "misses_analysis": {
+            "type": "string",
+            "description": "本轮复盘：猜歪或过于保守的根因剖析（<=140字，重点反思是否低估用户推进力度）",
+        },
+        "session_updates": {
+            "type": "array",
+            "description": "为本轮涉及的每个会话提炼的滚动长期记忆要点（写入永久会话档案，避免遗忘历史会话）",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "work_id": {"type": "string", "description": "会话 work_id"},
+                    "key_decisions": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "本轮该会话里用户做出的1-4条关键拍板/否决/换路/目标定调",
+                    },
+                    "lessons": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "本轮该会话里纠偏出的0-3条教训或避坑要点",
+                    },
+                },
+                "required": ["work_id", "key_decisions"],
+            },
+        },
+        "upsert_rules": {
+            "type": "array",
+            "description": "新增或强化更新的决策规则（trigger -> pattern）；强化已有规则请填 rule_id，新增留空",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "rule_id": {"type": "string", "description": "已有规则 ID；新增则留空字符串"},
+                    "category": {
+                        "type": "string",
+                        "enum": ["产品与交互", "工程与实验", "沟通风格", "优先级与止损", "个人偏好"],
+                    },
+                    "trigger": {"type": "string", "description": "具体触发场景（<=50字）"},
+                    "pattern": {"type": "string", "description": "用户的典型判断、反驳方式或高杠杆动作（<=100字）"},
+                    "confidence_delta": {"type": "number"},
+                },
+                "required": ["rule_id", "category", "trigger", "pattern"],
+            },
+        },
+        "merge_rules": {
+            "type": "array",
+            "description": "可选：将2条以上高度重叠的细碎非铁律规则归并升维为1条更精炼的高杠杆元规则（旧规则自动归档而非删除）",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "source_rule_ids": {"type": "array", "items": {"type": "string"}},
+                    "category": {
+                        "type": "string",
+                        "enum": ["产品与交互", "工程与实验", "沟通风格", "优先级与止损", "个人偏好"],
+                    },
+                    "trigger": {"type": "string"},
+                    "pattern": {"type": "string"},
+                },
+                "required": ["source_rule_ids", "category", "trigger", "pattern"],
+            },
+        },
+        "weaken_rule_ids": {
+            "type": "array",
+            "description": "被新行为明显证伪或过于保守的非锁定规则 ID 列表",
+            "items": {"type": "string"},
+        },
+        "new_exemplars": {
+            "type": "array",
+            "description": "最多 4 条最能体现用户真实语感、决策魄力的黄金原话范例",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "context": {"type": "string", "description": "当时发生了什么（<=40字）"},
+                    "user_quote": {"type": "string", "description": "用户真实原话（<=100字）"},
+                    "takeaway": {"type": "string", "description": "反映出的风格要点（<=40字）"},
+                },
+                "required": ["context", "user_quote", "takeaway"],
+            },
+        },
+    },
+    "required": [
+        "learn_summary",
+        "hits_analysis",
+        "misses_analysis",
+        "upsert_rules",
+        "weaken_rule_ids",
+        "new_exemplars",
+    ],
+}
+
+DEEP_ROLLUP_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "milestone_title": {"type": "string", "description": "本阶段长期汇总复盘标题（<=24字）"},
+        "long_term_chronicle": {
+            "type": "string",
+            "description": "3-5句长期演进年鉴：跨越多个会话与周期，总结用户的决策演进轨迹、最稳定的核心思维模型以及跨项目共性",
+        },
+        "identity_summary": {
+            "type": "string",
+            "description": "3-4句跨项目、跨周期、去具体事件名词的稳定总体风格画像（160-240字）。只沉淀在多个项目中反复印证的稳定底层特质（验收哲学、决策杠杆、架构取舍、推进节奏与沟通边界）；严禁写入任何单一项目名、论文会议年份、单次实验数字或偶发故障细节（如不要写具体某次显存fence、某个表大小或某次会议名）",
+        },
+        "core_insights": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "4-7条跨多个会话反复印证的高杠杆决策规律（不写空泛废话）",
+        },
+        "anti_patterns": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "3-5条复盘出的常见预测误区/反面教训（如太保守、顺着Agent菜单、堆安全垫等）",
+        },
+        "project_patterns": {
+            "type": "array",
+            "description": "跨会话总结出的各主要项目/领域专属工作法",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "pattern": {"type": "string"},
+                },
+                "required": ["project", "pattern"],
+            },
+        },
+        "merge_rules": {
+            "type": "array",
+            "description": "将冗余或细碎的非铁律规则归并升维为更凝练的元规则（原规则自动归档保存）",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "source_rule_ids": {"type": "array", "items": {"type": "string"}},
+                    "category": {
+                        "type": "string",
+                        "enum": ["产品与交互", "工程与实验", "沟通风格", "优先级与止损", "个人偏好"],
+                    },
+                    "trigger": {"type": "string"},
+                    "pattern": {"type": "string"},
+                },
+                "required": ["source_rule_ids", "category", "trigger", "pattern"],
+            },
+        },
+        "archive_rule_ids": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "已过时、过于保守或已被上位规则覆盖的非铁律规则 ID（移入归档，随时可恢复）",
+        },
+    },
+    "required": [
+        "milestone_title",
+        "long_term_chronicle",
+        "identity_summary",
+        "core_insights",
+        "anti_patterns",
+    ],
+}
+
+PREDICT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "recap_one_line": {
+            "type": "string",
+            "description": "一句话外层卡片战报（<=24字）：写清「刚完成/推进到哪 + 当前卡在哪或等你拍板啥」（如：CI 已修通，等实测 benchmark 帧率），不要空话",
+        },
+        "recap_paragraph": {
+            "type": "string",
+            "description": "2-3句高密度进展备忘（<=140字）：具体目标、关键改动/结论（带文件名或指标）与当前停顿点",
+        },
+        "decision": {
+            "type": "string",
+            "enum": ["reply", "park", "skip"],
+            "description": "reply=存在能有效推进任务、拉高产出的下一步（不怕大胆猜）；park=当前已干净交付/需用户肉眼验收或被外部条件卡住，继续发只会空转，建议搁置；skip=完全无从推进，静默不打扰",
+        },
+        "park_reason": {
+            "type": "string",
+            "description": "仅当 decision=park 时填写一句简短理由（<=32字）；否则留空字符串",
+        },
+        "suggestions": {
+            "type": "array",
+            "description": "仅当 decision=reply 时输出 1-2 条高杠杆、有效推进的短指令（第1条=最直接有效打穿；第2条=敢跳出Agent选项框架的大胆换招/升维，绝不当第1条的保守缩水版）；park/skip 必须返回 []",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "直接可发给 Agent 的短狠有效指令（不堆防御套话安全垫，不凑废话）"},
+                    "reason": {"type": "string", "description": "一句话说明为什么这步最有效（<=26字）"},
+                    "confidence": {"type": "number", "description": "有效推进把握度 0.0-1.0（>=0.55 即可大胆给）"},
+                },
+                "required": ["text", "reason", "confidence"],
+            },
+        },
+    },
+    "required": ["recap_one_line", "recap_paragraph", "decision", "park_reason", "suggestions"],
+}
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _local_now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def _char_similarity(a: str, b: str) -> float:
+    sa = "".join((a or "").lower().split())
+    sb = "".join((b or "").lower().split())
+    if not sa or not sb:
+        return 0.0
+    if sa == sb:
+        return 1.0
+    if len(sa) < 2 or len(sb) < 2:
+        return 1.0 if sa in sb or sb in sa else 0.0
+    ba = {sa[i : i + 2] for i in range(len(sa) - 1)}
+    bb = {sb[i : i + 2] for i in range(len(sb) - 1)}
+    return round((2.0 * len(ba & bb)) / max(1, len(ba) + len(bb)), 3)
+
+
+def _overlap_score(query: str, text: str) -> float:
+    """Fast Chinese/English bigram relevance score for context-aware memory retrieval."""
+    q = "".join((query or "").lower().split())
+    t = "".join((text or "").lower().split())
+    if len(q) < 2 or len(t) < 2:
+        return 0.0
+    bq = {q[i : i + 2] for i in range(len(q) - 1)}
+    bt = {t[i : i + 2] for i in range(len(t) - 1)}
+    if not bq:
+        return 0.0
+    return len(bq & bt) / max(1.0, min(len(bq), 40))
+
+
+def _turn_key_for_item(item: dict[str, Any]) -> str:
+    mem = item.get("memory") or {}
+    drafts = "|".join(
+        str(i.get("text") or "").strip()[:80]
+        for i in (mem.get("ideas") or [])
+        if i.get("status") == "draft"
+    )
+    # Intentionally exclude auto-updated `recap_one_line` so writing back card recaps never triggers a re-predict loop!
+    notes_blob = "|".join(
+        [
+            str(mem.get("current_status_note") or "").strip(),
+            str(mem.get("suggested_next") or "").strip(),
+            drafts,
+        ]
+    )
+    notes_hash = hashlib.sha1(notes_blob.encode("utf-8", errors="ignore")).hexdigest()[:8]
+    last_prev = str(item.get("last_agent_preview") or item.get("last_user_preview") or "").strip()[:140]
+    prev_hash = hashlib.sha1(last_prev.encode("utf-8", errors="ignore")).hexdigest()[:8]
+    return f"{int(item.get('message_count') or 0)}:{prev_hash}:{notes_hash}"
+
+
+class _InternalIdRecorder:
+    def __init__(self, daemon_url_fn) -> None:
+        self._daemon_url_fn = daemon_url_fn
+
+    def add_internal_id(self, conv_id: str) -> None:
+        try:
+            with httpx.Client(trust_env=False, timeout=5.0) as c:
+                c.post(f"{self._daemon_url_fn()}/daemon/internal-id", json={"conv_id": conv_id})
+        except Exception:
+            pass
+
+
+def _dedup_append_str(existing: list[str], additions: list[str], limit: int = 30) -> list[str]:
+    out = [str(x).strip() for x in (existing or []) if str(x).strip()]
+    for item in additions or []:
+        s = str(item or "").strip()[:160]
+        if not s:
+            continue
+        if any(_char_similarity(ex, s) > 0.78 for ex in out):
+            continue
+        out.append(s)
+    return out[-limit:]
+
+
+class StyleMemoryManager:
+    def __init__(self, daemon_url_fn=None, engine_cfg_fn=None) -> None:
+        ensure_data_dirs()
+        STYLE_DIR.mkdir(parents=True, exist_ok=True)
+        SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+        self._daemon_url_fn = daemon_url_fn or (lambda: DAEMON_URL)
+        self._engine_cfg_fn = engine_cfg_fn
+        self._id_recorder = _InternalIdRecorder(self._daemon_url_fn)
+        self._lock = threading.RLock()
+        self._profile: dict[str, Any] = self._load_profile()
+        self._session_digests: dict[str, dict[str, Any]] = self._load_session_digests()
+        self._predictions: dict[str, dict[str, Any]] = self._load_predictions()
+        self._learning: bool = False
+        self._learn_status: str = ""
+        self._predicting_ids: set[str] = set()
+        self._stop_evt = threading.Event()
+        self._bg_thread = threading.Thread(target=self._background_loop, name="zl-style-bg", daemon=True)
+        self._bg_thread.start()
+
+    # --- Persistence ---
+
+    def _default_profile(self) -> dict[str, Any]:
+        return {
+            "version": 0,
+            "identity_summary": "",
+            "long_term_chronicle": "",
+            "rules": [],
+            "archived_rules": [],
+            "exemplars": [],
+            "archived_exemplars": [],
+            "milestone_reviews": [],
+            "project_patterns": [],
+            "watermarks": {},
+            "learned_feedback_cursor": 0,
+            "last_milestone_review_count": 0,
+            "config": dict(DEFAULT_STYLE_CONFIG),
+            "stats": {
+                "total_sessions_analyzed": 0,
+                "total_turns_analyzed": 0,
+                "total_reviews_count": 0,
+                "last_learned_at": "",
+                "last_learned_local": "",
+                "last_learn_summary": "",
+                "last_rollup_local": "",
+            },
+            "updated_at": _utc_now_iso(),
+        }
+
+    def _load_profile(self) -> dict[str, Any]:
+        base = self._default_profile()
+        if not PROFILE_FILE.is_file():
+            return base
+        try:
+            raw = json.loads(PROFILE_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg = dict(DEFAULT_STYLE_CONFIG)
+                if isinstance(raw.get("config"), dict):
+                    cfg.update(raw["config"])
+                stats = dict(base["stats"])
+                if isinstance(raw.get("stats"), dict):
+                    stats.update(raw["stats"])
+                base.update(raw)
+                base["config"] = cfg
+                base["stats"] = stats
+                # Ensure new long-term fields exist on migrated v1..v9 profiles
+                for list_k in ("rules", "archived_rules", "exemplars", "archived_exemplars", "milestone_reviews", "project_patterns"):
+                    if not isinstance(base.get(list_k), list):
+                        base[list_k] = []
+                if not isinstance(base.get("long_term_chronicle"), str):
+                    base["long_term_chronicle"] = ""
+        except Exception:
+            pass
+        return base
+
+    def _save_profile(self, snapshot_version: bool = False) -> None:
+        self._profile["updated_at"] = _utc_now_iso()
+        tmp = PROFILE_FILE.with_suffix(".tmp")
+        content = json.dumps(self._profile, ensure_ascii=False, indent=2)
+        tmp.write_text(content, encoding="utf-8")
+        tmp.replace(PROFILE_FILE)
+        if snapshot_version and int(self._profile.get("version") or 0) > 0:
+            try:
+                v = int(self._profile["version"])
+                snap_path = SNAPSHOTS_DIR / f"profile_v{v:04d}.json"
+                snap_path.write_text(content, encoding="utf-8")
+                snaps = sorted(SNAPSHOTS_DIR.glob("profile_v*.json"))
+                for old in snaps[:-40]:
+                    old.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def _load_session_digests(self) -> dict[str, dict[str, Any]]:
+        if not SESSION_DIGESTS_FILE.is_file():
+            return {}
+        try:
+            raw = json.loads(SESSION_DIGESTS_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+        except Exception:
+            pass
+        return {}
+
+    def _save_session_digests(self) -> None:
+        tmp = SESSION_DIGESTS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._session_digests, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(SESSION_DIGESTS_FILE)
+
+    def _load_predictions(self) -> dict[str, dict[str, Any]]:
+        if not PREDICTIONS_FILE.is_file():
+            return {}
+        try:
+            raw = json.loads(PREDICTIONS_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+        except Exception:
+            pass
+        return {}
+
+    def _save_predictions(self) -> None:
+        tmp = PREDICTIONS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._predictions, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(PREDICTIONS_FILE)
+
+    def _read_jsonl(self, path: Path) -> list[dict[str, Any]]:
+        if not path.is_file():
+            return []
+        out: list[dict[str, Any]] = []
+        try:
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                    if isinstance(obj, dict):
+                        out.append(obj)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return out
+
+    def _append_jsonl(self, path: Path, entry: dict[str, Any]) -> None:
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def _read_feedback_lines(self) -> list[dict[str, Any]]:
+        return self._read_jsonl(FEEDBACK_FILE)
+
+    def _append_feedback(self, entry: dict[str, Any]) -> None:
+        self._append_jsonl(FEEDBACK_FILE, entry)
+
+    def _read_review_lines(self) -> list[dict[str, Any]]:
+        return self._read_jsonl(REVIEWS_FILE)
+
+    def _append_review(self, entry: dict[str, Any]) -> None:
+        self._append_jsonl(REVIEWS_FILE, entry)
+
+    def shutdown(self) -> None:
+        self._stop_evt.set()
+
+    # --- Model & Engine Resolution ---
+
+    def _resolve_engine_and_models(self) -> tuple[bool, str, str]:
+        """Return (prefer_codex, agy_model, codex_model)."""
+        agy_model = self._resolve_model()
+        prefer_codex = not _has_agy_exe()
+        codex_model = ""
+        if self._engine_cfg_fn is not None:
+            try:
+                cfg = self._engine_cfg_fn() or {}
+                if cfg.get("effective_engine") == "codex":
+                    prefer_codex = True
+                codex_model = str(cfg.get("codex_model") or "").strip()
+            except Exception:
+                pass
+        return prefer_codex, agy_model, codex_model
+
+    def _resolve_model(self) -> str:
+        with self._lock:
+            pm = str((self._profile.get("config") or {}).get("predict_model") or "").strip()
+        if pm:
+            return pm
+        try:
+            with httpx.Client(trust_env=False, timeout=5.0) as c:
+                r = c.get(f"{self._daemon_url_fn()}/api/preferences")
+                if r.status_code == 200:
+                    m = str((r.json() or {}).get("agentic_model") or "").strip()
+                    if m:
+                        return m
+        except Exception:
+            pass
+        return DEFAULT_AGENTIC_MODEL
+
+    # --- Public Snapshot, Paginated Queries & CRUD ---
+
+    def list_feedback(
+        self,
+        outcome: str = "",
+        project: str = "",
+        query: str = "",
+        limit: int = 40,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Full non-truncated paginated feedback history."""
+        fb = list(reversed(self._read_feedback_lines()))
+        out_f = (outcome or "").strip()
+        proj_f = (project or "").strip().lower()
+        q = (query or "").strip().lower()
+        filtered: list[dict[str, Any]] = []
+        for x in fb:
+            if out_f and x.get("outcome") != out_f:
+                continue
+            if proj_f and str(x.get("project") or "").lower() != proj_f:
+                continue
+            if q:
+                hay = " ".join(
+                    [
+                        str(x.get("title") or ""),
+                        str(x.get("project") or ""),
+                        str(x.get("actual_user_text") or ""),
+                        " ".join(x.get("predicted_options") or []),
+                    ]
+                ).lower()
+                if q not in hay:
+                    continue
+            filtered.append(x)
+        lim = max(1, min(200, int(limit or 40)))
+        off = max(0, int(offset or 0))
+        return {
+            "total": len(filtered),
+            "offset": off,
+            "limit": lim,
+            "items": filtered[off : off + lim],
+        }
+
+    def list_reviews(self, limit: int = 30, offset: int = 0) -> dict[str, Any]:
+        """Full non-truncated review timeline."""
+        revs = list(reversed(self._read_review_lines()))
+        lim = max(1, min(100, int(limit or 30)))
+        off = max(0, int(offset or 0))
+        return {
+            "total": len(revs),
+            "offset": off,
+            "limit": lim,
+            "items": revs[off : off + lim],
+        }
+
+    def get_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            fb = self._read_feedback_lines()
+            revs = self._read_review_lines()
+            direct = sum(1 for x in fb if x.get("outcome") == "accepted_direct")
+            edited = sum(1 for x in fb if x.get("outcome") == "accepted_edited")
+            dismissed = sum(1 for x in fb if x.get("outcome") == "dismissed")
+            overridden = sum(1 for x in fb if x.get("outcome") == "ignored_overridden")
+            total_fb = len(fb)
+            adopted = direct + edited
+            adoption_rate = round((adopted / total_fb) * 100, 1) if total_fb > 0 else 0.0
+            # Recent 20-turn adoption rate to track real improvement trend!
+            tail20 = fb[-20:]
+            recent_adopted = sum(1 for x in tail20 if x.get("outcome") in ("accepted_direct", "accepted_edited"))
+            recent_adoption_rate = round((recent_adopted / len(tail20)) * 100, 1) if tail20 else 0.0
+            unlearned_fb = max(0, total_fb - int(self._profile.get("learned_feedback_cursor") or 0))
+
+            digests_list = sorted(
+                self._session_digests.values(),
+                key=lambda d: str(d.get("last_updated_at") or ""),
+                reverse=True,
+            )
+
+            return {
+                "profile": {
+                    "version": self._profile.get("version", 0),
+                    "identity_summary": self._profile.get("identity_summary", ""),
+                    "long_term_chronicle": self._profile.get("long_term_chronicle", ""),
+                    "rules": list(self._profile.get("rules") or []),
+                    "archived_rules": list(self._profile.get("archived_rules") or []),
+                    "exemplars": list(self._profile.get("exemplars") or []),
+                    "archived_exemplars": list(self._profile.get("archived_exemplars") or []),
+                    "milestone_reviews": list(reversed(self._profile.get("milestone_reviews") or [])),
+                    "project_patterns": list(self._profile.get("project_patterns") or []),
+                    "stats": {
+                        **dict(self._profile.get("stats") or {}),
+                        "total_reviews_count": len(revs),
+                        "session_digests_count": len(digests_list),
+                        "archived_rules_count": len(self._profile.get("archived_rules") or []),
+                    },
+                    "updated_at": self._profile.get("updated_at", ""),
+                },
+                "config": dict(self._profile.get("config") or DEFAULT_STYLE_CONFIG),
+                "learning": self._learning,
+                "learn_status": self._learn_status,
+                "predicting_ids": sorted(self._predicting_ids),
+                "predictions": dict(self._predictions),
+                "metrics": {
+                    "total_feedback": total_fb,
+                    "unlearned_feedback": unlearned_fb,
+                    "accepted_direct": direct,
+                    "accepted_edited": edited,
+                    "dismissed": dismissed,
+                    "ignored_overridden": overridden,
+                    "adoption_rate": adoption_rate,
+                    "recent_adoption_rate": recent_adoption_rate,
+                    "total_reviews": len(revs),
+                    "session_digests_count": len(digests_list),
+                },
+                "recent_reviews": list(reversed(revs[-20:])),
+                "session_digests": digests_list[:40],
+                "recent_feedback": list(reversed(fb[-40:])),
+            }
+
+    def get_predictions_map(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "predictions": dict(self._predictions),
+                "predicting_ids": sorted(self._predicting_ids),
+                "learning": self._learning,
+                "learn_status": self._learn_status,
+                "profile_version": self._profile.get("version", 0),
+            }
+
+    def build_prompt_digest(
+        self,
+        include_ids: bool = False,
+        work_id: str = "",
+        project: str = "",
+        title: str = "",
+        context_text: str = "",
+    ) -> str:
+        """Context-aware memory retrieval across unbounded long-term memory!
+
+        - Always loads: identity_summary + long_term_chronicle + latest milestone insights + ALL locked iron rules.
+        - Dynamically prioritizes: same-session & same-project rolling chronicles + top context-relevant unlocked rules & exemplars.
+        """
+        with self._lock:
+            summary = str(self._profile.get("identity_summary") or "").strip()
+            chronicle = str(self._profile.get("long_term_chronicle") or "").strip()
+            milestones = list(self._profile.get("milestone_reviews") or [])
+            proj_pats = list(self._profile.get("project_patterns") or [])
+            rules = list(self._profile.get("rules") or [])
+            exemplars = list(self._profile.get("exemplars") or [])
+            digests = dict(self._session_digests)
+
+        lines: list[str] = []
+        if summary:
+            lines.append(f"总体风格：{summary}")
+        if chronicle:
+            lines.append(f"长期演进年鉴：{chronicle}")
+
+        if milestones and not include_ids:
+            latest_ms = milestones[-1]
+            ins = "；".join((latest_ms.get("core_insights") or [])[:4])
+            anti = "；".join((latest_ms.get("anti_patterns") or [])[:3])
+            if ins:
+                lines.append(f"近期阶段总复盘规律：{ins}")
+            if anti:
+                lines.append(f"复盘避坑教训：{anti}")
+
+        # Project-specific & session-specific rolling memory recall
+        if (work_id or project) and not include_ids:
+            p_low = project.strip().lower()
+            matched_pp = [pp for pp in proj_pats if str(pp.get("project") or "").strip().lower() == p_low]
+            if matched_pp:
+                lines.append(f"本项目（{project}）专属工作法：{matched_pp[0].get('pattern', '')}")
+
+            rel_digests: list[dict[str, Any]] = []
+            if work_id and work_id in digests:
+                rel_digests.append(digests[work_id])
+            if p_low:
+                for wid_k, dg in digests.items():
+                    if wid_k == work_id:
+                        continue
+                    if str(dg.get("project") or "").strip().lower() == p_low:
+                        rel_digests.append(dg)
+            if rel_digests:
+                lines.append("本会话/同项目长期决策记忆（跨越早期对话，勿忘历史定调）：")
+                for dg in rel_digests[:4]:
+                    decs = "；".join((dg.get("key_decisions") or [])[-5:])
+                    if decs:
+                        lines.append(f"- [{dg.get('title') or dg.get('work_id', '')[:8]}] {decs}")
+
+        # Rank rules: locked iron rules always first; unlocked ranked by context relevance + confidence
+        query_blob = " ".join(filter(None, [project, title, context_text[:600]]))
+        locked_rules = [r for r in rules if r.get("locked")]
+        unlocked_rules = [r for r in rules if not r.get("locked")]
+        locked_rules.sort(key=lambda r: float(r.get("confidence") or 0.9), reverse=True)
+        if query_blob and not include_ids:
+            unlocked_rules.sort(
+                key=lambda r: (
+                    _overlap_score(query_blob, f"{r.get('trigger', '')} {r.get('pattern', '')} {r.get('category', '')}") * 1.4
+                    + float(r.get("confidence") or 0.5) * 0.6
+                    + min(0.25, int(r.get("evidence_count") or 1) * 0.04)
+                ),
+                reverse=True,
+            )
+            chosen_rules = locked_rules + unlocked_rules[:24]
+        else:
+            unlocked_rules.sort(
+                key=lambda r: (float(r.get("confidence") or 0.5), int(r.get("evidence_count") or 1)),
+                reverse=True,
+            )
+            chosen_rules = locked_rules + unlocked_rules[:MAX_ACTIVE_RULES]
+
+        if chosen_rules:
+            lines.append("决策与习惯规则：")
+            for r in chosen_rules:
+                lock_tag = "[铁律]" if r.get("locked") else f"[置信{int(float(r.get('confidence', 0.6)) * 100)}%]"
+                id_tag = f"id={r.get('id')} " if include_ids else ""
+                lines.append(
+                    f"- {id_tag}{lock_tag}[{r.get('category', '个人偏好')}] 当「{r.get('trigger', '')}」→ {r.get('pattern', '')}"
+                )
+
+        if exemplars and not include_ids:
+            ranked_ex = list(exemplars)
+            if query_blob:
+                ranked_ex.sort(
+                    key=lambda ex: _overlap_score(query_blob, f"{ex.get('context', '')} {ex.get('user_quote', '')} {ex.get('takeaway', '')}"),
+                    reverse=True,
+                )
+            lines.append("用户真实口吻范例（预测回复请模仿这种简洁直接的语感）：")
+            for ex in ranked_ex[:10]:
+                lines.append(f"- 场景「{ex.get('context', '')}」→ 原话：「{ex.get('user_quote', '')}」")
+
+        return "\n".join(lines) if lines else "（尚在初次建立用户风格档案，先以简洁直接、务实口语风格预判）"
+
+    def build_static_style_prefix(self) -> str:
+        """Deterministic global style prefix (100% byte-identical across all sessions for a given profile version).
+
+        Placed at the very front of prediction prompts so consecutive predictions across
+        multiple sessions hit server-side implicit Prompt/Prefix Cache!
+        """
+        with self._lock:
+            summary = str(self._profile.get("identity_summary") or "").strip()
+            chronicle = str(self._profile.get("long_term_chronicle") or "").strip()
+            milestones = list(self._profile.get("milestone_reviews") or [])
+            rules = list(self._profile.get("rules") or [])
+            exemplars = list(self._profile.get("exemplars") or [])
+
+        lines: list[str] = []
+        if summary:
+            lines.append(f"总体风格：{summary}")
+        if chronicle:
+            lines.append(f"长期演进年鉴：{chronicle}")
+        if milestones:
+            latest_ms = milestones[-1]
+            ins = "；".join((latest_ms.get("core_insights") or [])[:4])
+            anti = "；".join((latest_ms.get("anti_patterns") or [])[:3])
+            if ins:
+                lines.append(f"近期阶段总复盘规律：{ins}")
+            if anti:
+                lines.append(f"复盘避坑教训：{anti}")
+
+        locked_rules = sorted(
+            [r for r in rules if r.get("locked")],
+            key=lambda r: (-float(r.get("confidence") or 0.9), str(r.get("id") or "")),
+        )
+        unlocked_rules = sorted(
+            [r for r in rules if not r.get("locked")],
+            key=lambda r: (-float(r.get("confidence") or 0.5), -int(r.get("evidence_count") or 1), str(r.get("id") or "")),
+        )
+        chosen_rules = locked_rules + unlocked_rules[:24]
+        if chosen_rules:
+            lines.append("决策与习惯规则：")
+            for r in chosen_rules:
+                lock_tag = "[铁律]" if r.get("locked") else f"[置信{int(float(r.get('confidence', 0.6)) * 100)}%]"
+                lines.append(
+                    f"- {lock_tag}[{r.get('category', '个人偏好')}] 当「{r.get('trigger', '')}」→ {r.get('pattern', '')}"
+                )
+
+        if exemplars:
+            lines.append("用户真实口吻范例（预测回复请模仿这种简洁直接的语感）：")
+            for ex in exemplars[:10]:
+                lines.append(f"- 场景「{ex.get('context', '')}」→ 原话：「{ex.get('user_quote', '')}」")
+
+        return "\n".join(lines) if lines else "（尚在初次建立用户风格档案，先以简洁直接、务实口语风格预判）"
+
+    def build_session_context_recall(self, work_id: str = "", project: str = "") -> str:
+        """Dynamic per-session / per-project recall appended at the prompt tail (never breaks global prefix cache)."""
+        with self._lock:
+            proj_pats = list(self._profile.get("project_patterns") or [])
+            digests = dict(self._session_digests)
+
+        lines: list[str] = []
+        p_low = project.strip().lower()
+        if p_low:
+            matched_pp = [pp for pp in proj_pats if str(pp.get("project") or "").strip().lower() == p_low]
+            if matched_pp:
+                lines.append(f"本项目（{project}）专属工作法：{matched_pp[0].get('pattern', '')}")
+
+        rel_digests: list[dict[str, Any]] = []
+        if work_id and work_id in digests:
+            rel_digests.append(digests[work_id])
+        if p_low:
+            for wid_k, dg in digests.items():
+                if wid_k == work_id:
+                    continue
+                if str(dg.get("project") or "").strip().lower() == p_low:
+                    rel_digests.append(dg)
+        if rel_digests:
+            lines.append("本会话/同项目长期决策记忆（跨越早期对话，勿忘历史定调）：")
+            for dg in rel_digests[:4]:
+                decs = "；".join((dg.get("key_decisions") or [])[-5:])
+                if decs:
+                    lines.append(f"- [{dg.get('title') or dg.get('work_id', '')[:8]}] {decs}")
+        return "\n".join(lines)
+
+    def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            cfg = dict(self._profile.get("config") or DEFAULT_STYLE_CONFIG)
+            if "auto_predict" in patch and patch["auto_predict"] is not None:
+                cfg["auto_predict"] = bool(patch["auto_predict"])
+            if "auto_learn" in patch and patch["auto_learn"] is not None:
+                cfg["auto_learn"] = bool(patch["auto_learn"])
+            if "learn_interval_hours" in patch and patch["learn_interval_hours"] is not None:
+                cfg["learn_interval_hours"] = max(1, min(168, int(patch["learn_interval_hours"])))
+            if "predict_model" in patch and patch["predict_model"] is not None:
+                cfg["predict_model"] = str(patch["predict_model"]).strip()
+            self._profile["config"] = cfg
+            self._save_profile()
+        return self.get_snapshot()
+
+    def update_summary(self, text: str) -> dict[str, Any]:
+        with self._lock:
+            self._profile["identity_summary"] = str(text or "").strip()
+            self._save_profile()
+        return self.get_snapshot()
+
+    def add_rule(
+        self,
+        trigger: str,
+        pattern: str,
+        category: str = "个人偏好",
+        locked: bool = True,
+        source: str = "user",
+        confidence: float = 0.92,
+    ) -> dict[str, Any]:
+        t = str(trigger or "").strip()
+        p = str(pattern or "").strip()
+        if not t or not p:
+            raise ValueError("trigger 和 pattern 不能为空")
+        now = _utc_now_iso()
+        rule = {
+            "id": f"r-{uuid.uuid4().hex[:6]}",
+            "category": category if category in ("产品与交互", "工程与实验", "沟通风格", "优先级与止损", "个人偏好") else "个人偏好",
+            "trigger": t[:90],
+            "pattern": p[:200],
+            "confidence": round(max(0.1, min(1.0, float(confidence))), 2),
+            "evidence_count": 1,
+            "source": source,
+            "locked": bool(locked),
+            "created_at": now,
+            "updated_at": now,
+        }
+        with self._lock:
+            rules = list(self._profile.get("rules") or [])
+            rules.insert(0, rule)
+            active, newly_archived = self._split_active_and_archived_rules(rules)
+            self._profile["rules"] = active
+            if newly_archived:
+                self._append_archived_rules(newly_archived, reason="capacity_rollup")
+            self._save_profile()
+        return rule
+
+    def update_rule(self, rule_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
+        with self._lock:
+            for r in self._profile.get("rules") or []:
+                if r.get("id") == rule_id:
+                    if patch.get("category"):
+                        r["category"] = str(patch["category"]).strip()
+                    if patch.get("trigger") is not None and str(patch["trigger"]).strip():
+                        r["trigger"] = str(patch["trigger"]).strip()[:90]
+                    if patch.get("pattern") is not None and str(patch["pattern"]).strip():
+                        r["pattern"] = str(patch["pattern"]).strip()[:200]
+                    if "locked" in patch and patch["locked"] is not None:
+                        r["locked"] = bool(patch["locked"])
+                    if "confidence" in patch and patch["confidence"] is not None:
+                        r["confidence"] = round(max(0.1, min(1.0, float(patch["confidence"]))), 2)
+                    r["updated_at"] = _utc_now_iso()
+                    self._save_profile()
+                    return dict(r)
+        return None
+
+    def restore_archived_rule(self, rule_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            arch = list(self._profile.get("archived_rules") or [])
+            found = next((r for r in arch if r.get("id") == rule_id), None)
+            if not found:
+                return None
+            self._profile["archived_rules"] = [r for r in arch if r.get("id") != rule_id]
+            restored = dict(found)
+            restored.pop("archived_at", None)
+            restored.pop("archive_reason", None)
+            restored["confidence"] = max(0.68, float(restored.get("confidence") or 0.68))
+            restored["updated_at"] = _utc_now_iso()
+            rules = [restored] + list(self._profile.get("rules") or [])
+            self._profile["rules"] = rules
+            self._save_profile()
+            return restored
+
+    def delete_rule(self, rule_id: str) -> bool:
+        with self._lock:
+            rules = list(self._profile.get("rules") or [])
+            after = [r for r in rules if r.get("id") != rule_id]
+            if len(after) != len(rules):
+                self._profile["rules"] = after
+                self._save_profile()
+                return True
+            arch = list(self._profile.get("archived_rules") or [])
+            after_a = [r for r in arch if r.get("id") != rule_id]
+            if len(after_a) != len(arch):
+                self._profile["archived_rules"] = after_a
+                self._save_profile()
+                return True
+            return False
+
+    def delete_exemplar(self, ex_id: str) -> bool:
+        with self._lock:
+            exs = list(self._profile.get("exemplars") or [])
+            after = [e for e in exs if e.get("id") != ex_id]
+            if len(after) == len(exs):
+                return False
+            self._profile["exemplars"] = after
+            self._save_profile()
+            return True
+
+    def _split_active_and_archived_rules(
+        self, rules: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Never hard-delete rules! Low-confidence or overflow rules move cleanly to archived_rules."""
+        locked = [r for r in rules if r.get("locked")]
+        low_unlocked = [r for r in rules if not r.get("locked") and float(r.get("confidence") or 0) < 0.25]
+        ok_unlocked = [r for r in rules if not r.get("locked") and float(r.get("confidence") or 0) >= 0.25]
+        ok_unlocked.sort(key=lambda r: (float(r.get("confidence") or 0.5), int(r.get("evidence_count") or 1)), reverse=True)
+        keep_unlocked = max(0, MAX_ACTIVE_RULES - len(locked))
+        active = locked + ok_unlocked[:keep_unlocked]
+        overflow = ok_unlocked[keep_unlocked:] + low_unlocked
+        return active, overflow
+
+    def _append_archived_rules(self, items: list[dict[str, Any]], reason: str = "archived") -> None:
+        if not items:
+            return
+        now = _utc_now_iso()
+        arch = list(self._profile.get("archived_rules") or [])
+        existing_ids = {r.get("id") for r in arch}
+        for r in items:
+            rid = r.get("id")
+            if rid in existing_ids:
+                continue
+            rc = dict(r)
+            rc["archived_at"] = now
+            rc["archive_reason"] = reason
+            arch.insert(0, rc)
+            existing_ids.add(rid)
+        self._profile["archived_rules"] = arch
+
+    # --- Feedback Recording ---
+
+    def record_feedback(
+        self,
+        work_id: str,
+        outcome: str,
+        actual_user_text: str = "",
+        chosen_text: str = "",
+        title: str = "",
+        project: str = "",
+    ) -> dict[str, Any]:
+        if outcome not in ("accepted_direct", "accepted_edited", "dismissed", "ignored_overridden"):
+            raise ValueError(f"不支持的反馈类型: {outcome}")
+        with self._lock:
+            pred = self._predictions.get(work_id)
+            pred_opts = [str(s.get("text") or "") for s in (pred.get("suggestions") or [])] if pred else []
+            turn_key = str(pred.get("turn_key") or "") if pred else ""
+
+            if pred:
+                pred["status"] = "dismissed" if outcome == "dismissed" else "used"
+                self._save_predictions()
+
+            sim = (
+                max((_char_similarity(actual_user_text, opt) for opt in pred_opts), default=0.0)
+                if actual_user_text
+                else (1.0 if outcome == "accepted_direct" else 0.0)
+            )
+
+            entry = {
+                "id": f"fb-{uuid.uuid4().hex[:8]}",
+                "at": _utc_now_iso(),
+                "local": _local_now_str(),
+                "work_id": work_id,
+                "title": title,
+                "project": project,
+                "turn_key": turn_key,
+                "outcome": outcome,
+                "predicted_options": pred_opts,
+                "chosen_text": chosen_text[:300],
+                "actual_user_text": actual_user_text[:400],
+                "similarity": sim,
+            }
+            if pred_opts or actual_user_text:
+                self._append_feedback(entry)
+            return entry
+
+    # --- Silent Per-Session Next-Move Prediction ---
+
+    def trigger_predict_session(self, work_id: str, force: bool = True) -> dict[str, Any]:
+        with self._lock:
+            if work_id in self._predicting_ids:
+                return self.get_predictions_map()
+            self._predicting_ids.add(work_id)
+        t = threading.Thread(
+            target=self._predict_one_worker,
+            args=(work_id, force),
+            name=f"zl-pred-{work_id[:6]}",
+            daemon=True,
+        )
+        t.start()
+        return self.get_predictions_map()
+
+    def _predict_one_worker(self, work_id: str, force: bool = False) -> None:
+        try:
+            base = self._daemon_url_fn()
+            with httpx.Client(trust_env=False, timeout=15.0) as c:
+                snap_r = c.get(f"{base}/api/snapshot")
+                if snap_r.status_code != 200:
+                    return
+                snap = snap_r.json()
+                item = next((i for i in (snap.get("items") or []) if i.get("work_id") == work_id), None)
+                if not item or item.get("source_type") not in ("agy", "codex"):
+                    return
+                tkey = _turn_key_for_item(item)
+                with self._lock:
+                    existing = self._predictions.get(work_id)
+                    if not force and existing and existing.get("turn_key") == tkey:
+                        return
+                msg_r = c.get(f"{base}/api/managed/{work_id}/messages")
+                if msg_r.status_code != 200:
+                    return
+                detail = msg_r.json()
+                messages = detail.get("messages") or []
+                if not messages:
+                    return
+
+            mem = item.get("memory") or {}
+            drafts = [str(i.get("text") or "").strip() for i in (mem.get("ideas") or []) if i.get("status") == "draft"]
+            notes_parts: list[str] = []
+            if mem.get("recap_one_line"):
+                notes_parts.append(f"- 一句话前情：{mem['recap_one_line']}")
+            if mem.get("recap_paragraph"):
+                notes_parts.append(f"- 详细前情：{str(mem['recap_paragraph'])[:320]}")
+            if mem.get("current_status_note"):
+                notes_parts.append(f"- 用户现状笔记：{str(mem['current_status_note'])[:240]}")
+            if mem.get("suggested_next"):
+                notes_parts.append(f"- 用户记录的计划下一步：{str(mem['suggested_next'])[:200]}")
+            if drafts:
+                notes_parts.append("- 用户未发草稿便签：\n" + "\n".join(f"  * {d[:180]}" for d in drafts[:5]))
+            has_notes = bool(notes_parts)
+
+            recent_lines: list[str] = []
+            tail_msgs = messages[-8:]
+            last_idx = len(tail_msgs) - 1
+            for idx, m in enumerate(tail_msgs):
+                role = "用户" if m.get("role") == "user" else ("报错" if m.get("role") == "error" else "Agent")
+                txt = str(m.get("text") or "").strip()
+                if not txt:
+                    continue
+                if idx == last_idx and m.get("role") == "assistant":
+                    if len(txt) > 3600:
+                        snippet = txt[:1600] + "\n...（中间略）...\n" + txt[-1800:]
+                    else:
+                        snippet = txt
+                elif m.get("role") == "user":
+                    snippet = txt[:500]
+                else:
+                    snippet = txt[:750]
+                recent_lines.append(f"[{role}] {snippet}")
+
+            # Prefix-cache-friendly layout:
+            # 1) Static global instructions + stable style profile FIRST (byte-identical across sessions -> hits Prefix Cache!)
+            # 2) Dynamic per-session recall, notes & recent messages LAST
+            static_style_prefix = self.build_static_style_prefix()
+            session_recall = self.build_session_context_recall(
+                work_id=work_id,
+                project=str(item.get("project") or ""),
+            )
+            prompt = f"""你是用户的个人多 Agent 思维预测副驾。请站在用户本人的视角完成两件事：
+1) 顺手提炼该会话的**一句话外层卡片战报**（`recap_one_line`，<=24字）与 **2~3 句干货备忘**（`recap_paragraph`），写清刚完成什么、现在卡在哪或等你拍板啥（不要空话）；
+2) 判断当前这个会话**下一步怎么走最有效**。
+不要调用任何工具，直接按 JSON Schema 输出。
+
+【核心心法：追求「有效」而非「安全」；不怕猜错，越错越要大胆猜！】
+1. **猜错零成本，保守才致命**：你猜错了用户直接忽略或自己打字，没有任何损失；但如果你为了“稳妥不错”去猜“先摸底/先跑诊断/挑最稳的/先别改代码/再确认一下”，虽然安全，却对推进毫无价值！
+2. **禁止顺着 Agent 的保守菜单复读，禁止堆防御性安全垫**：
+   - 别把风格档案里的防坑词（如“保证不降质量/别写启发式hack/别影响XX/确认没回归再提交”）当口头禅塞进每句话里——除非本轮真的踩了那个坑！
+   - 能直接干完的有效项就直接拍板干完，不要人为切碎成保守小步；看到死胡同或低收益路线，直接砍掉换路，别陪 Agent 做低价值诊断。
+3. **三选一分流 (`decision`)**：
+   - **`reply`（只要任务还有高杠杆推进空间就大胆给）**：
+     - **建议 1（直接打穿 / 最有效推进）**：当前信息下**最干脆、最高杠杆、直奔终局目标或第一性原理评价标准**的执行指令（通常 6~38 字，一针见血）。
+     - **建议 2（大胆升维 / 跳出框架换招）**：**严禁当建议 1 的保守缩水版！** 敢于否定 Agent 给的 A/B 选项本身，提出更本质的换路、拉外部强模型（如 codex）直接定最优方案、或直接上硬场景端到端验证的激进有效做法。
+   - **`park`（仅限真正收口或卡外部条件）**：本轮已经干净交付完、需要用户自己肉眼看图/试用、或被外部条件（如锁屏/等他人回复）卡住，此时发消息纯属空转 → 选 `park`，`suggestions` 为 `[]`。
+   - **`skip`（仅限纯开放闲聊且毫无抓手）**：避免制造客套确认（如“好的谢谢”“不错”）或泛泛追问（如“还有什么能优化的？”）。
+4. **绝不问 Agent 刚刚已经明确写出来或已经做完的事！** 动笔前完整核对最后一条 Agent 回复。
+5. **严禁把其他项目的专有名词乱塞进当前会话**，风格档案只用于判断取舍力度与第一性原理视角。
+
+【用户长期稳定风格档案（跨会话复用）】
+{static_style_prefix}
+
+---
+【以下为本次需要分析的具体会话】
+- 标题：{item.get('title', '')} | 项目：{item.get('project', '')} | 引擎：{item.get('source_type', '')} | 目录：{item.get('cwd', '')}
+- 当前状态：{item.get('state', '')} ({item.get('attention_reason', '')})
+{f'{chr(10)}【本项目/本会话历史记忆召回】{chr(10)}{session_recall}' if session_recall else ''}
+
+【用户为本会话记的笔记与草稿】
+{chr(10).join(notes_parts) if notes_parts else '（暂无笔记或草稿）'}
+
+【最近对话记录（请完整阅读最后一条 Agent 回复）】
+{chr(10).join(recent_lines)}
+"""
+            prefer_codex, agy_model, codex_model = self._resolve_engine_and_models()
+            res = run_structured_llm(
+                prompt,
+                PREDICT_SCHEMA,
+                self._id_recorder,
+                model=agy_model,
+                timeout_sec=55,
+                expected_keys=("decision", "suggestions"),
+                prefer_codex=prefer_codex,
+                codex_model=codex_model,
+            )
+            recap_one = str(res.get("recap_one_line") or "").strip()[:60]
+            recap_para = str(res.get("recap_paragraph") or "").strip()[:260]
+            decision = str(res.get("decision") or "skip").strip().lower()
+            if decision not in ("reply", "park", "skip"):
+                decision = "skip"
+            park_reason = str(res.get("park_reason") or "").strip()[:80]
+            raw_sugs = res.get("suggestions") or []
+            cleaned: list[dict[str, Any]] = []
+            if decision == "reply":
+                for s in raw_sugs[:2]:
+                    if not isinstance(s, dict):
+                        continue
+                    txt = str(s.get("text") or "").strip()
+                    conf = round(max(0.1, min(0.99, float(s.get("confidence") or 0.65))), 2)
+                    if not txt or conf < 0.55:
+                        continue
+                    cleaned.append(
+                        {
+                            "text": txt,
+                            "reason": str(s.get("reason") or "").strip()[:60],
+                            "confidence": conf,
+                        }
+                    )
+                if not cleaned:
+                    decision = "skip"
+
+            now_iso = _utc_now_iso()
+            # Piggyback auto-recap back onto the session card (NEVER overwrites a manually authored user memo!)
+            is_manual_memo = bool(str(mem.get("recap_one_line") or "").strip()) and not bool(
+                str(mem.get("last_distilled_at") or "").strip()
+            )
+            if recap_one and not is_manual_memo:
+                try:
+                    patch_body: dict[str, Any] = {
+                        "recap_one_line": recap_one,
+                        "last_distilled_at": now_iso,
+                    }
+                    if recap_para:
+                        patch_body["recap_paragraph"] = recap_para
+                    with httpx.Client(trust_env=False, timeout=8.0) as c:
+                        c.patch(f"{base}/api/managed/{work_id}/memory", json=patch_body)
+                except Exception:
+                    pass
+
+            used_model_label = (codex_model or "codex") if prefer_codex else (agy_model or "(默认)")
+            with self._lock:
+                self._predictions[work_id] = {
+                    "turn_key": tkey,
+                    "generated_at": now_iso,
+                    "recap_one_line": recap_one,
+                    "recap_paragraph": recap_para,
+                    "decision": decision,
+                    "park_reason": park_reason if decision == "park" else "",
+                    "suggestions": cleaned if decision == "reply" else [],
+                    "based_on_notes": has_notes,
+                    "status": "ready" if decision in ("reply", "park") else "skipped",
+                    "model_used": used_model_label,
+                    "error": "",
+                }
+                self._save_predictions()
+        except Exception as exc:
+            with self._lock:
+                prev = self._predictions.get(work_id) or {}
+                prev["error"] = str(exc)[:140]
+                self._predictions[work_id] = prev
+        finally:
+            with self._lock:
+                self._predicting_ids.discard(work_id)
+
+    # --- Long-Term Incremental & Chunked Non-Truncating Evolution ---
+
+    def trigger_learn(self, force_full: bool = False) -> dict[str, Any]:
+        with self._lock:
+            if self._learning:
+                return self.get_snapshot()
+            self._learning = True
+            self._learn_status = "正在全量增量扫描新增对话与预测复盘样本…"
+        t = threading.Thread(target=self._learn_worker, args=(force_full,), name="zl-style-learn", daemon=True)
+        t.start()
+        return self.get_snapshot()
+
+    def trigger_deep_rollup(self) -> dict[str, Any]:
+        """Explicitly run a cross-session, cross-cycle pyramidal deep review & rule consolidation."""
+        with self._lock:
+            if self._learning:
+                return self.get_snapshot()
+            self._learning = True
+            self._learn_status = "📚 正在汇总全部历史复盘、会话记忆卡与反馈趋势，生成阶段总复盘…"
+        t = threading.Thread(target=self._deep_rollup_worker, name="zl-style-rollup", daemon=True)
+        t.start()
+        return self.get_snapshot()
+
+    def _collect_delta_batches(self, force_full: bool) -> tuple[list[dict[str, Any]], dict[str, int], int]:
+        """Collect ALL new user turns from ALL sessions without dropping sessions or turns."""
+        base = self._daemon_url_fn()
+        collected: list[dict[str, Any]] = []
+        with self._lock:
+            watermarks = {} if force_full else dict(self._profile.get("watermarks") or {})
+        new_watermarks = dict(watermarks)
+        total_turns = 0
+
+        with httpx.Client(trust_env=False, timeout=20.0) as c:
+            snap_r = c.get(f"{base}/api/snapshot")
+            if snap_r.status_code != 200:
+                raise RuntimeError("无法读取 Daemon 快照")
+            items = (snap_r.json() or {}).get("items") or []
+
+            for it in items:
+                wid = str(it.get("work_id") or "")
+                if not wid or it.get("source_type") not in ("agy", "codex"):
+                    continue
+                msg_cnt = int(it.get("message_count") or 0)
+                prev_cnt = int(watermarks.get(wid) or 0)
+                if msg_cnt <= prev_cnt and not force_full:
+                    continue
+                try:
+                    mr = c.get(f"{base}/api/managed/{wid}/messages")
+                    if mr.status_code != 200:
+                        continue
+                    msgs = mr.json().get("messages") or []
+                except Exception:
+                    continue
+                if not msgs:
+                    continue
+                delta_msgs = msgs[prev_cnt:] if (not force_full and prev_cnt < len(msgs)) else msgs
+                pairs: list[str] = []
+                for idx, m in enumerate(delta_msgs):
+                    if m.get("role") == "user" and str(m.get("text") or "").strip():
+                        prev_agent = ""
+                        if idx > 0 and delta_msgs[idx - 1].get("role") == "assistant":
+                            prev_agent = str(delta_msgs[idx - 1].get("text") or "").strip()[:160].replace("\n", " ")
+                        u_txt = str(m.get("text") or "").strip()[:240].replace("\n", " ")
+                        pairs.append(f"  - Agent：「{prev_agent}」 → 用户：「{u_txt}」" if prev_agent else f"  - 用户：「{u_txt}」")
+                new_watermarks[wid] = len(msgs)
+                if pairs:
+                    total_turns += len(pairs)
+                    mem = it.get("memory") or {}
+                    note_snip = str(mem.get("current_status_note") or mem.get("recap_one_line") or "").strip()[:100]
+                    collected.append(
+                        {
+                            "work_id": wid,
+                            "title": str(it.get("title") or wid[:8]),
+                            "project": str(it.get("project") or ""),
+                            "engine": str(it.get("source_type") or "agy"),
+                            "note": note_snip,
+                            "pairs": pairs,
+                        }
+                    )
+        return collected, new_watermarks, total_turns
+
+    def _chunk_learn_payloads(
+        self,
+        sessions: list[dict[str, Any]],
+        feedback_items: list[dict[str, Any]],
+        max_chars_per_batch: int = 11000,
+    ) -> list[tuple[list[dict[str, Any]], list[dict[str, Any]]]]:
+        """Split arbitrarily large session/feedback deltas into clean non-truncating batches."""
+        session_chunks: list[list[dict[str, Any]]] = []
+        cur_batch: list[dict[str, Any]] = []
+        cur_chars = 0
+
+        for s in sessions:
+            # If one session has huge number of pairs, slice it into sequential sub-chunks (preserving every single turn!)
+            pairs = s["pairs"]
+            sub_start = 0
+            while sub_start < len(pairs):
+                sub_pairs = pairs[sub_start : sub_start + 20]
+                sub_start += 20
+                entry = {**s, "pairs": sub_pairs}
+                est = sum(len(p) for p in sub_pairs) + 120
+                if cur_batch and cur_chars + est > max_chars_per_batch:
+                    session_chunks.append(cur_batch)
+                    cur_batch = []
+                    cur_chars = 0
+                cur_batch.append(entry)
+                cur_chars += est
+        if cur_batch:
+            session_chunks.append(cur_batch)
+
+        fb_chunks: list[list[dict[str, Any]]] = [feedback_items[i : i + 30] for i in range(0, len(feedback_items), 30)]
+        total_batches = max(len(session_chunks), len(fb_chunks), 1)
+        out: list[tuple[list[dict[str, Any]], list[dict[str, Any]]]] = []
+        for idx in range(total_batches):
+            sc = session_chunks[idx] if idx < len(session_chunks) else []
+            fc = fb_chunks[idx] if idx < len(fb_chunks) else []
+            if sc or fc:
+                out.append((sc, fc))
+        return out
+
+    def _apply_merge_rules(
+        self,
+        rules_by_id: dict[str, dict[str, Any]],
+        merges: list[Any],
+        now: str,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        merged_count = 0
+        archived_sources: list[dict[str, Any]] = []
+        for mg in merges or []:
+            if not isinstance(mg, dict):
+                continue
+            src_ids = [str(x).strip() for x in (mg.get("source_rule_ids") or []) if str(x).strip()]
+            valid_srcs = [rules_by_id[sid] for sid in src_ids if sid in rules_by_id and not rules_by_id[sid].get("locked")]
+            trig = str(mg.get("trigger") or "").strip()[:90]
+            pat = str(mg.get("pattern") or "").strip()[:200]
+            cat = str(mg.get("category") or "个人偏好").strip()
+            if len(valid_srcs) < 2 or not trig or not pat:
+                continue
+            max_conf = max(float(r.get("confidence") or 0.65) for r in valid_srcs)
+            sum_ev = sum(int(r.get("evidence_count") or 1) for r in valid_srcs)
+            for r in valid_srcs:
+                archived_sources.append(rules_by_id.pop(r["id"]))
+            new_id = f"r-{uuid.uuid4().hex[:6]}"
+            rules_by_id[new_id] = {
+                "id": new_id,
+                "category": cat,
+                "trigger": trig,
+                "pattern": pat,
+                "confidence": round(min(0.96, max_conf + 0.04), 2),
+                "evidence_count": sum_ev,
+                "source": "rollup",
+                "locked": False,
+                "created_at": now,
+                "updated_at": now,
+            }
+            merged_count += 1
+        return merged_count, archived_sources
+
+    def _learn_worker(self, force_full: bool = False) -> None:
+        try:
+            sessions, new_watermarks, total_turns = self._collect_delta_batches(force_full=force_full)
+            all_fb = self._read_feedback_lines()
+            with self._lock:
+                fb_cursor = 0 if force_full else int(self._profile.get("learned_feedback_cursor") or 0)
+            new_fb = all_fb[fb_cursor:]
+
+            if not sessions and not new_fb:
+                with self._lock:
+                    self._learn_status = "✓ 暂无新增对话或纠偏样本，当前风格档案已是最新"
+                    self._learning = False
+                return
+
+            batches = self._chunk_learn_payloads(sessions, new_fb)
+            model = self._resolve_model()
+            total_batches = len(batches)
+            last_summary = ""
+            sessions_meta = {s["work_id"]: s for s in sessions}
+
+            for b_idx, (batch_sessions, batch_fb) in enumerate(batches, 1):
+                with self._lock:
+                    self._learn_status = (
+                        f"🧠 分批全量提炼中（第 {b_idx}/{total_batches} 批 · "
+                        f"{len(batch_sessions)} 段会话 / {len(batch_fb)} 条反馈，绝不截断）…"
+                    )
+                    current_digest = self.build_prompt_digest(include_ids=True)
+
+                sess_blocks: list[str] = []
+                for s in batch_sessions:
+                    hdr = f"### 会话「{s['title']}」(work_id={s['work_id']}, 项目:{s['project']}, 引擎:{s['engine']})"
+                    if s.get("note"):
+                        hdr += f" | 笔记:{s['note']}"
+                    sess_blocks.append(hdr + "\n" + "\n".join(s["pairs"]))
+
+                fb_lines: list[str] = []
+                for f in batch_fb:
+                    outc = f.get("outcome")
+                    preds = [str(x)[:110] for x in (f.get("predicted_options") or [])[:2] if str(x).strip()]
+                    pred_str = " / ".join(preds) if preds else ""
+                    act = str(f.get("actual_user_text") or "")[:160]
+                    if outc == "accepted_direct":
+                        fb_lines.append(f"- [✓直接采纳] 会话「{f.get('title')}」猜中：「{f.get('chosen_text') or pred_str}」")
+                    elif outc == "accepted_edited":
+                        fb_lines.append(f"- [✏️微调采纳] 会话「{f.get('title')}」猜：「{f.get('chosen_text') or pred_str}」→ 用户改成：「{act}」")
+                    elif outc == "ignored_overridden":
+                        fb_lines.append(f"- [✗猜歪被覆盖] 会话「{f.get('title')}」猜：「{pred_str}」→ 用户实际说：「{act}」")
+                    elif outc == "dismissed":
+                        fb_lines.append(f"- [×用户关闭] 会话「{f.get('title')}」不采纳：「{pred_str}」")
+
+                prompt = f"""你是 Swarmunity 的长效风格记忆与复盘提炼引擎。你的任务是从本批新增对话与预测反馈中做**结构化复盘、会话长期记忆沉淀、规则更新与冗余归并**。
+不要调用任何工具，直接按 JSON Schema 输出。
+
+【科学提炼原则 — 反保守进化 & 永不遗忘铁律】
+1. **绝不把「猜错」惩罚成「变保守」！（最高优先级）**：
+   - 用户追求「有效」而非「安全」；越猜错，越要反思是不是预测太保守、太顺着 Agent 菜单或停留在局部诊断，而用户直接跳到了更高杠杆方案！
+   - 当 `[✏️微调采纳]` 中用户删掉了防御性安全垫，应提炼为「去废话、直给核心动作」，绝不能反向学成求稳规则。
+   - 若现有非铁律规则把用户描绘成畏手畏脚的保守派，将其 ID 放入 `weaken_rule_ids` 或用 `merge_rules` 升级重写。
+2. **沉淀每个会话的长期决策卡 (`session_updates`)**：把本批涉及的每个 `work_id` 里用户做出的关键拍板、否决、换路与避坑教训沉淀出来，避免未来只记得最近对话而忘掉早期重要会话！
+3. **归并而非碎片化 (`merge_rules`)**：如果已有规则里出现 2 条以上高度重叠的细碎非铁律规则，用 `merge_rules` 归并成 1 条高杠杆元规则（旧规则会自动归档而非删除）；带 `[铁律]` 的规则绝不要削弱或归并覆盖。
+4. **绝不覆写顶层总体风格 (`identity_summary`)**：增量批只看局部近期样本，若已有总体风格，`identity_summary` 请直接输出空字符串 `""`（总体风格仅在全量阶段总复盘时跨全周期提炼，彻底杜绝近因偏见/金鱼记忆）。
+5. **绝不写空泛废话**，每一条规则必须是具体的 `trigger → pattern`，`new_exemplars` 选最犀利、最敢跳出框架的真实原话。
+
+【当前已有风格档案】
+{current_digest}
+
+【本批新增预测反馈样本（共 {len(batch_fb)} 条，未截断）】
+{chr(10).join(fb_lines) if fb_lines else '（本批无新增反馈）'}
+
+【本批新增会话对话上下文（共 {len(batch_sessions)} 段，未截断）】
+{chr(10).join(sess_blocks) if sess_blocks else '（本批无新增对话）'}
+"""
+                prefer_codex, agy_model, codex_model = self._resolve_engine_and_models()
+                res = run_structured_llm(
+                    prompt,
+                    LEARN_SCHEMA,
+                    self._id_recorder,
+                    model=agy_model,
+                    timeout_sec=110,
+                    expected_keys=("learn_summary", "upsert_rules"),
+                    prefer_codex=prefer_codex,
+                    codex_model=codex_model,
+                )
+
+                now = _utc_now_iso()
+                local_now = _local_now_str()
+                with self._lock:
+                    # 1. Update rolling per-session long-term decision chronicles (unbounded!)
+                    for su in res.get("session_updates") or []:
+                        if not isinstance(su, dict):
+                            continue
+                        swid = str(su.get("work_id") or "").strip()
+                        if not swid:
+                            continue
+                        smeta = sessions_meta.get(swid) or {}
+                        cur_dg = dict(
+                            self._session_digests.get(swid)
+                            or {
+                                "work_id": swid,
+                                "title": smeta.get("title") or swid[:8],
+                                "project": smeta.get("project") or "",
+                                "engine": smeta.get("engine") or "agy",
+                                "turns_covered": 0,
+                                "key_decisions": [],
+                                "lessons": [],
+                            }
+                        )
+                        if smeta.get("title"):
+                            cur_dg["title"] = smeta["title"]
+                        if smeta.get("project"):
+                            cur_dg["project"] = smeta["project"]
+                        cur_dg["turns_covered"] = int(cur_dg.get("turns_covered") or 0) + len(smeta.get("pairs") or [])
+                        cur_dg["key_decisions"] = _dedup_append_str(
+                            cur_dg.get("key_decisions") or [], su.get("key_decisions") or [], limit=24
+                        )
+                        cur_dg["lessons"] = _dedup_append_str(
+                            cur_dg.get("lessons") or [], su.get("lessons") or [], limit=16
+                        )
+                        cur_dg["last_updated_at"] = now
+                        cur_dg["last_updated_local"] = local_now
+                        self._session_digests[swid] = cur_dg
+                    if res.get("session_updates"):
+                        self._save_session_digests()
+
+                    # 2. Gentle decay on unreinforced unlocked rules (only once on last batch)
+                    rules_by_id: dict[str, dict[str, Any]] = {}
+                    for r in self._profile.get("rules") or []:
+                        rcopy = dict(r)
+                        if b_idx == total_batches and not rcopy.get("locked"):
+                            rcopy["confidence"] = round(max(0.1, float(rcopy.get("confidence") or 0.6) - 0.015), 2)
+                        rules_by_id[rcopy["id"]] = rcopy
+
+                    # 3. Apply explicit merges (old rules archived, never deleted!)
+                    merged_cnt, merged_archived = self._apply_merge_rules(rules_by_id, res.get("merge_rules") or [], now)
+                    if merged_archived:
+                        self._append_archived_rules(merged_archived, reason="merged")
+
+                    # 4. Weaken list (never touch locked rules)
+                    for wid_r in res.get("weaken_rule_ids") or []:
+                        r = rules_by_id.get(str(wid_r).strip())
+                        if r and not r.get("locked"):
+                            r["confidence"] = round(max(0.05, float(r.get("confidence") or 0.5) - 0.16), 2)
+                            r["updated_at"] = now
+
+                    # 5. Upsert rules
+                    added_cnt = 0
+                    reinf_cnt = 0
+                    for up in res.get("upsert_rules") or []:
+                        if not isinstance(up, dict):
+                            continue
+                        rid = str(up.get("rule_id") or "").strip()
+                        trig = str(up.get("trigger") or "").strip()[:90]
+                        pat = str(up.get("pattern") or "").strip()[:200]
+                        cat = str(up.get("category") or "个人偏好").strip()
+                        if not trig or not pat:
+                            continue
+                        if rid and rid in rules_by_id:
+                            r = rules_by_id[rid]
+                            if not r.get("locked"):
+                                r["trigger"] = trig
+                                r["pattern"] = pat
+                                r["category"] = cat
+                            r["confidence"] = round(min(0.98, float(r.get("confidence") or 0.6) + 0.08), 2)
+                            r["evidence_count"] = int(r.get("evidence_count") or 1) + 1
+                            r["updated_at"] = now
+                            reinf_cnt += 1
+                        else:
+                            dup = next(
+                                (
+                                    ex
+                                    for ex in rules_by_id.values()
+                                    if _char_similarity(ex.get("trigger", "") + ex.get("pattern", ""), trig + pat) > 0.72
+                                ),
+                                None,
+                            )
+                            if dup:
+                                dup["confidence"] = round(min(0.98, float(dup.get("confidence") or 0.6) + 0.08), 2)
+                                dup["evidence_count"] = int(dup.get("evidence_count") or 1) + 1
+                                dup["updated_at"] = now
+                                reinf_cnt += 1
+                            else:
+                                new_id = f"r-{uuid.uuid4().hex[:6]}"
+                                init_conf = float(up.get("confidence_delta") or 0.68)
+                                if init_conf < 0.35 or init_conf > 0.9:
+                                    init_conf = 0.68
+                                rules_by_id[new_id] = {
+                                    "id": new_id,
+                                    "category": cat,
+                                    "trigger": trig,
+                                    "pattern": pat,
+                                    "confidence": round(init_conf, 2),
+                                    "evidence_count": 1,
+                                    "source": "feedback" if batch_fb else "auto",
+                                    "locked": False,
+                                    "created_at": now,
+                                    "updated_at": now,
+                                }
+                                added_cnt += 1
+
+                    active_rules, overflow_rules = self._split_active_and_archived_rules(list(rules_by_id.values()))
+                    self._profile["rules"] = active_rules
+                    if overflow_rules:
+                        self._append_archived_rules(overflow_rules, reason="dormant_or_capacity")
+
+                    # Guard against goldfish-memory recency bias: incremental batches NEVER overwrite an
+                    # existing identity_summary; only initial bootstrap or full Deep Rollup may update it!
+                    if (
+                        not str(self._profile.get("identity_summary") or "").strip()
+                        and str(res.get("identity_summary") or "").strip()
+                    ):
+                        self._profile["identity_summary"] = str(res["identity_summary"]).strip()
+
+                    # 6. Merge exemplars (archive overflow instead of hard slicing!)
+                    exs = list(self._profile.get("exemplars") or [])
+                    for ex in res.get("new_exemplars") or []:
+                        if not isinstance(ex, dict):
+                            continue
+                        uq = str(ex.get("user_quote") or "").strip()[:110]
+                        if not uq or any(_char_similarity(e.get("user_quote", ""), uq) > 0.75 for e in exs):
+                            continue
+                        exs.insert(
+                            0,
+                            {
+                                "id": f"ex-{uuid.uuid4().hex[:6]}",
+                                "context": str(ex.get("context") or "").strip()[:60],
+                                "user_quote": uq,
+                                "takeaway": str(ex.get("takeaway") or "").strip()[:60],
+                                "created_at": now,
+                            },
+                        )
+                    if len(exs) > MAX_ACTIVE_EXEMPLARS:
+                        arch_ex = list(self._profile.get("archived_exemplars") or [])
+                        arch_ex = exs[MAX_ACTIVE_EXEMPLARS:] + arch_ex
+                        self._profile["archived_exemplars"] = arch_ex
+                        exs = exs[:MAX_ACTIVE_EXEMPLARS]
+                    self._profile["exemplars"] = exs
+
+                    # 7. Append structured permanent review record to reviews.jsonl!
+                    self._profile["version"] = int(self._profile.get("version") or 0) + 1
+                    b_adopted = sum(1 for x in batch_fb if x.get("outcome") in ("accepted_direct", "accepted_edited"))
+                    b_rate = round((b_adopted / len(batch_fb)) * 100, 1) if batch_fb else None
+                    last_summary = str(res.get("learn_summary") or "已完成增量复盘进化").strip()
+                    rev_entry = {
+                        "id": f"rev-{uuid.uuid4().hex[:8]}",
+                        "at": now,
+                        "local": local_now,
+                        "kind": "incremental",
+                        "version": self._profile["version"],
+                        "batch": f"{b_idx}/{total_batches}",
+                        "sessions_covered": list({s["title"] for s in batch_sessions}),
+                        "turns_added": sum(len(s["pairs"]) for s in batch_sessions),
+                        "feedback_count": len(batch_fb),
+                        "adoption_rate": b_rate,
+                        "summary": last_summary,
+                        "hits_analysis": str(res.get("hits_analysis") or "").strip()[:200],
+                        "misses_analysis": str(res.get("misses_analysis") or "").strip()[:240],
+                        "rules_added": added_cnt,
+                        "rules_reinforced": reinf_cnt,
+                        "rules_merged": merged_cnt,
+                        "rules_archived": len(merged_archived) + len(overflow_rules),
+                    }
+                    self._append_review(rev_entry)
+
+                    st = dict(self._profile.get("stats") or {})
+                    st["total_sessions_analyzed"] = max(
+                        int(st.get("total_sessions_analyzed") or 0) + (len(sessions) if b_idx == 1 else 0),
+                        len(self._session_digests),
+                    )
+                    st["total_turns_analyzed"] = int(st.get("total_turns_analyzed") or 0) + sum(len(s["pairs"]) for s in batch_sessions)
+                    st["last_learned_at"] = now
+                    st["last_learned_local"] = local_now
+                    st["last_learn_summary"] = last_summary
+                    self._profile["stats"] = st
+                    if b_idx == total_batches:
+                        self._profile["watermarks"] = new_watermarks
+                        self._profile["learned_feedback_cursor"] = len(all_fb)
+                    self._save_profile(snapshot_version=True)
+
+            # 8. Auto-trigger pyramidal milestone rollup whenever >= AUTO_MILESTONE_EVERY_REVIEWS reviews accumulate!
+            all_revs = self._read_review_lines()
+            with self._lock:
+                last_ms_cnt = int(self._profile.get("last_milestone_review_count") or 0)
+            if len(all_revs) - last_ms_cnt >= AUTO_MILESTONE_EVERY_REVIEWS:
+                try:
+                    ms_title = self._run_deep_rollup_core()
+                    last_summary = f"{last_summary}（并完成阶段总复盘：{ms_title}）"
+                except Exception as rollup_exc:
+                    last_summary = f"{last_summary}（阶段总复盘稍后重试：{str(rollup_exc)[:60]}）"
+
+            with self._lock:
+                self._learn_status = f"✓ 已进化到 v{self._profile['version']}：{last_summary}"
+        except Exception as exc:
+            with self._lock:
+                self._learn_status = f"✗ 学习异常：{str(exc)[:100]}"
+        finally:
+            with self._lock:
+                self._learning = False
+
+    def _deep_rollup_worker(self) -> None:
+        try:
+            title = self._run_deep_rollup_core()
+            with self._lock:
+                self._learn_status = f"✓ 阶段总复盘完成（v{self._profile['version']}）：{title}"
+        except Exception as exc:
+            with self._lock:
+                self._learn_status = f"✗ 深度复盘异常：{str(exc)[:100]}"
+        finally:
+            with self._lock:
+                self._learning = False
+
+    def _run_deep_rollup_core(self) -> str:
+        """Synthesize ALL historical session digests, reviews & full feedback trends into a Milestone Rollup."""
+        with self._lock:
+            self._learn_status = "📚 正在跨会话/跨周期汇总全部记忆与复盘，生成长期里程碑总结…"
+            current_digest = self.build_prompt_digest(include_ids=True)
+            digests = sorted(
+                self._session_digests.values(),
+                key=lambda d: str(d.get("last_updated_at") or ""),
+                reverse=True,
+            )
+            prev_milestones = list(self._profile.get("milestone_reviews") or [])
+
+        all_fb = self._read_feedback_lines()
+        all_revs = self._read_review_lines()
+
+        # Full statistical breakdown across ALL feedback (by project & outcome, zero truncation!)
+        proj_stats: dict[str, dict[str, int]] = {}
+        miss_samples: list[str] = []
+        hit_samples: list[str] = []
+        for f in all_fb:
+            pj = str(f.get("project") or f.get("title") or "未分类")
+            ps = proj_stats.setdefault(pj, {"total": 0, "hit": 0, "miss": 0})
+            ps["total"] += 1
+            outc = f.get("outcome")
+            if outc in ("accepted_direct", "accepted_edited"):
+                ps["hit"] += 1
+                if f.get("actual_user_text"):
+                    hit_samples.append(f"[{pj}] 「{str(f.get('actual_user_text'))[:100]}」")
+            else:
+                ps["miss"] += 1
+                if f.get("actual_user_text") and f.get("predicted_options"):
+                    miss_samples.append(
+                        f"[{pj}] 猜「{str(f['predicted_options'][0])[:80]}」→ 实际「{str(f['actual_user_text'])[:100]}」"
+                    )
+
+        proj_lines = [
+            f"- 项目 {pj}：共 {s['total']} 次反馈，采纳 {s['hit']} 次（{round(s['hit']/max(1,s['total'])*100,1)}%），未采纳 {s['miss']} 次"
+            for pj, s in sorted(proj_stats.items(), key=lambda kv: kv[1]["total"], reverse=True)
+        ]
+
+        digest_lines = []
+        for dg in digests[:24]:
+            decs = "；".join((dg.get("key_decisions") or [])[:4])[:140]
+            les = "；".join((dg.get("lessons") or [])[:2])[:80]
+            line = f"- [{dg.get('project') or '默认'}/{dg.get('title')}] ({dg.get('turns_covered', 0)}轮) {decs or '无'}"
+            if les:
+                line += f" | 教训：{les}"
+            digest_lines.append(line)
+
+        rev_lines = [
+            f"- v{r.get('version')} ({r.get('local')}) {str(r.get('summary') or '')[:110]} | 猜歪：{str(r.get('misses_analysis') or '无')[:80]}"
+            for r in all_revs[-12:]
+        ]
+
+        ms_lines = [
+            f"- [{m.get('local')}] {m.get('title')}：{'; '.join((m.get('core_insights') or [])[:3])}"
+            for m in prev_milestones[-4:]
+        ]
+
+        prompt = f"""你是 Swarmunity 的长期认知汇总复盘引擎。现在需要跨越所有历史会话、全部预测反馈与历次增量复盘，做一次**高密度金字塔总复盘**，产出阶段里程碑、去事件化的稳定总体风格画像与规则归并升维。
+不要调用任何工具，直接按 JSON Schema 输出。
+
+【总复盘核心原则】
+1. **全局视角、彻底杜绝近因偏见（金鱼记忆）**：不要只盯最后 1-2 个会话，综合下面全部历史项目、历史会话记忆卡、前期里程碑与全量反馈统计。
+2. **顶层 `identity_summary` 必须“跨项目、去具体事件名词”**：
+   - 只提炼跨多个项目、多个周期稳定成立的底层决策哲学、验收标准、高杠杆推进方式与沟通风格（3-4句、约180-240字）。
+   - **严禁**把最近某一次任务/论文/事故的专有名词写进 `identity_summary`（如具体会议年份、某个表大小、某次显存 fence、某次具体故障名等——那些请归入 `project_patterns` 或留在会话记忆卡里）。
+3. **坚持「有效 > 安全」反保守原则**：重点复盘哪些规则或思维习惯最能帮用户高杠杆推进，哪些保守套路反复导致猜歪。
+4. **规则归并升维 (`merge_rules`) & 优雅归档 (`archive_rule_ids`)**：把高度重叠的细碎非铁律规则归并成凝练的元规则，把过时/保守的非铁律移入归档（绝不碰 `[铁律]`）。
+
+【已有长期里程碑】
+{chr(10).join(ms_lines) if ms_lines else '（首次建立长期里程碑）'}
+
+【当前活跃规则与总览（含 rule_id）】
+{current_digest[:6500]}
+
+【全量预测反馈分项目统计（共 {len(all_fb)} 条，未截断）】
+{chr(10).join(proj_lines[:14]) if proj_lines else '（暂无）'}
+
+【代表性猜歪复盘抽样（跨越全程）】
+{chr(10).join(miss_samples[-14:]) if miss_samples else '（暂无）'}
+
+【代表性高价值命中抽样】
+{chr(10).join(hit_samples[-10:]) if hit_samples else '（暂无）'}
+
+【历次增量复盘记录】
+{chr(10).join(rev_lines) if rev_lines else '（暂无）'}
+
+【跨会话永久决策记忆卡（共 {len(digests)} 个会话）】
+{chr(10).join(digest_lines) if digest_lines else '（暂无）'}
+"""
+        prefer_codex, agy_model, codex_model = self._resolve_engine_and_models()
+        res = run_structured_llm(
+            prompt,
+            DEEP_ROLLUP_SCHEMA,
+            self._id_recorder,
+            model=agy_model,
+            timeout_sec=160,
+            expected_keys=("milestone_title", "long_term_chronicle", "core_insights"),
+            prefer_codex=prefer_codex,
+            codex_model=codex_model,
+        )
+
+        now = _utc_now_iso()
+        local_now = _local_now_str()
+        total_fb = len(all_fb)
+        hit_fb = sum(1 for x in all_fb if x.get("outcome") in ("accepted_direct", "accepted_edited"))
+        rate = round((hit_fb / total_fb) * 100, 1) if total_fb else 0.0
+
+        with self._lock:
+            rules_by_id = {r["id"]: dict(r) for r in (self._profile.get("rules") or [])}
+            merged_cnt, merged_arch = self._apply_merge_rules(rules_by_id, res.get("merge_rules") or [], now)
+            if merged_arch:
+                self._append_archived_rules(merged_arch, reason="deep_rollup_merged")
+
+            explicit_arch: list[dict[str, Any]] = []
+            for arid in res.get("archive_rule_ids") or []:
+                sid = str(arid).strip()
+                if sid in rules_by_id and not rules_by_id[sid].get("locked"):
+                    explicit_arch.append(rules_by_id.pop(sid))
+            if explicit_arch:
+                self._append_archived_rules(explicit_arch, reason="deep_rollup_archived")
+
+            active_rules, overflow_rules = self._split_active_and_archived_rules(list(rules_by_id.values()))
+            self._profile["rules"] = active_rules
+            if overflow_rules:
+                self._append_archived_rules(overflow_rules, reason="capacity_rollup")
+
+            if str(res.get("long_term_chronicle") or "").strip():
+                self._profile["long_term_chronicle"] = str(res["long_term_chronicle"]).strip()
+            if str(res.get("identity_summary") or "").strip():
+                self._profile["identity_summary"] = str(res["identity_summary"]).strip()
+            if isinstance(res.get("project_patterns"), list) and res["project_patterns"]:
+                self._profile["project_patterns"] = [
+                    {"project": str(x.get("project") or "").strip(), "pattern": str(x.get("pattern") or "").strip()[:200]}
+                    for x in res["project_patterns"]
+                    if isinstance(x, dict) and str(x.get("project") or "").strip() and str(x.get("pattern") or "").strip()
+                ][:20]
+
+            ms_title = str(res.get("milestone_title") or f"阶段总复盘 #{len(prev_milestones) + 1}").strip()[:40]
+            milestone = {
+                "id": f"ms-{uuid.uuid4().hex[:8]}",
+                "at": now,
+                "local": local_now,
+                "title": ms_title,
+                "sessions_covered": max(len(self._session_digests), int((self._profile.get("stats") or {}).get("total_sessions_analyzed") or 0)),
+                "feedback_covered": total_fb,
+                "adoption_rate": rate,
+                "core_insights": [str(x).strip()[:160] for x in (res.get("core_insights") or []) if str(x).strip()][:8],
+                "anti_patterns": [str(x).strip()[:160] for x in (res.get("anti_patterns") or []) if str(x).strip()][:6],
+                "rules_merged": merged_cnt,
+                "rules_archived": len(merged_arch) + len(explicit_arch),
+            }
+            ms_list = list(self._profile.get("milestone_reviews") or [])
+            ms_list.append(milestone)
+            self._profile["milestone_reviews"] = ms_list
+            self._profile["version"] = int(self._profile.get("version") or 0) + 1
+            self._profile["last_milestone_review_count"] = len(all_revs) + 1
+
+            self._append_review(
+                {
+                    "id": f"rev-{uuid.uuid4().hex[:8]}",
+                    "at": now,
+                    "local": local_now,
+                    "kind": "deep_rollup",
+                    "version": self._profile["version"],
+                    "sessions_covered": [f"全部 {milestone['sessions_covered']} 个历史会话"],
+                    "turns_added": 0,
+                    "feedback_count": total_fb,
+                    "adoption_rate": rate,
+                    "summary": f"【阶段总复盘】{ms_title}",
+                    "hits_analysis": "；".join(milestone["core_insights"][:3])[:200],
+                    "misses_analysis": "；".join(milestone["anti_patterns"][:3])[:240],
+                    "rules_added": 0,
+                    "rules_reinforced": 0,
+                    "rules_merged": merged_cnt,
+                    "rules_archived": len(merged_arch) + len(explicit_arch),
+                }
+            )
+
+            st = dict(self._profile.get("stats") or {})
+            st["last_rollup_local"] = local_now
+            st["last_learned_at"] = now
+            st["last_learned_local"] = local_now
+            st["last_learn_summary"] = f"阶段总复盘：{ms_title}"
+            self._profile["stats"] = st
+            self._save_profile(snapshot_version=True)
+            return ms_title
+
+    # --- Background Silent Loop ---
+
+    def _background_loop(self) -> None:
+        if self._stop_evt.wait(10.0):
+            return
+        last_learn_check = 0.0
+        while not self._stop_evt.is_set():
+            try:
+                with self._lock:
+                    cfg = dict(self._profile.get("config") or DEFAULT_STYLE_CONFIG)
+                    auto_predict = bool(cfg.get("auto_predict", True))
+                    auto_learn = bool(cfg.get("auto_learn", True))
+                    interval_sec = max(1, int(cfg.get("learn_interval_hours") or 6)) * 3600
+                    prof_ver = int(self._profile.get("version") or 0)
+                    last_learned_iso = str((self._profile.get("stats") or {}).get("last_learned_at") or "")
+                    fb_cursor = int(self._profile.get("learned_feedback_cursor") or 0)
+                    is_learning = self._learning
+
+                now = time.time()
+                if auto_learn and not is_learning and (now - last_learn_check >= 60.0):
+                    last_learn_check = now
+                    elapsed = 999999.0
+                    if last_learned_iso:
+                        try:
+                            s = last_learned_iso[:-1] + "+00:00" if last_learned_iso.endswith("Z") else last_learned_iso
+                            elapsed = max(0.0, now - datetime.fromisoformat(s).timestamp())
+                        except Exception:
+                            elapsed = 999999.0
+                    unlearned_fb = max(0, len(self._read_feedback_lines()) - fb_cursor)
+                    if prof_ver == 0 or elapsed >= interval_sec or unlearned_fb >= 6:
+                        self.trigger_learn(force_full=False)
+
+                if auto_predict:
+                    base = self._daemon_url_fn()
+                    with httpx.Client(trust_env=False, timeout=8.0) as c:
+                        r = c.get(f"{base}/api/snapshot")
+                        if r.status_code == 200:
+                            items = (r.json() or {}).get("items") or []
+                            for it in items:
+                                if self._stop_evt.is_set():
+                                    break
+                                if it.get("source_type") not in ("agy", "codex"):
+                                    continue
+                                if (it.get("memory") or {}).get("user_stage", "active") != "active":
+                                    continue
+                                if it.get("state") not in ("waiting_input", "waiting_approval"):
+                                    continue
+                                if int(it.get("message_count") or 0) <= 0:
+                                    continue
+                                wid = str(it.get("work_id") or "")
+                                tkey = _turn_key_for_item(it)
+                                with self._lock:
+                                    cached = self._predictions.get(wid)
+                                    busy = wid in self._predicting_ids
+                                if cached and cached.get("turn_key") == tkey:
+                                    continue
+                                if busy:
+                                    continue
+                                with self._lock:
+                                    self._predicting_ids.add(wid)
+                                self._predict_one_worker(wid, force=False)
+            except Exception:
+                pass
+
+            if self._stop_evt.wait(8.0):
+                break

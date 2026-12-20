@@ -1,0 +1,10 @@
+{
+  "vps_host": "your-vps.example.com",
+  "vps_user": "deploy",
+  "vps_port": 22,
+  "ssh_key": "~/.ssh/id_ed25519",
+  "known_hosts": "~/.ssh/known_hosts",
+  "releases_dir": "/opt/swarmunity/releases",
+  "relay_url": "https://your-relay.example.com",
+  "relay_alt_url": ""
+}

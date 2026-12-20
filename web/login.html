@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#0f1117" />
+  <title>Swarmunity · 远程接入验证</title>
+  <link rel="icon" type="image/svg+xml" href="static/assets/swarmunity_avatar.svg" />
+  <link rel="apple-touch-icon" href="static/assets/swarmunity_avatar.svg" />
+  <link rel="stylesheet" href="static/styles.css?v=7" />
+  <style>
+    body {
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      background:
+        radial-gradient(circle at 20% 20%, rgba(242, 169, 59, 0.08), transparent 45%),
+        radial-gradient(circle at 80% 80%, rgba(124, 140, 248, 0.08), transparent 45%),
+        var(--bg);
+    }
+    .login-card {
+      width: min(440px, 95vw);
+      background: var(--bg-elev);
+      border: 1px solid var(--border-strong);
+      border-radius: 18px;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    .login-hero {
+      padding: 26px 26px 18px;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      border-bottom: 1px solid var(--border);
+      background: linear-gradient(135deg, rgba(242, 169, 59, 0.07), rgba(124, 140, 248, 0.05));
+    }
+    .login-avatar {
+      width: 68px;
+      height: 68px;
+      border-radius: 16px;
+      object-fit: cover;
+      border: 1.5px solid var(--amber-border);
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+      flex-shrink: 0;
+    }
+    .login-title {
+      margin: 0 0 4px;
+      font-size: 20px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .login-sub {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--text-muted);
+      line-height: 1.5;
+    }
+    .login-form {
+      padding: 22px 26px 26px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .login-form input {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--text);
+      font-size: 14px;
+      outline: none;
+    }
+    .login-form input:focus {
+      border-color: var(--amber-border);
+    }
+    .login-err {
+      padding: 9px 12px;
+      border-radius: 9px;
+      background: var(--coral-bg);
+      border: 1px solid var(--coral-border);
+      color: var(--coral);
+      font-size: 12.5px;
+    }
+    .login-submit {
+      width: 100%;
+      justify-content: center;
+      padding: 11px 16px;
+      font-size: 14px;
+      margin-top: 4px;
+    }
+    .login-foot {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      text-align: center;
+      margin-top: 2px;
+    }
+  </style>
+</head>
+<body>
+  <div class="login-card">
+    <div class="login-hero">
+      <img src="static/assets/swarmunity_avatar.svg" alt="Swarmunity" class="login-avatar" />
+      <div>
+        <h1 class="login-title">Swarmunity · 远程指挥台</h1>
+        <p class="login-sub">输入节点识别码与访问密码，接入你的个人多 Agent 蜂群。</p>
+      </div>
+    </div>
+    <form class="login-form" id="login-form">
+      <div>
+        <label class="field-label" for="input-node-id">主机识别码 (Node ID)</label>
+        <input id="input-node-id" type="text" required autocomplete="username" placeholder="例如：my-home-pc" />
+      </div>
+      <div>
+        <label class="field-label" for="input-password">访问密码</label>
+        <input id="input-password" type="password" required autocomplete="current-password" placeholder="输入约定的访问密码" />
+      </div>
+      <div id="login-error" class="login-err hidden"></div>
+      <button type="submit" class="btn btn-primary login-submit" id="btn-login">🔐 连接 Swarmunity</button>
+      <div class="login-foot">会话通过签名 HttpOnly Cookie 加密保持 · 建议配合 HTTPS 部署</div>
+    </form>
+  </div>
+
+  <script>
+    const form = document.getElementById("login-form");
+    const errBox = document.getElementById("login-error");
+    const btn = document.getElementById("btn-login");
+    const nodeInput = document.getElementById("input-node-id");
+
+    // Remember last used node_id for convenience (never stores password!)
+    try {
+      const savedNode = localStorage.getItem("zl_last_node_id");
+      if (savedNode) nodeInput.value = savedNode;
+    } catch (_) {}
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      errBox.classList.add("hidden");
+      const node_id = nodeInput.value.trim();
+      const password = document.getElementById("input-password").value;
+      if (!node_id || !password) return;
+
+      btn.disabled = true;
+      btn.textContent = "验证中…";
+      try {
+        const res = await fetch("api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ node_id, password }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.detail || `登录失败 (HTTP ${res.status})`);
+        }
+        try { localStorage.setItem("zl_last_node_id", node_id); } catch (_) {}
+        location.href = "./";
+      } catch (err) {
+        errBox.textContent = err.message || "登录失败";
+        errBox.classList.remove("hidden");
+        btn.disabled = false;
+        btn.textContent = "🔐 连接 Swarmunity";
+      }
+    });
+  </script>
+</body>
+</html>

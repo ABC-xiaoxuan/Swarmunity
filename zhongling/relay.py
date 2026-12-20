@@ -1,0 +1,1089 @@
+"""Public Relay Server for Zhongling (钟灵) — Remote Web Access & Reverse WebSocket Tunnel.
+
+Deploy this lightweight server on any cloud host / VPS with a public IP or domain.
+It serves the EXACT same `web/` frontend verbatim, gates all access behind
+(node_id + access_password) authentication with signed HttpOnly cookies, and
+transparently forwards HTTP API requests + real-time SSE streams over a single
+outbound WebSocket tunnel established by your home PC (`zhongling.bridge`).
+
+Zero inbound ports or port-forwarding required on your home Windows machine!
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+from collections import OrderedDict
+import hashlib
+import hmac
+import json
+import mimetypes
+import os
+import secrets
+import threading
+import time
+import uuid
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from . import __version__
+from .config import BASE_DIR, WEB_DIR
+
+
+class LoginReq(BaseModel):
+    node_id: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class ChangePasswordReq(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=6, max_length=128)
+
+
+@dataclass
+class NodeCredential:
+    node_id: str
+    access_password: str
+    tunnel_secret: str
+    password_updated_at: int = 0
+
+
+@dataclass
+class _NodeTunnel:
+    node_id: str
+    ws: WebSocket
+    hostname: str = ""
+    connected_at: float = field(default_factory=time.time)
+    last_seen: float = field(default_factory=time.time)
+    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    pending_http: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
+    sse_queues: dict[str, asyncio.Queue[str | None]] = field(default_factory=dict)
+
+    async def send_json(self, payload: dict[str, Any]) -> None:
+        async with self.send_lock:
+            await self.ws.send_text(json.dumps(payload, ensure_ascii=False))
+
+    def fail_all_pending(self, reason: str) -> None:
+        for fut in list(self.pending_http.values()):
+            if not fut.done():
+                fut.set_exception(RuntimeError(reason))
+        self.pending_http.clear()
+        for q in list(self.sse_queues.values()):
+            try:
+                q.put_nowait(None)
+            except Exception:
+                pass
+        self.sse_queues.clear()
+
+
+class _RelayState:
+    def __init__(self) -> None:
+        self.nodes: dict[str, NodeCredential] = {}
+        self.tunnels: dict[str, _NodeTunnel] = {}
+        self.config_path: Path | None = None
+        self._config_lock = threading.Lock()
+        self.cookie_secret: bytes = b""
+        self.cookie_ttl_sec: int = 7 * 24 * 3600
+        self.failed_logins: dict[str, list[float]] = {}
+        # Per-node bounded LRU cache for content-hashed Vite bundles (`dist/*`) fetched over tunnels
+        self.dist_cache: OrderedDict[tuple[str, str], tuple[str, bytes]] = OrderedDict()
+        self.dist_cache_max_entries: int = 64
+        self._load_config()
+
+    def get_cached_dist(self, node_id: str, subpath: str) -> tuple[str, bytes] | None:
+        key = (node_id, subpath)
+        item = self.dist_cache.get(key)
+        if item is not None:
+            self.dist_cache.move_to_end(key)
+        return item
+
+    def put_cached_dist(self, node_id: str, subpath: str, content_type: str, data: bytes) -> None:
+        if not data or len(data) > 4 * 1024 * 1024:
+            return
+        key = (node_id, subpath)
+        self.dist_cache[key] = (content_type, data)
+        self.dist_cache.move_to_end(key)
+        while len(self.dist_cache) > self.dist_cache_max_entries:
+            self.dist_cache.popitem(last=False)
+
+    def clear_node_dist_cache(self, node_id: str) -> None:
+        for k in [k for k in self.dist_cache if k[0] == node_id]:
+            self.dist_cache.pop(k, None)
+
+    def _load_config(self) -> None:
+        self.nodes.clear()
+        raw_secret = os.environ.get("ZHONGLING_COOKIE_SECRET", "").strip()
+        cfg_path = os.environ.get("ZHONGLING_RELAY_SERVER_CONFIG", "").strip()
+
+        cfg_data: dict[str, Any] = {}
+        self.config_path = None
+        if cfg_path and Path(cfg_path).is_file():
+            self.config_path = Path(cfg_path)
+            try:
+                cfg_data = json.loads(self.config_path.read_text(encoding="utf-8"))
+            except Exception:
+                cfg_data = {}
+        elif (BASE_DIR / "relay_server.json").is_file():
+            self.config_path = BASE_DIR / "relay_server.json"
+            try:
+                cfg_data = json.loads(self.config_path.read_text(encoding="utf-8"))
+            except Exception:
+                cfg_data = {}
+
+        if not raw_secret:
+            raw_secret = str(cfg_data.get("cookie_secret") or "").strip()
+
+        # Load multi-node map from env ZHONGLING_NODES (JSON list/dict) or relay_server.json
+        nodes_env = os.environ.get("ZHONGLING_NODES", "").strip()
+        raw_nodes: Any = None
+        if nodes_env:
+            try:
+                raw_nodes = json.loads(nodes_env)
+            except Exception:
+                raw_nodes = None
+        elif "nodes" in cfg_data:
+            raw_nodes = cfg_data.get("nodes")
+
+        if isinstance(raw_nodes, list):
+            for entry in raw_nodes:
+                if not isinstance(entry, dict):
+                    continue
+                nid = str(entry.get("node_id") or "").strip()
+                pw = str(entry.get("access_password") or entry.get("password") or "").strip()
+                sec = str(entry.get("tunnel_secret") or pw).strip()
+                pw_ts = int(entry.get("password_updated_at") or 0)
+                if nid and pw:
+                    self.nodes[nid] = NodeCredential(nid, pw, sec, pw_ts)
+        elif isinstance(raw_nodes, dict):
+            for nid, entry in raw_nodes.items():
+                if isinstance(entry, str):
+                    self.nodes[str(nid).strip()] = NodeCredential(str(nid).strip(), entry, entry, 0)
+                elif isinstance(entry, dict):
+                    pw = str(entry.get("access_password") or entry.get("password") or "").strip()
+                    sec = str(entry.get("tunnel_secret") or pw).strip()
+                    pw_ts = int(entry.get("password_updated_at") or 0)
+                    if nid and pw:
+                        self.nodes[str(nid).strip()] = NodeCredential(str(nid).strip(), pw, sec, pw_ts)
+
+        # Single-node simple env vars (easiest setup!)
+        env_nid = os.environ.get("ZHONGLING_NODE_ID", "").strip() or str(cfg_data.get("node_id") or "").strip()
+        env_pw = (
+            os.environ.get("ZHONGLING_ACCESS_PASSWORD", "").strip()
+            or os.environ.get("ZHONGLING_PASSWORD", "").strip()
+            or str(cfg_data.get("access_password") or cfg_data.get("password") or "").strip()
+        )
+        env_sec = (
+            os.environ.get("ZHONGLING_TUNNEL_SECRET", "").strip()
+            or str(cfg_data.get("tunnel_secret") or "").strip()
+            or env_pw
+        )
+        env_pw_ts = int(cfg_data.get("password_updated_at") or 0)
+        if env_nid and env_pw:
+            self.nodes[env_nid] = NodeCredential(env_nid, env_pw, env_sec, env_pw_ts)
+
+        if raw_secret:
+            self.cookie_secret = hashlib.sha256(raw_secret.encode("utf-8")).digest()
+        elif self.nodes:
+            # Deterministic derivation from configured credentials so sessions survive relay restarts
+            material = "|".join(f"{k}:{v.access_password}:{v.tunnel_secret}" for k, v in sorted(self.nodes.items()))
+            self.cookie_secret = hashlib.sha256(f"zl-relay-cookie::{material}".encode("utf-8")).digest()
+        else:
+            self.cookie_secret = secrets.token_bytes(32)
+
+    def check_rate_limit(self, client_ip: str) -> bool:
+        now = time.time()
+        window = [t for t in self.failed_logins.get(client_ip, []) if now - t < 300.0]
+        self.failed_logins[client_ip] = window
+        return len(window) < 10
+
+    def record_failed_login(self, client_ip: str) -> None:
+        now = time.time()
+        window = [t for t in self.failed_logins.get(client_ip, []) if now - t < 300.0]
+        window.append(now)
+        self.failed_logins[client_ip] = window
+
+    def clear_failed_logins(self, client_ip: str) -> None:
+        self.failed_logins.pop(client_ip, None)
+
+    def verify_login(self, node_id: str, password: str) -> bool:
+        cred = self.nodes.get(node_id.strip())
+        if cred is None:
+            return False
+        return hmac.compare_digest(cred.access_password.encode("utf-8"), password.encode("utf-8"))
+
+    def verify_tunnel(self, node_id: str, secret: str) -> bool:
+        cred = self.nodes.get(node_id.strip())
+        if cred is None:
+            return False
+        return hmac.compare_digest(cred.tunnel_secret.encode("utf-8"), secret.encode("utf-8"))
+
+    def sign_session_token(self, node_id: str, issued_at: int | None = None) -> str:
+        base_ts = int(issued_at) if issued_at is not None else int(time.time())
+        cred = self.nodes.get(node_id)
+        if cred is not None and cred.password_updated_at > 0 and base_ts <= cred.password_updated_at:
+            base_ts = cred.password_updated_at + 1
+        exp = base_ts + self.cookie_ttl_sec
+        payload = f"{node_id}|{exp}"
+        sig = hmac.new(self.cookie_secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        raw = f"{payload}|{sig}".encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii")
+
+    def verify_session_token(self, token: str | None) -> str | None:
+        if not token:
+            return None
+        try:
+            decoded = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
+            node_id, exp_s, sig = decoded.rsplit("|", 2)
+            exp = int(exp_s)
+            if exp < int(time.time()):
+                return None
+            cred = self.nodes.get(node_id)
+            if cred is None:
+                return None
+            expected = hmac.new(
+                self.cookie_secret,
+                f"{node_id}|{exp}".encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            if not hmac.compare_digest(expected, sig):
+                return None
+            if cred.password_updated_at > 0:
+                issued_at = exp - self.cookie_ttl_sec
+                if issued_at < cred.password_updated_at:
+                    return None
+            return node_id
+        except Exception:
+            return None
+
+    def change_access_password(self, node_id: str, new_password: str) -> int:
+        """Persist a new web access password for `node_id` without altering `tunnel_secret`.
+
+        Returns the new `password_updated_at` timestamp (invalidating all older cookies for this node).
+        """
+        with self._config_lock:
+            cred = self.nodes.get(node_id)
+            if cred is None:
+                raise KeyError(f"未知节点：{node_id}")
+            if self.config_path is None or not self.config_path.is_file():
+                raise RuntimeError("当前中继未挂载可写的 relay_server.json 配置文件，无法持久化修改密码")
+
+            raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise RuntimeError("relay_server.json 格式异常")
+
+            now_ts = max(int(time.time()), int(cred.password_updated_at) + 1)
+            updated = False
+            nodes_cfg = raw.get("nodes")
+            if isinstance(nodes_cfg, list):
+                for entry in nodes_cfg:
+                    if isinstance(entry, dict) and str(entry.get("node_id") or "").strip() == node_id:
+                        # Explicitly preserve existing tunnel_secret so live WSS bridge stays uninterrupted!
+                        entry["tunnel_secret"] = str(entry.get("tunnel_secret") or cred.tunnel_secret)
+                        entry["access_password"] = new_password
+                        entry.pop("password", None)
+                        entry["password_updated_at"] = now_ts
+                        updated = True
+                        break
+            elif isinstance(nodes_cfg, dict) and node_id in nodes_cfg:
+                old_entry = nodes_cfg[node_id]
+                if isinstance(old_entry, dict):
+                    old_entry["tunnel_secret"] = str(old_entry.get("tunnel_secret") or cred.tunnel_secret)
+                    old_entry["access_password"] = new_password
+                    old_entry.pop("password", None)
+                    old_entry["password_updated_at"] = now_ts
+                else:
+                    nodes_cfg[node_id] = {
+                        "access_password": new_password,
+                        "tunnel_secret": cred.tunnel_secret,
+                        "password_updated_at": now_ts,
+                    }
+                updated = True
+            elif str(raw.get("node_id") or "").strip() == node_id:
+                raw["tunnel_secret"] = str(raw.get("tunnel_secret") or cred.tunnel_secret)
+                raw["access_password"] = new_password
+                raw.pop("password", None)
+                raw["password_updated_at"] = now_ts
+                updated = True
+
+            if not updated:
+                raise RuntimeError(f"配置文件中未找到节点 {node_id}（可能是环境变量只读配置）")
+
+            tmp = self.config_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            tmp.replace(self.config_path)
+
+            cred.access_password = new_password
+            cred.password_updated_at = now_ts
+            return now_ts
+
+
+relay_state = _RelayState()
+COOKIE_NAME = "zl_relay_session"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    relay_state._load_config()
+    try:
+        yield
+    finally:
+        for t in list(relay_state.tunnels.values()):
+            t.fail_all_pending("中转服务正在关闭")
+        relay_state.tunnels.clear()
+
+
+app = FastAPI(title="钟灵公网中转服务 (Zhongling Relay)", version=__version__, lifespan=lifespan)
+
+
+@app.middleware("http")
+async def _no_cache_frontend(request: Request, call_next):
+    resp = await call_next(request)
+    p = request.url.path
+    # Content-hashed Vite bundles under /static/dist/ are immutable; keep HTML & non-hashed assets no-store
+    if p.startswith("/static/dist/"):
+        if resp.status_code == 200 and "cache-control" not in resp.headers:
+            resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return resp
+    if p in ("/", "/login") or p.endswith((".js", ".css", ".html")):
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        resp.headers["Pragma"] = "no-cache"
+    return resp
+
+
+def _get_authed_node(request: Request) -> str | None:
+    token = request.cookies.get(COOKIE_NAME)
+    return relay_state.verify_session_token(token)
+
+
+def _require_authed_node(request: Request) -> str:
+    nid = _get_authed_node(request)
+    if not nid:
+        raise HTTPException(status_code=401, detail="未登录或登录已过期，请重新输入主机识别码与密码")
+    return nid
+
+
+def _is_https_request(request: Request) -> bool:
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return proto == "https" or request.url.scheme == "https"
+
+
+def _url_prefix(request: Request) -> str:
+    raw = request.headers.get("x-forwarded-prefix", "").split(",")[0].strip()
+    if not raw or raw == "/":
+        return ""
+    if not raw.startswith("/"):
+        raw = "/" + raw
+    return raw.rstrip("/")
+
+
+# --- Public Static Assets & Auth Gate ---
+
+
+RELEASES_DIR = Path(os.environ.get("ZHONGLING_RELEASES_DIR", str(BASE_DIR / "releases")))
+
+
+def _require_release_auth(request: Request) -> str:
+    """Authenticate release API via either signed web cookie or node tunnel credentials."""
+    nid = _get_authed_node(request)
+    if nid:
+        return nid
+    hdr_nid = (request.headers.get("x-zhongling-node-id") or "").strip()
+    hdr_sec = request.headers.get("x-zhongling-tunnel-secret") or ""
+    if hdr_nid and hdr_sec and relay_state.verify_tunnel(hdr_nid, hdr_sec):
+        return hdr_nid
+    raise HTTPException(status_code=401, detail="缺少有效节点凭证或登录会话")
+
+
+@app.get("/relay/health")
+async def relay_health():
+    return {
+        "status": "ok",
+        "role": "relay_server",
+        "version": __version__,
+        "configured_nodes": len(relay_state.nodes),
+        "online_nodes": len(relay_state.tunnels),
+    }
+
+
+@app.get("/relay/release/latest")
+async def relay_release_latest(request: Request):
+    _require_release_auth(request)
+    manifest_file = RELEASES_DIR / "manifest.json"
+    bundle_file = RELEASES_DIR / "latest.tar.gz"
+    if not manifest_file.is_file() or not bundle_file.is_file():
+        return {"available": False, "version": "", "sha256": "", "size": 0, "published_at": "", "notes": ""}
+    try:
+        data = json.loads(manifest_file.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("invalid manifest")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取发布清单失败：{exc}") from exc
+    return {
+        "available": True,
+        "version": str(data.get("version") or ""),
+        "sha256": str(data.get("sha256") or ""),
+        "size": int(data.get("size") or bundle_file.stat().st_size),
+        "published_at": str(data.get("published_at") or ""),
+        "notes": str(data.get("notes") or ""),
+    }
+
+
+@app.get("/relay/release/download")
+async def relay_release_download(request: Request):
+    _require_release_auth(request)
+    bundle_file = RELEASES_DIR / "latest.tar.gz"
+    manifest_file = RELEASES_DIR / "manifest.json"
+    if not bundle_file.is_file():
+        raise HTTPException(status_code=404, detail="尚未发布公网代码包")
+    headers: dict[str, str] = {"Cache-Control": "no-store"}
+    if manifest_file.is_file():
+        try:
+            meta = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                if meta.get("sha256"):
+                    headers["X-Release-Sha256"] = str(meta["sha256"])
+                if meta.get("version"):
+                    headers["X-Release-Version"] = str(meta["version"])
+        except Exception:
+            pass
+    return FileResponse(
+        str(bundle_file),
+        media_type="application/gzip",
+        filename="zhongling-latest.tar.gz",
+        headers=headers,
+    )
+
+
+@app.get("/login")
+async def login_page(request: Request):
+    if _get_authed_node(request):
+        return RedirectResponse(url=f"{_url_prefix(request)}/", status_code=302)
+    login_file = WEB_DIR / "login.html"
+    if login_file.exists():
+        return FileResponse(str(login_file))
+    return HTMLResponse("<h1>Zhongling Relay Login</h1><p>Missing web/login.html</p>", status_code=500)
+
+
+@app.post("/api/auth/login")
+async def api_login(body: LoginReq, request: Request):
+    client_ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (
+        request.client.host if request.client else "unknown"
+    )
+    if not relay_state.check_rate_limit(client_ip):
+        raise HTTPException(status_code=429, detail="失败次数过多，请 5 分钟后再试")
+
+    if not relay_state.nodes:
+        raise HTTPException(
+            status_code=503,
+            detail="中转服务器尚未配置 ZHONGLING_NODE_ID 和 ZHONGLING_ACCESS_PASSWORD",
+        )
+
+    node_id = body.node_id.strip()
+    if not relay_state.verify_login(node_id, body.password):
+        relay_state.record_failed_login(client_ip)
+        raise HTTPException(status_code=401, detail="主机识别码或访问密码错误")
+
+    relay_state.clear_failed_logins(client_ip)
+    token = relay_state.sign_session_token(node_id)
+    tunnel = relay_state.tunnels.get(node_id)
+    resp = JSONResponse(
+        {
+            "ok": True,
+            "node_id": node_id,
+            "node_online": tunnel is not None,
+            "hostname": tunnel.hostname if tunnel else "",
+        }
+    )
+    prefix = _url_prefix(request)
+    cookie_path = f"{prefix}/" if prefix else "/"
+    resp.set_cookie(
+        key=COOKIE_NAME,
+        value=token,
+        max_age=relay_state.cookie_ttl_sec,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+        path=cookie_path,
+    )
+    return resp
+
+
+@app.post("/api/auth/change-password")
+async def api_change_password(body: ChangePasswordReq, request: Request):
+    nid = _require_authed_node(request)
+    client_ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (
+        request.client.host if request.client else "unknown"
+    )
+    if not relay_state.check_rate_limit(client_ip):
+        raise HTTPException(status_code=429, detail="失败次数过多，请 5 分钟后再试")
+
+    if not relay_state.verify_login(nid, body.current_password):
+        relay_state.record_failed_login(client_ip)
+        raise HTTPException(status_code=401, detail="当前访问密码错误")
+
+    new_pw = body.new_password.strip()
+    if len(new_pw) < 6 or len(new_pw) > 128:
+        raise HTTPException(status_code=400, detail="新密码长度需在 6~128 位之间（不能全为空格）")
+
+    relay_state.clear_failed_logins(client_ip)
+    try:
+        pw_ts = relay_state.change_access_password(nid, new_pw)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"修改密码失败：{exc}") from exc
+
+    # Re-issue a fresh session cookie for THIS browser (while invalidating all older cookies on other devices!)
+    fresh_token = relay_state.sign_session_token(nid, issued_at=pw_ts + 1)
+    prefix = _url_prefix(request)
+    cookie_path = f"{prefix}/" if prefix else "/"
+    resp = JSONResponse({"ok": True, "node_id": nid, "detail": "连接密码已更新（其他旧设备需用新密码重新登录）"})
+    resp.set_cookie(
+        key=COOKIE_NAME,
+        value=fresh_token,
+        max_age=relay_state.cookie_ttl_sec,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+        path=cookie_path,
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+async def api_logout(request: Request):
+    prefix = _url_prefix(request)
+    cookie_path = f"{prefix}/" if prefix else "/"
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(key=COOKIE_NAME, path=cookie_path)
+    return resp
+
+
+@app.get("/api/auth/me")
+async def api_auth_me(request: Request):
+    nid = _get_authed_node(request)
+    if not nid:
+        return {"authenticated": False, "remote_mode": True}
+    tunnel = relay_state.tunnels.get(nid)
+    return {
+        "authenticated": True,
+        "remote_mode": True,
+        "node_id": nid,
+        "node_online": tunnel is not None,
+        "hostname": tunnel.hostname if tunnel else "",
+    }
+
+
+def _resolve_local_web_file(subpath: str) -> Path | None:
+    if not WEB_DIR.exists():
+        return None
+    clean = subpath.lstrip("/")
+    if not clean:
+        return None
+    try:
+        base = WEB_DIR.resolve()
+        target = (base / clean).resolve()
+        if not target.is_relative_to(base) or not target.is_file():
+            return None
+        return target
+    except Exception:
+        return None
+
+
+@app.get("/")
+async def index(request: Request):
+    nid = _get_authed_node(request)
+    if not nid:
+        return RedirectResponse(url=f"{_url_prefix(request)}/login", status_code=302)
+    # Serve the logged-in node's own web/index.html over the tunnel so each node's
+    # frontend and backend are ALWAYS 100% version-matched (no cross-node drift!).
+    if nid in relay_state.tunnels:
+        try:
+            status, rheaders, body = await _forward_http_via_tunnel(nid, "GET", "/", timeout=15.0)
+            if status == 200 and body:
+                ctype = rheaders.get("content-type") or "text/html; charset=utf-8"
+                return Response(
+                    content=body,
+                    status_code=200,
+                    media_type=ctype,
+                    headers={
+                        "Cache-Control": "no-store, no-cache, must-revalidate",
+                        "Pragma": "no-cache",
+                        "X-Zhongling-Frontend-Source": f"node:{nid}",
+                    },
+                )
+        except Exception:
+            pass
+    # Graceful fallback when the node is currently offline
+    index_file = WEB_DIR / "index.html"
+    if not index_file.exists():
+        raise HTTPException(status_code=404, detail="Web UI not found")
+    return FileResponse(str(index_file), headers={"X-Zhongling-Frontend-Source": "relay-fallback"})
+
+
+@app.api_route("/static/{subpath:path}", methods=["GET", "HEAD"])
+async def serve_static(subpath: str, request: Request):
+    clean = subpath.lstrip("/")
+    nid = _get_authed_node(request)
+    is_hashed_dist = clean.startswith("dist/")
+
+    # Authenticated requests pull static assets from the logged-in node itself so
+    # each node serves its own Vite bundle & assets without version mismatch.
+    if nid and nid in relay_state.tunnels and clean:
+        if is_hashed_dist:
+            cached = relay_state.get_cached_dist(nid, clean)
+            if cached is not None:
+                ctype, data = cached
+                headers = {
+                    "Cache-Control": "public, max-age=31536000, immutable",
+                    "X-Zhongling-Frontend-Source": f"node-cache:{nid}",
+                }
+                if request.method == "HEAD":
+                    headers["Content-Length"] = str(len(data))
+                    return Response(status_code=200, media_type=ctype, headers=headers)
+                return Response(content=data, status_code=200, media_type=ctype, headers=headers)
+        try:
+            fwd_method = "GET" if is_hashed_dist else request.method
+            status, rheaders, body = await _forward_http_via_tunnel(
+                nid,
+                fwd_method,
+                f"/static/{clean}",
+                query=request.url.query or "",
+                timeout=20.0,
+            )
+            if status == 200:
+                ctype = (
+                    rheaders.get("content-type")
+                    or mimetypes.guess_type(clean)[0]
+                    or "application/octet-stream"
+                )
+                out_headers: dict[str, str] = {"X-Zhongling-Frontend-Source": f"node:{nid}"}
+                if is_hashed_dist:
+                    relay_state.put_cached_dist(nid, clean, ctype, body)
+                    out_headers["Cache-Control"] = "public, max-age=31536000, immutable"
+                elif rheaders.get("cache-control"):
+                    out_headers["Cache-Control"] = rheaders["cache-control"]
+                if request.method == "HEAD":
+                    out_headers["Content-Length"] = str(len(body) if body else rheaders.get("content-length", "0"))
+                    return Response(status_code=200, media_type=ctype, headers=out_headers)
+                return Response(content=body, status_code=200, media_type=ctype, headers=out_headers)
+        except Exception:
+            pass
+
+    # Unauthenticated (login page) or offline fallback: serve from relay's local WEB_DIR
+    local_file = _resolve_local_web_file(clean)
+    if local_file is None:
+        raise HTTPException(status_code=404, detail="Static file not found")
+    return FileResponse(str(local_file), headers={"X-Zhongling-Frontend-Source": "relay-local"})
+
+
+# --- Outbound Reverse WebSocket Tunnel from Home PC (`zhongling.bridge`) ---
+
+
+@app.websocket("/tunnel/ws")
+async def tunnel_websocket(ws: WebSocket):
+    await ws.accept()
+    node_id = ""
+    tunnel: _NodeTunnel | None = None
+    ping_task: asyncio.Task[None] | None = None
+
+    try:
+        # Step 1: Expect auth frame within 10s
+        raw_first = await asyncio.wait_for(ws.receive_text(), timeout=10.0)
+        first = json.loads(raw_first)
+        if first.get("type") != "auth":
+            await ws.close(code=4000, reason="Expected auth frame")
+            return
+        node_id = str(first.get("node_id") or "").strip()
+        secret = str(first.get("secret") or "")
+        hostname = str(first.get("hostname") or "")
+
+        if not node_id or not relay_state.verify_tunnel(node_id, secret):
+            await ws.send_text(json.dumps({"type": "auth_error", "detail": "识别码或隧道密钥错误"}))
+            await ws.close(code=4001, reason="Unauthorized")
+            return
+
+        # Replace any stale tunnel for the same node_id
+        prev = relay_state.tunnels.get(node_id)
+        if prev is not None:
+            prev.fail_all_pending("新桥接连接已接管")
+            try:
+                await prev.ws.close(code=4002, reason="Superseded by new connection")
+            except Exception:
+                pass
+
+        tunnel = _NodeTunnel(node_id=node_id, ws=ws, hostname=hostname)
+        relay_state.tunnels[node_id] = tunnel
+        relay_state.clear_node_dist_cache(node_id)
+        await tunnel.send_json({"type": "auth_ok", "node_id": node_id, "server_version": __version__})
+
+        async def _heartbeat() -> None:
+            while True:
+                await asyncio.sleep(20.0)
+                await tunnel.send_json({"type": "ping", "ts": time.time()})
+
+        ping_task = asyncio.create_task(_heartbeat())
+
+        # Step 2: Receive responses & SSE chunks from home PC bridge
+        while True:
+            raw = await ws.receive_text()
+            tunnel.last_seen = time.time()
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+
+            if mtype == "pong":
+                continue
+            if mtype == "ping":
+                await tunnel.send_json({"type": "pong", "ts": msg.get("ts")})
+                continue
+            if mtype == "http_resp":
+                req_id = str(msg.get("id") or "")
+                fut = tunnel.pending_http.pop(req_id, None)
+                if fut and not fut.done():
+                    fut.set_result(msg)
+                continue
+            if mtype == "sse_chunk":
+                sid = str(msg.get("id") or "")
+                q = tunnel.sse_queues.get(sid)
+                if q is not None:
+                    chunk = str(msg.get("data") or "")
+                    if q.full():
+                        try:
+                            q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            pass
+                    await q.put(chunk)
+                continue
+            if mtype == "sse_end":
+                sid = str(msg.get("id") or "")
+                q = tunnel.sse_queues.get(sid)
+                if q is not None:
+                    try:
+                        q.put_nowait(None)
+                    except Exception:
+                        pass
+                continue
+    except (WebSocketDisconnect, asyncio.TimeoutError, Exception):
+        pass
+    finally:
+        if ping_task:
+            ping_task.cancel()
+        if tunnel is not None and relay_state.tunnels.get(node_id) is tunnel:
+            relay_state.tunnels.pop(node_id, None)
+            tunnel.fail_all_pending("本机钟灵桥接已断开")
+
+
+# --- Tunnel-Proxied Health, Safe Remote Overrides, SSE, and Generic /api/* ---
+
+
+async def _forward_http_via_tunnel(
+    node_id: str,
+    method: str,
+    path: str,
+    query: str = "",
+    headers: dict[str, str] | None = None,
+    body: bytes = b"",
+    timeout: float = 180.0,
+) -> tuple[int, dict[str, str], bytes]:
+    tunnel = relay_state.tunnels.get(node_id)
+    if tunnel is None:
+        raise HTTPException(
+            status_code=503,
+            detail=f"主机「{node_id}」当前未在线，请确认家里电脑的钟灵桥接（start-bridge.bat 或 run.py）已启动",
+        )
+
+    req_id = uuid.uuid4().hex[:12]
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+    tunnel.pending_http[req_id] = fut
+
+    try:
+        await tunnel.send_json(
+            {
+                "type": "http_req",
+                "id": req_id,
+                "method": method,
+                "path": path,
+                "query": query,
+                "headers": headers or {},
+                "body_b64": base64.b64encode(body).decode("ascii") if body else "",
+            }
+        )
+        resp_msg = await asyncio.wait_for(fut, timeout=timeout)
+    except asyncio.TimeoutError:
+        tunnel.pending_http.pop(req_id, None)
+        raise HTTPException(status_code=504, detail="等待家里主机响应超时")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        tunnel.pending_http.pop(req_id, None)
+        raise HTTPException(status_code=502, detail=f"中转请求失败：{exc}") from exc
+
+    status = int(resp_msg.get("status") or 502)
+    resp_headers = resp_msg.get("headers") or {}
+    raw_b64 = resp_msg.get("body_b64") or ""
+    resp_body = base64.b64decode(raw_b64) if raw_b64 else b""
+    return status, resp_headers, resp_body
+
+
+@app.get("/api/health")
+async def relayed_health(request: Request):
+    nid = _require_authed_node(request)
+    tunnel = relay_state.tunnels.get(nid)
+    if tunnel is None:
+        return {
+            "status": "degraded",
+            "role": "relay_server",
+            "remote_mode": True,
+            "node_id": nid,
+            "node_online": False,
+            "daemon_ok": False,
+            "version": __version__,
+        }
+    try:
+        status, _, raw = await _forward_http_via_tunnel(nid, "GET", "/api/health", timeout=8.0)
+        data = json.loads(raw.decode("utf-8")) if (status == 200 and raw) else {}
+    except Exception:
+        data = {}
+    return {
+        **data,
+        "status": "ok",
+        "role": "relay_server",
+        "remote_mode": True,
+        "node_id": nid,
+        "node_online": True,
+        "hostname": tunnel.hostname,
+    }
+
+
+@app.post("/api/ui/reload")
+async def remote_ui_reload(request: Request):
+    """In remote mode, never kill the home PC's UI server—just tell the browser to refresh."""
+    _require_authed_node(request)
+    return {"ok": True, "reloading": False, "remote_mode": True}
+
+
+@app.post("/api/local/open")
+async def remote_local_open(request: Request):
+    """In remote mode, don't pop GUI windows on the unattended home PC—return path for clipboard copy."""
+    _require_authed_node(request)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    url = str(body.get("url") or "").strip()
+    name = url.split("/")[-1].split("\\")[-1].split("#")[0] or url
+    return {"ok": True, "action": "remote_copy", "path": url, "name": name}
+
+
+@app.get("/api/events")
+async def relayed_sse(request: Request):
+    nid = _require_authed_node(request)
+
+    async def gen():
+        stream_id = uuid.uuid4().hex[:10]
+        last_keepalive = time.monotonic()
+        active_tunnel: _NodeTunnel | None = None
+        queue: asyncio.Queue[str | None] | None = None
+
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+
+                tunnel = relay_state.tunnels.get(nid)
+                if tunnel is None:
+                    if active_tunnel is not None:
+                        active_tunnel = None
+                        queue = None
+                    yield f"event: daemon_status\ndata: {json.dumps({'alive': False, 'remote_offline': True, 'node_id': nid}, ensure_ascii=False)}\n\n"
+                    await asyncio.sleep(2.5)
+                    continue
+
+                if tunnel is not active_tunnel or queue is None:
+                    active_tunnel = tunnel
+                    queue = asyncio.Queue(maxsize=32)
+                    stream_id = uuid.uuid4().hex[:10]
+                    tunnel.sse_queues[stream_id] = queue
+                    try:
+                        await tunnel.send_json({"type": "sse_open", "id": stream_id})
+                    except Exception:
+                        active_tunnel = None
+                        queue = None
+                        await asyncio.sleep(1.5)
+                        continue
+
+                try:
+                    chunk = await asyncio.wait_for(queue.get(), timeout=1.0)
+                    if chunk is None:
+                        # Tunnel dropped or local SSE closed; loop to reconnect
+                        active_tunnel = None
+                        queue = None
+                        continue
+                    last_keepalive = time.monotonic()
+                    yield chunk
+                except asyncio.TimeoutError:
+                    now = time.monotonic()
+                    if now - last_keepalive >= 15.0:
+                        last_keepalive = now
+                        yield ": keepalive\n\n"
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if active_tunnel is not None:
+                active_tunnel.sse_queues.pop(stream_id, None)
+                try:
+                    await active_tunnel.send_json({"type": "sse_close", "id": stream_id})
+                except Exception:
+                    pass
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
+
+
+RELAY_STREAM_THRESHOLD_BYTES = 16 * 1024 * 1024  # Files > 16MB stream via 2MB Range chunks over WSS
+RELAY_STREAM_CHUNK_BYTES = 2 * 1024 * 1024
+
+
+@app.api_route("/api/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"])
+async def relay_api_proxy(request: Request, path: str):
+    nid = _require_authed_node(request)
+    body = await request.body() if request.method not in ("GET", "HEAD") else b""
+    fwd_headers: dict[str, str] = {}
+    for hname in ("content-type", "range", "if-range", "if-none-match", "if-modified-since"):
+        if hname in request.headers:
+            fwd_headers[hname] = request.headers[hname]
+
+    # Transparent Range-chunked streaming for large files (e.g. >16MB PDFs opened in <iframe> without Range header)
+    if (
+        request.method == "GET"
+        and "range" not in fwd_headers
+        and path.startswith(("media/raw", "media/site/", "uploads/"))
+    ):
+        try:
+            h_status, h_headers, _ = await _forward_http_via_tunnel(
+                node_id=nid,
+                method="HEAD",
+                path=request.url.path,
+                query=request.url.query,
+                headers={},
+                body=b"",
+                timeout=20.0,
+            )
+            total_size = int(h_headers.get("content-length") or 0)
+            accept_ranges = str(h_headers.get("accept-ranges") or "").lower()
+        except Exception:
+            h_status, h_headers, total_size, accept_ranges = 0, {}, 0, ""
+
+        if h_status == 200 and accept_ranges == "bytes" and total_size > RELAY_STREAM_THRESHOLD_BYTES:
+            media_type = h_headers.get("content-type") or "application/octet-stream"
+            stream_headers: dict[str, str] = {
+                "Content-Length": str(total_size),
+                "Accept-Ranges": "bytes",
+                "Cache-Control": h_headers.get("cache-control") or "private, max-age=60",
+                "X-Accel-Buffering": "no",
+            }
+            req_path = request.url.path
+            req_query = request.url.query
+
+            async def _range_chunk_stream():
+                offset = 0
+                while offset < total_size:
+                    if await request.is_disconnected():
+                        break
+                    end = min(offset + RELAY_STREAM_CHUNK_BYTES - 1, total_size - 1)
+                    c_status, _, c_body = await _forward_http_via_tunnel(
+                        node_id=nid,
+                        method="GET",
+                        path=req_path,
+                        query=req_query,
+                        headers={"range": f"bytes={offset}-{end}"},
+                        body=b"",
+                        timeout=60.0,
+                    )
+                    if c_status not in (200, 206) or not c_body:
+                        break
+                    yield c_body
+                    offset += len(c_body)
+
+            return StreamingResponse(
+                _range_chunk_stream(),
+                status_code=200,
+                media_type=media_type,
+                headers=stream_headers,
+            )
+
+    status, resp_headers, resp_body = await _forward_http_via_tunnel(
+        node_id=nid,
+        method=request.method,
+        path=request.url.path,
+        query=request.url.query,
+        headers=fwd_headers,
+        body=body,
+        timeout=180.0,
+    )
+    out_headers: dict[str, str] = {}
+    for hname in (
+        "content-type",
+        "content-disposition",
+        "accept-ranges",
+        "content-range",
+        "cache-control",
+        "etag",
+        "last-modified",
+    ):
+        if hname in resp_headers:
+            out_headers[hname] = resp_headers[hname]
+    if request.method == "HEAD" and "content-length" in resp_headers:
+        out_headers["content-length"] = resp_headers["content-length"]
+    return Response(content=b"" if request.method == "HEAD" else resp_body, status_code=status, headers=out_headers)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="钟灵公网中转服务 (Zhongling Relay)")
+    parser.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8721, help="Bind port (default: 8721)")
+    parser.add_argument("--node-id", default="", help="Override ZHONGLING_NODE_ID")
+    parser.add_argument("--password", default="", help="Override ZHONGLING_ACCESS_PASSWORD")
+    parser.add_argument("--tunnel-secret", default="", help="Override ZHONGLING_TUNNEL_SECRET (defaults to password)")
+    parser.add_argument("--config", default="", help="Path to relay_server.json")
+    args = parser.parse_args()
+
+    if args.node_id:
+        os.environ["ZHONGLING_NODE_ID"] = args.node_id
+    if args.password:
+        os.environ["ZHONGLING_ACCESS_PASSWORD"] = args.password
+    if args.tunnel_secret:
+        os.environ["ZHONGLING_TUNNEL_SECRET"] = args.tunnel_secret
+    if args.config:
+        os.environ["ZHONGLING_RELAY_SERVER_CONFIG"] = args.config
+
+    relay_state._load_config()
+    print(f"\n  🌐 钟灵公网中转服务已启动 -> http://{args.host}:{args.port}")
+    print(f"  🔐 已加载主机识别码数量: {len(relay_state.nodes)} ({', '.join(sorted(relay_state.nodes)) or '未配置!'})\n")
+
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.port,
+        ws_max_size=32 * 1024 * 1024,
+        timeout_graceful_shutdown=1,
+        log_level="info",
+    )
+
+
+if __name__ == "__main__":
+    main()

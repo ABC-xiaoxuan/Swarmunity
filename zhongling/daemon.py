@@ -1,0 +1,950 @@
+"""Decoupled Swarm Daemon for Zhongling (钟灵) — Port 3722.
+
+Long-lived, minimal process that EXCLUSIVELY owns:
+- `agy acp --stdio --process-per-session` and all running Workers
+- Real-time conversation message timelines & SSE state stream
+- Persistent managed session store & preferences in `data/`
+
+UI server (port 3721) and web assets can be edited and hot-reloaded freely
+without EVER interrupting or killing running `agy` workers here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import json
+import os
+import signal
+import string
+import threading
+import time
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from . import __version__
+from .codex_backend import CodexSwarmBackend
+from .config import DAEMON_HOST, DAEMON_PORT, DATA_DIR, ensure_data_dirs
+from .models import DashboardSnapshot, ManagedWorkSnapshot, WorkState
+from .store import ManagedStore
+from .swarm import SwarmManager, discover_existing_sessions, preview_agy_session
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_iso_ts(ts_str: str | None) -> float:
+    if not ts_str:
+        return 0.0
+    try:
+        s = ts_str.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return 0.0
+
+
+class NewManagedReq(BaseModel):
+    cwd: str = Field(min_length=1)
+    engine: str = "agy"
+    title: str = ""
+    project: str = ""
+    model: str | None = None
+    mode: str = "auto"
+    prompt: str | None = None
+    auto_approve: bool = True
+
+
+class AdoptManagedReq(BaseModel):
+    session_id: str = Field(min_length=1)
+    engine: str = "agy"
+    cwd: str = ""
+    title: str = ""
+    project: str = ""
+    mode: str = "auto"
+    auto_approve: bool = True
+    release_pid: int | None = None
+
+
+class ForkManagedReq(BaseModel):
+    session_id: str = Field(min_length=1)
+    engine: str = "agy"
+    cwd: str = ""
+    title: str = ""
+    project: str = ""
+    mode: str = "auto"
+    auto_approve: bool = True
+
+
+class ImageInput(BaseModel):
+    mime_type: str = "image/png"
+    data: str = ""
+    url: str = ""
+    name: str = ""
+
+
+class SendPromptReq(BaseModel):
+    prompt: str = ""
+    images: list[ImageInput] = Field(default_factory=list)
+    model: str | None = None
+    mode: str | None = None
+    idea_id: str | None = None
+    auto_approve: bool | None = None
+
+
+class MemoryPatchReq(BaseModel):
+    title: str | None = None
+    project: str | None = None
+    cwd: str | None = None
+    model: str | None = None
+    mode: str | None = None
+    user_stage: str | None = None
+    priority: str | None = None
+    auto_approve: bool | None = None
+    auto_queue_ideas: bool | None = None
+    recap_one_line: str | None = None
+    recap_paragraph: str | None = None
+    current_status_note: str | None = None
+    last_outcome: str | None = None
+    needs_decision: str | None = None
+    suggested_next: str | None = None
+    last_distilled_at: str | None = None
+
+
+class IdeaCreateReq(BaseModel):
+    text: str = ""
+    status: str = "draft"
+    images: list[ImageInput] = Field(default_factory=list)
+
+
+class IdeaPatchReq(BaseModel):
+    text: str | None = None
+    status: str | None = None
+    images: list[ImageInput] | None = None
+
+
+class ManualTaskCreateReq(BaseModel):
+    title: str = Field(min_length=1)
+    project: str = "个人计划"
+    current_status_note: str = ""
+    first_idea: str = ""
+    priority: str = "normal"
+
+
+class PermissionResolveReq(BaseModel):
+    perm_id: str
+    option_id: str
+
+
+class ChatAppendReq(BaseModel):
+    role: str
+    content: str
+    actions: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class InternalIdReq(BaseModel):
+    conv_id: str
+
+
+class PrefsPatchReq(BaseModel):
+    sound_enabled: bool | None = None
+    notifications_enabled: bool | None = None
+    theme: str | None = None
+    agentic_model: str | None = None
+
+
+class DaemonRuntime:
+    def __init__(self) -> None:
+        ensure_data_dirs()
+        self.started_at = _utc_now_iso()
+        self.store = ManagedStore()
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.subscribers: set[asyncio.Queue[str]] = set()
+        self.recent_alerts: list[dict[str, Any]] = []
+        self.swarm = SwarmManager(
+            self.store,
+            on_update=self.schedule_broadcast,
+            on_alert=self._push_alert,
+        )
+        self.codex = CodexSwarmBackend(
+            self.store,
+            on_update=self.schedule_broadcast,
+            on_alert=self._push_alert,
+        )
+
+    def is_codex(self, work_id: str) -> bool:
+        rec = self.store.get(work_id)
+        return bool(rec and rec.source_type == "codex")
+
+    def _push_alert(self, work_id: str, title: str, state: str, reason: str) -> None:
+        self.recent_alerts.append(
+            {
+                "id": f"{work_id}-{int(time.time() * 1000)}",
+                "work_id": work_id,
+                "title": title,
+                "state": state,
+                "reason": reason,
+                "at": _utc_now_iso(),
+            }
+        )
+        if len(self.recent_alerts) > 30:
+            self.recent_alerts = self.recent_alerts[-30:]
+
+    def build_snapshot(self) -> DashboardSnapshot:
+        now = time.time()
+        records = self.store.list_managed()
+        models_cat, modes_cat = self.swarm.get_catalog()
+        codex_models, codex_modes = self.codex.get_catalog()
+        items: list[ManagedWorkSnapshot] = []
+
+        for rec in records:
+            if rec.source_type == "manual":
+                has_ideas = any(i.status in ("draft", "ready") for i in rec.ideas)
+                items.append(
+                    ManagedWorkSnapshot(
+                        work_id=rec.work_id,
+                        source_type="manual",
+                        title=rec.title,
+                        project=rec.project or "个人计划",
+                        cwd=rec.cwd,
+                        state="manual",
+                        needs_attention=False,
+                        attention_reason="有待推进的想法/计划" if (rec.user_stage == "active" and has_ideas) else "",
+                        created_at=rec.created_at,
+                        updated_at=rec.updated_at or rec.created_at,
+                        memory=rec,
+                    )
+                )
+                continue
+
+            backend = self.codex if rec.source_type == "codex" else self.swarm
+            w = backend.get_worker_state(rec.work_id)
+            last_u, last_a, msg_count = backend.get_last_previews(rec.work_id)
+            updated_at = max(
+                [t for t in (rec.updated_at, w.last_active_at if w else "") if t],
+                default=rec.created_at,
+            )
+            wait_sec = int(max(0.0, now - _parse_iso_ts(updated_at))) if updated_at else 0
+
+            state: WorkState
+            reason = ""
+            if w and w.status == "running":
+                state = "running"
+                reason = w.status_detail or "正在运行中…"
+                needs_attn = False
+                wait_sec = 0
+            elif rec.user_stage != "active":
+                state = "hibernated"
+                reason = (w.status_detail if w and w.status_detail else "") or "已休眠（发消息或唤醒自动回到活跃区）"
+                needs_attn = False
+            elif w and w.status == "waiting_permission":
+                state = "waiting_approval"
+                reason = w.status_detail or "等待你批准权限"
+                needs_attn = True
+            elif w and w.status == "error":
+                state = "error"
+                reason = w.status_detail or (w.last_error or "执行出错")
+                needs_attn = True
+            elif w and w.connected:
+                state = "waiting_input"
+                reason = w.status_detail or "等你下一步输入"
+                needs_attn = True
+            else:
+                state = "hibernated"
+                reason = (w.status_detail if w and w.status_detail else "") or "已休眠（发消息或唤醒自动回到活跃区）"
+                needs_attn = False
+
+            items.append(
+                ManagedWorkSnapshot(
+                    work_id=rec.work_id,
+                    source_type=rec.source_type,
+                    title=rec.title or (w.auto_title if w and w.auto_title else f"会话 {rec.work_id[:8]}"),
+                    project=rec.project or "未归类",
+                    cwd=rec.cwd,
+                    state=state,
+                    needs_attention=needs_attn,
+                    attention_reason=reason,
+                    waiting_seconds=wait_sec,
+                    model=(w.model if w and w.model else rec.model),
+                    mode=(w.mode if w and w.mode else rec.mode),
+                    connected=bool(w and w.connected),
+                    created_at=rec.created_at,
+                    updated_at=updated_at,
+                    last_user_preview=last_u,
+                    last_agent_preview=last_a,
+                    message_count=msg_count,
+                    worker=w,
+                    memory=rec,
+                )
+            )
+
+        # Keep card order permanently stable by creation/adoption time so cards never jump around!
+        items.sort(
+            key=lambda it: (
+                _parse_iso_ts(it.created_at or it.memory.created_at),
+                it.work_id,
+            )
+        )
+
+        counts = {
+            "total": len(items),
+            "connected": sum(1 for i in items if i.connected),
+            "needs_attention": sum(1 for i in items if i.source_type != "manual" and i.needs_attention),
+            "running": sum(1 for i in items if i.state == "running"),
+            "hibernated": sum(1 for i in items if i.state == "hibernated"),
+            "ideas_pending": sum(
+                sum(1 for idea in i.memory.ideas if idea.status in ("draft", "ready"))
+                for i in items
+                if i.memory.user_stage != "archived"
+            ),
+        }
+        projects = sorted({i.project for i in items if i.project})
+
+        return DashboardSnapshot(
+            generated_at=_utc_now_iso(),
+            acp_alive=self.swarm.is_alive(),
+            acp_pid=self.swarm.get_acp_pid(),
+            codex_alive=self.codex.is_alive(),
+            codex_pid=self.codex.get_pid(),
+            available_models=models_cat,
+            available_modes=modes_cat,
+            codex_models=codex_models,
+            codex_modes=codex_modes,
+            counts=counts,
+            items=items,
+            projects=projects,
+            recent_alerts=self.recent_alerts[-15:],
+        )
+
+    def broadcast_now(self) -> DashboardSnapshot:
+        snap = self.build_snapshot()
+        if not self.subscribers:
+            return snap
+        payload = json.dumps(snap.model_dump(), ensure_ascii=False)
+        dead: list[asyncio.Queue[str]] = []
+        for q in list(self.subscribers):
+            try:
+                if q.full():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                q.put_nowait(payload)
+            except Exception:
+                dead.append(q)
+        for q in dead:
+            self.subscribers.discard(q)
+        return snap
+
+    def schedule_broadcast(self) -> None:
+        if self.loop and self.loop.is_running():
+            self.loop.call_soon_threadsafe(self.broadcast_now)
+
+    async def start(self) -> None:
+        self.loop = asyncio.get_running_loop()
+
+    async def stop(self) -> None:
+        await asyncio.to_thread(self.swarm.shutdown)
+        await asyncio.to_thread(self.codex.shutdown)
+
+
+daemon_runtime = DaemonRuntime()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await daemon_runtime.start()
+    try:
+        yield
+    finally:
+        await daemon_runtime.stop()
+
+
+app = FastAPI(title="钟灵 Swarm Daemon", version=__version__, lifespan=lifespan)
+
+
+@app.get("/daemon/health")
+async def daemon_health():
+    return {
+        "status": "ok",
+        "role": "swarm_daemon",
+        "pid": os.getpid(),
+        "started_at": daemon_runtime.started_at,
+        "acp_alive": daemon_runtime.swarm.is_alive(),
+        "acp_pid": daemon_runtime.swarm.get_acp_pid(),
+        "codex_alive": daemon_runtime.codex.is_alive(),
+        "codex_pid": daemon_runtime.codex.get_pid(),
+        "managed_count": len(daemon_runtime.store.list_managed()),
+    }
+
+
+@app.post("/daemon/shutdown")
+async def daemon_shutdown():
+    """Gracefully shut down Swarm Daemon and all its ACP workers."""
+    def _exit_soon() -> None:
+        time.sleep(0.25)
+        daemon_runtime.swarm.shutdown()
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    threading.Thread(target=_exit_soon, daemon=True).start()
+    return {"shutting_down": True, "pid": os.getpid()}
+
+
+@app.get("/api/snapshot")
+async def get_snapshot():
+    return daemon_runtime.build_snapshot().model_dump()
+
+
+@app.get("/api/events")
+async def sse_events(request: Request):
+    queue: asyncio.Queue[str] = asyncio.Queue(maxsize=8)
+    daemon_runtime.subscribers.add(queue)
+
+    async def gen():
+        try:
+            snap = daemon_runtime.build_snapshot()
+            yield f"event: snapshot\ndata: {json.dumps(snap.model_dump(), ensure_ascii=False)}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    data = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    yield f"event: snapshot\ndata: {data}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            daemon_runtime.subscribers.discard(queue)
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/fs/dirs")
+async def list_dirs(path: str = ""):
+    recent = daemon_runtime.store.get_recent_cwds()
+    if not path.strip():
+        drives = [f"{d}:\\" for d in string.ascii_uppercase if Path(f"{d}:\\").exists()]
+        return {"current": "", "parent": "", "entries": drives, "recent": recent}
+
+    p = Path(path.strip())
+    if not p.exists() or not p.is_dir():
+        raise HTTPException(status_code=400, detail=f"目录不存在：{path}")
+
+    entries: list[str] = []
+    try:
+        for child in sorted(p.iterdir(), key=lambda c: c.name.lower()):
+            if child.is_dir() and not child.name.startswith("."):
+                entries.append(str(child))
+    except OSError:
+        pass
+    parent = str(p.parent) if p.parent != p else ""
+    return {"current": str(p), "parent": parent, "entries": entries[:120], "recent": recent}
+
+
+@app.get("/api/discover/sessions")
+async def discover_sessions(limit: int = 60, engine: str = "all"):
+    eng = (engine or "all").strip().lower()
+    managed_ids = {r.work_id for r in daemon_runtime.store.list_managed()}
+    hidden_ids = daemon_runtime.store.get_internal_ids()
+    combined = []
+    if eng in ("all", "agy"):
+        owned = daemon_runtime.swarm.get_owned_pids()
+        agy_items = await asyncio.to_thread(discover_existing_sessions, daemon_runtime.store, owned, limit)
+        combined.extend(agy_items)
+    if eng in ("all", "codex"):
+        codex_items = await asyncio.to_thread(
+            daemon_runtime.codex.discover_sessions, managed_ids, limit, hidden_ids
+        )
+        combined.extend(codex_items)
+    combined.sort(key=lambda s: _parse_iso_ts(s.updated_at), reverse=True)
+    return {"sessions": [s.model_dump() for s in combined[: limit * 2 if eng == "all" else limit]]}
+
+
+@app.post("/api/managed/new")
+async def create_managed_new(body: NewManagedReq):
+    try:
+        if body.engine == "codex":
+            rec = await asyncio.to_thread(
+                daemon_runtime.codex.create_fresh_managed,
+                body.cwd,
+                body.title,
+                body.project,
+                body.prompt or "",
+                body.mode,
+                body.model or "",
+                body.auto_approve,
+            )
+        else:
+            rec = await asyncio.to_thread(
+                daemon_runtime.swarm.create_new_managed,
+                body.cwd,
+                body.title,
+                body.project,
+                body.model,
+                body.mode,
+                body.prompt,
+                body.auto_approve,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    daemon_runtime.broadcast_now()
+    return rec.model_dump()
+
+
+@app.post("/api/managed/adopt")
+async def adopt_managed_existing(body: AdoptManagedReq):
+    try:
+        if body.engine == "codex":
+            rec = await asyncio.to_thread(
+                daemon_runtime.codex.adopt_existing_managed,
+                body.session_id,
+                body.cwd,
+                body.title,
+                body.project,
+                body.auto_approve,
+                body.mode,
+            )
+        else:
+            rec = await asyncio.to_thread(
+                daemon_runtime.swarm.adopt_existing_managed,
+                body.session_id,
+                body.cwd,
+                body.title,
+                body.project,
+                body.auto_approve,
+                body.mode,
+                body.release_pid,
+            )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    daemon_runtime.broadcast_now()
+    return rec.model_dump()
+
+
+@app.post("/api/managed/fork")
+async def fork_managed_existing(body: ForkManagedReq):
+    try:
+        if body.engine == "codex":
+            rec = await asyncio.to_thread(
+                daemon_runtime.codex.fork_existing_managed,
+                body.session_id,
+                body.cwd,
+                body.title,
+                body.project,
+                body.auto_approve,
+                body.mode,
+            )
+        else:
+            rec = await asyncio.to_thread(
+                daemon_runtime.swarm.fork_existing_managed,
+                body.session_id,
+                body.cwd,
+                body.title,
+                body.project,
+                body.auto_approve,
+                body.mode,
+            )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    daemon_runtime.broadcast_now()
+    return rec.model_dump()
+
+
+@app.delete("/api/managed/{work_id}")
+async def remove_managed(work_id: str):
+    if daemon_runtime.is_codex(work_id):
+        ok = await asyncio.to_thread(daemon_runtime.codex.remove_worker, work_id)
+    else:
+        ok = await asyncio.to_thread(daemon_runtime.swarm.remove_worker, work_id)
+    if not ok:
+        ok = daemon_runtime.store.remove_managed(work_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="未找到该托管项")
+    daemon_runtime.broadcast_now()
+    return {"removed": True, "work_id": work_id}
+
+
+@app.get("/api/sessions/{session_id}/preview")
+async def preview_any_session(session_id: str, engine: str = "", limit: int = 30):
+    """Read-only preview of ANY managed or unmanaged agy/Codex session (for UI & Zhongling Assistant)."""
+    sid = session_id.strip()
+    if not sid:
+        raise HTTPException(status_code=400, detail="无效的 session_id")
+    eng = (engine or "").strip().lower()
+    rec = daemon_runtime.store.get(sid)
+    if not eng and rec is not None and rec.source_type in ("agy", "codex"):
+        eng = rec.source_type
+
+    async def _try_agy() -> dict[str, Any]:
+        return await asyncio.to_thread(preview_agy_session, sid, limit)
+
+    async def _try_codex() -> dict[str, Any]:
+        return await asyncio.to_thread(daemon_runtime.codex.preview_session, sid, limit)
+
+    try:
+        if eng == "codex":
+            data = await _try_codex()
+        elif eng == "agy":
+            data = await _try_agy()
+        else:
+            try:
+                data = await _try_agy()
+            except FileNotFoundError:
+                data = await _try_codex()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取会话内容失败：{exc}") from exc
+
+    data["already_managed"] = rec is not None
+    if rec is not None and rec.title:
+        data["title"] = rec.title
+    return data
+
+
+@app.delete("/api/sessions/{session_id}")
+async def delete_session_permanently(session_id: str, engine: str = ""):
+    eng = (engine or "").strip().lower()
+    if not eng and daemon_runtime.is_codex(session_id):
+        eng = "codex"
+    try:
+        if eng == "codex":
+            res = await asyncio.to_thread(daemon_runtime.codex.delete_session_permanently, session_id)
+        else:
+            res = await asyncio.to_thread(daemon_runtime.swarm.delete_session_permanently, session_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    daemon_runtime.broadcast_now()
+    return res
+
+
+@app.get("/api/managed/{work_id}/messages")
+async def get_managed_messages(work_id: str):
+    rec = daemon_runtime.store.get(work_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="未找到该托管项")
+    if rec.source_type == "codex":
+        msgs = await asyncio.to_thread(daemon_runtime.codex.get_messages, work_id)
+        w = daemon_runtime.codex.get_worker_state(work_id)
+    else:
+        msgs = daemon_runtime.swarm.get_messages(work_id)
+        w = daemon_runtime.swarm.get_worker_state(work_id)
+
+    first_u = next((m.text for m in msgs if m.role == "user" and m.text), "")
+    last_u = next((m.text for m in reversed(msgs) if m.role == "user" and m.text), "")
+    if rec.recap_one_line.strip():
+        recap_one = rec.recap_one_line.strip()
+        recap_source = "memory"
+    elif first_u:
+        one = " ".join(first_u.splitlines()).strip()
+        recap_one = f"起初需求：{one[:52]}{'…' if len(one) > 52 else ''}"
+        recap_source = "mechanical"
+    else:
+        recap_one = "新会话，尚未开始对话（可直接发消息，或点「✨ 提炼前情」）"
+        recap_source = "mechanical"
+
+    if rec.recap_paragraph.strip():
+        recap_para = rec.recap_paragraph.strip()
+    else:
+        parts = []
+        if rec.current_status_note.strip():
+            parts.append(f"当前状态：{rec.current_status_note.strip()}")
+        if first_u:
+            parts.append(f"起初目标：{' '.join(first_u.splitlines()).strip()[:200]}")
+        if last_u and last_u != first_u:
+            parts.append(f"上一轮指令：{' '.join(last_u.splitlines()).strip()[:200]}")
+        if msgs:
+            parts.append(f"当前共 {len(msgs)} 条消息记录。")
+        recap_para = "\n".join(parts) or "点击「✨ 用钟灵提炼」可自动生成一段话前情回顾。"
+
+    return {
+        "work_id": work_id,
+        "memory": rec.model_dump(),
+        "worker": w.model_dump() if w else None,
+        "recap_one_line": recap_one,
+        "recap_paragraph": recap_para,
+        "recap_source": recap_source,
+        "messages": [m.model_dump() for m in msgs],
+    }
+
+
+@app.get("/api/uploads/{filename}")
+async def get_uploaded_image(filename: str):
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(status_code=400, detail="非法文件名")
+    p = DATA_DIR / "uploads" / filename
+    if not p.exists() or not p.is_file():
+        raise HTTPException(status_code=404, detail="图片不存在")
+    return FileResponse(str(p))
+
+
+@app.post("/api/managed/{work_id}/send")
+async def send_managed_prompt(work_id: str, body: SendPromptReq):
+    try:
+        img_dicts = [i.model_dump() for i in body.images]
+        backend = daemon_runtime.codex if daemon_runtime.is_codex(work_id) else daemon_runtime.swarm
+        st = await asyncio.to_thread(
+            backend.send_prompt,
+            work_id,
+            body.prompt,
+            body.mode,
+            body.model,
+            body.idea_id,
+            body.auto_approve,
+            img_dicts,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    rec = daemon_runtime.store.get(work_id)
+    if rec is not None and rec.user_stage != "active":
+        daemon_runtime.store.patch_record(work_id, {"user_stage": "active"})
+    daemon_runtime.broadcast_now()
+    return st.model_dump()
+
+
+@app.post("/api/managed/{work_id}/wake")
+async def wake_managed(work_id: str):
+    rec = daemon_runtime.store.get(work_id)
+    if rec is not None and rec.source_type == "manual":
+        daemon_runtime.store.patch_record(work_id, {"user_stage": "active"})
+        daemon_runtime.broadcast_now()
+        return {"woken": True, "work_id": work_id}
+    try:
+        backend = daemon_runtime.codex if daemon_runtime.is_codex(work_id) else daemon_runtime.swarm
+        st = await asyncio.to_thread(backend.wake_worker, work_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if rec is not None and rec.user_stage != "active":
+        daemon_runtime.store.patch_record(work_id, {"user_stage": "active"})
+    daemon_runtime.broadcast_now()
+    return st.model_dump()
+
+
+@app.post("/api/managed/{work_id}/cancel")
+async def cancel_managed(work_id: str):
+    if daemon_runtime.is_codex(work_id):
+        ok = await asyncio.to_thread(daemon_runtime.codex.interrupt, work_id)
+    else:
+        ok = await asyncio.to_thread(daemon_runtime.swarm.cancel_worker, work_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="当前没有运行中的轮次")
+    daemon_runtime.broadcast_now()
+    return {"cancelled": True}
+
+
+@app.post("/api/managed/{work_id}/hibernate")
+async def hibernate_managed(work_id: str):
+    rec = daemon_runtime.store.get(work_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="未找到该托管项")
+    if rec.source_type != "manual":
+        backend = daemon_runtime.codex if daemon_runtime.is_codex(work_id) else daemon_runtime.swarm
+        await asyncio.to_thread(backend.hibernate_worker, work_id)
+    daemon_runtime.store.patch_record(work_id, {"user_stage": "paused"})
+    daemon_runtime.broadcast_now()
+    return {"hibernated": True}
+
+
+@app.post("/api/managed/{work_id}/permission")
+async def resolve_managed_permission(work_id: str, body: PermissionResolveReq):
+    backend = daemon_runtime.codex if daemon_runtime.is_codex(work_id) else daemon_runtime.swarm
+    ok = backend.resolve_permission(work_id, body.perm_id, body.option_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="权限请求已过期")
+    daemon_runtime.broadcast_now()
+    return {"resolved": True}
+
+
+@app.patch("/api/managed/{work_id}/memory")
+async def patch_memory(work_id: str, body: MemoryPatchReq):
+    patch = body.model_dump(exclude_none=True)
+    rec = daemon_runtime.store.patch_record(work_id, patch)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="未找到该托管项")
+    if work_id in daemon_runtime.swarm._workers:
+        w = daemon_runtime.swarm._workers[work_id]
+        if body.auto_approve is not None:
+            w.auto_approve = body.auto_approve
+        if body.auto_queue_ideas is not None:
+            w.auto_queue_ideas = body.auto_queue_ideas
+        if body.model is not None:
+            w.model = body.model
+        if body.mode is not None:
+            w.mode = body.mode
+    if body.user_stage in ("paused", "archived", "done") and rec.source_type != "manual":
+        backend = daemon_runtime.codex if daemon_runtime.is_codex(work_id) else daemon_runtime.swarm
+        with backend._lock:
+            w = backend._workers.get(work_id)
+            should_hibernate = bool(w and w.status != "running" and (w.connected or w.status != "hibernated"))
+        if should_hibernate:
+            await asyncio.to_thread(backend.hibernate_worker, work_id)
+    daemon_runtime.broadcast_now()
+    return rec.model_dump()
+
+
+def _persist_idea_images(images: list[ImageInput]) -> list[dict[str, str]]:
+    """Save queued/draft images into data/uploads/ and return lightweight UI refs."""
+    if not images:
+        return []
+    uploads_dir = DATA_DIR / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    ext_map = {
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/jpg": ".jpg",
+        "image/webp": ".webp",
+        "image/gif": ".gif",
+    }
+    refs: list[dict[str, str]] = []
+    for idx, img in enumerate(images[:4]):
+        mime = (img.mime_type or "image/png").strip() or "image/png"
+        existing_url = (img.url or "").strip()
+        if existing_url.startswith("/api/uploads/"):
+            fname = existing_url[len("/api/uploads/"):]
+            if fname and "/" not in fname and "\\" not in fname and ".." not in fname:
+                if (uploads_dir / fname).is_file():
+                    refs.append(
+                        {
+                            "url": f"/api/uploads/{fname}",
+                            "mime_type": mime,
+                            "name": (img.name or fname).strip(),
+                        }
+                    )
+                    continue
+        raw_b64 = (img.data or "").strip()
+        if "," in raw_b64 and raw_b64.startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        if not raw_b64:
+            continue
+        ext = ext_map.get(mime.lower(), ".png")
+        fname = f"img-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}{ext}"
+        try:
+            (uploads_dir / fname).write_bytes(base64.b64decode(raw_b64))
+        except Exception:
+            continue
+        name = (img.name or f"图片{idx + 1}{ext}").strip()
+        refs.append({"url": f"/api/uploads/{fname}", "mime_type": mime, "name": name})
+    return refs
+
+
+@app.post("/api/managed/{work_id}/ideas")
+async def create_idea(work_id: str, body: IdeaCreateReq):
+    saved_images = _persist_idea_images(body.images)
+    if not body.text.strip() and not saved_images:
+        raise HTTPException(status_code=400, detail="内容与图片不能同时为空")
+    res = daemon_runtime.store.add_idea(work_id, body.text, body.status, images=saved_images)
+    if res is None:
+        raise HTTPException(status_code=404, detail="未找到该托管项")
+    rec, idea = res
+    daemon_runtime.broadcast_now()
+    return {"memory": rec.model_dump(), "idea": idea.model_dump()}
+
+
+@app.patch("/api/managed/{work_id}/ideas/{idea_id}")
+async def patch_idea(work_id: str, idea_id: str, body: IdeaPatchReq):
+    saved_images = _persist_idea_images(body.images) if body.images is not None else None
+    rec = daemon_runtime.store.update_idea(
+        work_id,
+        idea_id,
+        text=body.text,
+        status=body.status,
+        images=saved_images,
+    )
+    if rec is None:
+        raise HTTPException(status_code=404, detail="未找到该想法")
+    daemon_runtime.broadcast_now()
+    return rec.model_dump()
+
+
+@app.delete("/api/managed/{work_id}/ideas/{idea_id}")
+async def remove_idea(work_id: str, idea_id: str):
+    rec = daemon_runtime.store.delete_idea(work_id, idea_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="未找到该想法")
+    daemon_runtime.broadcast_now()
+    return rec.model_dump()
+
+
+@app.post("/api/manual-tasks")
+async def create_manual_task(body: ManualTaskCreateReq):
+    rec = daemon_runtime.store.create_manual_task(
+        title=body.title,
+        project=body.project,
+        current_status_note=body.current_status_note,
+        first_idea=body.first_idea,
+        priority=body.priority,
+    )
+    daemon_runtime.broadcast_now()
+    return rec.model_dump()
+
+
+@app.get("/api/chat")
+async def get_chat():
+    return {"messages": daemon_runtime.store.get_chat_history()}
+
+
+@app.post("/daemon/chat/append")
+async def append_chat(body: ChatAppendReq):
+    return daemon_runtime.store.append_chat(body.role, body.content, body.actions)
+
+
+@app.delete("/api/chat")
+async def clear_chat():
+    daemon_runtime.store.clear_chat()
+    return {"cleared": True}
+
+
+@app.post("/daemon/internal-id")
+async def add_internal_id(body: InternalIdReq):
+    daemon_runtime.store.add_internal_id(body.conv_id)
+    return {"ok": True}
+
+
+@app.get("/api/preferences")
+async def get_prefs():
+    return daemon_runtime.store.get_preferences()
+
+
+@app.patch("/api/preferences")
+async def patch_prefs(body: PrefsPatchReq):
+    return daemon_runtime.store.update_preferences(body.model_dump(exclude_none=True))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="钟灵底层 Swarm Daemon")
+    parser.add_argument("--host", default=DAEMON_HOST)
+    parser.add_argument("--port", type=int, default=DAEMON_PORT)
+    args = parser.parse_args()
+    uvicorn.run(
+        "zhongling.daemon:app",
+        host=args.host,
+        port=args.port,
+        timeout_graceful_shutdown=1,
+        log_level="info",
+    )
+
+
+if __name__ == "__main__":
+    main()

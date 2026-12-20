@@ -1,0 +1,1846 @@
+"""Dedicated Persistent Multimodal `agy` Assistant Session for Zhongling (钟灵).
+
+Replaces the old stateless one-shot JSON assistant with a true long-memory,
+streaming, multimodal Gemini (`agy acp --stdio`) session hosted inside `3721`:
+- Full multi-turn memory + automatic context compaction (feels like Gemini Chat)
+- Native audio listening (mp3 / wav / m4a / flac / ogg / aac / opus via `read_file`)
+  and native image vision (ACP image blocks)
+- Zero unprompted session-dump noise during casual chat; invokes `python -m zhongling.ctl`
+  ON DEMAND whenever the user asks about live session status, dispatching, style memory,
+  or persona changes
+- Hidden from work cards & unmanaged discovery via `POST /daemon/internal-id`
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from concurrent.futures import Future
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+import psutil
+
+from .assistant_codex import AssistantCodexClient
+from .codex_backend import resolve_codex_runtime
+from .config import BASE_DIR, DATA_DIR, ensure_data_dirs
+
+
+ASSISTANT_STATE_FILE = DATA_DIR / "assistant_session.json"
+UPLOADS_DIR = DATA_DIR / "uploads"
+MAX_UPLOAD_BYTES = 24 * 1024 * 1024
+
+AUDIO_EXT_MIME: dict[str, str] = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".flac": "audio/flac",
+    ".webm": "audio/webm",
+}
+IMAGE_EXT_MIME: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+_AUDIO_SUFFIXES = set(AUDIO_EXT_MIME.keys())
+_IMAGE_SUFFIXES = set(IMAGE_EXT_MIME.keys())
+_RETRYABLE_RE = re.compile(
+    r"(session not found|eof|connection reset|broken pipe|stream reading error|503|timed out|timeout|api error\s*\(\s*attempt|acp 进程未运行)",
+    re.IGNORECASE,
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _find_agy_exe() -> str:
+    found = shutil.which("agy") or shutil.which("agy.exe")
+    if found:
+        return found
+    fallback = Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe"
+    if fallback.exists():
+        return str(fallback)
+    return "agy"
+
+
+def _guess_attachment_kind(filename: str, mime_type: str) -> tuple[str, str, str]:
+    """Return (kind, ext, normalized_mime) for an uploaded audio/image file."""
+    low_mime = (mime_type or "").split(";", 1)[0].strip().lower()
+    ext = Path(filename or "").suffix.lower()
+
+    if ext in _AUDIO_SUFFIXES or low_mime.startswith("audio/"):
+        if ext not in _AUDIO_SUFFIXES:
+            ext = mimetypes.guess_extension(low_mime) or ".mp3"
+            if ext == ".mpga":
+                ext = ".mp3"
+        mime = AUDIO_EXT_MIME.get(ext, low_mime or "audio/mpeg")
+        return "audio", ext, mime
+
+    if ext in _IMAGE_SUFFIXES or low_mime.startswith("image/"):
+        if ext not in _IMAGE_SUFFIXES:
+            ext = mimetypes.guess_extension(low_mime) or ".png"
+            if ext == ".jpe":
+                ext = ".jpg"
+        mime = IMAGE_EXT_MIME.get(ext, low_mime or "image/png")
+        return "image", ext, mime
+
+    raise ValueError("目前仅支持上传音频（mp3 / wav / m4a / flac / ogg / aac / opus）或图片（png / jpg / webp / gif）")
+
+
+def save_assistant_upload(raw_bytes: bytes, filename: str, mime_type: str = "") -> dict[str, Any]:
+    """Persist an uploaded audio or image file to `data/uploads/` and return UI/backend metadata."""
+    if not raw_bytes:
+        raise ValueError("上传文件内容为空")
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise ValueError(f"文件过大（{len(raw_bytes) / (1024 * 1024):.1f}MB），单文件上限 24MB")
+
+    kind, ext, norm_mime = _guess_attachment_kind(filename, mime_type)
+    ensure_data_dirs()
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    prefix = "aud" if kind == "audio" else "img"
+    fname = f"{prefix}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}{ext}"
+    fpath = UPLOADS_DIR / fname
+    fpath.write_bytes(raw_bytes)
+
+    clean_name = Path(filename or f"{prefix}{ext}").name[:120]
+    return {
+        "id": uuid.uuid4().hex[:8],
+        "kind": kind,
+        "url": f"/api/uploads/{fname}",
+        "name": clean_name,
+        "mime_type": norm_mime,
+        "path": str(fpath),
+        "size": len(raw_bytes),
+    }
+
+
+def _resolve_upload_path(att: dict[str, Any]) -> Path | None:
+    url = str(att.get("url") or "").strip()
+    if url.startswith("/api/uploads/"):
+        fname = url[len("/api/uploads/"):]
+        if fname and "/" not in fname and "\\" not in fname and ".." not in fname:
+            p = UPLOADS_DIR / fname
+            if p.is_file():
+                return p
+    raw_p = str(att.get("path") or "").strip()
+    if raw_p:
+        p = Path(raw_p)
+        try:
+            p.resolve().relative_to(UPLOADS_DIR.resolve())
+            if p.is_file():
+                return p
+        except Exception:
+            pass
+    return None
+
+
+def _friendly_tool_status(title: str) -> str:
+    low = (title or "").lower()
+    if "schedule" in low:
+        return "⏱ 后台定时等待中（发新消息可直接打断）"
+    if any(ext in low for ext in (".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus")) or "aud-" in low:
+        return "🎧 正在认真听你发的音频…"
+    if "zhongling.ctl" in low:
+        if "status" in low:
+            return "⚡ 正在查后台实时状态…"
+        if "unmanaged" in low:
+            return "📂 正在扫描未托管会话…"
+        if "preview" in low:
+            return "👁 正在查阅会话记录…"
+        if "send" in low:
+            return "🚀 正在代发消息给会话…"
+        if "style" in low or "persona" in low:
+            return "🧠 正在同步风格记忆…"
+        return "⚡ 正在操作后台会话…"
+    if "read_file" in low:
+        return "📖 正在读取文件…"
+    return "⚡ 正在处理中…"
+
+
+def _detect_available_engines() -> dict[str, bool]:
+    has_agy = bool(shutil.which("agy") or shutil.which("agy.exe") or (Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe").exists())
+    codex_exe, _, _ = resolve_codex_runtime()
+    has_codex = bool(codex_exe and (Path(codex_exe).is_file() or shutil.which(codex_exe)))
+    return {"agy": has_agy, "codex": has_codex}
+
+
+_INTERNAL_SESSION_MARKERS = (
+    "[ZHONGLING_ASSISTANT_BOOTSTRAP]",
+    "[ZHONGLING_VOICE_CALL]",
+)
+
+
+def is_assistant_internal_text(text: str) -> bool:
+    s = (text or "").lstrip()
+    if not s:
+        return False
+    return any(s.startswith(m) or (m in s[:240]) for m in _INTERNAL_SESSION_MARKERS)
+
+
+class AssistantSessionManager:
+    """Dedicated persistent dual-engine (`agy` + `Codex`) conversation for Zhongling Assistant."""
+
+    def __init__(
+        self,
+        daemon_url_fn: Callable[[], str],
+        persona_mgr: Any = None,
+        brand_mgr: Any = None,
+        state_file: Path | None = None,
+    ) -> None:
+        ensure_data_dirs()
+        self._daemon_url_fn = daemon_url_fn
+        self._persona_mgr = persona_mgr
+        self._brand_mgr = brand_mgr
+        self._state_file = state_file or ASSISTANT_STATE_FILE
+
+        self._lock = threading.RLock()
+        self._write_lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._initialized = False
+        self._next_rpc_id = 1
+        self._pending_rpc: dict[int, Future[dict[str, Any]]] = {}
+        self._last_stderr: list[str] = []
+
+        # Dual-engine configuration: "auto" (prefers agy if installed, else codex) | "agy" | "codex"
+        self._engine_pref: str = "auto"
+        self._codex_model: str = ""
+        self._codex_client: AssistantCodexClient | None = None
+        self._codex_thread_id: str = ""
+        self._codex_bootstrapped: bool = False
+        self._codex_persona_ver: int = -1
+        self._codex_voice_thread_id: str = ""
+        self._codex_voice_bootstrapped: bool = False
+        self._active_turn_engine: str = ""
+
+        self._session_id: str = ""
+        self._connected: bool = False
+        self._bootstrapped: bool = False
+        self._injected_persona_ver: int = -1
+        self._applied_model: str | None = None
+
+        # Dedicated lightweight fast ACP session for low-latency voice calls (ephemeral per-turn; summarized on hang-up!)
+        self._voice_session_id: str = ""
+        self._voice_connected: bool = False
+        self._voice_bootstrapped: bool = False
+        self._voice_persona_ver: int = -1
+        self._voice_applied_model: str | None = None
+        self._voice_turns: int = 0
+        self._active_turn_sid: str = ""
+
+        # Isolated live voice call state (never litters self._messages with raw voice WAV cards!)
+        self._voice_running: bool = False
+        self._voice_status_detail: str = ""
+        self._voice_last_error: str = ""
+        self._voice_streaming_message: dict[str, Any] | None = None
+        self._voice_last_reply: dict[str, Any] | None = None
+        self._voice_call_turns: list[dict[str, Any]] = []
+        self._voice_summarizing: bool = False
+        self._voice_summary_buf: str = ""
+        self._voice_turn_seq: int = 0
+
+        self._running: bool = False
+        self._status_detail: str = ""
+        self._last_error: str = ""
+        self._used_tokens: int = 0
+        self._context_size: int = 0
+        self._messages: list[dict[str, Any]] = []
+        self._streaming_message: dict[str, Any] | None = None
+        self._known_internal_ids: set[str] = set()
+
+        self._load_disk()
+        threading.Thread(target=self._sync_known_internal_ids_bg, name="zl-sync-internal-ids", daemon=True).start()
+
+    def _load_disk(self) -> None:
+        if not self._state_file.is_file():
+            return
+        try:
+            raw = json.loads(self._state_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                self._session_id = str(raw.get("session_id") or "")
+                self._bootstrapped = bool(raw.get("bootstrapped", False))
+                self._injected_persona_ver = int(raw.get("injected_persona_ver", -1))
+                eng = str(raw.get("engine_pref") or "auto").strip().lower()
+                self._engine_pref = eng if eng in ("auto", "agy", "codex") else "auto"
+                self._codex_model = str(raw.get("codex_model") or "").strip()
+                self._codex_thread_id = str(raw.get("codex_thread_id") or "")
+                self._codex_bootstrapped = bool(raw.get("codex_bootstrapped", False))
+                self._codex_persona_ver = int(raw.get("codex_persona_ver", -1))
+                for old_id in raw.get("known_internal_ids") or []:
+                    if isinstance(old_id, str) and old_id.strip():
+                        self._known_internal_ids.add(old_id.strip())
+                for cur_id in (self._session_id, self._codex_thread_id):
+                    if cur_id:
+                        self._known_internal_ids.add(cur_id)
+                self._used_tokens = int(raw.get("used_tokens") or 0)
+                self._context_size = int(raw.get("context_size") or 0)
+                msgs = raw.get("messages")
+                if isinstance(msgs, list):
+                    raw_list = [m for m in msgs[-120:] if isinstance(m, dict)]
+                    collapsed = self._collapse_legacy_voice_clutter(raw_list)
+                    self._messages = collapsed
+                    if len(collapsed) != len(raw_list):
+                        self._save_disk_locked()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _collapse_legacy_voice_clutter(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Collapse legacy per-turn `voice-*.wav` bubbles into one clean summary card (preserves music uploads!)."""
+        def _is_voice_wav_user(m: dict[str, Any]) -> bool:
+            if m.get("role") != "user":
+                return False
+            atts = m.get("attachments") or []
+            if not atts:
+                return False
+            return bool(m.get("voice")) or all(
+                a.get("kind") == "audio" and str(a.get("name") or "").lower().startswith("voice-") for a in atts
+            )
+
+        out: list[dict[str, Any]] = []
+        i = 0
+        n = len(msgs)
+        while i < n:
+            if not _is_voice_wav_user(msgs[i]):
+                out.append(msgs[i])
+                i += 1
+                continue
+            # Collect a contiguous block of legacy voice turns
+            turns = 0
+            replies: list[str] = []
+            ts = str(msgs[i].get("created_at") or _utc_now_iso())
+            while i < n and _is_voice_wav_user(msgs[i]):
+                turns += 1
+                # Clean up throwaway voice-*.wav file from uploads dir
+                for a in msgs[i].get("attachments") or []:
+                    fp = _resolve_upload_path(a)
+                    if fp is not None and fp.name.startswith("aud-") and fp.suffix.lower() == ".wav":
+                        try:
+                            fp.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                i += 1
+                if i < n and msgs[i].get("role") == "assistant" and not msgs[i].get("voice_summary"):
+                    txt = str(msgs[i].get("content") or "").strip()
+                    if txt:
+                        replies.append(txt)
+                    ts = str(msgs[i].get("created_at") or ts)
+                    i += 1
+            merged = " ".join(r.replace("\n\n", " ").replace("\n", " ") for r in replies).strip()
+            if len(merged) > 220:
+                merged = merged[:217] + "…"
+            out.append(
+                {
+                    "id": f"vsum-legacy-{uuid.uuid4().hex[:6]}",
+                    "role": "assistant",
+                    "voice_summary": True,
+                    "content": f"📞 **语音通话小结**（共 {turns} 轮）\n\n{merged or '已完成语音沟通。'}",
+                    "created_at": ts,
+                }
+            )
+        return out
+
+    def _save_disk_locked(self) -> None:
+        try:
+            self._state_file.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "session_id": self._session_id,
+                "bootstrapped": self._bootstrapped,
+                "injected_persona_ver": self._injected_persona_ver,
+                "engine_pref": self._engine_pref,
+                "codex_model": self._codex_model,
+                "codex_thread_id": self._codex_thread_id,
+                "codex_bootstrapped": self._codex_bootstrapped,
+                "codex_persona_ver": self._codex_persona_ver,
+                "known_internal_ids": sorted(self._known_internal_ids)[-120:],
+                "used_tokens": self._used_tokens,
+                "context_size": self._context_size,
+                "messages": self._messages[-120:],
+                "updated_at": _utc_now_iso(),
+            }
+            tmp = self._state_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self._state_file)
+        except Exception:
+            pass
+
+    def get_known_internal_ids(self) -> set[str]:
+        with self._lock:
+            ids = set(self._known_internal_ids)
+            for sid in (
+                self._session_id,
+                self._voice_session_id,
+                self._codex_thread_id,
+                self._codex_voice_thread_id,
+            ):
+                if sid:
+                    ids.add(sid)
+            return ids
+
+    def _sync_known_internal_ids_bg(self) -> None:
+        ids = self.get_known_internal_ids()
+        if not ids:
+            return
+        for _ in range(5):
+            time.sleep(1.5)
+            ok_any = False
+            try:
+                base = self._daemon_url_fn().rstrip("/")
+                with httpx.Client(base_url=base, trust_env=False, timeout=3.0) as c:
+                    for sid in ids:
+                        r = c.post("/daemon/internal-id", json={"conv_id": sid})
+                        if r.status_code == 200:
+                            ok_any = True
+            except Exception:
+                ok_any = False
+            if ok_any:
+                return
+
+    def _register_internal_id(self, sid: str) -> None:
+        if not sid:
+            return
+        with self._lock:
+            added = sid not in self._known_internal_ids
+            self._known_internal_ids.add(sid)
+            if added:
+                self._save_disk_locked()
+        try:
+            base = self._daemon_url_fn().rstrip("/")
+            with httpx.Client(base_url=base, trust_env=False, timeout=3.0) as c:
+                c.post("/daemon/internal-id", json={"conv_id": sid})
+        except Exception:
+            pass
+
+    def _is_acp_alive(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None and self._initialized
+
+    def _ensure_acp_started(self) -> None:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None and self._initialized:
+                return
+            self._cleanup_process_locked()
+            agy = _find_agy_exe()
+            cmd = [agy, "acp", "--stdio", "--dangerously-skip-permissions"]
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                cwd=str(BASE_DIR),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+            )
+            self._initialized = False
+            proc = self._proc
+            threading.Thread(target=self._stdout_reader_loop, args=(proc,), daemon=True).start()
+            threading.Thread(target=self._stderr_reader_loop, args=(proc,), daemon=True).start()
+
+        self._rpc_call(
+            "initialize",
+            {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "zhongling-assistant", "version": "1.0.0"},
+            },
+            timeout=15.0,
+        )
+        with self._lock:
+            self._initialized = True
+
+    def _cleanup_process_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._initialized = False
+        self._connected = False
+        self._voice_connected = False
+        self._voice_session_id = ""
+        self._voice_bootstrapped = False
+        self._voice_applied_model = None
+        if proc is not None and proc.poll() is None:
+            try:
+                p = psutil.Process(proc.pid)
+                for ch in p.children(recursive=True):
+                    try:
+                        ch.terminate()
+                    except Exception:
+                        pass
+                p.terminate()
+                try:
+                    p.wait(timeout=3.0)
+                except psutil.TimeoutExpired:
+                    p.kill()
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        for fut in list(self._pending_rpc.values()):
+            if not fut.done():
+                fut.set_exception(RuntimeError("钟灵助理 ACP 连接已关闭"))
+        self._pending_rpc.clear()
+
+    def get_effective_engine(self) -> str:
+        avail = _detect_available_engines()
+        with self._lock:
+            pref = self._engine_pref
+        if pref == "codex":
+            return "codex"
+        if pref == "agy":
+            return "agy"
+        # auto: prefer agy when installed (preserves existing Zhongling default!), seamlessly fall back to codex
+        if avail.get("agy"):
+            return "agy"
+        if avail.get("codex"):
+            return "codex"
+        return "agy"
+
+    def get_engine_config(self) -> dict[str, Any]:
+        avail = _detect_available_engines()
+        eff = self.get_effective_engine()
+        with self._lock:
+            return {
+                "engine": self._engine_pref,
+                "effective_engine": eff,
+                "codex_model": self._codex_model,
+                "available_engines": avail,
+            }
+
+    def set_engine_config(self, engine: str | None = None, codex_model: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            if engine is not None:
+                e = str(engine).strip().lower()
+                if e not in ("auto", "agy", "codex"):
+                    raise ValueError("助理引擎仅支持 auto / agy / codex")
+                self._engine_pref = e
+            if codex_model is not None:
+                self._codex_model = str(codex_model).strip()
+            self._save_disk_locked()
+        return self.get_engine_config()
+
+    def _get_codex_client(self) -> AssistantCodexClient:
+        with self._lock:
+            if self._codex_client is None:
+                self._codex_client = AssistantCodexClient()
+            return self._codex_client
+
+    def _get_brand_name(self) -> str:
+        if self._brand_mgr is not None:
+            try:
+                nm = str((self._brand_mgr.get_config() or {}).get("name") or "").strip()
+                if nm:
+                    return nm
+            except Exception:
+                pass
+        return "Swarmunity"
+
+    def shutdown(self) -> None:
+        with self._lock:
+            smsg = self._streaming_message
+            if smsg and str(smsg.get("content") or "").strip():
+                self._messages.append(
+                    {
+                        "id": smsg.get("id") or f"asst-{uuid.uuid4().hex[:8]}",
+                        "role": "assistant",
+                        "content": str(smsg["content"]).strip(),
+                        "tools": list(smsg.get("tools") or []),
+                        "created_at": _utc_now_iso(),
+                    }
+                )
+            self._streaming_message = None
+            self._running = False
+            self._status_detail = ""
+            self._save_disk_locked()
+            self._cleanup_process_locked()
+            cc = self._codex_client
+            self._codex_client = None
+        if cc is not None:
+            try:
+                cc.shutdown()
+            except Exception:
+                pass
+
+    def _send_json(self, payload: dict[str, Any]) -> None:
+        proc = self._proc
+        if proc is None or proc.poll() is not None or proc.stdin is None:
+            raise RuntimeError("钟灵助理 ACP 进程未运行")
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        with self._write_lock:
+            proc.stdin.write(line)
+            proc.stdin.flush()
+
+    def _rpc_call(self, method: str, params: dict[str, Any], timeout: float | None = 30.0) -> dict[str, Any]:
+        with self._lock:
+            rpc_id = self._next_rpc_id
+            self._next_rpc_id += 1
+            fut: Future[dict[str, Any]] = Future()
+            self._pending_rpc[rpc_id] = fut
+        try:
+            self._send_json({"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params})
+            return fut.result(timeout=timeout)
+        finally:
+            with self._lock:
+                self._pending_rpc.pop(rpc_id, None)
+
+    def _rpc_notify(self, method: str, params: dict[str, Any]) -> None:
+        self._send_json({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def _stderr_reader_loop(self, proc: subprocess.Popen[str]) -> None:
+        assert proc.stderr is not None
+        for raw in proc.stderr:
+            line = raw.strip()
+            if not line:
+                continue
+            with self._lock:
+                self._last_stderr.append(line[:300])
+                if len(self._last_stderr) > 60:
+                    self._last_stderr = self._last_stderr[-60:]
+
+    def _stdout_reader_loop(self, proc: subprocess.Popen[str]) -> None:
+        assert proc.stdout is not None
+        try:
+            for raw in proc.stdout:
+                line = raw.strip()
+                if not line or not line.startswith("{"):
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(msg, dict):
+                    self._handle_rpc_message(msg)
+        finally:
+            with self._lock:
+                if self._proc is proc:
+                    self._initialized = False
+                    self._connected = False
+                    for fut in list(self._pending_rpc.values()):
+                        if not fut.done():
+                            tail = self._last_stderr[-1] if self._last_stderr else "助理进程已退出"
+                            fut.set_exception(RuntimeError(tail))
+                    self._pending_rpc.clear()
+
+    def _handle_rpc_message(self, msg: dict[str, Any]) -> None:
+        has_id = "id" in msg and msg["id"] is not None
+        method = msg.get("method")
+
+        if has_id and not method:
+            rpc_id = msg["id"]
+            with self._lock:
+                fut = self._pending_rpc.get(rpc_id)
+            if fut and not fut.done():
+                if "error" in msg and msg["error"] is not None:
+                    err = msg["error"]
+                    emsg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+                    fut.set_exception(RuntimeError(emsg))
+                else:
+                    fut.set_result(msg.get("result") or {})
+            return
+
+        if has_id and method:
+            # Always auto-allow tool calls (read_file on uploaded audio, python -m zhongling.ctl)
+            if method == "session/request_permission":
+                options = (msg.get("params") or {}).get("options") or []
+                chosen = "allow_once"
+                for pref in ("allow_always", "allow_once"):
+                    for o in options:
+                        if isinstance(o, dict) and o.get("kind") == pref and o.get("optionId"):
+                            chosen = str(o["optionId"])
+                            break
+                self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {"outcome": {"outcome": "selected", "optionId": chosen}},
+                    }
+                )
+            else:
+                self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "error": {"code": -32601, "message": f"Unsupported method: {method}"},
+                    }
+                )
+            return
+
+        if method == "session/update":
+            self._handle_session_update(msg.get("params") or {})
+
+    def _handle_session_update(self, params: dict[str, Any]) -> None:
+        sid = str(params.get("sessionId") or "")
+        upd = params.get("update") or {}
+        if not isinstance(upd, dict):
+            return
+        utype = str(upd.get("sessionUpdate") or upd.get("type") or "")
+
+        with self._lock:
+            is_voice_evt = bool(sid and self._voice_session_id and sid == self._voice_session_id)
+
+            if is_voice_evt:
+                if self._voice_summarizing:
+                    if utype == "agent_message_chunk":
+                        content = upd.get("content") or {}
+                        txt = content.get("text") if isinstance(content, dict) else str(content)
+                        if txt:
+                            self._voice_summary_buf += txt
+                    return
+                if utype == "agent_message_chunk":
+                    content = upd.get("content") or {}
+                    txt = content.get("text") if isinstance(content, dict) else str(content)
+                    if txt:
+                        if self._voice_streaming_message is None:
+                            self._voice_streaming_message = {
+                                "id": f"vasst-{uuid.uuid4().hex[:8]}",
+                                "role": "assistant",
+                                "content": "",
+                                "tools": [],
+                                "streaming": True,
+                                "created_at": _utc_now_iso(),
+                            }
+                        self._voice_streaming_message["content"] += txt
+                        self._voice_status_detail = "🔊 正在回复…"
+                elif utype == "agent_thought_chunk":
+                    if not self._voice_status_detail:
+                        self._voice_status_detail = "💭 正在思考…"
+                elif utype in ("tool_call", "tool_call_update"):
+                    if self._voice_streaming_message is None:
+                        self._voice_streaming_message = {
+                            "id": f"vasst-{uuid.uuid4().hex[:8]}",
+                            "role": "assistant",
+                            "content": "",
+                            "tools": [],
+                            "streaming": True,
+                            "created_at": _utc_now_iso(),
+                        }
+                    tc_id = str(upd.get("toolCallId") or upd.get("id") or uuid.uuid4().hex[:6])
+                    title = str(upd.get("title") or upd.get("name") or "")
+                    status = str(upd.get("status") or ("in_progress" if utype == "tool_call" else ""))
+                    tools = self._voice_streaming_message.setdefault("tools", [])
+                    existing = next((t for t in tools if t["id"] == tc_id), None)
+                    if existing:
+                        if title:
+                            existing["title"] = title
+                        if status:
+                            existing["status"] = status
+                    else:
+                        tools.append({"id": tc_id, "title": title or "tool", "status": status or "in_progress"})
+                    self._voice_status_detail = _friendly_tool_status(title)
+                return
+
+            if utype == "usage_update":
+                if "used" in upd:
+                    self._used_tokens = int(upd.get("used") or 0)
+                if "size" in upd:
+                    self._context_size = int(upd.get("size") or 0)
+            elif utype == "agent_message_chunk":
+                content = upd.get("content") or {}
+                txt = content.get("text") if isinstance(content, dict) else str(content)
+                if txt:
+                    if self._streaming_message is None:
+                        self._streaming_message = {
+                            "id": f"asst-{uuid.uuid4().hex[:8]}",
+                            "role": "assistant",
+                            "content": "",
+                            "tools": [],
+                            "streaming": True,
+                            "created_at": _utc_now_iso(),
+                        }
+                    self._streaming_message["content"] += txt
+                    tools = self._streaming_message.get("tools") or []
+                    has_sched = any(
+                        t.get("status") == "in_progress" and "schedule" in str(t.get("title") or "").lower()
+                        for t in tools
+                    )
+                    bname = self._get_brand_name()
+                    self._status_detail = "⏱ 后台定时等待中（发新消息可直接打断）" if has_sched else f"💬 {bname}正在回复…"
+            elif utype == "agent_thought_chunk":
+                if not self._status_detail or self._status_detail.endswith("正在思考…"):
+                    self._status_detail = "💭 正在思考…"
+            elif utype in ("tool_call", "tool_call_update"):
+                if self._streaming_message is None:
+                    self._streaming_message = {
+                        "id": f"asst-{uuid.uuid4().hex[:8]}",
+                        "role": "assistant",
+                        "content": "",
+                        "tools": [],
+                        "streaming": True,
+                        "created_at": _utc_now_iso(),
+                    }
+                tc_id = str(upd.get("toolCallId") or upd.get("id") or uuid.uuid4().hex[:6])
+                title = str(upd.get("title") or upd.get("name") or "")
+                status = str(upd.get("status") or ("in_progress" if utype == "tool_call" else ""))
+                tools = self._streaming_message.setdefault("tools", [])
+                existing = next((t for t in tools if t["id"] == tc_id), None)
+                if existing:
+                    if title:
+                        existing["title"] = title
+                    if status:
+                        existing["status"] = status
+                else:
+                    tools.append({"id": tc_id, "title": title or "tool", "status": status or "in_progress"})
+                self._status_detail = _friendly_tool_status(title)
+
+    def _ensure_session_ready(self, force_reconnect: bool = False) -> str:
+        with self._lock:
+            if not force_reconnect and self._session_id and self._connected and self._is_acp_alive():
+                return self._session_id
+            existing_sid = self._session_id
+
+        self._ensure_acp_started()
+        run_cwd = str(BASE_DIR)
+
+        if existing_sid:
+            for method in ("session/resume", "session/load"):
+                try:
+                    self._rpc_call(method, {"sessionId": existing_sid, "cwd": run_cwd, "mcpServers": []}, timeout=35.0)
+                    with self._lock:
+                        self._connected = True
+                    self._register_internal_id(existing_sid)
+                    return existing_sid
+                except Exception:
+                    continue
+
+        # No existing session (or old session missing on disk) -> create a fresh persistent session
+        res = self._rpc_call("session/new", {"cwd": run_cwd, "mcpServers": []}, timeout=25.0)
+        new_sid = str(res.get("sessionId") or "")
+        if not new_sid:
+            raise RuntimeError("钟灵助理 session/new 未返回 sessionId")
+        with self._lock:
+            self._session_id = new_sid
+            self._connected = True
+            self._bootstrapped = False
+            self._injected_persona_ver = -1
+            self._applied_model = None
+            self._save_disk_locked()
+        self._register_internal_id(new_sid)
+        return new_sid
+
+    def _apply_model_if_needed(self, sid: str, model: str | None, is_voice: bool = False) -> None:
+        clean_m = (model or "").strip()
+        if not clean_m:
+            return
+        cur_applied = self._voice_applied_model if is_voice else self._applied_model
+        if clean_m == cur_applied:
+            return
+        try:
+            self._rpc_call("session/set_model", {"sessionId": sid, "modelId": clean_m}, timeout=4.0)
+            if is_voice:
+                self._voice_applied_model = clean_m
+            else:
+                self._applied_model = clean_m
+        except Exception:
+            pass
+
+    def _ensure_voice_session_ready(self, model: str | None = None, force_new: bool = False) -> str:
+        """Maintain a lightweight, ultra-fast warm ACP session dedicated to voice chat."""
+        with self._lock:
+            need_rotate = self._voice_turns >= 18
+            if (
+                not force_new
+                and not need_rotate
+                and self._voice_session_id
+                and self._voice_connected
+                and self._is_acp_alive()
+            ):
+                sid = self._voice_session_id
+                old_vsid = ""
+            else:
+                old_vsid = self._voice_session_id if (self._voice_connected and self._is_acp_alive()) else ""
+                sid = ""
+        if sid:
+            self._apply_model_if_needed(sid, model, is_voice=True)
+            return sid
+
+        self._ensure_acp_started()
+        if old_vsid:
+            try:
+                self._rpc_call("session/close", {"sessionId": old_vsid}, timeout=4.0)
+            except Exception:
+                pass
+        res = self._rpc_call("session/new", {"cwd": str(BASE_DIR), "mcpServers": []}, timeout=20.0)
+        new_sid = str(res.get("sessionId") or "")
+        if not new_sid:
+            raise RuntimeError("语音快速会话 session/new 未返回 sessionId")
+        with self._lock:
+            self._voice_session_id = new_sid
+            self._voice_connected = True
+            self._voice_bootstrapped = False
+            self._voice_persona_ver = -1
+            self._voice_applied_model = None
+            self._voice_turns = 0
+        self._register_internal_id(new_sid)
+        self._apply_model_if_needed(new_sid, model, is_voice=True)
+        return new_sid
+
+    def warm_voice_session(self, model: str | None = None) -> dict[str, Any]:
+        """Pre-warm the lightweight fast voice session when the user opens Voice Call."""
+        if self.get_effective_engine() == "codex":
+            cc = self._get_codex_client()
+            with self._lock:
+                existing = self._codex_voice_thread_id
+                cmodel = self._codex_model
+            tid, is_new = cc.ensure_thread(existing_tid=existing, model=cmodel or None)
+            with self._lock:
+                self._codex_voice_thread_id = tid
+                if is_new:
+                    self._codex_voice_bootstrapped = False
+            self._register_internal_id(tid)
+            return {"ok": True, "engine": "codex", "voice_session_id": tid, "model": cmodel or "codex-default"}
+        sid = self._ensure_voice_session_ready(model=model)
+        return {"ok": True, "engine": "agy", "voice_session_id": sid, "model": self._voice_applied_model or model or ""}
+
+    def _build_voice_bootstrap_prefix(self) -> tuple[str, int]:
+        persona_block = ""
+        persona_ver = 0
+        if self._persona_mgr is not None:
+            try:
+                snap = self._persona_mgr.get_snapshot()
+                persona_ver = int((snap.get("persona") or {}).get("version") or 0)
+                persona_block = self._persona_mgr.build_persona_prompt() or ""
+            except Exception:
+                pass
+
+        recent_lines: list[str] = []
+        with self._lock:
+            tail = [m for m in self._messages[-8:] if str(m.get("content") or "").strip()][-4:]
+        for m in tail:
+            who = "用户" if m.get("role") == "user" else "你"
+            recent_lines.append(f"- {who}：{str(m.get('content') or '').strip()[:120]}")
+        recent_ctx = ("\n最近几句上下文：\n" + "\n".join(recent_lines)) if recent_lines else ""
+
+        brand_name = self._get_brand_name()
+        guide = (
+            "[ZHONGLING_VOICE_CALL]\n"
+            f"你是「{brand_name}」，正在和用户实时语音聊天（大概率在开车）。\n"
+            "1. 回复必须像真人打电话：自然松弛、口语简短（1~2句，20~55字为佳），绝不用播音腔、Markdown、编号、括号注释或代码块。\n"
+            "2. 用户的语音已直接作为音频传给你，直接听并直接开口回复——闲聊时绝不要调任何工具！\n"
+            f"3. 只有当用户明确要求查/控后台 session 时，才在 `{BASE_DIR}` 运行 `python -m zhongling.ctl <status|send|watch|...>`，查完用 1~2 句口语报结果。\n"
+            f"{recent_ctx}\n"
+            f"{persona_block}"
+        ).strip()
+        return guide, persona_ver
+
+    def _build_bootstrap_prefix(self) -> tuple[str, int]:
+        persona_block = ""
+        persona_ver = 0
+        if self._persona_mgr is not None:
+            try:
+                snap = self._persona_mgr.get_snapshot()
+                persona_ver = int((snap.get("persona") or {}).get("version") or 0)
+                persona_block = self._persona_mgr.build_persona_prompt() or ""
+            except Exception:
+                pass
+
+        brand_name = self._get_brand_name()
+        guide = f"""[ZHONGLING_ASSISTANT_BOOTSTRAP]
+你是「{brand_name}」，用户的常驻个人聊天搭档兼多 Agent 指挥助理。
+你拥有完整的多轮长期记忆，可以像 Gemini Chat 一样陪用户聊任何话题（聊音乐、听用户自己做的歌、聊灵感、随口吐槽），同时也拥有按需操控本机全部 agy / Codex 会话的能力。
+
+【核心分寸 — 闲聊和干活彻底分开】
+1. **闲聊、吐槽、听歌时**：像一个松弛、机灵的熟人正常聊天就行。**严禁主动去查或硬扯后台跑着什么 session**，也别写端着的小作文或每轮机械抛“A 还是 B”二选一。
+2. **听歌 / 音频分析**：只要用户发来音频文件（消息里会附上 `[用户附带音频: 绝对路径]`），**务必先调用 `read_file` 直接聆听该音频文件**（底层多模态模型原生能听懂旋律、人声、编曲、混音、乐器、情绪和段落结构），听完后再给出真诚、有细节的反馈——绝对不要没听就瞎编。如果用户提到电脑上某个本地音频路径，也直接用 `read_file` 去听。
+3. **按需查状态 / 管会话 / 改形象（仅在用户问工作或明确下指令时才调用！）**：
+   你在 `{BASE_DIR}` 下可以直接运行 `python -m zhongling.ctl <子命令>` 获取 100% 实时状态或执行管理动作（严禁编造状态）：
+   - `python -m zhongling.ctl status` ：查看全部托管会话实时状态（注意：静态手动卡不算“等你输入”的对话）
+   - `python -m zhongling.ctl unmanaged` ：扫描未托管的 agy / Codex 历史和外部终端会话
+   - `python -m zhongling.ctl preview <session_id> [--engine agy|codex]` ：只读查阅任意会话对话记录
+   - `python -m zhongling.ctl send <work_id或标题关键字> "<消息>"` ：向托管会话发指令（休眠会自动唤醒并回到活跃区）
+   - `python -m zhongling.ctl wake|hibernate|cancel|remove <work_id>` ：唤醒回活跃区 / 休眠放一放（暂挂、归档、休眠统一为休眠） / 打断 / 移出面板
+   - `python -m zhongling.ctl watch --after <源work_id或标题> [--then-send <目标work_id或标题> --prompt "<触发后发送的指令>"]` ：挂一个**非阻塞后台盯盘**（秒返回，源会话跑完后由服务端自动发消息给目标会话并回报）
+   - `python -m zhongling.ctl watchers` / `unwatch <watcher_id>` ：查看或取消后台盯盘
+   - `python -m zhongling.ctl create --cwd "<目录>" [--engine agy|codex] [--title "..."] [--project "..."] [--prompt "..."]` ：新建托管会话
+   - `python -m zhongling.ctl adopt|fork <session_id> [--engine agy|codex] [--cwd "..."] [--title "..."]` ：接管或安全分叉未托管会话
+   - `python -m zhongling.ctl delete <session_id> [--engine agy|codex]` ：永久删除会话（**严禁擅自删除，仅在用户明确要求删特定会话时才用**）
+   - `python -m zhongling.ctl idea|note|rename <work_id> "<内容>"` / `stage <work_id> active|paused|done|archived` / `manual --title "..."`
+   - `python -m zhongling.ctl usage` ：查看 agy & Codex 用量额度
+   - `python -m zhongling.ctl style` / `style-add --trigger "..." --pattern "..."` / `style-del <rule_id>` / `style-learn` ：读写思维镜像
+   - `python -m zhongling.ctl persona` / `persona-set --summary "..."` ：读写助理说话风格
+   - `python -m zhongling.ctl brand` / `brand-set --name "<新名字>" [--undercover-name "<卧底名>"]` / `brand-image --slot portrait|avatar|undercover_portrait|undercover_avatar --file "<图片路径>" [--auto-avatar] [--no-remove-bg]` / `brand-reset` ：自定义助理名称、立绘（自动抠透明底）、头像与卧底皮肤（**仅在用户明确要求更换形象或改名时才调用，平时严禁擅自修改现有形象与人格！**）
+   - `python -m zhongling.ctl assistant-engine auto|agy|codex` ：切换本助理底层引擎
+4. **严禁在本助理会话里调用内置 `schedule` 工具或 `sleep` 循环盯盘**（那会卡住当前聊天轮次导致用户输入框被锁死在停止按钮！需要「等某个 session 跑完再通知另一个/提醒我」时，一律用上面的 `python -m zhongling.ctl watch ...`，挂完立刻结束本轮回复）。
+5. 严禁修改项目源码文件或杀掉 `3722` 进程；只做聊天、听音频、查状态或通过 `zhongling.ctl` 操作。
+{chr(10) + persona_block if persona_block else ""}
+[/ZHONGLING_ASSISTANT_BOOTSTRAP]"""
+        return guide, persona_ver
+
+    def _build_persona_delta_if_changed(self) -> tuple[str, int]:
+        if self._persona_mgr is None:
+            return "", self._injected_persona_ver
+        try:
+            snap = self._persona_mgr.get_snapshot()
+            ver = int((snap.get("persona") or {}).get("version") or 0)
+            if ver == self._injected_persona_ver:
+                return "", ver
+            block = self._persona_mgr.build_persona_prompt() or "（已恢复默认风格）"
+            return f"[助理说话风格已更新为 v{ver}，后续请自然遵循]\n{block}\n", ver
+        except Exception:
+            return "", self._injected_persona_ver
+
+    def append_system_notice(self, content: str) -> dict[str, Any]:
+        """Append a lightweight server-side notice (e.g. background watcher triggered) without blocking turns."""
+        clean = str(content or "").strip()
+        if not clean:
+            return self.get_state()
+        with self._lock:
+            self._messages.append(
+                {
+                    "id": f"sys-{uuid.uuid4().hex[:8]}",
+                    "role": "assistant",
+                    "content": clean,
+                    "created_at": _utc_now_iso(),
+                }
+            )
+            self._save_disk_locked()
+            return self.get_state()
+
+    def get_voice_state(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "running": self._voice_running,
+                "status_detail": self._voice_status_detail,
+                "last_error": self._voice_last_error,
+                "streaming_message": dict(self._voice_streaming_message) if self._voice_streaming_message else None,
+                "last_reply": dict(self._voice_last_reply) if self._voice_last_reply else None,
+                "turns_count": len(self._voice_call_turns),
+                "turn_seq": self._voice_turn_seq,
+                "summarizing": self._voice_summarizing,
+            }
+
+    def cancel_voice(self) -> dict[str, Any]:
+        with self._lock:
+            vsid = self._voice_session_id
+            cvtid = self._codex_voice_thread_id
+            running = self._voice_running
+            if running:
+                self._voice_status_detail = "正在停止…"
+        if running:
+            if self.get_effective_engine() == "codex" and self._codex_client and cvtid:
+                self._codex_client.interrupt(cvtid)
+            elif vsid and self._is_acp_alive():
+                try:
+                    self._rpc_notify("session/cancel", {"sessionId": vsid})
+                except Exception:
+                    pass
+        return self.get_voice_state()
+
+    def send_voice_turn(
+        self,
+        text: str = "",
+        audio_bytes: bytes | None = None,
+        audio_mime: str = "audio/wav",
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Run an isolated low-latency voice turn in RAM (zero audio cards or per-turn clutter in main chat!)."""
+        clean_msg = (text or "").strip()
+        if not clean_msg and not audio_bytes:
+            raise ValueError("语音内容为空")
+
+        with self._lock:
+            is_run = self._voice_running
+        if is_run:
+            self.cancel_voice()
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                with self._lock:
+                    if not self._voice_running:
+                        break
+                time.sleep(0.05)
+
+        with self._lock:
+            if self._voice_running:
+                raise ValueError("上一句语音仍在处理中，请稍候")
+            now = _utc_now_iso()
+            self._voice_turn_seq += 1
+            seq = self._voice_turn_seq
+            self._voice_running = True
+            self._voice_last_error = ""
+            self._voice_status_detail = "🎧 正在听你说…" if audio_bytes else "🎙 正在组织回复…"
+            self._voice_streaming_message = {
+                "id": f"vasst-{seq}-{uuid.uuid4().hex[:6]}",
+                "role": "assistant",
+                "content": "",
+                "tools": [],
+                "streaming": True,
+                "turn_seq": seq,
+                "created_at": now,
+            }
+            snap = self.get_voice_state()
+
+        threading.Thread(
+            target=self._run_voice_turn_worker,
+            args=(clean_msg, audio_bytes, audio_mime, model, seq),
+            name="zl-voice-turn",
+            daemon=True,
+        ).start()
+        return snap
+
+    def _run_voice_turn_worker(
+        self,
+        clean_msg: str,
+        audio_bytes: bytes | None,
+        audio_mime: str,
+        model: str | None,
+        seq: int,
+    ) -> None:
+        try:
+            if self.get_effective_engine() == "codex":
+                if not clean_msg and audio_bytes:
+                    raise RuntimeError("当前助理引擎为 Codex，暂不支持直接听原声 WAV；请在「⚙ 音色 → 进阶」配置云端 Whisper STT，或在设置里把助理引擎切回 agy。")
+                cc = self._get_codex_client()
+                with self._lock:
+                    existing = self._codex_voice_thread_id
+                    cmodel = self._codex_model
+                    need_boot = not self._codex_voice_bootstrapped
+                tid, is_new = cc.ensure_thread(existing_tid=existing, model=cmodel or None)
+                if is_new:
+                    need_boot = True
+                with self._lock:
+                    self._codex_voice_thread_id = tid
+                self._register_internal_id(tid)
+                parts: list[str] = []
+                if need_boot:
+                    boot_txt, _ = self._build_voice_bootstrap_prefix()
+                    parts.append(boot_txt)
+                else:
+                    parts.append("[语音通话：口语简短回1~2句，像熟人打电话，不用Markdown或列表；闲聊不调工具。]")
+                parts.append(clean_msg)
+
+                def _on_vdelta(delta: str) -> None:
+                    with self._lock:
+                        if self._voice_streaming_message is not None:
+                            self._voice_streaming_message["content"] += delta
+                            self._voice_status_detail = "🔊 正在回复…"
+
+                def _on_vtool(tc_id: str, title: str, st: str) -> None:
+                    with self._lock:
+                        if self._voice_streaming_message is not None:
+                            tools = self._voice_streaming_message.setdefault("tools", [])
+                            ex = next((t for t in tools if t["id"] == tc_id), None)
+                            if ex:
+                                ex["title"] = title
+                                ex["status"] = st
+                            else:
+                                tools.append({"id": tc_id, "title": title, "status": st})
+                            self._voice_status_detail = _friendly_tool_status(title)
+
+                full_txt, _ = cc.run_turn(
+                    tid,
+                    "\n\n".join(parts),
+                    model=cmodel or None,
+                    on_text_delta=_on_vdelta,
+                    on_tool_update=_on_vtool,
+                )
+                with self._lock:
+                    self._codex_voice_bootstrapped = True
+                    smsg = self._voice_streaming_message
+                    self._voice_streaming_message = None
+                    reply_txt = (str((smsg or {}).get("content") or "") or full_txt).strip()
+                    tools = list((smsg or {}).get("tools") or [])
+                    now = _utc_now_iso()
+                    self._voice_last_reply = {
+                        "id": (smsg or {}).get("id") or f"vasst-{seq}",
+                        "turn_seq": seq,
+                        "content": reply_txt,
+                        "tools": tools,
+                        "error": False,
+                        "created_at": now,
+                    }
+                    if reply_txt or clean_msg:
+                        self._voice_call_turns.append(
+                            {
+                                "user": clean_msg or "(语音)",
+                                "assistant": reply_txt,
+                                "tools": [str(t.get("title") or "")[:80] for t in tools],
+                                "created_at": now,
+                            }
+                        )
+                    self._voice_running = False
+                    self._voice_status_detail = ""
+                    self._voice_last_error = ""
+                return
+
+            sid = self._ensure_voice_session_ready(model=model)
+            with self._lock:
+                need_boot = not self._voice_bootstrapped
+
+            parts: list[str] = []
+            persona_ver = self._voice_persona_ver
+            if need_boot:
+                boot_txt, persona_ver = self._build_voice_bootstrap_prefix()
+                parts.append(boot_txt)
+            else:
+                parts.append("[语音通话：口语简短回1~2句，像熟人打电话，不用Markdown或列表；闲聊不调工具。]")
+
+            if clean_msg:
+                parts.append(clean_msg)
+            else:
+                parts.append("直接听这段语音并用自然口语简短回应。")
+
+            blocks: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(parts)}]
+            if audio_bytes:
+                b64 = base64.b64encode(audio_bytes).decode("ascii")
+                blocks.append({"type": "audio", "mimeType": audio_mime or "audio/wav", "data": b64})
+
+            try:
+                self._rpc_call("session/prompt", {"sessionId": sid, "prompt": blocks}, timeout=None)
+            except Exception as first_exc:
+                with self._lock:
+                    had_out = bool(self._voice_streaming_message and self._voice_streaming_message.get("content"))
+                if not had_out and _RETRYABLE_RE.search(str(first_exc or "")):
+                    time.sleep(0.4)
+                    sid = self._ensure_voice_session_ready(model=model, force_new=True)
+                    boot_txt, persona_ver = self._build_voice_bootstrap_prefix()
+                    retry_blocks: list[dict[str, Any]] = [
+                        {"type": "text", "text": f"{boot_txt}\n\n{clean_msg or '直接听这段语音并用自然口语简短回应。'}"}
+                    ]
+                    if audio_bytes:
+                        retry_blocks.append({"type": "audio", "mimeType": audio_mime or "audio/wav", "data": base64.b64encode(audio_bytes).decode("ascii")})
+                    self._rpc_call("session/prompt", {"sessionId": sid, "prompt": retry_blocks}, timeout=None)
+                else:
+                    raise
+
+            with self._lock:
+                self._voice_bootstrapped = True
+                self._voice_persona_ver = persona_ver
+                self._voice_turns += 1
+                smsg = self._voice_streaming_message
+                self._voice_streaming_message = None
+                reply_txt = str((smsg or {}).get("content") or "").strip()
+                tools = list((smsg or {}).get("tools") or [])
+                now = _utc_now_iso()
+                self._voice_last_reply = {
+                    "id": (smsg or {}).get("id") or f"vasst-{seq}",
+                    "turn_seq": seq,
+                    "content": reply_txt,
+                    "tools": tools,
+                    "error": False,
+                    "created_at": now,
+                }
+                if reply_txt or clean_msg:
+                    self._voice_call_turns.append(
+                        {
+                            "user": clean_msg or "(语音)",
+                            "assistant": reply_txt,
+                            "tools": [str(t.get("title") or "")[:80] for t in tools],
+                            "created_at": now,
+                        }
+                    )
+                self._voice_running = False
+                self._voice_status_detail = ""
+                self._voice_last_error = ""
+        except Exception as exc:
+            err = str(exc).strip() or type(exc).__name__
+            with self._lock:
+                self._voice_streaming_message = None
+                self._voice_last_reply = {
+                    "id": f"verr-{seq}",
+                    "turn_seq": seq,
+                    "content": f"语音调用出错：{err}",
+                    "error": True,
+                    "created_at": _utc_now_iso(),
+                }
+                self._voice_running = False
+                self._voice_status_detail = ""
+                self._voice_last_error = err
+                if "session not found" in err.lower() or not self._is_acp_alive():
+                    self._voice_connected = False
+
+    def end_voice_call(self, model: str | None = None) -> dict[str, Any]:
+        """End current voice call and summarize the entire call into ONE clean paragraph in main chat."""
+        with self._lock:
+            turns = list(self._voice_call_turns)
+            is_run = self._voice_running
+            self._voice_call_turns = []
+            self._voice_last_reply = None
+            self._voice_streaming_message = None
+        if is_run:
+            self.cancel_voice()
+        if not turns:
+            return {"ok": True, "summarizing": False, "turns": 0}
+
+        turn_count = len(turns)
+        placeholder_id = f"vsum-{uuid.uuid4().hex[:8]}"
+        with self._lock:
+            self._messages.append(
+                {
+                    "id": placeholder_id,
+                    "role": "assistant",
+                    "voice_summary": True,
+                    "content": f"📞 **语音通话小结**（共 {turn_count} 轮）\n\n正在整理刚才的通话内容…",
+                    "created_at": _utc_now_iso(),
+                }
+            )
+            self._save_disk_locked()
+
+        threading.Thread(
+            target=self._summarize_voice_call_worker,
+            args=(turns, placeholder_id, model),
+            name="zl-voice-summary",
+            daemon=True,
+        ).start()
+        return {"ok": True, "summarizing": True, "turns": turn_count, "message_id": placeholder_id}
+
+    def _summarize_voice_call_worker(
+        self,
+        turns: list[dict[str, Any]],
+        placeholder_id: str,
+        model: str | None,
+    ) -> None:
+        summary_text = ""
+        try:
+            # Wait briefly if a cancelled voice turn is winding down
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                with self._lock:
+                    if not self._voice_running:
+                        break
+                time.sleep(0.08)
+
+            sid = self._ensure_voice_session_ready(model=model)
+            with self._lock:
+                self._voice_summarizing = True
+                self._voice_summary_buf = ""
+
+            prompt = (
+                "刚才这通语音已经挂断。请用**一段自然连贯的话**（60~150字，不要用标题、项目符号、编号列表或代码块），"
+                "客观简洁地总结我们这通电话聊了什么、你帮用户查询或转达/操作了哪些后台任务以及结果，方便用户之后在文字聊天里一目了然地回看。"
+                "不要调用任何工具，直接输出那一段总结。"
+            )
+            try:
+                self._rpc_call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]}, timeout=25.0)
+            finally:
+                with self._lock:
+                    summary_text = self._voice_summary_buf.strip()
+                    self._voice_summarizing = False
+                    self._voice_summary_buf = ""
+        except Exception:
+            with self._lock:
+                self._voice_summarizing = False
+                self._voice_summary_buf = ""
+
+        if not summary_text:
+            # Graceful fallback summary from collected assistant replies
+            replies = [str(t.get("assistant") or "").strip() for t in turns if str(t.get("assistant") or "").strip()]
+            summary_text = " ".join(replies[-3:])[:220] or "已完成本次语音通话。"
+
+        final_content = f"📞 **语音通话小结**（共 {len(turns)} 轮）\n\n{summary_text}"
+        with self._lock:
+            updated = False
+            for m in self._messages:
+                if m.get("id") == placeholder_id:
+                    m["content"] = final_content
+                    updated = True
+                    break
+            if not updated:
+                self._messages.append(
+                    {
+                        "id": placeholder_id,
+                        "role": "assistant",
+                        "voice_summary": True,
+                        "content": final_content,
+                        "created_at": _utc_now_iso(),
+                    }
+                )
+            self._save_disk_locked()
+
+    def get_state(self) -> dict[str, Any]:
+        eng_cfg = self.get_engine_config()
+        eff = eng_cfg["effective_engine"]
+        with self._lock:
+            msgs = [dict(m) for m in self._messages]
+            stream_msg = dict(self._streaming_message) if self._streaming_message is not None else None
+            is_conn = (
+                bool(self._codex_client and self._codex_client.is_alive())
+                if eff == "codex"
+                else (self._connected and self._is_acp_alive())
+            )
+            return {
+                "messages": msgs,
+                "running": self._running,
+                "status_detail": self._status_detail,
+                "last_error": self._last_error,
+                "streaming_message": stream_msg,
+                "session_id": self._codex_thread_id if eff == "codex" else self._session_id,
+                "connected": is_conn,
+                "used_tokens": self._used_tokens,
+                "context_size": self._context_size,
+                "engine": eng_cfg["engine"],
+                "effective_engine": eff,
+                "codex_model": eng_cfg["codex_model"],
+                "available_engines": eng_cfg["available_engines"],
+            }
+
+    def send_message(
+        self,
+        message: str = "",
+        attachments: list[dict[str, Any]] | None = None,
+        model: str | None = None,
+        voice_mode: bool = False,
+        interrupt_if_running: bool = False,
+    ) -> dict[str, Any]:
+        clean_msg = (message or "").strip()
+        clean_atts = [a for a in (attachments or []) if isinstance(a, dict) and a.get("url")]
+        if not clean_msg and not clean_atts:
+            raise ValueError("请输入文字，或附带一首歌 / 一张图片")
+
+        if interrupt_if_running:
+            with self._lock:
+                is_run = self._running
+            if is_run:
+                self.cancel()
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    with self._lock:
+                        if not self._running:
+                            break
+                    time.sleep(0.06)
+
+        with self._lock:
+            if self._running:
+                raise ValueError(f"{self._get_brand_name()}正在回复上一句，请稍等或点「⏹ 停止」")
+            now = _utc_now_iso()
+            user_entry: dict[str, Any] = {
+                "id": f"u-{uuid.uuid4().hex[:8]}",
+                "role": "user",
+                "content": clean_msg,
+                "attachments": [
+                    {
+                        "id": str(a.get("id") or uuid.uuid4().hex[:6]),
+                        "kind": str(a.get("kind") or "image"),
+                        "url": str(a.get("url") or ""),
+                        "name": str(a.get("name") or "附件"),
+                        "mime_type": str(a.get("mime_type") or ""),
+                        "size": int(a.get("size") or 0),
+                    }
+                    for a in clean_atts
+                ],
+                "created_at": now,
+            }
+            if voice_mode:
+                user_entry["voice"] = True
+            self._messages.append(user_entry)
+            self._running = True
+            self._last_error = ""
+            has_audio = any(a.get("kind") == "audio" for a in clean_atts)
+            self._status_detail = (
+                "🎧 正在听你的语音…"
+                if has_audio and voice_mode
+                else "🎧 准备听你发的音频…"
+                if has_audio
+                else "🎙 正在组织回复…"
+                if voice_mode
+                else f"{self._get_brand_name()}正在思考…"
+            )
+            self._streaming_message = {
+                "id": f"asst-{uuid.uuid4().hex[:8]}",
+                "role": "assistant",
+                "content": "",
+                "tools": [],
+                "streaming": True,
+                "voice": bool(voice_mode),
+                "created_at": now,
+            }
+            self._save_disk_locked()
+            snap = self.get_state()
+
+        threading.Thread(
+            target=self._run_turn,
+            args=(clean_msg, clean_atts, model, voice_mode),
+            name="zl-assistant-turn",
+            daemon=True,
+        ).start()
+        return snap
+
+    def run_briefing(self, model: str | None = None) -> dict[str, Any]:
+        prompt = (
+            "请先运行 `python -m zhongling.ctl status` 和 `python -m zhongling.ctl unmanaged`，"
+            "然后给我一份简短直接的巡检简报：先说真正在等我输入的 Agent 会话（静态手动卡别算进去），"
+            "再提运行中/休眠的和值得注意的未托管会话，最后给个处理顺序建议。"
+        )
+        return self.send_message(message=prompt, attachments=[], model=model)
+
+    def _build_prompt_blocks(
+        self,
+        clean_msg: str,
+        attachments: list[dict[str, Any]],
+        include_bootstrap: bool,
+        voice_mode: bool = False,
+    ) -> tuple[list[dict[str, Any]], int]:
+        parts: list[str] = []
+        new_persona_ver = self._voice_persona_ver if voice_mode else self._injected_persona_ver
+
+        if include_bootstrap:
+            boot_txt, new_persona_ver = (
+                self._build_voice_bootstrap_prefix() if voice_mode else self._build_bootstrap_prefix()
+            )
+            parts.append(boot_txt)
+        else:
+            delta_txt, new_persona_ver = self._build_persona_delta_if_changed()
+            if delta_txt:
+                parts.append(delta_txt)
+
+        if voice_mode and not include_bootstrap:
+            parts.append("[语音通话：口语简短回1~2句，像熟人打电话，不用Markdown或列表；闲聊不调工具。]")
+
+        acp_media_blocks: list[dict[str, Any]] = []
+        audio_notes: list[str] = []
+
+        for att in attachments:
+            kind = str(att.get("kind") or "")
+            fpath = _resolve_upload_path(att)
+            if fpath is None:
+                continue
+            name = str(att.get("name") or fpath.name)
+            mime = str(att.get("mime_type") or "")
+            if kind == "audio":
+                try:
+                    fsize = fpath.stat().st_size
+                except Exception:
+                    fsize = 0
+                if voice_mode and 0 < fsize <= 2 * 1024 * 1024:
+                    try:
+                        b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
+                        acp_media_blocks.append({"type": "audio", "mimeType": mime or "audio/wav", "data": b64})
+                        continue
+                    except Exception:
+                        pass
+                audio_notes.append(f"[用户附带音频（请务必先用 read_file 聆听再回应）: {fpath} （文件名：{name}）]")
+            elif kind == "image":
+                try:
+                    b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
+                    acp_media_blocks.append({"type": "image", "mimeType": mime or "image/png", "data": b64})
+                    audio_notes.append(f"[用户附带本地图片路径（如需设为立绘/头像可直接传给 ctl brand-image --file）: {fpath} （文件名：{name}）]")
+                except Exception:
+                    audio_notes.append(f"[用户附带图片: {fpath} （文件名：{name}）]")
+
+        if audio_notes:
+            parts.append("\n".join(audio_notes))
+        if clean_msg:
+            parts.append(clean_msg)
+        elif voice_mode and any(b.get("type") == "audio" for b in acp_media_blocks):
+            parts.append("直接听这段语音并用自然口语简短回应。")
+        elif audio_notes:
+            parts.append(
+                "听一下我刚说的话并直接自然回应我。" if voice_mode else "听听我刚发的这首歌/音频，跟我聊聊你的真实感受吧。"
+            )
+        elif any(b.get("type") == "image" for b in acp_media_blocks):
+            parts.append("看看我刚发的图。")
+
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(parts)}]
+        blocks.extend(acp_media_blocks)
+        return blocks, new_persona_ver
+
+    def _run_codex_turn(
+        self,
+        clean_msg: str,
+        attachments: list[dict[str, Any]],
+        voice_mode: bool = False,
+    ) -> None:
+        cc = self._get_codex_client()
+        with self._lock:
+            existing_tid = self._codex_thread_id
+            cmodel = self._codex_model
+            need_boot = not self._codex_bootstrapped
+            self._active_turn_engine = "codex"
+
+        tid, is_new = cc.ensure_thread(existing_tid=existing_tid, model=cmodel or None)
+        if is_new:
+            need_boot = True
+        with self._lock:
+            self._codex_thread_id = tid
+            self._active_turn_sid = tid
+            if is_new:
+                self._codex_bootstrapped = False
+                self._codex_persona_ver = -1
+            self._save_disk_locked()
+        self._register_internal_id(tid)
+
+        parts: list[str] = []
+        persona_ver = self._codex_persona_ver
+        if need_boot:
+            boot_txt, persona_ver = self._build_bootstrap_prefix()
+            parts.append(boot_txt)
+        else:
+            delta_txt, persona_ver = self._build_persona_delta_if_changed()
+            if delta_txt:
+                parts.append(delta_txt)
+
+        img_paths: list[str] = []
+        notes: list[str] = []
+        for att in attachments:
+            kind = str(att.get("kind") or "")
+            fpath = _resolve_upload_path(att)
+            if fpath is None:
+                continue
+            name = str(att.get("name") or fpath.name)
+            if kind == "image":
+                img_paths.append(str(fpath))
+                notes.append(f"[用户附带本地图片路径（如需设为立绘/头像可直接用于 ctl brand-image --file）: {fpath} （文件名：{name}）]")
+            elif kind == "audio":
+                notes.append(f"[用户附带音频文件（注：当前 Codex 引擎不支持直接听音频，可如实告知用户切回 agy 引擎来听歌）: {fpath}]")
+        if notes:
+            parts.append("\n".join(notes))
+        if clean_msg:
+            parts.append(clean_msg)
+        elif img_paths:
+            parts.append("看看我刚发的图。")
+
+        def _on_delta(delta: str) -> None:
+            with self._lock:
+                if self._streaming_message is not None:
+                    self._streaming_message["content"] += delta
+                    self._status_detail = f"💬 {self._get_brand_name()}正在回复…"
+
+        def _on_tool(tc_id: str, title: str, st: str) -> None:
+            with self._lock:
+                if self._streaming_message is not None:
+                    tools = self._streaming_message.setdefault("tools", [])
+                    ex = next((t for t in tools if t["id"] == tc_id), None)
+                    if ex:
+                        ex["title"] = title
+                        ex["status"] = st
+                    else:
+                        tools.append({"id": tc_id, "title": title, "status": st})
+                    self._status_detail = _friendly_tool_status(title)
+
+        full_text, stop_reason = cc.run_turn(
+            tid,
+            "\n\n".join(parts),
+            image_paths=img_paths,
+            model=cmodel or None,
+            on_text_delta=_on_delta,
+            on_tool_update=_on_tool,
+        )
+        with self._lock:
+            self._codex_bootstrapped = True
+            self._codex_persona_ver = persona_ver
+            self._active_turn_sid = ""
+            self._active_turn_engine = ""
+            smsg = self._streaming_message
+            self._streaming_message = None
+            text = (str((smsg or {}).get("content") or "") or full_text).strip()
+            tools = list((smsg or {}).get("tools") or [])
+            if text or tools:
+                self._messages.append(
+                    {
+                        "id": (smsg or {}).get("id") or f"asst-{uuid.uuid4().hex[:8]}",
+                        "role": "assistant",
+                        "content": text or ("（已停止生成）" if stop_reason == "cancelled" else "（已完成操作）"),
+                        "tools": tools,
+                        "created_at": _utc_now_iso(),
+                    }
+                )
+            self._running = False
+            self._status_detail = ""
+            self._last_error = ""
+            self._save_disk_locked()
+
+    def _run_turn(
+        self,
+        clean_msg: str,
+        attachments: list[dict[str, Any]],
+        model: str | None,
+        voice_mode: bool = False,
+    ) -> None:
+        try:
+            if self.get_effective_engine() == "codex":
+                self._run_codex_turn(clean_msg, attachments, voice_mode=voice_mode)
+                return
+            with self._lock:
+                self._active_turn_engine = "agy"
+            if voice_mode:
+                sid = self._ensure_voice_session_ready(model=model)
+            else:
+                sid = self._ensure_session_ready()
+                self._apply_model_if_needed(sid, model, is_voice=False)
+            with self._lock:
+                self._active_turn_sid = sid
+                need_boot = (not self._voice_bootstrapped) if voice_mode else (not self._bootstrapped)
+            blocks, persona_ver = self._build_prompt_blocks(
+                clean_msg, attachments, include_bootstrap=need_boot, voice_mode=voice_mode
+            )
+
+            try:
+                res = self._rpc_call("session/prompt", {"sessionId": sid, "prompt": blocks}, timeout=None)
+            except Exception as first_exc:
+                with self._lock:
+                    had_out = bool(
+                        self._streaming_message
+                        and (self._streaming_message.get("content") or self._streaming_message.get("tools"))
+                    )
+                if not had_out and _RETRYABLE_RE.search(str(first_exc or "")):
+                    time.sleep(0.5)
+                    if voice_mode:
+                        sid = self._ensure_voice_session_ready(model=model, force_new=True)
+                    else:
+                        sid = self._ensure_session_ready(force_reconnect=True)
+                        self._apply_model_if_needed(sid, model, is_voice=False)
+                    with self._lock:
+                        self._active_turn_sid = sid
+                        need_boot2 = (not self._voice_bootstrapped) if voice_mode else (not self._bootstrapped)
+                    if need_boot2 != need_boot:
+                        blocks, persona_ver = self._build_prompt_blocks(
+                            clean_msg, attachments, include_bootstrap=need_boot2, voice_mode=voice_mode
+                        )
+                    res = self._rpc_call("session/prompt", {"sessionId": sid, "prompt": blocks}, timeout=None)
+                else:
+                    raise
+
+            stop_reason = str((res or {}).get("stopReason") or "end_turn")
+            with self._lock:
+                if voice_mode:
+                    self._voice_bootstrapped = True
+                    self._voice_persona_ver = persona_ver
+                    self._voice_turns += 1
+                else:
+                    self._bootstrapped = True
+                    self._injected_persona_ver = persona_ver
+                self._active_turn_sid = ""
+                smsg = self._streaming_message
+                self._streaming_message = None
+                text = str((smsg or {}).get("content") or "").strip()
+                tools = list((smsg or {}).get("tools") or [])
+                if text or tools:
+                    self._messages.append(
+                        {
+                            "id": (smsg or {}).get("id") or f"asst-{uuid.uuid4().hex[:8]}",
+                            "role": "assistant",
+                            "content": text or ("（已停止生成）" if stop_reason == "cancelled" else "（已完成操作）"),
+                            "tools": tools,
+                            "created_at": _utc_now_iso(),
+                        }
+                    )
+                self._running = False
+                self._status_detail = ""
+                self._last_error = ""
+                self._save_disk_locked()
+        except Exception as exc:
+            err = str(exc).strip() or type(exc).__name__
+            with self._lock:
+                smsg = self._streaming_message
+                self._streaming_message = None
+                if smsg and smsg.get("content"):
+                    self._messages.append(
+                        {
+                            "id": smsg.get("id") or f"asst-{uuid.uuid4().hex[:8]}",
+                            "role": "assistant",
+                            "content": str(smsg["content"]),
+                            "tools": list(smsg.get("tools") or []),
+                            "created_at": _utc_now_iso(),
+                        }
+                    )
+                self._messages.append(
+                    {
+                        "id": f"err-{uuid.uuid4().hex[:8]}",
+                        "role": "assistant",
+                        "content": f"调用出错：{err}",
+                        "error": True,
+                        "created_at": _utc_now_iso(),
+                    }
+                )
+                self._running = False
+                self._status_detail = ""
+                self._last_error = err
+                if "session not found" in err.lower() or not self._is_acp_alive():
+                    self._connected = False
+                self._save_disk_locked()
+
+    def cancel(self) -> dict[str, Any]:
+        with self._lock:
+            sid = self._active_turn_sid or self._session_id
+            eng = self._active_turn_engine or self.get_effective_engine()
+            running = self._running
+            if running:
+                self._status_detail = "正在停止…"
+        if running and sid:
+            if eng == "codex":
+                if self._codex_client:
+                    self._codex_client.interrupt(sid)
+            elif self._is_acp_alive():
+                try:
+                    self._rpc_notify("session/cancel", {"sessionId": sid})
+                except Exception:
+                    pass
+        return self.get_state()
+
+    def clear(self) -> dict[str, Any]:
+        with self._lock:
+            old_sid = self._session_id
+            old_vsid = self._voice_session_id
+            old_ctid = self._codex_thread_id
+            old_cvtid = self._codex_voice_thread_id
+            was_connected = self._connected and self._is_acp_alive()
+            was_vconn = self._voice_connected and self._is_acp_alive()
+            was_running = self._running
+            active_sid = self._active_turn_sid or old_sid
+            active_eng = self._active_turn_engine or self.get_effective_engine()
+        if was_running and active_sid:
+            if active_eng == "codex" and self._codex_client:
+                self._codex_client.interrupt(active_sid)
+            elif self._is_acp_alive():
+                try:
+                    self._rpc_notify("session/cancel", {"sessionId": active_sid})
+                except Exception:
+                    pass
+        if old_sid and was_connected:
+            try:
+                self._rpc_call("session/close", {"sessionId": old_sid}, timeout=5.0)
+            except Exception:
+                pass
+        if old_vsid and was_vconn:
+            try:
+                self._rpc_call("session/close", {"sessionId": old_vsid}, timeout=4.0)
+            except Exception:
+                pass
+        if self._codex_client and self._codex_client.is_alive():
+            if old_ctid:
+                self._codex_client.close_thread(old_ctid)
+            if old_cvtid:
+                self._codex_client.close_thread(old_cvtid)
+        with self._lock:
+            self._session_id = ""
+            self._connected = False
+            self._bootstrapped = False
+            self._injected_persona_ver = -1
+            self._applied_model = None
+            self._codex_thread_id = ""
+            self._codex_bootstrapped = False
+            self._codex_persona_ver = -1
+            self._codex_voice_thread_id = ""
+            self._codex_voice_bootstrapped = False
+            self._voice_session_id = ""
+            self._voice_connected = False
+            self._voice_bootstrapped = False
+            self._voice_persona_ver = -1
+            self._voice_applied_model = None
+            self._voice_turns = 0
+            self._active_turn_sid = ""
+            self._active_turn_engine = ""
+            self._running = False
+            self._status_detail = ""
+            self._last_error = ""
+            self._used_tokens = 0
+            self._context_size = 0
+            self._messages = []
+            self._streaming_message = None
+            self._save_disk_locked()
+            return self.get_state()

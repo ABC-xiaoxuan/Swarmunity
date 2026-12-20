@@ -1,0 +1,30 @@
+# Private runtime data, sessions, persona & character packs (NEVER commit!)
+data/
+relay.json
+relay_server.json
+release_info.json
+publish.local.json
+AGENTS.local.md
+*.local.json
+*.local.md
+*.swarmpack.zip
+
+# Exported distribution archives
+dist_packages/
+
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Frontend dependencies
+frontend/node_modules/
+
+# Logs & temp files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

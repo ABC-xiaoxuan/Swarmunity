@@ -1,0 +1,1560 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  STATE_LABELS,
+  appUrl,
+  fmtDuration,
+  fmtRelative,
+  getBrandAssets,
+  getEngineModels,
+  getEngineModes,
+  isAgentSource,
+  isHibernatedItem,
+  readImageFileToPending,
+  sortStableItems,
+} from "../api";
+import { renderInlineMd, renderMarkdown } from "../markdown";
+import { AssistantAttachmentsPreview, AssistantChatTimeline, WatchersStrip } from "./AssistantChatBody";
+import { MessageList } from "./MessageList";
+import { PredictionBar } from "./PredictionBar";
+import { RadarBoard } from "./RadarBoard";
+import { SessionMemoryPanel } from "./SessionMemoryPanel";
+import { formatUsagePillText, formatUsagePillTitle } from "./UsageModal";
+
+function mascotSpeechFromCounts(counts, agentAttnCount, undercover = false) {
+  const total = Number(counts?.total || 0);
+  const attn = Number(agentAttnCount ?? counts?.needs_attention ?? 0);
+  const run = Number(counts?.running || 0);
+  const ideas = Number(counts?.ideas_pending || 0);
+  if (undercover) {
+    if (total === 0) return "工作区暂无托管会话，点击右上角「+ 新建」启动首个任务线程。";
+    if (attn > 0) return `待处理：${attn} 个会话等待输入，可点击「等你输入」筛选查看。`;
+    if (run > 0) return `后台有 ${run} 个 Agent 进程执行中，完成后将自动通知。`;
+    if (ideas > 0) return `各线程状态正常，草稿箱中有 ${ideas} 条待办记录。`;
+    return "所有托管线程运行正常，点击此处可打开系统助理。";
+  }
+  if (total === 0) return "👋 这里还空着呢，点右上角「+ 新建会话」拉起第一个线程吧～";
+  if (attn > 0) return `🔔 有 ${attn} 个会话等你回复，琥珀高亮卡片就是哦，点「等你输入」可一键筛选～`;
+  if (run > 0) return `⚡ ${run} 个 Agent 正在干活，我帮你盯着，跑完叫你。`;
+  if (ideas > 0) return `💡 当前都挺稳，还有 ${ideas} 条未发想法存在草稿箱里。`;
+  return "☕ 当前所有线程都稳着呢，有新想法点我聊聊～";
+}
+
+function WorkCard({ it, onOpen, onWake, onConvertManualToAgent }) {
+  const ideas = it.memory?.ideas || [];
+  const queuedIdeas = ideas.filter((i) => i.status === "ready");
+  const draftIdeas = ideas.filter((i) => i.status === "draft");
+  const hibernated = isHibernatedItem(it);
+  const isAgentAttn = it.source_type !== "manual" && !hibernated && Boolean(it.needs_attention);
+  const displayState = hibernated ? "hibernated" : it.state;
+  const stateCls =
+    displayState === "error" ? "is-error" : isAgentAttn ? "is-attention" : displayState === "running" ? "is-running" : "";
+  const stateLabel = STATE_LABELS[displayState] || displayState;
+  const waitStr = it.waiting_seconds > 0 && isAgentAttn ? ` · ${fmtDuration(it.waiting_seconds)}` : "";
+  const snippet = it.last_agent_preview || it.last_user_preview || "（空白会话，点开直接开始对话）";
+
+  return (
+    <article className={`work-card ${stateCls}`} onClick={() => onOpen(it.work_id)}>
+      <div className="card-top">
+        <h3 className="card-title">{it.title}</h3>
+        <span className={`state-badge state-${displayState}`}>
+          {stateLabel}
+          {waitStr}
+        </span>
+      </div>
+      <div className="card-meta-tags">
+        {it.source_type === "codex" ? (
+          <span className="tag-chip engine-codex">⚡ Codex</span>
+        ) : it.source_type === "agy" ? (
+          <span className="tag-chip engine-agy">🐝 agy</span>
+        ) : (
+          <span className="tag-chip">📝 手动</span>
+        )}
+        <span className="tag-chip">{it.project}</span>
+        {it.connected && !hibernated ? (
+          <span className="tag-chip swarm">热连接</span>
+        ) : hibernated ? (
+          <span className="tag-chip offline">💤 已休眠</span>
+        ) : null}
+        {it.cwd ? <span className="tag-chip mono">{it.cwd}</span> : null}
+      </div>
+      {it.memory?.recap_one_line ? <div className="card-memory">📌 {it.memory.recap_one_line}</div> : null}
+      <div className="card-snippet">{snippet}</div>
+      {queuedIdeas.length > 0 ? (
+        <div className="card-idea-preview is-queue">
+          <span>
+            <strong>⏳ 排队待发（{queuedIdeas.length}）：</strong>
+            {queuedIdeas[0].text.slice(0, 52)}
+          </span>
+        </div>
+      ) : draftIdeas.length > 0 ? (
+        <div className="card-idea-preview">
+          <span>
+            <strong>💡 {draftIdeas.length} 条草稿：</strong>
+            {draftIdeas[0].text.slice(0, 56)}
+          </span>
+        </div>
+      ) : null}
+      <div className="card-footer">
+        <span>
+          {fmtRelative(it.updated_at)} · {it.message_count} 条消息
+        </span>
+        <div className="card-quick-actions" onClick={(e) => e.stopPropagation()}>
+          {it.source_type === "manual" && (
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              onClick={() => onConvertManualToAgent?.(it)}
+              title="将此手动卡就地转为 agy / Codex 会话"
+            >
+              🚀 转 Agent
+            </button>
+          )}
+          {hibernated && (
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              onClick={() => onWake(it.work_id)}
+              title={it.source_type === "manual" ? "恢复到活跃区" : "唤醒并回到活跃区"}
+            >
+              {it.source_type === "manual" ? "⚡ 恢复" : "⚡ 唤醒"}
+            </button>
+          )}
+        </div>
+      </div>
+    </article>
+  );
+}
+
+export function DesktopApp({
+  snapshot,
+  connected,
+  remoteMode,
+  syncText,
+  soundEnabled,
+  theme,
+  undercover,
+  onToggleUndercover,
+  agenticModel,
+  onToggleSound,
+  onTestSound,
+  onToggleTheme,
+  onChangeAgenticModel,
+  onReloadUi,
+  reloadingUi,
+  onLogout,
+  onOpenNewModal,
+  onOpenManualModal,
+  onConvertManualToAgent,
+  onOpenSettings,
+  onOpenStyleMirror,
+  onOpenPersona,
+  usageData,
+  onOpenUsage,
+  drainState,
+  onArmDrain,
+  onCancelDrain,
+  watchers,
+  onCancelWatcher,
+  brandConfig,
+  assistantEngineCfg,
+  onChangeAssistantEngine,
+  predictionsState,
+  onRefreshPrediction,
+  onStyleFeedback,
+  radar,
+  onTriggerRadarScan,
+  onCancelRadarScan,
+  onSaveRadarConfig,
+  onClearRadarWatermarks,
+  onDispatchRadarItem,
+  onConvertRadarManual,
+  onDismissRadarItem,
+  onDeleteRadarItem,
+  selectedWorkId,
+  sessionDetail,
+  onSelectWork,
+  onCloseWork,
+  onSendPrompt,
+  onWake,
+  onCancel,
+  onHibernate,
+  onRemoveManaged,
+  onDeletePermanent,
+  onResolvePermission,
+  onPatchMemory,
+  onAddIdea,
+  onPopDraft,
+  onQueuePrompt,
+  onPushDraftToQueue,
+  onRecallQueued,
+  onDeleteIdea,
+  chatOpen,
+  chatMessages,
+  chatBusy,
+  chatStreaming,
+  chatStatusDetail,
+  onOpenChat,
+  onCloseChat,
+  onOpenVoiceCall,
+  onSendChat,
+  onCancelChat,
+  onUploadChatFile,
+  onRunBriefing,
+  onClearChat,
+  onCopyText,
+  onLocalLink,
+  onPreviewMedia,
+  toast,
+}) {
+  const [activeTab, setActiveTab] = useState("active");
+  const [selectedProject, setSelectedProject] = useState("__ALL__");
+  const [search, setSearch] = useState("");
+  const [showManual, setShowManual] = useState(() => {
+    try {
+      return localStorage.getItem("zl_show_manual") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [mascotCollapsed, setMascotCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem("zl_mascot_collapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  // Session Drawer local UI state
+  const [drawerTab, setDrawerTab] = useState("session");
+  const [recapOpen, setRecapOpen] = useState(false);
+  const [promptText, setPromptText] = useState("");
+  const [pendingImages, setPendingImages] = useState([]);
+  const [sending, setSending] = useState(false);
+  const [confirmDel, setConfirmDel] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const pickedPredRef = useRef("");
+  const promptInputRef = useRef(null);
+  const fileInputRef = useRef(null);
+
+  // Assistant chat local input & multimodal attachments (audio / image)
+  const [chatInput, setChatInput] = useState("");
+  const [chatAtts, setChatAtts] = useState([]);
+  const [chatUploading, setChatUploading] = useState(false);
+  const chatFileInputRef = useRef(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef(null);
+  const chatScrollRef = useRef(null);
+
+  const handleAddChatFiles = async (fileList) => {
+    const arr = Array.from(fileList || []);
+    if (!arr.length || !onUploadChatFile) return;
+    setChatUploading(true);
+    try {
+      for (const f of arr) {
+        if (chatAtts.length >= 4) {
+          toast("单条最多附带 4 个文件", "warn");
+          break;
+        }
+        const saved = await onUploadChatFile(f);
+        if (saved) setChatAtts((prev) => [...prev.slice(0, 3), saved]);
+      }
+    } finally {
+      setChatUploading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onDocClick = (e) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const onEsc = (e) => {
+      if (e.key === "Escape") setMoreMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDocClick);
+    document.addEventListener("keydown", onEsc);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      document.removeEventListener("keydown", onEsc);
+    };
+  }, [moreMenuOpen]);
+
+  const items = snapshot?.items || [];
+  const counts = snapshot?.counts || {};
+  const brand = getBrandAssets(undercover, brandConfig);
+  const selectedItem = useMemo(() => items.find((i) => i.work_id === selectedWorkId) || null, [items, selectedWorkId]);
+
+  useEffect(() => {
+    setDrawerTab("session");
+    setRecapOpen(false);
+    setPendingImages([]);
+    setConfirmDel(false);
+    pickedPredRef.current = "";
+    if (selectedWorkId) {
+      setTimeout(() => promptInputRef.current?.focus(), 60);
+    }
+  }, [selectedWorkId]);
+
+  useEffect(() => {
+    if (chatScrollRef.current) {
+      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    }
+  }, [chatMessages, chatStreaming?.content, chatOpen]);
+
+  const toggleMascot = (val) => {
+    setMascotCollapsed(val);
+    try {
+      localStorage.setItem("zl_mascot_collapsed", val ? "1" : "0");
+    } catch (_) {}
+  };
+
+  const toggleShowManual = () => {
+    setShowManual((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("zl_show_manual", next ? "1" : "0");
+      } catch (_) {}
+      return next;
+    });
+  };
+
+  const manualCount = useMemo(
+    () => items.filter((i) => i.source_type === "manual" && !isHibernatedItem(i)).length,
+    [items]
+  );
+
+  const visiblePool = useMemo(
+    () => (showManual ? items : items.filter((i) => i.source_type !== "manual")),
+    [items, showManual]
+  );
+
+  const activeItemsCount = useMemo(
+    () => visiblePool.filter((i) => !isHibernatedItem(i)).length,
+    [visiblePool]
+  );
+
+  const hibernatedItemsCount = useMemo(
+    () => visiblePool.filter((i) => isHibernatedItem(i)).length,
+    [visiblePool]
+  );
+
+  const attnItems = useMemo(
+    () => sortStableItems(visiblePool.filter((i) => i.source_type !== "manual" && !isHibernatedItem(i) && i.needs_attention)),
+    [visiblePool]
+  );
+
+  const filteredItems = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = visiblePool.filter((it) => {
+      const hibernated = isHibernatedItem(it);
+      if (activeTab === "active" && hibernated) return false;
+      if (activeTab === "attention" && (it.source_type === "manual" || hibernated || !it.needs_attention)) return false;
+      if (activeTab === "running" && it.state !== "running") return false;
+      if (activeTab === "hibernated" && !hibernated) return false;
+      if (activeTab === "ideas" && !(it.memory?.ideas || []).some((x) => x.status === "draft" || x.status === "ready")) return false;
+      if (selectedProject !== "__ALL__" && it.project !== selectedProject) return false;
+      if (q) {
+        const hay = [it.title, it.project, it.cwd, it.memory?.recap_one_line, it.last_agent_preview, it.last_user_preview]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    return sortStableItems(list);
+  }, [visiblePool, activeTab, selectedProject, search]);
+
+  const handleAttachFiles = async (fileList) => {
+    const arr = Array.from(fileList || []);
+    for (const f of arr) {
+      if (pendingImages.length >= 4) {
+        toast("单条消息最多附带 4 张图片", "warn");
+        break;
+      }
+      const res = await readImageFileToPending(f);
+      if (res?.error) toast(res.error, "warn");
+      else if (res) setPendingImages((prev) => [...prev.slice(0, 3), res]);
+    }
+  };
+
+  const handlePaste = async (e) => {
+    const dtItems = e.clipboardData?.items;
+    if (!dtItems) return;
+    const files = [];
+    for (const it of dtItems) {
+      if (it.kind === "file" && it.type.startsWith("image/")) {
+        const f = it.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      await handleAttachFiles(files);
+      toast(`🖼 已粘贴 ${files.length} 张图片`);
+    }
+  };
+
+  const handleSend = async (overrideText = null, forcedOutcome = null) => {
+    if (!selectedItem || sending) return;
+    const finalPrompt = (overrideText !== null ? overrideText : promptText).trim();
+    if (!finalPrompt && pendingImages.length === 0) return;
+    const isRun = selectedItem.worker?.status === "running" || selectedItem.state === "running";
+    const curPred = predictionsState?.predictions?.[selectedItem.work_id];
+    const hasReadyPred = curPred?.status === "ready" && (curPred?.suggestions || []).length > 0;
+
+    setSending(true);
+    try {
+      if (isRun && overrideText === null) {
+        const ok = await onQueuePrompt(selectedItem.work_id, finalPrompt, pendingImages);
+        if (ok !== false) {
+          setPromptText("");
+          setPendingImages([]);
+        }
+      } else {
+        // Record implicit or explicit style-prediction feedback without blocking send
+        if (forcedOutcome) {
+          onStyleFeedback?.(selectedItem.work_id, {
+            outcome: forcedOutcome,
+            chosen_text: finalPrompt,
+            actual_user_text: finalPrompt,
+            title: selectedItem.title,
+            project: selectedItem.project,
+          });
+        } else if (pickedPredRef.current) {
+          const same = finalPrompt === pickedPredRef.current.trim();
+          onStyleFeedback?.(selectedItem.work_id, {
+            outcome: same ? "accepted_direct" : "accepted_edited",
+            chosen_text: pickedPredRef.current,
+            actual_user_text: finalPrompt,
+            title: selectedItem.title,
+            project: selectedItem.project,
+          });
+        } else if (hasReadyPred && finalPrompt) {
+          onStyleFeedback?.(selectedItem.work_id, {
+            outcome: "ignored_overridden",
+            actual_user_text: finalPrompt,
+            title: selectedItem.title,
+            project: selectedItem.project,
+          });
+        }
+        pickedPredRef.current = "";
+
+        await onSendPrompt(selectedItem.work_id, {
+          prompt: finalPrompt,
+          images: pendingImages.map((i) => ({ mime_type: i.mime_type, data: i.base64 || "", url: i.url || "", name: i.name })),
+          model: selectedItem.model || null,
+          mode: selectedItem.mode || "auto",
+          idea_id: null,
+          auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
+        });
+        setPromptText("");
+        setPendingImages([]);
+      }
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handlePopDraftClick = async (idea) => {
+    if (!selectedItem) return;
+    const popped = await onPopDraft(selectedItem.work_id, idea, promptText, pendingImages);
+    if (typeof popped === "string") {
+      setPromptText(popped);
+    } else if (popped) {
+      setPromptText(popped.text || "");
+      setPendingImages(popped.images || []);
+    }
+    setDrawerTab("session");
+    setTimeout(() => promptInputRef.current?.focus(), 40);
+  };
+
+  const eng = selectedItem?.source_type === "codex" ? "codex" : "agy";
+  const drawerModels = getEngineModels(snapshot, eng);
+  const drawerModes = getEngineModes(snapshot, eng);
+  const allIdeas = selectedItem?.memory?.ideas || [];
+  const queuedIdeas = allIdeas.filter((i) => i.status === "ready");
+  const draftIdeas = allIdeas.filter((i) => i.status === "draft");
+  const w = selectedItem?.worker;
+  const isSelectedRunning = w?.status === "running" || selectedItem?.state === "running";
+
+  return (
+    <div className="app-shell">
+      {/* Single-Row Slim Command Header (zero wrap, zero duplicate telemetry pills) */}
+      <header className="topbar">
+        <div className="brand-group" title={syncText}>
+          <a href={brand.avatar} target="_blank" rel="noopener noreferrer" className="brand-avatar-link">
+            <img src={brand.avatar} alt={brand.name} className="brand-avatar sm" />
+          </a>
+          <div className="brand-inline">
+            <span className="brand-name">{brand.name}</span>
+            <span className={`conn-dot ${connected ? "online" : ""}`} title={connected ? "SSE 实时连接正常" : "连接断开"} />
+            <span className="brand-status-inline">{syncText}</span>
+          </div>
+        </div>
+
+        <div className="header-actions">
+          <button type="button" className="btn btn-primary btn-sm topbar-cta" onClick={() => onOpenNewModal("fresh")}>
+            + 新建
+          </button>
+
+          <button type="button" className="topbar-flat-btn" onClick={onOpenChat} title={`${brand.assistantName} (Ctrl+K)`}>
+            💬 助理
+          </button>
+          <button type="button" className="topbar-flat-btn" onClick={onOpenStyleMirror} title="思维镜像：个人办事风格与预测">
+            🧠 镜像{predictionsState?.profile_version ? <span className="topbar-ver">v{predictionsState.profile_version}</span> : null}
+          </button>
+          <button
+            type="button"
+            className={`usage-pill-btn ${usageData?.summary?.low_alert ? "is-low" : ""}`}
+            onClick={onOpenUsage}
+            title={formatUsagePillTitle(usageData)}
+          >
+            {formatUsagePillText(usageData, false)}
+          </button>
+
+          <span className="topbar-sep" aria-hidden="true" />
+
+          <button
+            type="button"
+            className="topbar-icon-btn"
+            disabled={reloadingUi}
+            onClick={onReloadUi}
+            title="安全重新加载 Web UI（不打断底层 3722 任务）"
+          >
+            {reloadingUi ? "…" : "🔄"}
+          </button>
+          <button type="button" className="topbar-icon-btn" onClick={onToggleTheme} title="切换深色 / 宣纸浅色主题">
+            {theme === "light" ? "🌙" : "🌓"}
+          </button>
+          <button
+            type="button"
+            className={`topbar-icon-btn ${undercover ? "is-undercover" : ""}`}
+            onClick={onToggleUndercover}
+            title={undercover ? "卧底模式已开启（点击恢复正常模式）" : "开启卧底模式（严肃职场形象并隐藏名称）"}
+            aria-label="卧底模式"
+          >
+            {undercover ? "👓" : "🕶️"}
+          </button>
+
+          <div className="topbar-more-wrap" ref={moreMenuRef}>
+            <button
+              type="button"
+              className={`topbar-icon-btn ${moreMenuOpen ? "active" : ""}`}
+              onClick={() => setMoreMenuOpen((v) => !v)}
+              title="更多操作与设置"
+              aria-label="更多操作"
+            >
+              ⋯
+            </button>
+            {moreMenuOpen && (
+              <div className="topbar-menu">
+                <button
+                  type="button"
+                  className="topbar-menu-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    onOpenManualModal();
+                  }}
+                >
+                  <span>📝 新建手动任务卡</span>
+                </button>
+                <button
+                  type="button"
+                  className="topbar-menu-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    onRunBriefing();
+                  }}
+                >
+                  <span>✨ 生成巡检简报</span>
+                </button>
+                <div className="topbar-menu-row">
+                  <button
+                    type="button"
+                    className="topbar-menu-item"
+                    style={{ flex: 1 }}
+                    onClick={() => onToggleSound()}
+                  >
+                    <span>{soundEnabled ? "🔔 提醒音：已开启" : "🔕 提醒音：已静音"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost"
+                    onClick={() => onTestSound()}
+                    title="试听提示音"
+                  >
+                    试听
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="topbar-menu-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    onOpenPersona?.();
+                  }}
+                >
+                  <span>{undercover ? "🎙 回复语气设置" : `🎙 ${brand.name}说话风格`}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`topbar-menu-item ${drainState?.armed ? "is-armed" : ""}`}
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    if (drainState?.armed) onCancelDrain?.();
+                    else onArmDrain?.();
+                  }}
+                >
+                  <span>
+                    {drainState?.phase === "restarting"
+                      ? "🔄 正在重启 3722…"
+                      : drainState?.armed
+                      ? "⏹ 取消预约空闲重启"
+                      : "🕒 跑完自动重启 3722"}
+                  </span>
+                </button>
+                <div className="topbar-menu-div" />
+                <button
+                  type="button"
+                  className="topbar-menu-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    onOpenSettings();
+                  }}
+                >
+                  <span>⚙️ 系统设置</span>
+                </button>
+                {remoteMode && (
+                  <button
+                    type="button"
+                    className="topbar-menu-item danger"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      onLogout();
+                    }}
+                  >
+                    <span>🚪 退出远程登录</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Main 2-Column Dashboard Shell: Left Standing Portrait (hidden in portrait-free kits) + Right Workspace */}
+      <div className={`dashboard-shell ${mascotCollapsed || !brand.portrait ? "mascot-collapsed" : ""}`}>
+        {brand.portrait && (
+          <aside className="mascot-rail" aria-label={undercover ? "控制台立绘" : `${brand.name}立绘`}>
+            <div className="mascot-stage" onClick={onOpenChat} title={`点击和${brand.name}聊聊（Ctrl+K）`}>
+              <img src={brand.portrait} alt={brand.name} className="mascot-img" />
+            </div>
+            <div className="mascot-vn-overlay">
+              <div className="mascot-speech" onClick={onOpenChat}>
+                {mascotSpeechFromCounts(counts, attnItems.length, undercover)}
+              </div>
+              <div className="mascot-foot">
+                <span className="mascot-name-tag">{brand.railTag}</span>
+                <button type="button" className="btn btn-xs btn-ghost" onClick={() => toggleMascot(true)} title="收起立绘栏">
+                  ◀
+                </button>
+              </div>
+            </div>
+          </aside>
+        )}
+
+        {mascotCollapsed && brand.portrait && (
+          <button type="button" className="mascot-expand-fab" onClick={() => toggleMascot(false)} title="展开侧边栏">
+            ▶ {brand.name}
+          </button>
+        )}
+
+        <main className="main-content">
+          {(drainState?.armed || drainState?.phase === "restarting") && (
+            <div className={`drain-banner ${drainState.phase === "countdown" ? "is-countdown" : ""}`}>
+              <div className="drain-banner-text">
+                {drainState.phase === "restarting" ? (
+                  <span>🔄 正在无感重启底层 3722 Daemon（Web 与远程隧道保持在线）…</span>
+                ) : drainState.phase === "countdown" ? (
+                  <span>
+                    🕒 全部任务已空闲，<strong>{Math.max(1, (drainState.quiet_window_sec || 12) - (drainState.idle_elapsed_sec || 0))} 秒</strong>后自动重启 3722 Daemon…
+                  </span>
+                ) : (
+                  <span>
+                    🕒 已预约空闲自动重启 · 等待{" "}
+                    <strong>
+                      {drainState.busy_count || 0} 个运行中
+                      {drainState.queued_count > 0 ? ` + ${drainState.queued_count} 条排队` : ""}
+                    </strong>
+                    {drainState.busy_titles?.length ? `（${drainState.busy_titles.slice(0, 3).join("、")}${drainState.busy_titles.length > 3 ? " 等" : ""}）` : ""}
+                  </span>
+                )}
+              </div>
+              {drainState.phase !== "restarting" && (
+                <button type="button" className="btn btn-xs btn-ghost" onClick={onCancelDrain}>
+                  取消预约
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Non-blocking Active Watchers Strip (only visible when watching) */}
+          <WatchersStrip watchers={watchers} onCancelWatcher={onCancelWatcher} />
+
+          {/* Ephemeral Codex Radar Notice Board (微信 / QQ) */}
+          <RadarBoard
+            radar={radar}
+            codexModels={snapshot?.codex_models || []}
+            compact={true}
+            onTriggerScan={onTriggerRadarScan}
+            onCancelScan={onCancelRadarScan}
+            onSaveConfig={onSaveRadarConfig}
+            onClearWatermarks={onClearRadarWatermarks}
+            onDispatchAgent={onDispatchRadarItem}
+            onConvertManual={onConvertRadarManual}
+            onDismissItem={onDismissRadarItem}
+            onDeleteItem={onDeleteRadarItem}
+          />
+
+          {items.length === 0 ? (
+            <section className="empty-hero">
+              <img src={brand.avatar} alt={brand.name} className="empty-avatar" />
+              <h1>{brand.name}已就位</h1>
+              <p>
+                这里只显示当前托管的 agy / Codex 会话，不打扰你外面的其他窗口。
+                <br />
+                现在一片空白，直接拉起一个全新会话，或者从已有历史 session 接入吧。
+              </p>
+              <div className="empty-hero-actions">
+                <button type="button" className="btn btn-primary btn-lg" onClick={() => onOpenNewModal("fresh")}>
+                  🚀 新建全新会话（agy / Codex）
+                </button>
+                <button type="button" className="btn btn-accent btn-lg" onClick={() => onOpenNewModal("adopt")}>
+                  📂 从已有 session 继续
+                </button>
+              </div>
+            </section>
+          ) : (
+            <div className="workspace-sections">
+              {/* Single Unified Filter Toolbar + Cards Grid (zero duplicate cards, fixed stable order!) */}
+              <section className="toolbar">
+                <div className="tab-group">
+                  {[
+                    ["active", `全部活跃 (${activeItemsCount})`],
+                    ["attention", `🔔 等你输入 (${attnItems.length})`, attnItems.length > 0 ? "tab-warn" : ""],
+                    ["running", `⚡ 运行中 (${counts.running ?? 0})`],
+                    ["ideas", "💡 有草稿"],
+                    ["hibernated", `💤 已休眠 (${hibernatedItemsCount})`],
+                  ].map(([k, lbl, extraCls]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className={`tab ${extraCls || ""} ${activeTab === k ? "active" : ""}`}
+                      onClick={() => setActiveTab(k)}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className={`tab tab-toggle ${showManual ? "is-on" : ""}`}
+                    onClick={toggleShowManual}
+                    title={showManual ? "点击隐藏手动任务卡" : "点击显示手动任务卡"}
+                  >
+                    {showManual ? "✓ " : ""}📝 显示手动{manualCount > 0 ? ` (${manualCount})` : ""}
+                  </button>
+                </div>
+                <div className="search-wrap">
+                  <input
+                    id="desktop-search-input"
+                    type="search"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="搜索标题、项目、目录或记忆… (/)"
+                  />
+                </div>
+              </section>
+
+              {/* Project Pills */}
+              <div className="project-pills">
+                {["__ALL__", ...(snapshot?.projects || [])].map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    className={`proj-pill ${selectedProject === p ? "active" : ""}`}
+                    onClick={() => setSelectedProject(p)}
+                  >
+                    {p === "__ALL__" ? "全部项目" : p}
+                  </button>
+                ))}
+              </div>
+
+              {/* Stable-Ordered Work Cards Grid */}
+              <section className="work-grid">
+                {filteredItems.length === 0 ? (
+                  <div className="empty-state">当前筛选下没有会话。</div>
+                ) : (
+                  filteredItems.map((it) => (
+                    <WorkCard
+                      key={it.work_id}
+                      it={it}
+                      onOpen={onSelectWork}
+                      onWake={onWake}
+                      onConvertManualToAgent={onConvertManualToAgent}
+                    />
+                  ))
+                )}
+              </section>
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* Backdrop for Slide-Over Drawers */}
+      {(selectedItem || chatOpen) && (
+        <div
+          className="drawer-backdrop"
+          onClick={() => {
+            onCloseWork();
+            onCloseChat();
+          }}
+        />
+      )}
+
+      {/* Retro CRT Monitor-Head Agent Mascot Overlaid on the Left Blurred Backdrop */}
+      {selectedItem && !brand.hideTvhead && brand.tvhead && (
+        <div className="drawer-tvhead-stage" aria-hidden="true">
+          <div className={`tvhead-figure st-${isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state}`}>
+            <img
+              src={brand.tvhead}
+              alt=""
+              className="tvhead-img"
+            />
+            <div className="tvhead-crt-screen">
+              <div className="tvhead-crt-scanlines" />
+              <div className="tvhead-crt-top">
+                <span className="tvhead-crt-eng">
+                  {selectedItem.source_type === "codex"
+                    ? "CODEX"
+                    : selectedItem.source_type === "agy"
+                    ? "AGY"
+                    : "MANUAL"}
+                </span>
+                <span className="tvhead-crt-state">
+                  {selectedItem.state === "running"
+                    ? "● RUN"
+                    : isHibernatedItem(selectedItem)
+                    ? "zZz"
+                    : selectedItem.state === "error"
+                    ? "▲ ERR"
+                    : selectedItem.source_type === "manual"
+                    ? "✎ NOTE"
+                    : "● WAIT"}
+                </span>
+              </div>
+              <div className="tvhead-crt-title">{selectedItem.title}</div>
+              {selectedItem.project && (
+                <div className="tvhead-crt-sub">{selectedItem.project}</div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Wide Slide-Over Session Drawer */}
+      {selectedItem && (
+        <aside className="drawer" aria-label="会话详情">
+          <div className="drawer-header">
+            <div className="drawer-title-col">
+              <div className="drawer-badges">
+                {selectedItem.source_type === "codex" ? (
+                  <span className="tag-chip engine-codex">⚡ Codex</span>
+                ) : selectedItem.source_type === "agy" ? (
+                  <span className="tag-chip engine-agy">🐝 agy</span>
+                ) : (
+                  <span className="tag-chip">📝 手动</span>
+                )}
+                <span className={`state-badge state-${isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state}`}>
+                  {STATE_LABELS[isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state] || selectedItem.state}
+                </span>
+                {selectedItem.connected && !isHibernatedItem(selectedItem) ? (
+                  <span className="tag-chip swarm">常驻热连接</span>
+                ) : isHibernatedItem(selectedItem) ? (
+                  <span className="tag-chip offline">
+                    {selectedItem.source_type === "manual" ? "💤 已休眠（点恢复回活跃区）" : "💤 已休眠（发消息或唤醒自动回活跃区）"}
+                  </span>
+                ) : null}
+                {selectedItem.cwd ? <span className="tag-chip mono">{selectedItem.cwd}</span> : null}
+              </div>
+              <input
+                key={`title-${selectedItem.work_id}`}
+                className="drawer-title-input"
+                defaultValue={selectedItem.title}
+                onBlur={(e) => {
+                  const v = e.target.value.trim();
+                  if (v && v !== selectedItem.title) onPatchMemory(selectedItem.work_id, { title: v });
+                }}
+              />
+              <div className="drawer-meta-row">
+                <label className="inline-field">
+                  <span>项目</span>
+                  <input
+                    key={`proj-${selectedItem.work_id}`}
+                    type="text"
+                    defaultValue={selectedItem.project}
+                    onBlur={(e) => {
+                      const v = e.target.value.trim();
+                      if (v !== selectedItem.project) onPatchMemory(selectedItem.work_id, { project: v });
+                    }}
+                  />
+                </label>
+                <label className="inline-field">
+                  <span>优先级</span>
+                  <select
+                    value={selectedItem.memory?.priority || "normal"}
+                    onChange={(e) => onPatchMemory(selectedItem.work_id, { priority: e.target.value })}
+                  >
+                    <option value="high">高</option>
+                    <option value="normal">普通</option>
+                    <option value="low">低</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div className="drawer-header-actions">
+              {selectedItem.cwd && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => onPreviewMedia?.(selectedItem.cwd)}
+                  title="浏览该项目目录里的图片 / EXR / HTML 报告"
+                >
+                  🖼 画廊
+                </button>
+              )}
+              {selectedItem.source_type === "manual" && (
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => onConvertManualToAgent(selectedItem)}>
+                  🚀 转为 Agent 会话
+                </button>
+              )}
+              {w?.status === "running" && (
+                <button type="button" className="btn btn-sm btn-danger" onClick={() => onCancel(selectedItem.work_id)}>
+                  ⏹ 打断
+                </button>
+              )}
+              {isHibernatedItem(selectedItem) ? (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => onWake(selectedItem.work_id)}
+                  title="拉回活跃区继续推进"
+                >
+                  {selectedItem.source_type === "manual" ? "⚡ 恢复活跃" : "⚡ 唤醒"}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => onHibernate(selectedItem.work_id)}
+                  title="先放一放：休眠释放进程并移出活跃区（随时发消息或点唤醒即可回来）"
+                >
+                  💤 休眠
+                </button>
+              )}
+              <button type="button" className="btn btn-sm btn-ghost" onClick={() => onRemoveManaged(selectedItem.work_id)}>
+                移出
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                onClick={() => {
+                  if (!confirmDel) {
+                    setConfirmDel(true);
+                    setTimeout(() => setConfirmDel(false), 3500);
+                    return;
+                  }
+                  onDeletePermanent(selectedItem);
+                }}
+              >
+                {confirmDel ? "确认删?" : "🗑 删"}
+              </button>
+              <button type="button" className="btn btn-sm btn-icon" onClick={onCloseWork}>
+                ✕
+              </button>
+            </div>
+          </div>
+
+          <div className="drawer-tabs">
+            <button type="button" className={`dtab ${drawerTab === "session" ? "active" : ""}`} onClick={() => setDrawerTab("session")}>
+              💬 对话 Session
+            </button>
+            <button type="button" className={`dtab ${drawerTab === "memory" ? "active" : ""}`} onClick={() => setDrawerTab("memory")}>
+              🧠 记忆 & 草稿箱
+            </button>
+          </div>
+
+          {drawerTab === "session" ? (
+            <div className="drawer-session-layout">
+              {/* Collapsible Memo Strip (only shown when user/memory actually pinned a note) */}
+              {sessionDetail && sessionDetail.recap_source === "memory" && sessionDetail.recap_one_line && (
+                <div className="recap-wrap">
+                  <div className="recap-box">
+                    <div className="recap-summary-row" onClick={() => setRecapOpen((v) => !v)}>
+                      <span className="recap-tag">备忘</span>
+                      <span className="recap-one-line">{sessionDetail.recap_one_line}</span>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setDrawerTab("memory");
+                        }}
+                      >
+                        编辑
+                      </button>
+                      <span className="recap-chevron">{recapOpen ? "收起 ▴" : "展开 ▾"}</span>
+                    </div>
+                    {recapOpen && sessionDetail.recap_paragraph && (
+                      <div className="recap-expanded">
+                        <p className="recap-paragraph">{sessionDetail.recap_paragraph}</p>
+                        <div className="recap-foot">
+                          <span className="muted-sm">
+                            {undercover ? "来源：手动备忘 / AI 整理" : `来源：${brand.name}备忘 / 手动编辑`}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Permission Approval Prompt */}
+              {w?.pending_permission && (
+                <div style={{ padding: "8px 20px 0" }}>
+                  <div className="m-perm-bar" style={{ borderRadius: 10 }}>
+                    <div className="pq-item-q">🔐 等待你批准工具权限：{w.pending_permission.tool_title}</div>
+                    <div className="pq-opts">
+                      {(w.pending_permission.options || []).map((o) => (
+                        <button
+                          key={o.option_id}
+                          type="button"
+                          className="pq-opt-btn"
+                          onClick={() => onResolvePermission(selectedItem.work_id, w.pending_permission.perm_id, o.option_id)}
+                        >
+                          {o.name || o.kind}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {selectedItem.source_type === "manual" ? (
+                <div className="manual-convert-wrap">
+                  <div className="manual-convert-card">
+                    <h3>📝 这是一张手动任务卡</h3>
+                    <p className="muted-sm">
+                      当前还没有绑定 agy 或 Codex 进程。准备好开干时，点下面按钮就能<strong>就地转为活跃 Agent 会话</strong>（自动继承标题、现状备注、前情提要与所有草稿，并清理原手动卡）。
+                    </p>
+                    {selectedItem.memory?.current_status_note && (
+                      <div className="manual-note-preview">
+                        <strong>现状备注：</strong>
+                        {selectedItem.memory.current_status_note}
+                      </div>
+                    )}
+                    {draftIdeas.length > 0 && (
+                      <div className="manual-note-preview">
+                        <strong>待办草稿（{draftIdeas.length} 条）：</strong>
+                        {draftIdeas.map((d) => d.text).join(" / ")}
+                      </div>
+                    )}
+                    <div className="card-quick-actions" style={{ marginTop: 6 }}>
+                      <button type="button" className="btn btn-primary" onClick={() => onConvertManualToAgent(selectedItem)}>
+                        🚀 就地转为 agy / Codex 会话
+                      </button>
+                      <button type="button" className="btn btn-ghost" onClick={() => setDrawerTab("memory")}>
+                        ✏️ 编辑备注与草稿
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <MessageList
+                  messages={sessionDetail?.messages || []}
+                  onCopyText={onCopyText}
+                  onLocalLink={onLocalLink}
+                  onPreviewMedia={onPreviewMedia}
+                  scrollSignal={selectedItem.work_id}
+                />
+              )}
+
+              {/* Sticky Desktop Composer */}
+              {selectedItem.source_type !== "manual" && (
+                <div
+                  className={`reply-composer ${dragOver ? "drag-over" : ""}`}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragOver(true);
+                  }}
+                  onDragLeave={() => setDragOver(false)}
+                  onDrop={async (e) => {
+                    e.preventDefault();
+                    setDragOver(false);
+                    if (e.dataTransfer?.files?.length) await handleAttachFiles(e.dataTransfer.files);
+                  }}
+                >
+                  {w && (w.status === "running" || w.status === "waiting_permission" || w.status === "error") && (
+                    <div className={`composer-live-status ${w.status === "error" ? "error" : ""}`}>
+                      {w.status === "error" ? "✗" : w.status === "waiting_permission" ? "🔐" : "⚡"}{" "}
+                      {w.status_detail || w.last_error || w.status}
+                    </div>
+                  )}
+
+                  {!isSelectedRunning && (
+                    <PredictionBar
+                      key={selectedItem.work_id}
+                      prediction={predictionsState?.predictions?.[selectedItem.work_id]}
+                      predicting={(predictionsState?.predicting_ids || []).includes(selectedItem.work_id)}
+                      onFill={(txt) => {
+                        pickedPredRef.current = txt;
+                        setPromptText(txt);
+                        promptInputRef.current?.focus();
+                      }}
+                      onSendDirect={(txt) => handleSend(txt, "accepted_direct")}
+                      onParkSession={async () => {
+                        await onHibernate(selectedItem.work_id);
+                        onStyleFeedback?.(selectedItem.work_id, {
+                          outcome: "accepted_direct",
+                          chosen_text: "[休眠放一放]",
+                          actual_user_text: "[休眠放一放]",
+                          title: selectedItem.title,
+                          project: selectedItem.project,
+                        });
+                      }}
+                      onDismiss={() =>
+                        onStyleFeedback?.(selectedItem.work_id, {
+                          outcome: "dismissed",
+                          title: selectedItem.title,
+                          project: selectedItem.project,
+                        })
+                      }
+                      onRefresh={() => onRefreshPrediction?.(selectedItem.work_id)}
+                    />
+                  )}
+
+                  {queuedIdeas.length > 0 && (
+                    <div className="queue-strip">
+                      <div className="queue-strip-head">
+                        <span>{isSelectedRunning ? "⏳ 本轮跑完自动发" : "⏳ 待发队列（空闲中，不会自动发）"}</span>
+                      </div>
+                      {queuedIdeas.map((q, idx) => (
+                        <div key={q.id} className="queue-strip-row">
+                          <span className="queue-idx">#{idx + 1}</span>
+                          {(q.images || []).length > 0 && (
+                            <span className="queue-imgs">
+                              {q.images.slice(0, 3).map((im, ii) => (
+                                <img key={ii} src={appUrl(im.url)} alt={im.name || "图"} className="queue-thumb" />
+                              ))}
+                              {q.images.length > 3 && <span className="queue-img-more">+{q.images.length - 3}</span>}
+                            </span>
+                          )}
+                          <span className="queue-text" title={q.text || `[图片×${(q.images || []).length}]`}>
+                            {q.text || `[图片×${(q.images || []).length}]`}
+                          </span>
+                          <div className="queue-row-btns">
+                            {!isSelectedRunning && (
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-primary"
+                                onClick={async () => {
+                                  await onSendPrompt(selectedItem.work_id, {
+                                    prompt: q.text || "",
+                                    images: (q.images || []).map((im) => ({
+                                      mime_type: im.mime_type || "image/png",
+                                      url: im.url || "",
+                                      data: "",
+                                      name: im.name || "",
+                                    })),
+                                    model: selectedItem.model || null,
+                                    mode: selectedItem.mode || "auto",
+                                    idea_id: q.id,
+                                    auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
+                                  });
+                                }}
+                              >
+                                ▶ 立刻发
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-ghost"
+                              onClick={() => onRecallQueued(selectedItem.work_id, q.id)}
+                            >
+                              撤回
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-ghost"
+                              onClick={() => onDeleteIdea(selectedItem.work_id, q.id)}
+                              title="删除"
+                            >
+                              ×
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {draftIdeas.length > 0 && (
+                    <div className="composer-ideas-bar">
+                      {draftIdeas.map((idea) => (
+                        <div key={idea.id} className="draft-chip">
+                          <button
+                            type="button"
+                            className="draft-chip-main"
+                            title="点一下取出到输入框（同时从此处移除）"
+                            onClick={() => handlePopDraftClick(idea)}
+                          >
+                            💡 {(idea.images || []).length > 0 ? `🖼×${idea.images.length} ` : ""}
+                            {idea.text ? idea.text.slice(0, 34) : "图片草稿"}
+                          </button>
+                          {isSelectedRunning && (
+                            <button
+                              type="button"
+                              className="draft-chip-act"
+                              title="排入队列，本轮跑完自动发"
+                              onClick={() => onPushDraftToQueue(selectedItem.work_id, idea.id)}
+                            >
+                              ⏳
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="draft-chip-act del"
+                            title="删除草稿"
+                            onClick={() => onDeleteIdea(selectedItem.work_id, idea.id)}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {pendingImages.length > 0 && (
+                    <div className="composer-images-bar">
+                      {pendingImages.map((img) => (
+                        <div key={img.id} className="img-thumb-wrap">
+                          <img src={img.dataUrl} alt={img.name} />
+                          <button
+                            type="button"
+                            className="img-thumb-rm"
+                            onClick={() => setPendingImages((prev) => prev.filter((x) => x.id !== img.id))}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <textarea
+                    ref={promptInputRef}
+                    rows={3}
+                    value={promptText}
+                    onChange={(e) => setPromptText(e.target.value)}
+                    onPaste={handlePaste}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                        e.preventDefault();
+                        handleSend();
+                      }
+                    }}
+                    placeholder={
+                      isSelectedRunning
+                        ? "Agent 正在运行… 直接输入并回车即可「⏳ 排队发」，本轮跑完自动发出"
+                        : "直接输入消息…（Enter 发送，Shift+Enter 换行，支持 Ctrl+V 粘贴或拖拽图片）"
+                    }
+                  />
+
+                  <div className="composer-foot">
+                    <div className="composer-opts">
+                      <select
+                        value={selectedItem.model || ""}
+                        onChange={(e) => onPatchMemory(selectedItem.work_id, { model: e.target.value })}
+                      >
+                        <option value="">默认（跟随 {eng === "codex" ? "Codex" : "agy"} 设置）</option>
+                        {drawerModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={selectedItem.mode || "auto"}
+                        onChange={(e) => onPatchMemory(selectedItem.work_id, { mode: e.target.value })}
+                      >
+                        {drawerModes.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name}
+                          </option>
+                        ))}
+                      </select>
+                      <label className="inline-check">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(selectedItem.memory?.auto_approve ?? true)}
+                          onChange={(e) => onPatchMemory(selectedItem.work_id, { auto_approve: e.target.checked })}
+                        />
+                        <span>自动放行权限</span>
+                      </label>
+                    </div>
+                    <div className="composer-btns">
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept="image/*"
+                        multiple
+                        className="hidden"
+                        onChange={(e) => {
+                          handleAttachFiles(e.target.files);
+                          e.target.value = "";
+                        }}
+                      />
+                      <button type="button" className="btn btn-sm btn-ghost" onClick={() => fileInputRef.current?.click()}>
+                        🖼 贴图
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        disabled={!promptText.trim() && pendingImages.length === 0}
+                        onClick={async () => {
+                          if (!promptText.trim() && pendingImages.length === 0) return;
+                          const ok = await onAddIdea(selectedItem.work_id, promptText.trim(), pendingImages);
+                          if (ok !== false) {
+                            setPromptText("");
+                            setPendingImages([]);
+                          }
+                        }}
+                      >
+                        💡 存草稿
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={sending || (!promptText.trim() && pendingImages.length === 0)}
+                        onClick={() => handleSend()}
+                      >
+                        {sending ? "发送中…" : isSelectedRunning ? "⏳ 排队发" : "⚡ 发送"}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="drawer-body">
+              <SessionMemoryPanel
+                item={selectedItem}
+                onSaveMemory={onPatchMemory}
+                onAddIdea={onAddIdea}
+                onPopDraft={handlePopDraftClick}
+                onPushDraftToQueue={onPushDraftToQueue}
+                onRecallQueued={onRecallQueued}
+                onDeleteIdea={onDeleteIdea}
+              />
+            </div>
+          )}
+        </aside>
+      )}
+
+      {/* Slide-Over Zhongling Assistant Drawer */}
+      {chatOpen && (
+        <aside className="drawer chat-drawer" aria-label={brand.assistantName}>
+          <div className="drawer-header">
+            <div className="chat-title-row">
+              <img src={brand.avatar} alt={brand.name} className="brand-avatar sm" />
+              <div>
+                <h3>{brand.assistantName}</h3>
+                <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                  <select
+                    className="mini-model-select"
+                    value={assistantEngineCfg?.engine || "auto"}
+                    onChange={(e) => onChangeAssistantEngine?.({ engine: e.target.value })}
+                    title="助理底层引擎（自动优先 agy，缺 agy 时自动用 Codex）"
+                  >
+                    <option value="auto">
+                      自动 ({assistantEngineCfg?.effective_engine === "codex" ? "⚡ Codex" : "🐝 agy"})
+                    </option>
+                    <option value="agy">🐝 agy</option>
+                    <option value="codex">⚡ Codex</option>
+                  </select>
+                  {assistantEngineCfg?.effective_engine === "codex" ? (
+                    <select
+                      className="mini-model-select"
+                      value={assistantEngineCfg?.codex_model || ""}
+                      onChange={(e) => onChangeAssistantEngine?.({ codex_model: e.target.value })}
+                      title="Codex 助理所用模型"
+                    >
+                      <option value="">默认（跟随 Codex）</option>
+                      {(snapshot?.codex_models || []).map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <select
+                      className="mini-model-select"
+                      value={agenticModel}
+                      onChange={(e) => onChangeAgenticModel(e.target.value)}
+                      title={`${brand.assistantName}所用模型`}
+                    >
+                      <option value="">默认（跟随 agy）</option>
+                      {(snapshot?.available_models || []).map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              </div>
+            </div>
+            <div className="drawer-header-actions">
+              {assistantEngineCfg?.effective_engine !== "codex" && (
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => onOpenVoiceCall?.()} title="免提/车载语音聊天">
+                  📞 语音聊
+                </button>
+              )}
+              <button type="button" className="btn btn-sm btn-ghost" onClick={() => onOpenPersona?.()} title="定义助理回复风格">
+                🎙 风格
+              </button>
+              <button type="button" className="btn btn-sm btn-accent" disabled={chatBusy} onClick={onRunBriefing}>
+                ✨ 巡检简报
+              </button>
+              <button type="button" className="btn btn-sm btn-ghost" onClick={onClearChat}>
+                清空
+              </button>
+              <button type="button" className="btn btn-sm btn-icon" onClick={onCloseChat}>
+                ✕
+              </button>
+            </div>
+          </div>
+
+          <WatchersStrip watchers={watchers} onCancelWatcher={onCancelWatcher} compact={true} />
+
+          <div
+            className="chat-messages"
+            ref={chatScrollRef}
+            onClick={(e) => {
+              const localLink = e.target.closest("a.md-local-link, a[href^='file:']");
+              if (localLink) {
+                e.preventDefault();
+                onLocalLink?.(localLink.dataset.localUrl || localLink.getAttribute("href"), Boolean(e.shiftKey));
+              }
+            }}
+          >
+            <AssistantChatTimeline
+              messages={chatMessages}
+              streamingMessage={chatStreaming}
+              running={chatBusy}
+              statusDetail={chatStatusDetail}
+              undercover={undercover}
+            />
+          </div>
+
+          <form
+            className="chat-input-wrap"
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={(e) => {
+              e.preventDefault();
+              if (e.dataTransfer?.files?.length) handleAddChatFiles(e.dataTransfer.files);
+            }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              if ((!chatInput.trim() && chatAtts.length === 0) || chatUploading) return;
+              const txt = chatInput.trim();
+              const atts = chatAtts;
+              setChatInput("");
+              setChatAtts([]);
+              onSendChat(txt, atts, { interruptIfRunning: chatBusy });
+            }}
+          >
+            <AssistantAttachmentsPreview
+              attachments={chatAtts}
+              onRemove={(id) => setChatAtts((prev) => prev.filter((a) => (a.id || a.url) !== id))}
+            />
+            <div className="chat-input-bar">
+              <input
+                ref={chatFileInputRef}
+                type="file"
+                accept="audio/*,image/*,.mp3,.wav,.m4a,.flac,.ogg,.aac,.opus"
+                multiple
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  handleAddChatFiles(e.target.files);
+                  e.target.value = "";
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn-ghost chat-attach-btn"
+                disabled={chatUploading}
+                onClick={() => chatFileInputRef.current?.click()}
+                title={undercover ? "上传音频或图片文件" : `发音频或图片给${brand.name}`}
+              >
+                {chatUploading ? "…" : "🎵"}
+              </button>
+              <textarea
+                rows={2}
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                onPaste={(e) => {
+                  const files = Array.from(e.clipboardData?.files || []);
+                  if (files.length > 0) {
+                    e.preventDefault();
+                    handleAddChatFiles(files);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                    e.preventDefault();
+                    if ((chatInput.trim() || chatAtts.length > 0) && !chatUploading) {
+                      const txt = chatInput.trim();
+                      const atts = chatAtts;
+                      setChatInput("");
+                      setChatAtts([]);
+                      onSendChat(txt, atts, { interruptIfRunning: chatBusy });
+                    }
+                  }
+                }}
+                placeholder={undercover ? "输入指令、问题或拖入文件（Enter 发送）…" : "闲聊、拖首歌进来听，或直接吩咐干活（Enter 发送）…"}
+              />
+              {chatBusy && (
+                <button type="button" className="btn btn-danger" onClick={onCancelChat} title="停止当前生成/等待">
+                  ⏹ 停止
+                </button>
+              )}
+              {(!chatBusy || chatInput.trim() || chatAtts.length > 0) && (
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={chatUploading || (!chatInput.trim() && chatAtts.length === 0)}
+                  title={chatBusy ? "打断当前等待并立即发送" : "发送"}
+                >
+                  发送
+                </button>
+              )}
+            </div>
+          </form>
+        </aside>
+      )}
+    </div>
+  );
+}

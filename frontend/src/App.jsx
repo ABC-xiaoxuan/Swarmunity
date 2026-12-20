@@ -1,0 +1,1705 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { api, appUrl, getBrandAssets, notifyDesktop, playBellChime, setActiveBrandConfig } from "./api";
+import { DesktopApp } from "./components/DesktopApp";
+import { MobileApp } from "./components/MobileApp";
+import { ManualTaskModal, NewSessionModal, SettingsModal } from "./components/Modals";
+import { PersonaModal } from "./components/PersonaModal";
+import { ResultViewerModal } from "./components/ResultViewerModal";
+import { StyleMirrorModal } from "./components/StyleMirrorModal";
+import { UsageModal } from "./components/UsageModal";
+import { VoiceCallOverlay } from "./components/VoiceCallOverlay";
+import { useIsMobile } from "./hooks/useMediaQuery";
+
+export default function App() {
+  const isMobile = useIsMobile(768);
+  const [snapshot, setSnapshot] = useState(null);
+  const [connected, setConnected] = useState(false);
+  const [remoteMode, setRemoteMode] = useState(false);
+  const [healthInfo, setHealthInfo] = useState(null);
+  const [syncText, setSyncText] = useState("连接中…");
+
+  const [theme, setTheme] = useState("dark");
+  const [undercover, setUndercover] = useState(() => {
+    try {
+      return localStorage.getItem("zl_undercover") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [agenticModel, setAgenticModel] = useState("");
+  const [reloadingUi, setReloadingUi] = useState(false);
+
+  const [selectedWorkId, setSelectedWorkId] = useState(null);
+  const [sessionDetail, setSessionDetail] = useState(null);
+
+  const [chatOpen, setChatOpen] = useState(false);
+  const [voiceCallOpen, setVoiceCallOpen] = useState(false);
+  const [chatMessages, setChatMessages] = useState([]);
+  const [chatBusy, setChatBusy] = useState(false);
+  const [chatStreaming, setChatStreaming] = useState(null);
+  const [chatStatusDetail, setChatStatusDetail] = useState("");
+  const prevChatBusyRef = useRef(false);
+
+  const [newModal, setNewModal] = useState({ open: false, tab: "fresh", prefill: null });
+  const [manualOpen, setManualOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [styleOpen, setStyleOpen] = useState(false);
+  const [personaOpen, setPersonaOpen] = useState(false);
+  const [personaData, setPersonaData] = useState(null);
+  const [usageOpen, setUsageOpen] = useState(false);
+  const [usageData, setUsageData] = useState(null);
+  const [usageLoading, setUsageLoading] = useState(false);
+  const [drainState, setDrainState] = useState(null);
+  const [watchers, setWatchers] = useState([]);
+  const [brandConfig, setBrandConfig] = useState(null);
+  const [assistantEngineCfg, setAssistantEngineCfg] = useState({
+    engine: "auto",
+    effective_engine: "agy",
+    codex_model: "",
+    available_engines: { agy: true, codex: true },
+  });
+  const prevDrainActiveRef = useRef(false);
+  const [resultViewer, setResultViewer] = useState({ open: false, path: "", comparePath: "", extraPaths: [] });
+  const [radar, setRadar] = useState(null);
+  const [styleData, setStyleData] = useState(null);
+  const [predictionsState, setPredictionsState] = useState({ predictions: {}, predicting_ids: [], learning: false, profile_version: 0 });
+  const [toasts, setToasts] = useState([]);
+  const wasScanningRef = useRef(false);
+  const prevPendingRadarRef = useRef(0);
+
+  const seenAlertIdsRef = useRef(new Set());
+  const soundEnabledRef = useRef(true);
+  const undercoverRef = useRef(undercover);
+  const selectedWorkIdRef = useRef(null);
+  const fetchingWorkRef = useRef(null);
+  const lastFetchedCountRef = useRef(-1);
+  const lastStreamResyncRef = useRef(0);
+
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+  useEffect(() => {
+    undercoverRef.current = undercover;
+    setActiveBrandConfig(brandConfig);
+    const brand = getBrandAssets(undercover, brandConfig);
+    document.title = brand.docTitle;
+    document.documentElement.setAttribute("data-undercover", undercover ? "1" : "0");
+    try {
+      document.querySelectorAll("link[rel='icon'], link[rel='apple-touch-icon']").forEach((el) => {
+        el.setAttribute("href", brand.avatar);
+      });
+    } catch (_) {}
+  }, [undercover, brandConfig]);
+
+  const handleToggleUndercover = useCallback(() => {
+    setUndercover((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("zl_undercover", next ? "1" : "0");
+      } catch (_) {}
+      return next;
+    });
+  }, []);
+  useEffect(() => {
+    selectedWorkIdRef.current = selectedWorkId;
+  }, [selectedWorkId]);
+
+  const toast = useCallback((msg, kind = "") => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, msg, kind }]);
+    setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 3500);
+  }, []);
+
+  const fetchSessionMessages = useCallback(async (workId) => {
+    if (!workId || fetchingWorkRef.current === workId) return;
+    fetchingWorkRef.current = workId;
+    try {
+      const detail = await api(`/api/managed/${encodeURIComponent(workId)}/messages`);
+      if (selectedWorkIdRef.current !== workId) return;
+      lastFetchedCountRef.current = (detail.messages || []).length;
+      setSessionDetail(detail);
+    } catch (err) {
+      if (selectedWorkIdRef.current === workId) {
+        toast(`加载消息失败: ${err.message}`, "warn");
+      }
+    } finally {
+      if (fetchingWorkRef.current === workId) fetchingWorkRef.current = null;
+    }
+  }, [toast]);
+
+  const applySnapshot = useCallback(
+    (snap, isInitial = false) => {
+      if (!snap) return;
+      setSnapshot(snap);
+
+      const parts = [];
+      if (snap.acp_alive) parts.push(`agy(${snap.acp_pid})`);
+      if (snap.codex_alive) parts.push(`Codex(${snap.codex_pid})`);
+      setSyncText(
+        parts.length
+          ? `Swarm [${parts.join(" + ")}] · ${new Date(snap.generated_at).toLocaleTimeString()}`
+          : "托管 agy / Codex 多 Agent 指挥台"
+      );
+
+      for (const al of snap.recent_alerts || []) {
+        if (!seenAlertIdsRef.current.has(al.id)) {
+          seenAlertIdsRef.current.add(al.id);
+          if (!isInitial && Date.now() - Date.parse(al.at) < 15000) {
+            playBellChime(soundEnabledRef.current);
+            toast(`🔔 「${al.title}」${al.reason}`, "warn");
+            notifyDesktop(true, `${getBrandAssets(undercoverRef.current).name}提醒：${al.title}`, al.reason);
+          }
+        }
+      }
+
+      // Live-sync open session streaming bubble or refetch when message count changes!
+      const curWid = selectedWorkIdRef.current;
+      if (curWid) {
+        const item = (snap.items || []).find((i) => i.work_id === curWid);
+        if (item) {
+          const streamMsg = item.worker?.streaming_message;
+          if (streamMsg) {
+            let needProgressResync = false;
+            setSessionDetail((prev) => {
+              if (!prev) return prev;
+              const prevList = prev.messages || [];
+              const prevStream = prevList.find((m) => m.streaming && m.id === streamMsg.id);
+              let mergedStream = streamMsg;
+
+              // Preserve progress_logs already split by 3721 if 3722 SSE hasn't restarted yet
+              const incomingHasProg = Array.isArray(streamMsg.progress_logs) && streamMsg.progress_logs.length > 0;
+              if (!incomingHasProg) {
+                const prevProg = Array.isArray(prevStream?.progress_logs) ? prevStream.progress_logs : [];
+                if (prevProg.length > 0) {
+                  let rem = String(streamMsg.text || "");
+                  const kept = [];
+                  for (const seg of prevProg) {
+                    const s = String(seg || "").trim();
+                    if (s && rem.trimStart().startsWith(s)) {
+                      rem = rem.trimStart().slice(s.length).trimStart();
+                      kept.push(s);
+                    } else {
+                      break;
+                    }
+                  }
+                  if (kept.length > 0) {
+                    mergedStream = { ...streamMsg, progress_logs: kept, text: rem };
+                  }
+                }
+                const prevTools = prevStream?.tools?.length || 0;
+                const nextTools = streamMsg.tools?.length || 0;
+                if (nextTools > prevTools && Date.now() - lastStreamResyncRef.current > 2800) {
+                  needProgressResync = true;
+                }
+              }
+
+              const base = prevList.filter((m) => !m.streaming);
+              return { ...prev, messages: [...base, mergedStream] };
+            });
+            if (needProgressResync) {
+              lastStreamResyncRef.current = Date.now();
+              fetchSessionMessages(curWid);
+            }
+          } else if (item.message_count !== lastFetchedCountRef.current) {
+            fetchSessionMessages(curWid);
+          }
+        }
+      }
+    },
+    [fetchSessionMessages, toast]
+  );
+
+  // Initial load + SSE connection
+  useEffect(() => {
+    let es = null;
+    let cancelled = false;
+
+    async function boot() {
+      try {
+        const h = await api("/api/health");
+        if (cancelled) return;
+        setHealthInfo(h);
+        if (h?.remote_mode) {
+          setRemoteMode(true);
+          if (h.node_online === false) setSyncText(`🌐 家里主机（${h.node_id || ""}）离线，等待重连…`);
+        }
+      } catch (_) {}
+
+      try {
+        const prefs = await api("/api/preferences");
+        if (cancelled) return;
+        if (typeof prefs.sound_enabled === "boolean") setSoundEnabled(prefs.sound_enabled);
+        if (prefs.theme) {
+          setTheme(prefs.theme);
+          document.documentElement.setAttribute("data-theme", prefs.theme);
+        }
+        if (typeof prefs.agentic_model === "string") setAgenticModel(prefs.agentic_model);
+      } catch (_) {}
+
+      try {
+        const rd = await api("/api/radar");
+        if (!cancelled) {
+          setRadar(rd);
+          prevPendingRadarRef.current = rd?.counts?.pending || 0;
+        }
+      } catch (_) {}
+
+      try {
+        const ps = await api("/api/style/predictions");
+        if (!cancelled && ps) setPredictionsState(ps);
+      } catch (_) {}
+
+      // Lazy non-blocking initial usage & drain state fetch
+      api("/api/usage")
+        .then((u) => {
+          if (!cancelled && u) setUsageData(u);
+        })
+        .catch(() => {});
+      api("/api/daemon/drain")
+        .then((dr) => {
+          if (!cancelled && dr) {
+            setDrainState(dr);
+            prevDrainActiveRef.current = Boolean(dr.armed || dr.phase === "restarting");
+          }
+        })
+        .catch(() => {});
+
+      try {
+        const snap = await api("/api/snapshot");
+        if (cancelled) return;
+        applySnapshot(snap, true);
+        const reopen = sessionStorage.getItem("zl_reopen_work");
+        if (reopen) {
+          sessionStorage.removeItem("zl_reopen_work");
+          if ((snap.items || []).some((i) => i.work_id === reopen)) {
+            setSelectedWorkId(reopen);
+            fetchSessionMessages(reopen);
+          }
+        }
+      } catch (err) {
+        if (!cancelled) toast(`初始化失败: ${err.message}`, "warn");
+      }
+
+      if (cancelled) return;
+      es = new EventSource(appUrl("/api/events"));
+      es.addEventListener("snapshot", (ev) => {
+        setConnected(true);
+        try {
+          applySnapshot(JSON.parse(ev.data), false);
+        } catch (_) {}
+      });
+      es.addEventListener("daemon_status", (ev) => {
+        try {
+          const st = JSON.parse(ev.data);
+          if (st.alive === false) {
+            setConnected(false);
+            setSyncText(st.remote_offline ? `🌐 家里主机（${st.node_id || ""}）离线，等待重连…` : "底层 Daemon 连接断开，重连中…");
+          }
+        } catch (_) {}
+      });
+      es.onerror = () => setConnected(false);
+    }
+
+    boot();
+    return () => {
+      cancelled = true;
+      if (es) es.close();
+    };
+  }, [applySnapshot, fetchSessionMessages, toast]);
+
+  // Poll radar state fast while Codex patrol is running (2s), slow when idle (30s)
+  useEffect(() => {
+    const ms = radar?.scanning ? 2000 : 30000;
+    const timer = setInterval(async () => {
+      try {
+        const rd = await api("/api/radar");
+        const newPending = rd?.counts?.pending || 0;
+        if (wasScanningRef.current && !rd?.scanning) {
+          if (rd?.last_error) {
+            toast(`📡 巡检未完成：${rd.last_error}`, "warn");
+          } else {
+            const added = Math.max(0, newPending - prevPendingRadarRef.current);
+            if (added > 0) {
+              playBellChime(soundEnabledRef.current);
+              toast(`📡 巡检完成，提示板新增 ${added} 条待办`);
+            } else {
+              toast(`📡 ${rd?.last_summary || "巡检完成，暂无新工作安排"}`);
+            }
+          }
+        }
+        wasScanningRef.current = Boolean(rd?.scanning);
+        prevPendingRadarRef.current = newPending;
+        setRadar(rd);
+      } catch (_) {}
+    }, ms);
+    return () => clearInterval(timer);
+  }, [radar?.scanning, toast]);
+
+  // Poll pre-computed silent predictions (every 4s while predicting/learning or mirror open, 12s idle)
+  useEffect(() => {
+    const fast = styleOpen || Boolean(predictionsState?.learning) || (predictionsState?.predicting_ids || []).length > 0;
+    const ms = fast ? 3500 : 12000;
+    const timer = setInterval(async () => {
+      try {
+        if (styleOpen) {
+          const full = await api("/api/style");
+          setStyleData(full);
+          setPredictionsState({
+            predictions: full.predictions || {},
+            predicting_ids: full.predicting_ids || [],
+            learning: Boolean(full.learning),
+            learn_status: full.learn_status || "",
+            profile_version: full.profile?.version || 0,
+          });
+        } else {
+          const ps = await api("/api/style/predictions");
+          setPredictionsState(ps);
+        }
+      } catch (_) {}
+    }, ms);
+    return () => clearInterval(timer);
+  }, [styleOpen, predictionsState?.learning, (predictionsState?.predicting_ids || []).length]);
+
+  // Polite 10-minute silent usage sync (matches backend 600s TTL; zero frequent polling)
+  useEffect(() => {
+    const timer = setInterval(() => {
+      api("/api/usage")
+        .then((u) => {
+          if (u) setUsageData(u);
+        })
+        .catch(() => {});
+    }, 10 * 60 * 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Poll drain status ONLY while armed or restarting (zero idle traffic)
+  useEffect(() => {
+    const active = Boolean(drainState?.armed || drainState?.phase === "restarting");
+    if (!active) return;
+    const timer = setInterval(async () => {
+      try {
+        const dr = await api("/api/daemon/drain");
+        const nowActive = Boolean(dr?.armed || dr?.phase === "restarting");
+        if (prevDrainActiveRef.current && !nowActive) {
+          if (dr?.last_error) {
+            toast(`⚠️ ${dr.last_error}`, "warn");
+          } else if (dr?.last_result) {
+            toast(`✅ ${dr.last_result}`);
+            try {
+              const snap = await api("/api/snapshot");
+              applySnapshot(snap, false);
+            } catch (_) {}
+          }
+        }
+        prevDrainActiveRef.current = nowActive;
+        setDrainState(dr);
+      } catch (_) {}
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [drainState?.armed, drainState?.phase, toast, applySnapshot]);
+
+  // Global keyboard shortcuts (desktop)
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        openChat();
+      } else if (e.key === "Escape") {
+        // Never close drawers/modals when pressing Esc inside an input/textarea or while macOS/Windows IME is composing!
+        const ae = document.activeElement;
+        const inField =
+          Boolean(ae) &&
+          (["INPUT", "TEXTAREA", "SELECT"].includes(ae.tagName) || Boolean(ae.isContentEditable));
+        if (e.isComposing || e.keyCode === 229 || inField) return;
+        setSelectedWorkId(null);
+        setSessionDetail(null);
+        setChatOpen(false);
+        setNewModal({ open: false, tab: "fresh", prefill: null });
+        setManualOpen(false);
+        setSettingsOpen(false);
+        setStyleOpen(false);
+      } else if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
+        const searchEl = document.getElementById("desktop-search-input");
+        if (searchEl) {
+          e.preventDefault();
+          searchEl.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const refreshSnapshot = async () => {
+    const snap = await api("/api/snapshot");
+    applySnapshot(snap, false);
+    return snap;
+  };
+
+  const handleSelectWork = (workId) => {
+    setChatOpen(false);
+    setSelectedWorkId(workId);
+    setSessionDetail(null);
+    lastFetchedCountRef.current = -1;
+    fetchSessionMessages(workId);
+  };
+
+  const applyChatState = useCallback((data) => {
+    if (!data) return;
+    if (Array.isArray(data.messages)) setChatMessages(data.messages);
+    const running = Boolean(data.running);
+    setChatBusy(running);
+    setChatStreaming(data.streaming_message || null);
+    setChatStatusDetail(data.status_detail || "");
+    prevChatBusyRef.current = running;
+  }, []);
+
+  const refreshWatchers = useCallback(async () => {
+    try {
+      const res = await api("/api/watchers");
+      if (Array.isArray(res?.watchers)) setWatchers(res.watchers);
+    } catch (_) {}
+  }, []);
+
+  const refreshBrandAndEngine = useCallback(async () => {
+    try {
+      const b = await api("/api/brand");
+      if (b && typeof b === "object") {
+        setActiveBrandConfig(b);
+        setBrandConfig(b);
+      }
+    } catch (_) {}
+    try {
+      const ec = await api("/api/chat/config");
+      if (ec && typeof ec === "object") setAssistantEngineCfg(ec);
+    } catch (_) {}
+  }, []);
+
+  const handleChangeAssistantEngine = useCallback(
+    async (patch) => {
+      try {
+        const res = await api("/api/chat/config", {
+          method: "PATCH",
+          body: JSON.stringify(patch),
+        });
+        setAssistantEngineCfg(res);
+        toast(`✓ 助理引擎已切换为 ${res.effective_engine === "codex" ? "⚡ Codex" : "🐝 agy"}`);
+      } catch (err) {
+        toast(`切换助理引擎失败: ${err.message}`, "warn");
+      }
+    },
+    [toast]
+  );
+
+  // Sync brand identity & assistant engine config on boot
+  useEffect(() => {
+    refreshBrandAndEngine();
+  }, [refreshBrandAndEngine]);
+
+  const handleCancelWatcher = useCallback(
+    async (watcherId) => {
+      try {
+        await api(`/api/watchers/${encodeURIComponent(watcherId)}`, { method: "DELETE" });
+        await refreshWatchers();
+        toast("已取消该后台盯盘任务");
+      } catch (err) {
+        toast(`取消失败: ${err.message}`, "warn");
+      }
+    },
+    [refreshWatchers, toast]
+  );
+
+  // Sync active watchers on boot and gently poll while any watcher is live
+  useEffect(() => {
+    refreshWatchers();
+  }, [refreshWatchers]);
+
+  useEffect(() => {
+    if (watchers.length === 0) return;
+    const timer = setInterval(async () => {
+      try {
+        const res = await api("/api/watchers");
+        const next = Array.isArray(res?.watchers) ? res.watchers : [];
+        if (next.length < watchers.length) {
+          api("/api/chat").then((d) => applyChatState(d)).catch(() => {});
+          api("/api/snapshot").then((s) => applySnapshot(s, false)).catch(() => {});
+        }
+        setWatchers(next);
+      } catch (_) {}
+    }, 6000);
+    return () => clearInterval(timer);
+  }, [watchers.length, applyChatState, applySnapshot]);
+
+  // Live streaming poll ONLY while Zhongling Assistant is actively generating (faster 220ms during voice calls!)
+  useEffect(() => {
+    if (!chatBusy) return;
+    let alive = true;
+    const intervalMs = voiceCallOpen ? 220 : 450;
+    const timer = setInterval(async () => {
+      try {
+        const data = await api("/api/chat");
+        if (!alive) return;
+        const wasRunning = prevChatBusyRef.current;
+        applyChatState(data);
+        if (wasRunning && !data.running) {
+          // Assistant may have executed ctl watch / brand-set / brand-image / assistant-engine; refresh smoothly
+          refreshWatchers();
+          refreshBrandAndEngine();
+          try {
+            const snap = await api("/api/snapshot");
+            if (alive) applySnapshot(snap, false);
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }, intervalMs);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [chatBusy, voiceCallOpen, applyChatState, applySnapshot]);
+
+  const openChat = async () => {
+    setSelectedWorkId(null);
+    setSessionDetail(null);
+    setChatOpen(true);
+    refreshWatchers();
+    try {
+      const data = await api("/api/chat");
+      applyChatState(data);
+    } catch (_) {}
+  };
+
+  const loadChatHistory = async () => {
+    refreshWatchers();
+    try {
+      const data = await api("/api/chat");
+      applyChatState(data);
+    } catch (_) {}
+  };
+
+  const handleUploadChatFile = async (file) => {
+    if (!file) return null;
+    if (file.size > 24 * 1024 * 1024) {
+      toast(
+        undercoverRef.current
+          ? "单文件超过 24MB 上限（本地大文件可直接发送路径读取）"
+          : `单文件超过 24MB 上限（本地大文件可以直接发路径让${getBrandAssets(false).name}读取）`,
+        "warn"
+      );
+      return null;
+    }
+    try {
+      const qs = new URLSearchParams({ filename: file.name || "upload.bin" });
+      const res = await fetch(appUrl(`/api/chat/upload?${qs.toString()}`), {
+        method: "POST",
+        headers: { "Content-Type": file.type || "application/octet-stream" },
+        body: file,
+      });
+      if (res.status === 401) {
+        window.location.href = appUrl("login");
+        return null;
+      }
+      if (!res.ok) {
+        let msg = `HTTP ${res.status}`;
+        try {
+          const j = await res.json();
+          if (j.detail) msg = j.detail;
+        } catch (_) {}
+        throw new Error(msg);
+      }
+      const data = await res.json();
+      return data.attachment || null;
+    } catch (err) {
+      toast(`上传失败: ${err.message}`, "warn");
+      return null;
+    }
+  };
+
+  const handleSendChat = async (text, attachments = [], opts = {}) => {
+    const clean = String(text || "").trim();
+    const atts = Array.isArray(attachments) ? attachments : [];
+    const voiceMode = Boolean(opts?.voiceMode);
+    const interruptIfRunning = Boolean(opts?.interruptIfRunning);
+    if ((!clean && atts.length === 0) || (chatBusy && !interruptIfRunning)) return;
+    setChatBusy(true);
+    prevChatBusyRef.current = true;
+    setChatStatusDetail(
+      atts.some((a) => a.kind === "audio")
+        ? voiceMode
+          ? "🎧 正在听你的语音…"
+          : "🎧 准备解析音频…"
+        : voiceMode
+        ? "🎙 正在组织回复…"
+        : undercoverRef.current
+        ? "系统正在思考…"
+        : `${getBrandAssets(false).name}正在思考…`
+    );
+    try {
+      const res = await api("/api/chat", {
+        method: "POST",
+        body: JSON.stringify({
+          message: clean,
+          attachments: atts,
+          voice_mode: voiceMode,
+          interrupt_if_running: interruptIfRunning,
+        }),
+      });
+      applyChatState(res);
+    } catch (err) {
+      setChatBusy(false);
+      prevChatBusyRef.current = false;
+      setChatStreaming(null);
+      setChatStatusDetail("");
+      toast(`发送失败: ${err.message}`, "warn");
+      if (voiceMode) throw err;
+    }
+  };
+
+  const handleCancelChat = async () => {
+    try {
+      const res = await api("/api/chat/cancel", { method: "POST" });
+      applyChatState(res);
+    } catch (err) {
+      toast(`停止失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleRunBriefing = async () => {
+    if (!isMobile) setChatOpen(true);
+    if (chatBusy) return;
+    setChatBusy(true);
+    prevChatBusyRef.current = true;
+    setChatStatusDetail("✨ 正在盘点托管与未托管工作…");
+    try {
+      const res = await api("/api/briefing", { method: "POST", body: JSON.stringify({}) });
+      applyChatState(res);
+    } catch (err) {
+      setChatBusy(false);
+      prevChatBusyRef.current = false;
+      setChatStreaming(null);
+      setChatStatusDetail("");
+      toast(`巡检失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleClearChat = async () => {
+    try {
+      const res = await api("/api/chat", { method: "DELETE" });
+      applyChatState(res);
+      toast(`已开启全新${getBrandAssets(undercoverRef.current).name}对话`);
+    } catch (err) {
+      toast(`清空失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleSendPrompt = async (workId, payload) => {
+    try {
+      const cur = (snapshot?.items || []).find((i) => i.work_id === workId);
+      await api(`/api/managed/${encodeURIComponent(workId)}/send`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (cur && (cur.memory?.user_stage || "active") !== "active") {
+        await api(`/api/managed/${encodeURIComponent(workId)}/memory`, {
+          method: "PATCH",
+          body: JSON.stringify({ user_stage: "active" }),
+        }).catch(() => {});
+        await refreshSnapshot();
+      }
+      await fetchSessionMessages(workId);
+    } catch (err) {
+      toast(`发送失败: ${err.message}`, "warn");
+      throw err;
+    }
+  };
+
+  const handleWake = async (workId) => {
+    const cur = (snapshot?.items || []).find((i) => i.work_id === workId);
+    const isManual = cur?.source_type === "manual";
+    toast(isManual ? "⚡ 正在恢复到活跃区…" : "⚡ 正在唤醒休眠会话…");
+    try {
+      if (!isManual) {
+        await api(`/api/managed/${encodeURIComponent(workId)}/wake`, { method: "POST" });
+      }
+      if (!cur || (cur.memory?.user_stage || "active") !== "active") {
+        await api(`/api/managed/${encodeURIComponent(workId)}/memory`, {
+          method: "PATCH",
+          body: JSON.stringify({ user_stage: "active" }),
+        }).catch(() => {});
+      }
+      await refreshSnapshot();
+      if (selectedWorkIdRef.current === workId) await fetchSessionMessages(workId);
+      toast(isManual ? "✓ 已恢复到活跃区" : "✓ 已唤醒并回到活跃区");
+    } catch (err) {
+      toast(`唤醒失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleCancel = async (workId) => {
+    try {
+      const item = (snapshot?.items || []).find((i) => i.work_id === workId);
+      const readyItems = (item?.memory?.ideas || []).filter((x) => x.status === "ready");
+      await api(`/api/managed/${encodeURIComponent(workId)}/cancel`, { method: "POST" });
+      if (readyItems.length > 0) {
+        await Promise.all(
+          readyItems.map((x) =>
+            api(`/api/managed/${encodeURIComponent(workId)}/ideas/${encodeURIComponent(x.id)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ status: "draft" }),
+            }).catch(() => {})
+          )
+        );
+        await refreshSnapshot();
+        toast("⏹ 已打断，排队消息已安全退回草稿");
+      } else {
+        toast("⏹ 已发送打断信号");
+      }
+    } catch (err) {
+      toast(`打断失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleHibernate = async (workId) => {
+    try {
+      const cur = (snapshot?.items || []).find((i) => i.work_id === workId);
+      if (cur?.source_type !== "manual") {
+        await api(`/api/managed/${encodeURIComponent(workId)}/hibernate`, { method: "POST" }).catch(() => {});
+      }
+      await api(`/api/managed/${encodeURIComponent(workId)}/memory`, {
+        method: "PATCH",
+        body: JSON.stringify({ user_stage: "paused" }),
+      });
+      toast("💤 已休眠并移出活跃区（随时发消息或点唤醒即可回来）");
+      await refreshSnapshot();
+      if (selectedWorkIdRef.current === workId) await fetchSessionMessages(workId);
+    } catch (err) {
+      toast(`休眠失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleRemoveManaged = async (workId) => {
+    try {
+      await api(`/api/managed/${encodeURIComponent(workId)}`, { method: "DELETE" });
+      setSelectedWorkId(null);
+      setSessionDetail(null);
+      await refreshSnapshot();
+      toast("已移出托管列表（保留磁盘历史）");
+    } catch (err) {
+      toast(`移出失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleDeletePermanent = async (item) => {
+    try {
+      const eng = item.source_type === "codex" ? "codex" : "agy";
+      await api(`/api/sessions/${encodeURIComponent(item.work_id)}?engine=${encodeURIComponent(eng)}`, { method: "DELETE" });
+      setSelectedWorkId(null);
+      setSessionDetail(null);
+      await refreshSnapshot();
+      toast("🗑 已永久删除该会话");
+    } catch (err) {
+      toast(`永久删除失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleResolvePermission = async (workId, permId, optionId) => {
+    try {
+      await api(`/api/managed/${encodeURIComponent(workId)}/permission`, {
+        method: "POST",
+        body: JSON.stringify({ perm_id: permId, option_id: optionId }),
+      });
+      toast("✓ 已提交权限决定");
+    } catch (err) {
+      toast(`提交失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handlePatchMemory = async (workId, patch) => {
+    try {
+      await api(`/api/managed/${encodeURIComponent(workId)}/memory`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+      if (["paused", "archived", "done"].includes(patch?.user_stage)) {
+        const cur = (snapshot?.items || []).find((x) => x.work_id === workId);
+        const isAgent = cur && cur.source_type !== "manual";
+        const isRunning = cur?.state === "running" || cur?.worker?.status === "running";
+        const isAlreadyHibernated = cur?.state === "hibernated" && !cur?.worker?.connected;
+        if (isAgent && !isRunning && !isAlreadyHibernated) {
+          await api(`/api/managed/${encodeURIComponent(workId)}/hibernate`, { method: "POST" }).catch(() => {});
+        }
+      }
+      await refreshSnapshot();
+      if (selectedWorkIdRef.current === workId) await fetchSessionMessages(workId);
+    } catch (err) {
+      toast(`保存失败: ${err.message}`, "warn");
+    }
+  };
+
+  const serializeIdeaImages = (imgs) =>
+    (imgs || []).map((i) => ({
+      mime_type: i.mime_type || "image/png",
+      data: i.base64 || i.data || "",
+      url: i.url || "",
+      name: i.name || "",
+    }));
+
+  const handleAddIdea = async (workId, text, images = []) => {
+    const clean = (text || "").trim();
+    const imgPayload = serializeIdeaImages(images);
+    if (!clean && imgPayload.length === 0) return false;
+    try {
+      const res = await api(`/api/managed/${encodeURIComponent(workId)}/ideas`, {
+        method: "POST",
+        body: JSON.stringify({ text: clean, status: "draft", images: imgPayload }),
+      });
+      await refreshSnapshot();
+      if (imgPayload.length > 0 && !(res?.idea?.images?.length)) {
+        toast("⚠ 文字已存草稿，但后台(3722)尚未重启，带图草稿需双击 restart.bat 后生效", "warn");
+      } else {
+        toast(imgPayload.length > 0 ? `💡 已存为草稿（含 ${imgPayload.length} 张图）` : "💡 已存为草稿");
+      }
+      return true;
+    } catch (err) {
+      if (imgPayload.length > 0) {
+        toast("⚠ 后台(3722)尚未重启，暂不支持纯图/带图草稿，请方便时双击 restart.bat 生效", "warn");
+      } else {
+        toast(`存草稿失败: ${err.message}`, "warn");
+      }
+      return false;
+    }
+  };
+
+  const handlePopDraft = async (workId, idea, existingInput = "", existingImages = []) => {
+    const prev = (existingInput || "").trim();
+    const prevImgs = serializeIdeaImages(existingImages);
+    if ((prev && prev !== (idea.text || "").trim()) || prevImgs.length > 0) {
+      await api(`/api/managed/${encodeURIComponent(workId)}/ideas`, {
+        method: "POST",
+        body: JSON.stringify({ text: prev, status: "draft", images: prevImgs }),
+      }).catch(() => {});
+    }
+    await api(`/api/managed/${encodeURIComponent(workId)}/ideas/${encodeURIComponent(idea.id)}`, { method: "DELETE" });
+    await refreshSnapshot();
+    const restoredImages = (idea.images || []).map((img, idx) => ({
+      id: `draft-img-${Date.now()}-${idx}`,
+      name: img.name || `图片${idx + 1}`,
+      mime_type: img.mime_type || "image/png",
+      url: img.url || "",
+      dataUrl: appUrl(img.url || ""),
+      base64: "",
+    }));
+    return { text: idea.text || "", images: restoredImages };
+  };
+
+  const handleQueuePrompt = async (workId, text, images = []) => {
+    const clean = (text || "").trim();
+    const imgPayload = serializeIdeaImages(images);
+    if (!clean && imgPayload.length === 0) return false;
+    await api(`/api/managed/${encodeURIComponent(workId)}/memory`, {
+      method: "PATCH",
+      body: JSON.stringify({ auto_queue_ideas: true }),
+    }).catch(() => {});
+    try {
+      const res = await api(`/api/managed/${encodeURIComponent(workId)}/ideas`, {
+        method: "POST",
+        body: JSON.stringify({ text: clean, status: "ready", images: imgPayload }),
+      });
+      await refreshSnapshot();
+      if (imgPayload.length > 0 && !(res?.idea?.images?.length)) {
+        toast("⚠ 文字已排队，但后台(3722)尚未重启，带图排队需双击 restart.bat 后生效", "warn");
+      } else {
+        toast(imgPayload.length > 0 ? `⏳ 已排队（含 ${imgPayload.length} 张图），本轮跑完自动发` : "⏳ 已排队，本轮跑完自动发");
+      }
+      return true;
+    } catch (err) {
+      if (imgPayload.length > 0) {
+        toast("⚠ 后台(3722)尚未重启，暂不支持带图排队，请方便时双击 restart.bat 生效", "warn");
+      } else {
+        toast(`排队失败: ${err.message}`, "warn");
+      }
+      return false;
+    }
+  };
+
+  const handlePushDraftToQueue = async (workId, ideaId) => {
+    await api(`/api/managed/${encodeURIComponent(workId)}/memory`, {
+      method: "PATCH",
+      body: JSON.stringify({ auto_queue_ideas: true }),
+    }).catch(() => {});
+    await api(`/api/managed/${encodeURIComponent(workId)}/ideas/${encodeURIComponent(ideaId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: "ready" }),
+    });
+    await refreshSnapshot();
+    toast("⏳ 已排入队列，本轮跑完自动发");
+  };
+
+  const handleRecallQueued = async (workId, ideaId) => {
+    await api(`/api/managed/${encodeURIComponent(workId)}/ideas/${encodeURIComponent(ideaId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: "draft" }),
+    });
+    await refreshSnapshot();
+    toast("↩ 已撤回为草稿");
+  };
+
+  const handleDeleteIdea = async (workId, ideaId) => {
+    await api(`/api/managed/${encodeURIComponent(workId)}/ideas/${encodeURIComponent(ideaId)}`, { method: "DELETE" });
+    await refreshSnapshot();
+  };
+
+  // --- Radar Notice Board Actions ---
+  const handleTriggerRadarScan = async () => {
+    try {
+      const rd = await api("/api/radar/scan", { method: "POST", body: JSON.stringify({}) });
+      wasScanningRef.current = Boolean(rd?.scanning);
+      prevPendingRadarRef.current = rd?.counts?.pending || 0;
+      setRadar(rd);
+      toast("📡 已拉起一次性 Codex 巡逻，完成后自动清理临时会话");
+    } catch (err) {
+      toast(`启动巡检失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleCancelRadarScan = async () => {
+    try {
+      const res = await api("/api/radar/cancel", { method: "POST" });
+      if (res?.radar) setRadar(res.radar);
+      wasScanningRef.current = false;
+      toast("⏹ 已中止本次巡检");
+    } catch (err) {
+      toast(`中止失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleSaveRadarConfig = async (cfgPatch) => {
+    try {
+      const rd = await api("/api/radar/config", { method: "PATCH", body: JSON.stringify(cfgPatch) });
+      setRadar(rd);
+      toast("✓ 提示板巡逻设置已保存");
+    } catch (err) {
+      toast(`保存失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleClearRadarWatermarks = async () => {
+    try {
+      const rd = await api("/api/radar/clear-watermarks", { method: "POST" });
+      setRadar(rd);
+      toast("🔄 已重置聊天水位线");
+    } catch (err) {
+      toast(`重置失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleDispatchRadarItem = (item) => {
+    const prePrompt = [
+      `【来自 ${item.source} · ${item.chat_name}${item.sender && item.sender !== item.chat_name ? ` (${item.sender})` : ""} ${item.msg_time || ""}】`,
+      item.suggested_prompt || item.summary || item.title,
+      item.raw_excerpt ? `\n原话摘录：${item.raw_excerpt}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    setNewModal({
+      open: true,
+      tab: "fresh",
+      prefill: { title: item.title, prompt: prePrompt, radarItemId: item.id },
+    });
+  };
+
+  const handleConvertRadarManual = async (item) => {
+    try {
+      const rec = await api("/api/manual-tasks", {
+        method: "POST",
+        body: JSON.stringify({
+          title: item.title,
+          project: `${item.source} · ${item.chat_name}`,
+          priority: item.priority || "normal",
+          current_status_note: item.summary || item.raw_excerpt || "",
+          first_idea: item.suggested_prompt || "",
+        }),
+      });
+      const res = await api(`/api/radar/items/${encodeURIComponent(item.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: "scheduled", linked_work_id: rec.work_id }),
+      });
+      if (res?.radar) setRadar(res.radar);
+      await refreshSnapshot();
+      toast("📝 已转为手动任务卡");
+    } catch (err) {
+      toast(`转换失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleDismissRadarItem = async (item) => {
+    try {
+      const res = await api(`/api/radar/items/${encodeURIComponent(item.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: "dismissed" }),
+      });
+      if (res?.radar) setRadar(res.radar);
+      toast("✓ 已忽略（后续不会重复提示）");
+    } catch (err) {
+      toast(`操作失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleConvertManualToAgent = (item) => {
+    if (!item) return;
+    const mem = item.memory || {};
+    const drafts = (mem.ideas || []).filter((x) => x.status === "draft" || x.status === "ready");
+    const promptParts = [];
+    if (mem.current_status_note) promptParts.push(`背景/现状：${mem.current_status_note}`);
+    if (mem.recap_paragraph) promptParts.push(`前情：${mem.recap_paragraph}`);
+    else if (mem.recap_one_line) promptParts.push(`前情：${mem.recap_one_line}`);
+    if (mem.suggested_next) promptParts.push(`计划下一步：${mem.suggested_next}`);
+    if (drafts.length > 0 && promptParts.length === 0) {
+      promptParts.push(drafts[0].text);
+    }
+    setNewModal({
+      open: true,
+      tab: "fresh",
+      prefill: {
+        title: item.title || "",
+        project: item.project || "",
+        cwd: item.cwd || "",
+        prompt: promptParts.join("\n\n"),
+        convertManualItem: item,
+      },
+    });
+  };
+
+  const handleDeleteRadarItem = async (item) => {
+    try {
+      const res = await api(`/api/radar/items/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+      if (res?.radar) setRadar(res.radar);
+    } catch (err) {
+      toast(`删除失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleToggleTheme = () => {
+    const next = theme === "light" ? "dark" : "light";
+    setTheme(next);
+    document.documentElement.setAttribute("data-theme", next);
+    api("/api/preferences", { method: "PATCH", body: JSON.stringify({ theme: next }) }).catch(() => {});
+  };
+
+  const handleToggleSound = () => {
+    const next = !soundEnabled;
+    setSoundEnabled(next);
+    api("/api/preferences", { method: "PATCH", body: JSON.stringify({ sound_enabled: next }) }).catch(() => {});
+    if (next) playBellChime(true);
+  };
+
+  const handleChangeAgenticModel = async (val) => {
+    setAgenticModel(val);
+    try {
+      await api("/api/preferences", { method: "PATCH", body: JSON.stringify({ agentic_model: val }) });
+      const lbl = getBrandAssets(undercoverRef.current).name;
+      toast(val ? `✓ ${lbl}总结模型已切换为 ${val}` : `✓ ${lbl}总结模型已恢复默认`);
+    } catch (err) {
+      toast(`切换失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleReloadUi = async () => {
+    setReloadingUi(true);
+    try {
+      const res = await api("/api/ui/reload", { method: "POST" });
+      if (selectedWorkIdRef.current) sessionStorage.setItem("zl_reopen_work", selectedWorkIdRef.current);
+      if (res && res.reloading) {
+        const oldPid = res.old_pid;
+        for (let i = 0; i < 32; i++) {
+          await new Promise((r) => setTimeout(r, 250));
+          try {
+            const h = await fetch(appUrl("/api/health"), { cache: "no-store" });
+            if (h.ok) {
+              const info = await h.json();
+              if (!oldPid || info.ui_pid !== oldPid) {
+                window.location.reload();
+                return;
+              }
+            }
+          } catch (_) {}
+        }
+      }
+      window.location.reload();
+    } catch (err) {
+      toast(err.message || "重新加载失败", "warn");
+      setReloadingUi(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await fetch(appUrl("/api/auth/logout"), { method: "POST" });
+    } catch (_) {}
+    window.location.href = appUrl("login");
+  };
+
+  const handleCopyText = async (txt) => {
+    try {
+      await navigator.clipboard.writeText(txt);
+      toast("📋 已复制到剪贴板");
+    } catch (_) {
+      toast("复制失败", "warn");
+    }
+  };
+
+  const openResultViewer = useCallback((path, comparePath = "", extraPaths = []) => {
+    const clean = String(path || "").trim();
+    if (!clean) return;
+    setResultViewer({
+      open: true,
+      path: clean,
+      comparePath: String(comparePath || "").trim(),
+      extraPaths: Array.isArray(extraPaths) ? extraPaths : [],
+    });
+  }, []);
+
+  const openLocalSystem = async (url, reveal) => {
+    try {
+      const res = await api("/api/local/open", {
+        method: "POST",
+        body: JSON.stringify({ url, reveal }),
+      });
+      const loc = res.line ? `${res.name}:${res.line}` : res.name;
+      if (res.action === "remote_copy") {
+        try {
+          await navigator.clipboard.writeText(res.path || url);
+        } catch (_) {}
+        toast(`📋 远程模式：已复制路径 ${res.name}`);
+      } else if (res.action === "browser") toast(`🌐 已在浏览器打开 ${res.name}`);
+      else if (res.action === "vscode") toast(`📂 已在 VS Code 打开 ${loc}`);
+      else if (res.action === "explorer") toast(`📂 已在资源管理器定位 ${res.name}`);
+      else toast(`📂 已打开 ${loc}`);
+    } catch (err) {
+      toast(`无法打开链接：${err.message}`, "warn");
+    }
+  };
+
+  const handleLocalLink = async (url, reveal) => {
+    // On mobile or remote access, open the built-in Graphics/Media/Gallery Viewer directly!
+    if (remoteMode || isMobile) {
+      openResultViewer(url);
+      return;
+    }
+    await openLocalSystem(url, reveal);
+  };
+
+  const handleOpenSettings = async () => {
+    setSettingsOpen(true);
+    try {
+      const h = await api("/api/health");
+      setHealthInfo(h);
+    } catch (_) {}
+  };
+
+  // --- Long-Term Style Memory & Prediction Handlers ---
+  const handleOpenStyleMirror = async () => {
+    setStyleOpen(true);
+    try {
+      const full = await api("/api/style");
+      setStyleData(full);
+      setPredictionsState({
+        predictions: full.predictions || {},
+        predicting_ids: full.predicting_ids || [],
+        learning: Boolean(full.learning),
+        learn_status: full.learn_status || "",
+        profile_version: full.profile?.version || 0,
+      });
+    } catch (err) {
+      toast(`加载思维镜像失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleTriggerStyleLearn = async (forceFull = false) => {
+    try {
+      const full = await api("/api/style/learn", { method: "POST", body: JSON.stringify({ force_full: forceFull }) });
+      setStyleData(full);
+      setPredictionsState((prev) => ({ ...prev, learning: Boolean(full.learning), learn_status: full.learn_status || "" }));
+      toast(forceFull ? "🔄 已开始分批全量重学所有会话（不截断）…" : "🧠 已开始分批增量提炼与复盘…");
+    } catch (err) {
+      toast(`触发学习失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleTriggerStyleRollup = async () => {
+    try {
+      const full = await api("/api/style/rollup", { method: "POST" });
+      setStyleData(full);
+      setPredictionsState((prev) => ({ ...prev, learning: Boolean(full.learning), learn_status: full.learn_status || "" }));
+      toast("📚 已启动跨会话深度总复盘与规则归并…");
+    } catch (err) {
+      toast(`触发深度复盘失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleRestoreStyleRule = async (ruleId) => {
+    try {
+      const res = await api(`/api/style/rules/${encodeURIComponent(ruleId)}/restore`, { method: "POST" });
+      if (res?.style) setStyleData(res.style);
+      toast("✓ 已从归档恢复该风格规则");
+    } catch (err) {
+      toast(`恢复失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleSaveStyleConfig = async (patch) => {
+    try {
+      const full = await api("/api/style/config", { method: "PATCH", body: JSON.stringify(patch) });
+      setStyleData(full);
+      toast("✓ 长效风格设置已保存");
+    } catch (err) {
+      toast(`保存失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleSaveStyleSummary = async (text) => {
+    try {
+      const full = await api("/api/style/summary", { method: "PATCH", body: JSON.stringify({ text }) });
+      setStyleData(full);
+      toast("✓ 风格总览已更新");
+    } catch (err) {
+      toast(`保存失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleAddStyleRule = async (payload) => {
+    try {
+      const res = await api("/api/style/rules", { method: "POST", body: JSON.stringify(payload) });
+      if (res?.style) setStyleData(res.style);
+      toast("🔒 已写入风格铁律");
+    } catch (err) {
+      toast(`添加失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleUpdateStyleRule = async (ruleId, patch) => {
+    try {
+      const res = await api(`/api/style/rules/${encodeURIComponent(ruleId)}`, { method: "PATCH", body: JSON.stringify(patch) });
+      if (res?.style) setStyleData(res.style);
+    } catch (err) {
+      toast(`更新失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleDeleteStyleRule = async (ruleId) => {
+    try {
+      const res = await api(`/api/style/rules/${encodeURIComponent(ruleId)}`, { method: "DELETE" });
+      if (res?.style) setStyleData(res.style);
+      toast("已删除该风格规则");
+    } catch (err) {
+      toast(`删除失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleDeleteStyleExemplar = async (exId) => {
+    try {
+      const res = await api(`/api/style/exemplars/${encodeURIComponent(exId)}`, { method: "DELETE" });
+      if (res?.style) setStyleData(res.style);
+    } catch (err) {
+      toast(`删除失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleRefreshPrediction = async (workId) => {
+    try {
+      const ps = await api(`/api/style/predict/${encodeURIComponent(workId)}`, { method: "POST" });
+      setPredictionsState(ps);
+    } catch (_) {}
+  };
+
+  const handleStyleFeedback = (workId, payload) => {
+    // Optimistically hide current prediction card immediately for zero-lag UX
+    setPredictionsState((prev) => {
+      const cur = prev.predictions?.[workId];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        predictions: {
+          ...prev.predictions,
+          [workId]: { ...cur, status: payload.outcome === "dismissed" ? "dismissed" : "used" },
+        },
+      };
+    });
+    api("/api/style/feedback", {
+      method: "POST",
+      body: JSON.stringify({ work_id: workId, ...payload }),
+    })
+      .then((res) => {
+        if (res?.predictions) setPredictionsState(res.predictions);
+      })
+      .catch(() => {});
+  };
+
+  const handleOpenPersona = async () => {
+    setPersonaOpen(true);
+    try {
+      const res = await api("/api/persona");
+      setPersonaData(res);
+    } catch (err) {
+      toast(`加载回复风格失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleSavePersona = async (payload) => {
+    try {
+      const res = await api("/api/persona", { method: "PUT", body: JSON.stringify(payload) });
+      setPersonaData(res);
+      toast("✓ 回复风格已保存并生效");
+    } catch (err) {
+      toast(`保存失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleResetPersona = async () => {
+    try {
+      const res = await api("/api/persona/reset", { method: "POST" });
+      setPersonaData(res);
+      toast("已恢复默认回复风格");
+    } catch (err) {
+      toast(`重置失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleOpenUsage = async () => {
+    setUsageOpen(true);
+    if (!usageData) {
+      setUsageLoading(true);
+      try {
+        const u = await api("/api/usage");
+        setUsageData(u);
+      } catch (err) {
+        toast(`读取用量失败: ${err.message}`, "warn");
+      } finally {
+        setUsageLoading(false);
+      }
+    }
+  };
+
+  const handleRefreshUsage = async () => {
+    setUsageLoading(true);
+    try {
+      const u = await api("/api/usage/refresh", { method: "POST" });
+      setUsageData(u);
+      if (u?.cooldown_remaining_sec) {
+        toast(`刚刷新过，${u.cooldown_remaining_sec} 秒后再试`);
+      } else {
+        toast("✓ 用量数据已刷新");
+      }
+    } catch (err) {
+      toast(`刷新用量失败: ${err.message}`, "warn");
+    } finally {
+      setUsageLoading(false);
+    }
+  };
+
+  const handleArmDrain = async () => {
+    try {
+      const dr = await api("/api/daemon/drain/arm", {
+        method: "POST",
+        body: JSON.stringify({ quiet_window_sec: 12 }),
+      });
+      prevDrainActiveRef.current = Boolean(dr?.armed || dr?.phase === "restarting");
+      setDrainState(dr);
+      if (dr?.busy_count > 0 || dr?.queued_count > 0) {
+        toast(`🕒 已预约空闲重启：等当前 ${dr.busy_count} 个运行中任务结束自动重启 3722`);
+      } else {
+        toast("🕒 已预约空闲重启：12 秒内无新任务即自动重启 3722");
+      }
+    } catch (err) {
+      toast(`预约重启失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleCancelDrain = async () => {
+    try {
+      const dr = await api("/api/daemon/drain/cancel", { method: "POST" });
+      prevDrainActiveRef.current = Boolean(dr?.armed || dr?.phase === "restarting");
+      setDrainState(dr);
+      toast("已取消预约空闲重启");
+    } catch (err) {
+      toast(`取消预约失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleStopDaemon = async () => {
+    if (!window.confirm("确定要关闭底层 Swarm Daemon (3722) 吗？所有正在运行的托管 agy/Codex 线程也会随之休眠。")) return;
+    try {
+      await api("/daemon/shutdown", { method: "POST" });
+      toast("已关闭底层 Swarm Daemon");
+      setSettingsOpen(false);
+    } catch (err) {
+      toast(`关闭失败: ${err.message}`, "warn");
+    }
+  };
+
+  const sharedProps = {
+    snapshot,
+    connected,
+    remoteMode,
+    syncText,
+    soundEnabled,
+    theme,
+    undercover,
+    onToggleUndercover: handleToggleUndercover,
+    agenticModel,
+    reloadingUi,
+    onToggleSound: handleToggleSound,
+    onTestSound: () => playBellChime(true),
+    onToggleTheme: handleToggleTheme,
+    onChangeAgenticModel: handleChangeAgenticModel,
+    onReloadUi: handleReloadUi,
+    onLogout: handleLogout,
+    onOpenNewModal: (tab = "fresh") => setNewModal({ open: true, tab, prefill: null }),
+    onOpenManualModal: () => setManualOpen(true),
+    onConvertManualToAgent: handleConvertManualToAgent,
+    onOpenSettings: handleOpenSettings,
+    onOpenStyleMirror: handleOpenStyleMirror,
+    onOpenPersona: handleOpenPersona,
+    usageData,
+    onOpenUsage: handleOpenUsage,
+    drainState,
+    onArmDrain: handleArmDrain,
+    onCancelDrain: handleCancelDrain,
+    watchers,
+    onCancelWatcher: handleCancelWatcher,
+    brandConfig,
+    assistantEngineCfg,
+    onChangeAssistantEngine: handleChangeAssistantEngine,
+    predictionsState,
+    onRefreshPrediction: handleRefreshPrediction,
+    onStyleFeedback: handleStyleFeedback,
+    radar,
+    onTriggerRadarScan: handleTriggerRadarScan,
+    onCancelRadarScan: handleCancelRadarScan,
+    onSaveRadarConfig: handleSaveRadarConfig,
+    onClearRadarWatermarks: handleClearRadarWatermarks,
+    onDispatchRadarItem: handleDispatchRadarItem,
+    onConvertRadarManual: handleConvertRadarManual,
+    onDismissRadarItem: handleDismissRadarItem,
+    onDeleteRadarItem: handleDeleteRadarItem,
+    selectedWorkId,
+    sessionDetail,
+    onSelectWork: handleSelectWork,
+    onCloseWork: () => {
+      setSelectedWorkId(null);
+      setSessionDetail(null);
+    },
+    onSendPrompt: handleSendPrompt,
+    onWake: handleWake,
+    onCancel: handleCancel,
+    onHibernate: handleHibernate,
+    onRemoveManaged: handleRemoveManaged,
+    onDeletePermanent: handleDeletePermanent,
+    onResolvePermission: handleResolvePermission,
+    onPatchMemory: handlePatchMemory,
+    onAddIdea: handleAddIdea,
+    onPopDraft: handlePopDraft,
+    onQueuePrompt: handleQueuePrompt,
+    onPushDraftToQueue: handlePushDraftToQueue,
+    onRecallQueued: handleRecallQueued,
+    onDeleteIdea: handleDeleteIdea,
+    chatOpen,
+    chatMessages,
+    chatBusy,
+    chatStreaming,
+    chatStatusDetail,
+    onOpenChat: openChat,
+    onOpenChatTab: loadChatHistory,
+    onCloseChat: () => setChatOpen(false),
+    onOpenVoiceCall: () => {
+      if (assistantEngineCfg?.effective_engine === "codex") {
+        toast("当前助理使用 Codex 引擎，暂不支持语音通话", "info");
+        return;
+      }
+      loadChatHistory();
+      setVoiceCallOpen(true);
+    },
+    onSendChat: handleSendChat,
+    onCancelChat: handleCancelChat,
+    onUploadChatFile: handleUploadChatFile,
+    onRunBriefing: handleRunBriefing,
+    onClearChat: handleClearChat,
+    onCopyText: handleCopyText,
+    onLocalLink: handleLocalLink,
+    onPreviewMedia: openResultViewer,
+    toast,
+  };
+
+  return (
+    <>
+      {isMobile ? <MobileApp {...sharedProps} /> : <DesktopApp {...sharedProps} />}
+
+      <NewSessionModal
+        open={newModal.open}
+        initialTab={newModal.tab}
+        prefill={newModal.prefill}
+        snapshot={snapshot}
+        onClose={() => setNewModal({ open: false, tab: "fresh", prefill: null })}
+        onCreated={async (wid) => {
+          const rid = newModal.prefill?.radarItemId;
+          const manualItem = newModal.prefill?.convertManualItem;
+          if (rid) {
+            try {
+              const res = await api(`/api/radar/items/${encodeURIComponent(rid)}`, {
+                method: "PATCH",
+                body: JSON.stringify({ status: "scheduled", linked_work_id: wid }),
+              });
+              if (res?.radar) setRadar(res.radar);
+            } catch (_) {}
+          }
+          if (manualItem && manualItem.work_id && manualItem.work_id !== wid) {
+            try {
+              const mem = manualItem.memory || {};
+              const patch = {};
+              if (mem.priority) patch.priority = mem.priority;
+              if (mem.recap_one_line) patch.recap_one_line = mem.recap_one_line;
+              if (mem.recap_paragraph) patch.recap_paragraph = mem.recap_paragraph;
+              if (mem.current_status_note) patch.current_status_note = mem.current_status_note;
+              if (mem.suggested_next) patch.suggested_next = mem.suggested_next;
+              if (Object.keys(patch).length > 0) {
+                await api(`/api/managed/${encodeURIComponent(wid)}/memory`, {
+                  method: "PATCH",
+                  body: JSON.stringify(patch),
+                });
+              }
+              const oldDrafts = (mem.ideas || []).filter((x) => x.status === "draft" || x.status === "ready");
+              for (const d of oldDrafts) {
+                await api(`/api/managed/${encodeURIComponent(wid)}/ideas`, {
+                  method: "POST",
+                  body: JSON.stringify({ text: d.text, status: "draft" }),
+                }).catch(() => {});
+              }
+              await api(`/api/managed/${encodeURIComponent(manualItem.work_id)}`, { method: "DELETE" });
+              toast("🚀 已将手动卡就地转为 Agent 会话（记忆与草稿已保留）");
+            } catch (err) {
+              toast(`已创建新会话，但迁移原手动卡时出错: ${err.message}`, "warn");
+            }
+          }
+          await refreshSnapshot();
+          handleSelectWork(wid);
+        }}
+        onOpenExisting={(wid) => handleSelectWork(wid)}
+        toast={toast}
+        onCopyText={handleCopyText}
+        onLocalLink={handleLocalLink}
+      />
+
+      <ManualTaskModal
+        open={manualOpen}
+        onClose={() => setManualOpen(false)}
+        onCreated={async (wid) => {
+          await refreshSnapshot();
+          handleSelectWork(wid);
+        }}
+        toast={toast}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        snapshot={snapshot}
+        agenticModel={agenticModel}
+        onChangeAgenticModel={handleChangeAgenticModel}
+        assistantEngineCfg={assistantEngineCfg}
+        onChangeAssistantEngine={handleChangeAssistantEngine}
+        healthInfo={healthInfo}
+        onStopDaemon={handleStopDaemon}
+        onOpenStyleMirror={() => {
+          setSettingsOpen(false);
+          handleOpenStyleMirror();
+        }}
+        drainState={drainState}
+        onArmDrain={handleArmDrain}
+        onCancelDrain={handleCancelDrain}
+        remoteMode={remoteMode}
+        undercover={undercover}
+        onPackApplied={(res) => {
+          if (res?.brand) {
+            setActiveBrandConfig(res.brand);
+            setBrandConfig(res.brand);
+          }
+          if (res?.persona) {
+            setPersonaData(res.persona);
+          }
+          if (res?.summary) {
+            toast(`🎭 ${res.summary}`);
+          }
+        }}
+      />
+
+      <StyleMirrorModal
+        open={styleOpen}
+        onClose={() => setStyleOpen(false)}
+        styleData={styleData}
+        models={snapshot?.available_models || []}
+        onTriggerLearn={handleTriggerStyleLearn}
+        onTriggerRollup={handleTriggerStyleRollup}
+        onSaveConfig={handleSaveStyleConfig}
+        onSaveSummary={handleSaveStyleSummary}
+        onAddRule={handleAddStyleRule}
+        onUpdateRule={handleUpdateStyleRule}
+        onRestoreRule={handleRestoreStyleRule}
+        onDeleteRule={handleDeleteStyleRule}
+        onDeleteExemplar={handleDeleteStyleExemplar}
+      />
+
+      <PersonaModal
+        open={personaOpen}
+        personaData={personaData}
+        onClose={() => setPersonaOpen(false)}
+        onSavePersona={handleSavePersona}
+        onResetPersona={handleResetPersona}
+        undercover={undercover}
+      />
+
+      <UsageModal
+        open={usageOpen}
+        usage={usageData}
+        loading={usageLoading}
+        snapshot={snapshot}
+        onClose={() => setUsageOpen(false)}
+        onRefresh={handleRefreshUsage}
+      />
+
+      <ResultViewerModal
+        viewer={resultViewer}
+        remoteMode={remoteMode}
+        onClose={() => setResultViewer({ open: false, path: "", comparePath: "", extraPaths: [] })}
+        onCopyText={handleCopyText}
+        onLocalSystemOpen={openLocalSystem}
+      />
+
+      <VoiceCallOverlay
+        open={voiceCallOpen}
+        onClose={() => setVoiceCallOpen(false)}
+        undercover={undercover}
+        availableModels={snapshot?.available_models || []}
+        onApplyChatState={applyChatState}
+        onRefreshAfterCall={() => {
+          [1800, 3800, 7000].forEach((ms) => {
+            setTimeout(() => {
+              api("/api/chat").then((d) => applyChatState(d)).catch(() => {});
+              refreshWatchers();
+              api("/api/snapshot").then((s) => applySnapshot(s, false)).catch(() => {});
+            }, ms);
+          });
+        }}
+        toast={toast}
+      />
+
+      <div className="toast-stack">
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast ${t.kind}`}>
+            {t.msg}
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}

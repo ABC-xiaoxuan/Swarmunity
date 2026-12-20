@@ -1,0 +1,297 @@
+"""Launch Zhongling (钟灵) with decoupled Swarm Daemon (3722) + hot-reloadable UI Server (3721)."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+
+import httpx
+import psutil
+import uvicorn
+
+from zhongling.config import (
+    BASE_DIR,
+    DAEMON_HOST,
+    DAEMON_PORT,
+    DATA_DIR,
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    ensure_data_dirs,
+)
+
+
+def _check_daemon(daemon_url: str) -> dict | None:
+    try:
+        r = httpx.get(f"{daemon_url}/daemon/health", timeout=1.2)
+        if r.status_code == 200:
+            return r.json()
+    except Exception:
+        pass
+    return None
+
+
+def _ensure_daemon_running(host: str, port: int) -> dict:
+    url = f"http://{host}:{port}"
+    info = _check_daemon(url)
+    if info:
+        print(f"  ✓ 复用底层 Swarm Daemon (PID {info.get('pid')}) -> {url}")
+        return info
+
+    ensure_data_dirs()
+    log_path = DATA_DIR / "daemon.log"
+    print(f"  🐝 正在后台拉起独立 Swarm Daemon -> {url} ...")
+
+    creationflags = 0
+    if os.name == "nt":
+        # Note: Do NOT combine DETACHED_PROCESS with CREATE_NO_WINDOW!
+        # DETACHED_PROCESS strips the console completely, causing Windows to pop up a visible black
+        # console window for every grandchild `agy.exe` session spawned by `agy acp --process-per-session`.
+        # CREATE_NO_WINDOW allocates a hidden console that all descendant agy workers inherit invisibly.
+        creationflags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+
+    with log_path.open("a", encoding="utf-8") as lf:
+        subprocess.Popen(
+            [sys.executable, "-m", "zhongling.daemon", "--host", host, "--port", str(port)],
+            cwd=str(BASE_DIR),
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=lf,
+            creationflags=creationflags,
+            close_fds=(os.name != "nt"),
+        )
+
+    for _ in range(40):
+        time.sleep(0.25)
+        info = _check_daemon(url)
+        if info:
+            print(f"  ✓ Swarm Daemon 已就绪 (PID {info.get('pid')}) -> {url}")
+            return info
+
+    raise RuntimeError(f"Swarm Daemon 启动超时，请检查日志：{log_path}")
+
+
+def _stop_daemon(host: str, port: int) -> None:
+    url = f"http://{host}:{port}"
+    info = _check_daemon(url)
+    if not info:
+        print("  ℹ️ 底层 Swarm Daemon 当前未运行。")
+        return
+    try:
+        httpx.post(f"{url}/daemon/shutdown", timeout=3.0)
+        print(f"  ✓ 已通知 Swarm Daemon (PID {info.get('pid')}) 优雅关闭。")
+    except Exception as exc:
+        print(f"  ✗ 关闭 Swarm Daemon 失败：{exc}")
+
+
+def _kill_port_listeners(ports: tuple[int, ...]) -> None:
+    my_pid = os.getpid()
+    my_ppid = os.getppid()
+    pids: set[int] = set()
+    try:
+        for conn in psutil.net_connections(kind="inet"):
+            if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port in ports:
+                if conn.pid and conn.pid not in (my_pid, my_ppid):
+                    pids.add(conn.pid)
+    except Exception:
+        pass
+
+    # If a listener is a uvicorn --reload worker, also include its parent reloader so it doesn't respawn!
+    for pid in list(pids):
+        try:
+            parent = psutil.Process(pid).parent()
+            if parent and parent.pid not in (my_pid, my_ppid):
+                pcmd = " ".join(parent.cmdline()).lower()
+                if "run.py" in pcmd or "uvicorn" in pcmd or "zhongling" in pcmd:
+                    pids.add(parent.pid)
+        except Exception:
+            pass
+
+    for pid in sorted(pids):
+        try:
+            proc = psutil.Process(pid)
+            print(f"  - 清理占用端口进程 PID {pid} ({proc.name()})")
+            # Also clean up child reloader / worker processes
+            for ch in proc.children(recursive=True):
+                try:
+                    ch.terminate()
+                except Exception:
+                    pass
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except psutil.TimeoutExpired:
+                proc.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+
+def _kill_existing_bridges() -> None:
+    """Clean up any leftover `zhongling.bridge` processes (they don't listen on ports)."""
+    my_pid = os.getpid()
+    my_ppid = os.getppid()
+    for proc in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            pid = proc.info["pid"]
+            if pid in (my_pid, my_ppid):
+                continue
+            cmd = " ".join(proc.info.get("cmdline") or []).lower()
+            if "zhongling.bridge" in cmd:
+                print(f"  - 清理残留反向隧道进程 PID {pid}")
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.5)
+                except psutil.TimeoutExpired:
+                    proc.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+
+def _restart_all(ui_port: int, daemon_host: str, daemon_port: int) -> None:
+    print("\n  [1/3] 正在优雅关闭底层 Swarm Daemon...")
+    _stop_daemon(daemon_host, daemon_port)
+    time.sleep(1.2)
+    print(f"  [2/3] 正在清理残留端口 ({ui_port} / {daemon_port}) 与旧隧道...")
+    _kill_port_listeners((ui_port, daemon_port))
+    _kill_existing_bridges()
+    # Wait up to 4s for ports to release
+    for _ in range(16):
+        busy = False
+        try:
+            for conn in psutil.net_connections(kind="inet"):
+                if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port in (ui_port, daemon_port):
+                    busy = True
+                    break
+        except Exception:
+            break
+        if not busy:
+            break
+        time.sleep(0.25)
+    print("  [3/3] 正在拉起新版钟灵服务...\n")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="钟灵 (Zhongling) — 解耦式 Swarm Daemon + 热更 Web UI")
+    parser.add_argument("--host", default=DEFAULT_HOST, help=f"UI bind host (default: {DEFAULT_HOST})")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"UI bind port (default: {DEFAULT_PORT})")
+    parser.add_argument("--daemon-host", default=DAEMON_HOST, help=f"Daemon host (default: {DAEMON_HOST})")
+    parser.add_argument("--daemon-port", type=int, default=DAEMON_PORT, help=f"Daemon port (default: {DAEMON_PORT})")
+    parser.add_argument("--no-browser", action="store_true", help="Do not automatically open browser")
+    parser.add_argument("--no-reload", action="store_true", help="Disable auto-reload (now the default)")
+    parser.add_argument("--watch-reload", action="store_true", help="Opt-in: enable aggressive uvicorn file-watch auto-reload")
+    parser.add_argument("--stop-daemon", action="store_true", help="Stop the background Swarm Daemon and exit")
+    parser.add_argument("--restart", action="store_true", help="Cleanly stop Daemon + UI and start fresh")
+    args = parser.parse_args()
+
+    if args.stop_daemon:
+        _stop_daemon(args.daemon_host, args.daemon_port)
+        return
+
+    if args.restart:
+        _restart_all(args.port, args.daemon_host, args.daemon_port)
+
+    daemon_url = f"http://{args.daemon_host}:{args.daemon_port}"
+    os.environ["ZHONGLING_DAEMON_URL"] = daemon_url
+
+    _ensure_daemon_running(args.daemon_host, args.daemon_port)
+
+    # Optionally launch outbound Relay Bridge if relay.json exists and enabled=true
+    bridge_proc: subprocess.Popen | None = None
+    try:
+        from zhongling.bridge import load_bridge_config
+
+        bcfg = load_bridge_config()
+        if bcfg.get("enabled") and bcfg.get("relay_url") and bcfg.get("node_id") and bcfg.get("secret"):
+            bridge_cmd = [
+                sys.executable,
+                "-m",
+                "zhongling.bridge",
+                "--local-ui",
+                f"http://{args.host}:{args.port}",
+            ]
+            bridge_proc = subprocess.Popen(
+                bridge_cmd,
+                cwd=str(BASE_DIR),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+            )
+            print(f"  🌐 已自动拉起公网中转桥接 (node_id={bcfg['node_id']}) -> {bcfg['relay_url']}")
+    except Exception as exc:
+        print(f"  ⚠️ 公网中转桥接启动跳过：{exc}")
+
+    ui_url = f"http://{args.host}:{args.port}"
+    print(f"\n  🔔 钟灵 Web UI 已启动 -> {ui_url}")
+    print("  🔄 手动重载模式：编辑文件不会自动重启，点页面顶部「🔄 重新加载」按钮即可安全重启 UI（先做语法校验）")
+    print("  🛡️  Ctrl+C 仅退出 UI 服务，底层 Swarm Daemon 及运行中的 agy 不会中断（彻底停机用 python run.py --stop-daemon）\n")
+
+    if not args.no_browser:
+        def _open() -> None:
+            time.sleep(1.0)
+            webbrowser.open(ui_url)
+
+        threading.Thread(target=_open, daemon=True).start()
+
+    if args.watch_reload and not args.no_reload:
+        uvicorn.run(
+            "zhongling.ui_server:app",
+            host=args.host,
+            port=args.port,
+            reload=True,
+            reload_dirs=[str(BASE_DIR / "zhongling")] ,
+            reload_includes=["ui_server.py", "agentic.py"],
+            reload_excludes=["daemon.py", "swarm.py", "store.py", "scanner.py"],
+            timeout_graceful_shutdown=1,
+            log_level="info",
+        )
+        return
+
+    # Calm supervisor loop: NEVER auto-restarts on file save; only restarts when /api/ui/reload passes syntax check (exit 75)
+    # Exit code 76 = OTA full restart (daemon already shut down by updater; respawn fresh process tree)
+    ui_reload_code = 75
+    ota_full_restart_code = 76
+    child_env = os.environ.copy()
+    child_env["ZHONGLING_UI_SUPERVISED"] = "1"
+    cmd = [sys.executable, "-m", "zhongling.ui_server", "--host", args.host, "--port", str(args.port)]
+    should_reexec = False
+    try:
+        while True:
+            proc = subprocess.Popen(cmd, cwd=str(BASE_DIR), env=child_env)
+            try:
+                rc = proc.wait()
+            except KeyboardInterrupt:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    proc.kill()
+                break
+            if rc == ui_reload_code:
+                print("\n  🔄 正在安全重启 Web UI 服务（底层 Swarm Daemon 保持在线）...\n")
+                time.sleep(0.25)
+                continue
+            if rc == ota_full_restart_code:
+                print("\n  🚀 OTA 更新完成，正在拉起新版钟灵全套服务...\n", flush=True)
+                should_reexec = not bool(os.environ.get("INVOCATION_ID"))
+                break
+            break
+    finally:
+        if bridge_proc is not None and bridge_proc.poll() is None:
+            try:
+                bridge_proc.terminate()
+                bridge_proc.wait(timeout=2.0)
+            except Exception:
+                bridge_proc.kill()
+
+    if should_reexec:
+        time.sleep(0.6)
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+
+
+if __name__ == "__main__":
+    main()

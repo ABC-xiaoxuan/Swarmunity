@@ -1,0 +1,1899 @@
+"""Fast, battle-tested ACP Swarm Manager for Zhongling (钟灵).
+
+Directly owns `agy acp --stdio --process-per-session --dangerously-skip-permissions`
+and maintains an in-memory conversation timeline (`messages: list[ChatMessage]`)
+for every managed session so user input appears at 0ms and assistant chunks
+stream live with zero lag.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from concurrent.futures import Future
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import psutil
+
+from .config import AGY_BRAIN_DIR, DATA_DIR, DEFAULT_AVAILABLE_MODELS, DEFAULT_AVAILABLE_MODES
+from .models import ChatMessage, DiscoveredSession, ManagedRecord, SwarmWorkerState
+from .store import ManagedStore
+
+INTERNAL_MARKER = "[ZHONGLING_INTERNAL]"
+_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_WIN_PATH_RE = re.compile(r"(?:^|[\s\"'`(\[=,:;])([A-Za-z]:[\\/][^\"'\r\n\t<>|*?]+)")
+_SUBAGENT_CONTENT_RE = re.compile(r"content=(.+?)(?:\n</SYSTEM_MESSAGE>|$)", re.DOTALL)
+_TRANSIENT_ATTEMPT_ERR_RE = re.compile(r"\bapi\s+error\s*\(\s*attempt\s+\d+\s*\)", re.IGNORECASE)
+_NONFATAL_INTERNAL_ERR_MARKERS = (
+    "no summary returned from generatecontent",
+)
+_RETRYABLE_RPC_ERR_MARKERS = (
+    "session not found",
+    "eof",
+    "unexpected eof",
+    "stream reading error",
+    "connection reset",
+    "broken pipe",
+    "temporarily unavailable",
+    "service unavailable",
+    "503",
+    "timed out",
+    "timeout",
+    "acp 进程未运行",
+    "acp swarm 进程未运行",
+)
+_DISCONNECT_RPC_ERR_MARKERS = (
+    "session not found",
+    "acp 进程未运行",
+    "acp swarm 进程未运行",
+    "acp swarm 服务已关闭",
+    "acp 进程已退出",
+)
+
+
+def _is_nonfatal_internal_error(err_txt: str) -> bool:
+    """Return True for internal non-fatal helper errors that must never surface as session failures."""
+    low = (err_txt or "").strip().lower()
+    if not low:
+        return True
+    return any(m in low for m in _NONFATAL_INTERNAL_ERR_MARKERS)
+
+
+def _is_transient_retry_error(err_txt: str) -> bool:
+    """Return True for transient network/API retry errors (e.g. attempt 1 EOF)."""
+    low = (err_txt or "").strip().lower()
+    if not low:
+        return False
+    if _TRANSIENT_ATTEMPT_ERR_RE.search(low):
+        return True
+    return any(
+        m in low
+        for m in (
+            "stream reading error",
+            "unexpected eof",
+            ": eof",
+            "connection reset",
+            "broken pipe",
+            "service unavailable",
+            "temporarily unavailable",
+        )
+    )
+
+
+def _is_retryable_rpc_error(exc: Exception | str) -> bool:
+    low = str(exc or "").strip().lower()
+    if not low:
+        return False
+    if _TRANSIENT_ATTEMPT_ERR_RE.search(low):
+        return True
+    return any(m in low for m in _RETRYABLE_RPC_ERR_MARKERS)
+
+
+def _is_disconnect_rpc_error(exc: Exception | str) -> bool:
+    low = str(exc or "").strip().lower()
+    return any(m in low for m in _DISCONNECT_RPC_ERR_MARKERS)
+
+
+def _transcript_signature(session_id: str) -> tuple[int, int]:
+    tf = AGY_BRAIN_DIR / session_id / ".system_generated" / "logs" / "transcript.jsonl"
+    try:
+        st = tf.stat()
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (0, 0)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _ts_to_iso(ts: float) -> str:
+    if ts <= 0:
+        return ""
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _find_agy_exe() -> str:
+    found = shutil.which("agy") or shutil.which("agy.exe")
+    if found:
+        return found
+    fallback = Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe"
+    if fallback.exists():
+        return str(fallback)
+    return "agy"
+
+
+def _clean_user_text(raw: str) -> str:
+    if not raw:
+        return ""
+    m = _USER_REQ_RE.search(raw)
+    if m:
+        return m.group(1).strip()
+    cleaned = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", raw, flags=re.DOTALL)
+    cleaned = re.sub(r"<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>", "", cleaned, flags=re.DOTALL)
+    return cleaned.strip()
+
+
+def _unquote_arg(val: Any) -> Any:
+    if isinstance(val, str):
+        s = val.strip()
+        if (s.startswith('"') and s.endswith('"')) or (s.startswith("[") and s.endswith("]")) or (s.startswith("{") and s.endswith("}")):
+            try:
+                return json.loads(s)
+            except Exception:
+                return val
+    return val
+
+
+def _extract_subagent_prompt(raw: str) -> str:
+    """Extract readable task brief from a subagent SYSTEM_MESSAGE when no USER_INPUT exists."""
+    if not raw:
+        return ""
+    m = _SUBAGENT_CONTENT_RE.search(raw)
+    if m:
+        txt = m.group(1).strip()
+        # Strip noisy boilerplate prefix if present
+        txt = re.sub(r"^\[Message\][^\n]*?content=", "", txt).strip()
+        if txt:
+            return txt
+    cleaned = re.sub(r"</?SYSTEM_MESSAGE>", "", raw).strip()
+    cleaned = re.sub(
+        r"^The following is a\s+not actually sent by the user\.[^\n]*\n?",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    ).strip()
+    return cleaned
+
+
+def _extract_workspace_from_paths(paths: list[str]) -> str:
+    counts: dict[str, int] = {}
+    for raw in paths:
+        if not raw or "\\n" in raw or "\\r" in raw or "\\t" in raw:
+            continue
+        norm = raw.replace("/", "\\").strip().rstrip("\\.,;:)]}")
+        # Trim trailing whitespace-separated prose if regex matched past a path with spaces
+        if len(norm) > 200:
+            continue
+        low = norm.lower()
+        if any(
+            skip in low
+            for skip in (
+                "\\.gemini\\",
+                "\\appdata\\",
+                "\\windows\\",
+                "\\program files",
+                "\\temp\\",
+                "\\tmp\\",
+                "\\.codex\\",
+            )
+        ):
+            continue
+        parts = [p for p in norm.split("\\") if p]
+        if len(parts) < 2 or len(parts[0]) != 2 or parts[0][1] != ":" or not parts[0][0].isalpha():
+            continue
+        # Reject bogus drive segments with colons/newlines or non-existent workspaces
+        if parts[1].lower() == "users":
+            if len(parts) < 4:
+                continue
+            root = "\\".join(parts[:4])
+        else:
+            root = "\\".join(parts[:2])
+        try:
+            if not Path(root).is_dir():
+                continue
+        except OSError:
+            continue
+        counts[root] = counts.get(root, 0) + 1
+    if not counts:
+        return ""
+    return max(counts.items(), key=lambda kv: kv[1])[0]
+
+
+def preview_agy_session(session_id: str, limit: int = 30) -> dict[str, Any]:
+    """Read-only inspection of ANY local agy session (managed or unmanaged) without waking or adopting it."""
+    tf = AGY_BRAIN_DIR / session_id / ".system_generated" / "logs" / "transcript.jsonl"
+    try:
+        exists = tf.exists()
+    except OSError:
+        exists = False
+    if not exists:
+        raise FileNotFoundError(f"未找到 agy 会话记录：{session_id}")
+
+    try:
+        raw_lines = tf.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        raise RuntimeError(f"读取会话记录失败：{exc}") from exc
+
+    msgs = load_messages_from_transcript(session_id, limit=max(limit, 80))
+    paths: list[str] = []
+    sys_task = ""
+    has_user_input = False
+
+    for line in raw_lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        st = str(obj.get("type") or "")
+        c = str(obj.get("content") or "")
+        if st == "USER_INPUT":
+            has_user_input = True
+            for m in _WIN_PATH_RE.findall(_clean_user_text(c)):
+                paths.append(m)
+        elif st == "SYSTEM_MESSAGE" and not sys_task and not has_user_input:
+            extracted = _extract_subagent_prompt(c)
+            if extracted:
+                sys_task = extracted
+            for m in _WIN_PATH_RE.findall(c):
+                paths.append(m)
+        elif st == "PLANNER_RESPONSE":
+            for tc in obj.get("tool_calls") or []:
+                for v in (tc.get("args") or {}).values():
+                    for m in _WIN_PATH_RE.findall(str(_unquote_arg(v))):
+                        paths.append(m)
+
+    is_subagent = (not has_user_input) and bool(sys_task)
+    if is_subagent and not any(m.role == "user" for m in msgs):
+        msgs.insert(
+            0,
+            ChatMessage(
+                id="sys-task",
+                role="user",
+                text=f"[子Agent任务] {sys_task[:1200]}",
+                created_at="",
+            ),
+        )
+
+    cwd = _extract_workspace_from_paths(paths)
+    project = Path(cwd).name if cwd else "未归类"
+    first_u = next((m.text for m in msgs if m.role == "user" and m.text), "")
+    last_a = next((m.text for m in reversed(msgs) if m.role == "assistant" and m.text), "")
+    one = " ".join((first_u or last_a).splitlines()).strip()
+    title = (one[:48] + "…") if len(one) > 48 else (one or f"会话 {session_id[:8]}")
+
+    sliced = msgs[-limit:] if limit > 0 else msgs
+    return {
+        "session_id": session_id,
+        "engine": "agy",
+        "title": title,
+        "project": project,
+        "cwd": cwd,
+        "is_subagent": is_subagent,
+        "step_count": len(raw_lines),
+        "message_count": len(msgs),
+        "first_user": first_u[:500],
+        "last_assistant": last_a[:800],
+        "messages": [m.model_dump() for m in sliced],
+    }
+
+
+def load_messages_from_transcript(session_id: str, limit: int = 80) -> list[ChatMessage]:
+    """Load clean human/assistant conversation turns from local transcript.jsonl."""
+    tf = AGY_BRAIN_DIR / session_id / ".system_generated" / "logs" / "transcript.jsonl"
+    try:
+        if not tf.exists():
+            return []
+        lines = tf.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+    messages: list[ChatMessage] = []
+    cur_assistant: ChatMessage | None = None
+    pending_errors: list[ChatMessage] = []
+
+    def _flush_pending_errors() -> None:
+        nonlocal cur_assistant
+        if not pending_errors:
+            return
+        # Surface only the final unrecovered error of a genuinely failed turn.
+        last_err = pending_errors[-1]
+        pending_errors.clear()
+        cur_assistant = None
+        messages.append(last_err)
+
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        stype = str(obj.get("type") or "")
+        status = str(obj.get("status") or "").upper()
+        created_at = str(obj.get("created_at") or "")
+        step_idx = int(obj.get("step_index") or 0)
+        raw_content = str(obj.get("content") or "")
+
+        if stype == "USER_INPUT":
+            _flush_pending_errors()
+            cur_assistant = None
+            text = _clean_user_text(raw_content)
+            if text:
+                messages.append(
+                    ChatMessage(
+                        id=f"tr-{step_idx}",
+                        role="user",
+                        text=text,
+                        created_at=created_at,
+                    )
+                )
+        elif stype == "PLANNER_RESPONSE":
+            text = raw_content.strip()
+            thinking = str(obj.get("thinking") or "").strip()
+            tcs = []
+            for tc in obj.get("tool_calls") or []:
+                tname = str(tc.get("name") or "tool")
+                targs = tc.get("args") or {}
+                hint = ""
+                for k in ("Path", "CommandLine", "toolSummary", "Description", "Action"):
+                    if k in targs and targs[k]:
+                        hint = str(_unquote_arg(targs[k]))[:70]
+                        break
+                tcs.append(
+                    {
+                        "id": f"tc-{step_idx}-{len(tcs)}",
+                        "title": f"{tname}: {hint}" if hint else tname,
+                        "status": "completed",
+                    }
+                )
+
+            if status == "ERROR" and obj.get("error") and not text and not tcs:
+                err_txt = str(obj.get("error") or "").strip()
+                if err_txt and not _is_nonfatal_internal_error(err_txt):
+                    pending_errors.append(
+                        ChatMessage(
+                            id=f"tr-err-{step_idx}",
+                            role="error",
+                            text=err_txt,
+                            created_at=created_at,
+                        )
+                    )
+                continue
+
+            # Any subsequent successful PLANNER_RESPONSE proves earlier transient retry/EOF errors recovered.
+            if text or tcs or thinking or status == "DONE":
+                pending_errors.clear()
+
+            if cur_assistant is None:
+                cur_assistant = ChatMessage(
+                    id=f"tr-{step_idx}",
+                    role="assistant",
+                    text=text,
+                    thinking=thinking[:600],
+                    tools=tcs,
+                    created_at=created_at,
+                )
+                messages.append(cur_assistant)
+            else:
+                if tcs:
+                    cur_assistant.tools.extend(tcs)
+                if text:
+                    if cur_assistant.text:
+                        cur_assistant.progress_logs.append(cur_assistant.text)
+                    cur_assistant.text = text
+                if thinking and not cur_assistant.thinking:
+                    cur_assistant.thinking = thinking[:600]
+                if created_at:
+                    cur_assistant.created_at = created_at
+        elif stype == "ERROR_MESSAGE":
+            err_txt = str(obj.get("error") or raw_content).strip()
+            if err_txt and not _is_nonfatal_internal_error(err_txt):
+                pending_errors.append(
+                    ChatMessage(
+                        id=f"tr-err-{step_idx}",
+                        role="error",
+                        text=err_txt,
+                        created_at=created_at,
+                    )
+                )
+        # Note: GENERIC steps with obj.get("error") are tool-call / internal helper errors
+        # (e.g. "file does not exist", "no edits were applied", "no summary returned from GenerateContent")
+        # handled inside the agent loop, never top-level conversation errors.
+
+    _flush_pending_errors()
+    return messages[-limit:]
+
+
+_IDLE_SHELL_NAMES = {"conhost.exe", "openconsole.exe", "cmd.exe", "powershell.exe", "pwsh.exe"}
+
+
+def _parse_iso_ts(ts_str: str | None) -> float:
+    if not ts_str:
+        return 0.0
+    try:
+        s = ts_str.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _scan_external_agy_processes(exclude_pids: set[int]) -> list[dict[str, Any]]:
+    """On-demand scan of external agy.exe terminal processes (excluding Zhongling's own ACP tree)."""
+    procs: list[dict[str, Any]] = []
+    for p in psutil.process_iter(["pid", "name", "create_time"]):
+        try:
+            name = (p.info.get("name") or "").lower()
+            if name not in ("agy.exe", "agy"):
+                continue
+            pid = int(p.info["pid"])
+            if pid in exclude_pids:
+                continue
+            cwd = ""
+            cmdline: list[str] = []
+            children: list[str] = []
+            try:
+                cwd = p.cwd()
+            except Exception:
+                pass
+            try:
+                cmdline = p.cmdline()
+            except Exception:
+                pass
+            # Skip internal ACP worker processes started by anything else
+            if "acp" in cmdline or "--worker" in cmdline:
+                continue
+            try:
+                for ch in p.children(recursive=True):
+                    try:
+                        cname = ch.name()
+                        if cname and cname.lower() not in _IDLE_SHELL_NAMES and cname not in children:
+                            children.append(cname)
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            procs.append(
+                {
+                    "pid": pid,
+                    "started_ts": float(p.info.get("create_time") or 0.0),
+                    "cwd": cwd,
+                    "cmdline": cmdline,
+                    "children": children[:5],
+                    "active": bool(children),
+                }
+            )
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return procs
+
+
+def discover_existing_sessions(
+    store: ManagedStore,
+    exclude_pids: set[int] | None = None,
+    limit: int = 60,
+) -> list[DiscoveredSession]:
+    """On-demand discovery of historical local agy sessions ONLY for the 'Adopt Existing' picker."""
+    if not AGY_BRAIN_DIR.exists():
+        return []
+    hidden = store.get_internal_ids()
+    candidates: list[tuple[float, str, Path]] = []
+    try:
+        for entry in AGY_BRAIN_DIR.iterdir():
+            if not entry.is_dir():
+                continue
+            sid = entry.name
+            if sid in hidden:
+                continue
+            tf = entry / ".system_generated" / "logs" / "transcript.jsonl"
+            try:
+                if tf.exists():
+                    candidates.append((tf.stat().st_mtime, sid, tf))
+            except OSError:
+                continue
+    except OSError:
+        return []
+
+    candidates.sort(reverse=True)
+    raw_items: list[tuple[DiscoveredSession, float]] = []
+    for mtime, sid, tf in candidates[:limit]:
+        try:
+            raw_lines = tf.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        if not raw_lines:
+            continue
+
+        first_u = ""
+        first_sys = ""
+        first_ts = 0.0
+        last_preview = ""
+        last_user = ""
+        paths: list[str] = []
+        is_internal = False
+        msg_count = 0
+
+        for line in raw_lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if not first_ts and obj.get("created_at"):
+                first_ts = _parse_iso_ts(obj.get("created_at"))
+            st = obj.get("type") or ""
+            c = str(obj.get("content") or "")
+            if st == "USER_INPUT":
+                if (
+                    INTERNAL_MARKER in c
+                    or "[ZHONGLING_ASSISTANT_BOOTSTRAP]" in c
+                    or "[ZHONGLING_VOICE_CALL]" in c
+                ):
+                    is_internal = True
+                    break
+                clean = _clean_user_text(c)
+                if clean:
+                    msg_count += 1
+                    last_user = clean
+                    if not first_u:
+                        first_u = clean
+                    for m in _WIN_PATH_RE.findall(clean):
+                        paths.append(m)
+            elif st == "SYSTEM_MESSAGE":
+                if not first_sys and not first_u:
+                    first_sys = _extract_subagent_prompt(c)
+                for m in _WIN_PATH_RE.findall(c):
+                    paths.append(m)
+            elif st == "PLANNER_RESPONSE":
+                if c.strip():
+                    msg_count += 1
+                    last_preview = c.strip()
+                for tc in obj.get("tool_calls") or []:
+                    for v in (tc.get("args") or {}).values():
+                        for m in _WIN_PATH_RE.findall(str(_unquote_arg(v))):
+                            paths.append(m)
+        if is_internal:
+            continue
+
+        is_subagent = (not first_u) and bool(first_sys)
+        if is_subagent:
+            msg_count = max(msg_count, 1)
+        cwd = _extract_workspace_from_paths(paths)
+        proj = Path(cwd).name if cwd else ("子Agent" if is_subagent else "未归类")
+
+        if first_u:
+            one_title = " ".join(first_u.splitlines()).strip()
+        elif first_sys:
+            one_title = "[子Agent] " + " ".join(first_sys.splitlines()).strip()
+        elif last_preview:
+            one_title = " ".join(last_preview.splitlines()).strip()
+        else:
+            one_title = f"会话 {sid[:8]}"
+        title = (one_title[:48] + "…") if len(one_title) > 48 else one_title
+
+        preview_src = last_preview or last_user or first_sys
+        preview_one = " ".join(preview_src.splitlines()).strip()
+
+        raw_items.append(
+            (
+                DiscoveredSession(
+                    session_id=sid,
+                    engine="agy",
+                    title=title,
+                    project=proj,
+                    cwd=cwd,
+                    updated_at=_ts_to_iso(mtime),
+                    message_count=msg_count,
+                    step_count=len(raw_lines),
+                    preview=preview_one[:180],
+                    is_subagent=is_subagent,
+                    already_managed=store.has_managed(sid),
+                ),
+                first_ts,
+            )
+        )
+
+    # Detect external agy.exe terminals occupying any of these sessions
+    ext_procs = _scan_external_agy_processes(exclude_pids or set())
+    used_pids: set[int] = set()
+    by_sid = {s.session_id: (s, fts) for s, fts in raw_items}
+
+    # Pass 1: explicit --conversation / -r / --resume in cmdline
+    for proc in ext_procs:
+        cmd = proc["cmdline"]
+        for i, arg in enumerate(cmd):
+            if arg in ("--conversation", "-r", "--resume") and i + 1 < len(cmd):
+                sid = cmd[i + 1]
+                if sid in by_sid:
+                    sess = by_sid[sid][0]
+                    sess.external_pid = proc["pid"]
+                    sess.external_active = proc["active"]
+                    sess.external_children = proc["children"]
+                    used_pids.add(proc["pid"])
+                    break
+
+    # Pass 2: creation timestamp proximity (within 180s)
+    for proc in ext_procs:
+        if proc["pid"] in used_pids:
+            continue
+        best_sess = None
+        best_score = 180.0
+        for sess, fts in raw_items:
+            if sess.external_pid is not None or fts <= 0:
+                continue
+            diff = abs(fts - proc["started_ts"])
+            bonus = -30.0 if (proc["cwd"] and sess.cwd and proc["cwd"].lower().rstrip("\\") == sess.cwd.lower().rstrip("\\")) else 0.0
+            if diff <= 180.0 and (diff + bonus) < best_score:
+                best_score = diff + bonus
+                best_sess = sess
+        if best_sess is not None:
+            best_sess.external_pid = proc["pid"]
+            best_sess.external_active = proc["active"]
+            best_sess.external_children = proc["children"]
+            used_pids.add(proc["pid"])
+
+    # Pass 3: matching cwd -> most recently updated unlinked session
+    for proc in ext_procs:
+        if proc["pid"] in used_pids or not proc["cwd"]:
+            continue
+        pcwd = proc["cwd"].lower().rstrip("\\")
+        for sess, _ in raw_items:
+            if sess.external_pid is not None or not sess.cwd:
+                continue
+            if sess.cwd.lower().rstrip("\\") == pcwd:
+                sess.external_pid = proc["pid"]
+                sess.external_active = proc["active"]
+                sess.external_children = proc["children"]
+                used_pids.add(proc["pid"])
+                break
+
+    return [s for s, _ in raw_items]
+
+
+class _WorkerRuntime:
+    def __init__(self, session_id: str, cwd: str, rec: ManagedRecord) -> None:
+        self.session_id = session_id
+        self.cwd = cwd
+        self.connected = False
+        self.status: str = "hibernated"  # idle | running | waiting_permission | error | hibernated
+        self.status_detail: str = "已休眠（发送消息自动秒级恢复）"
+        self.auto_approve: bool = rec.auto_approve
+        self.auto_queue_ideas: bool = rec.auto_queue_ideas
+        self.model: str | None = rec.model
+        self.mode: str = rec.mode or "auto"
+        self.available_models: list[dict[str, str]] = []
+        self.available_modes: list[dict[str, str]] = []
+        self.auto_title: str = ""
+        self.turn_count: int = 0
+        self.used_tokens: int = 0
+        self.context_size: int = 0
+        self.last_active_at: str = rec.updated_at or rec.created_at or _utc_now_iso()
+        self.last_error: str | None = None
+        self.live_plan: list[dict[str, Any]] = []
+        self.pending_permission: dict[str, Any] | None = None
+        # Conversation messages shown like a real chat session!
+        self.messages: list[ChatMessage] = load_messages_from_transcript(session_id)
+        self._transcript_sig: tuple[int, int] = _transcript_signature(session_id)
+        self.streaming_message: ChatMessage | None = None
+        self._in_prompt_turn: bool = False
+        # Track applied mode/model so we NEVER redundantly block on set_mode/set_model
+        self._applied_mode: str | None = None
+        self._applied_model: str | None = None
+
+    def to_state(self) -> SwarmWorkerState:
+        return SwarmWorkerState(
+            session_id=self.session_id,
+            cwd=self.cwd,
+            connected=self.connected,
+            status=self.status,  # type: ignore[arg-type]
+            status_detail=self.status_detail,
+            auto_approve=self.auto_approve,
+            auto_queue_ideas=self.auto_queue_ideas,
+            model=self.model,
+            mode=self.mode,
+            available_models=list(self.available_models),
+            available_modes=list(self.available_modes),
+            auto_title=self.auto_title,
+            turn_count=self.turn_count,
+            used_tokens=self.used_tokens,
+            context_size=self.context_size,
+            last_active_at=self.last_active_at,
+            last_error=self.last_error,
+            live_plan=list(self.live_plan),
+            pending_permission=self.pending_permission,
+            streaming_message=self.streaming_message.model_copy(deep=True) if self.streaming_message else None,
+        )
+
+
+class SwarmManager:
+    """Persistent ACP Swarm Manager owning all Zhongling-managed sessions."""
+
+    def __init__(
+        self,
+        store: ManagedStore,
+        on_update: Callable[[], None] | None = None,
+        on_alert: Callable[[str, str, str, str], None] | None = None,
+    ) -> None:
+        self._store = store
+        self._on_update = on_update
+        self._on_alert = on_alert
+        self._lock = threading.RLock()
+        self._write_lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._next_rpc_id = 1
+        self._pending_rpc: dict[int, Future[dict[str, Any]]] = {}
+        self._pending_perm_rpc: dict[str, int] = {}
+        self._workers: dict[str, _WorkerRuntime] = {}
+        self._initialized = False
+        self._available_models: list[dict[str, str]] = list(DEFAULT_AVAILABLE_MODELS)
+        self._available_modes: list[dict[str, str]] = list(DEFAULT_AVAILABLE_MODES)
+        self._last_stderr: list[str] = []
+        self._last_notify_ts = 0.0
+
+        # Pre-populate persisted managed sessions in hibernated state (instant startup, 0 processes spawned!)
+        for rec in self._store.list_managed():
+            if rec.source_type == "agy":
+                self._workers[rec.work_id] = _WorkerRuntime(rec.work_id, rec.cwd, rec)
+
+    def is_alive(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None and self._initialized
+
+    def get_acp_pid(self) -> int | None:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc.pid
+            return None
+
+    def get_owned_pids(self) -> set[int]:
+        """Return PIDs of our own ACP front process and all its isolated worker children."""
+        with self._lock:
+            proc = self._proc
+        if proc is None or proc.poll() is not None:
+            return set()
+        pids = {proc.pid}
+        try:
+            parent = psutil.Process(proc.pid)
+            for ch in parent.children(recursive=True):
+                pids.add(ch.pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+        return pids
+
+    def terminate_external_pid(self, pid: int) -> bool:
+        """Safely terminate an external agy.exe terminal process (never touching our own ACP tree)."""
+        if pid in self.get_owned_pids():
+            return False
+        try:
+            proc = psutil.Process(pid)
+            if (proc.name() or "").lower() not in ("agy.exe", "agy"):
+                return False
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.5)
+            except psutil.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            time.sleep(0.3)
+            return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return False
+
+    def get_catalog(self) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+        with self._lock:
+            return list(self._available_models), list(self._available_modes)
+
+    def get_worker_state(self, session_id: str) -> SwarmWorkerState | None:
+        with self._lock:
+            w = self._workers.get(session_id)
+            return w.to_state() if w else None
+
+    def _sync_transcript_if_disconnected_locked(self, w: _WorkerRuntime) -> None:
+        """Refresh hibernated/disconnected worker messages when transcript.jsonl advances on disk."""
+        if w.connected and self.is_alive():
+            return
+        if w.status == "running" or w._in_prompt_turn:
+            return
+        sig = _transcript_signature(w.session_id)
+        if sig != w._transcript_sig and sig != (0, 0):
+            w.messages = load_messages_from_transcript(w.session_id)
+            w._transcript_sig = sig
+            if w.messages and w.messages[-1].created_at:
+                w.last_active_at = max(w.last_active_at, w.messages[-1].created_at)
+
+    def get_messages(self, session_id: str) -> list[ChatMessage]:
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is None:
+                return load_messages_from_transcript(session_id)
+            self._sync_transcript_if_disconnected_locked(w)
+            msgs = [m.model_copy(deep=True) for m in w.messages]
+            if w.streaming_message is not None:
+                msgs.append(w.streaming_message.model_copy(deep=True))
+            return msgs
+
+    def get_last_previews(self, session_id: str) -> tuple[str, str, int]:
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is None:
+                return "", "", 0
+            self._sync_transcript_if_disconnected_locked(w)
+            all_msgs = list(w.messages) + ([w.streaming_message] if w.streaming_message else [])
+            last_u = ""
+            last_a = ""
+            last_err = ""
+            for m in reversed(all_msgs):
+                if m.role == "user" and not last_u:
+                    last_u = m.text
+                elif m.role == "assistant" and not last_a:
+                    last_a = m.text or (m.tools[-1]["title"] if m.tools else "")
+                elif m.role == "error" and not last_err and not last_a and not last_u:
+                    last_err = m.text
+                if last_u and last_a:
+                    break
+            preview_a = last_err if (w.status == "error" and last_err) else (last_a or last_err)
+            return last_u[:200], preview_a[:320], len(all_msgs)
+
+    def _notify(self, force: bool = False) -> None:
+        if not self._on_update:
+            return
+        now = time.time()
+        if not force and (now - self._last_notify_ts) < 0.12:
+            return
+        self._last_notify_ts = now
+        try:
+            self._on_update()
+        except Exception:
+            pass
+
+    def ensure_started(self) -> None:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None and self._initialized:
+                return
+            self._start_process_locked()
+
+        self._rpc_call(
+            "initialize",
+            {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "zhongling", "version": "0.3.0"},
+            },
+            timeout=15.0,
+        )
+        with self._lock:
+            self._initialized = True
+        self._notify(force=True)
+
+    def _start_process_locked(self) -> None:
+        self._cleanup_process_locked()
+        agy = _find_agy_exe()
+        cmd = [
+            agy,
+            "acp",
+            "--stdio",
+            "--process-per-session",
+            "--dangerously-skip-permissions",
+        ]
+        self._proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+        self._initialized = False
+        threading.Thread(target=self._stdout_reader_loop, args=(self._proc,), daemon=True).start()
+        threading.Thread(target=self._stderr_reader_loop, args=(self._proc,), daemon=True).start()
+
+    def _cleanup_process_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._initialized = False
+        if proc is not None and proc.poll() is None:
+            try:
+                p = psutil.Process(proc.pid)
+                for ch in p.children(recursive=True):
+                    try:
+                        ch.terminate()
+                    except Exception:
+                        pass
+                p.terminate()
+                try:
+                    p.wait(timeout=3.0)
+                except psutil.TimeoutExpired:
+                    p.kill()
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        for fut in list(self._pending_rpc.values()):
+            if not fut.done():
+                fut.set_exception(RuntimeError("ACP Swarm 服务已关闭"))
+        self._pending_rpc.clear()
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._cleanup_process_locked()
+            for w in self._workers.values():
+                w.connected = False
+                if w.status == "running":
+                    w.status = "hibernated"
+
+    def _send_json(self, payload: dict[str, Any]) -> None:
+        proc = self._proc
+        if proc is None or proc.poll() is not None or proc.stdin is None:
+            raise RuntimeError("ACP Swarm 进程未运行")
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        with self._write_lock:
+            proc.stdin.write(line)
+            proc.stdin.flush()
+
+    def _rpc_call(self, method: str, params: dict[str, Any], timeout: float | None = 30.0) -> dict[str, Any]:
+        with self._lock:
+            rpc_id = self._next_rpc_id
+            self._next_rpc_id += 1
+            fut: Future[dict[str, Any]] = Future()
+            self._pending_rpc[rpc_id] = fut
+        try:
+            self._send_json({"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params})
+            return fut.result(timeout=timeout)
+        finally:
+            with self._lock:
+                self._pending_rpc.pop(rpc_id, None)
+
+    def _rpc_notify(self, method: str, params: dict[str, Any]) -> None:
+        self._send_json({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def _stderr_reader_loop(self, proc: subprocess.Popen[str]) -> None:
+        assert proc.stderr is not None
+        for raw in proc.stderr:
+            line = raw.strip()
+            if not line:
+                continue
+            with self._lock:
+                self._last_stderr.append(line[:400])
+                if len(self._last_stderr) > 80:
+                    self._last_stderr = self._last_stderr[-80:]
+
+    def _stdout_reader_loop(self, proc: subprocess.Popen[str]) -> None:
+        assert proc.stdout is not None
+        try:
+            for raw in proc.stdout:
+                line = raw.strip()
+                if not line or not line.startswith("{"):
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(msg, dict):
+                    self._handle_rpc_message(msg)
+        finally:
+            with self._lock:
+                if self._proc is proc:
+                    self._initialized = False
+                    for fut in list(self._pending_rpc.values()):
+                        if not fut.done():
+                            err_tail = self._last_stderr[-1] if self._last_stderr else "ACP 进程已退出"
+                            fut.set_exception(RuntimeError(err_tail))
+                    self._pending_rpc.clear()
+                    for w in self._workers.values():
+                        w.connected = False
+                        if w.status in ("running", "waiting_permission"):
+                            w.pending_permission = None
+                            w.status = "error"
+                            w.last_error = "ACP 进程意外断开"
+                            w.status_detail = "连接已断开，可重发消息自动重连"
+                        elif w.status == "idle":
+                            w.status = "hibernated"
+                            w.status_detail = "ACP 连接已断开（发消息自动重连）"
+            self._notify(force=True)
+
+    def _handle_rpc_message(self, msg: dict[str, Any]) -> None:
+        has_id = "id" in msg and msg["id"] is not None
+        method = msg.get("method")
+
+        if has_id and not method:
+            rpc_id = msg["id"]
+            with self._lock:
+                fut = self._pending_rpc.get(rpc_id)
+            if fut and not fut.done():
+                if "error" in msg and msg["error"] is not None:
+                    err = msg["error"]
+                    emsg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+                    fut.set_exception(RuntimeError(emsg))
+                else:
+                    fut.set_result(msg.get("result") or {})
+            return
+
+        if has_id and method:
+            self._handle_server_request(msg["id"], str(method), msg.get("params") or {})
+            return
+
+        if method == "session/update":
+            self._handle_session_update(msg.get("params") or {})
+
+    def _handle_server_request(self, rpc_id: Any, method: str, params: dict[str, Any]) -> None:
+        if method == "session/request_permission":
+            sid = str(params.get("sessionId") or "")
+            options = params.get("options") or []
+            tool_call = params.get("toolCall") or {}
+
+            with self._lock:
+                w = self._workers.get(sid)
+                auto_approve = w.auto_approve if w else True
+
+            if auto_approve:
+                chosen = self._pick_allow_option(options)
+                self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": {"outcome": {"outcome": "selected", "optionId": chosen}},
+                    }
+                )
+                return
+
+            perm_id = uuid.uuid4().hex[:10]
+            with self._lock:
+                self._pending_perm_rpc[perm_id] = rpc_id
+                if w:
+                    w.status = "waiting_permission"
+                    w.status_detail = f"等待你批准：{tool_call.get('title') or tool_call.get('name') or '操作'}"
+                    w.pending_permission = {
+                        "perm_id": perm_id,
+                        "tool_title": tool_call.get("title") or tool_call.get("name") or "工具调用",
+                        "options": [
+                            {
+                                "option_id": str(o.get("optionId") or ""),
+                                "name": str(o.get("name") or o.get("kind") or ""),
+                                "kind": str(o.get("kind") or ""),
+                            }
+                            for o in options
+                            if isinstance(o, dict)
+                        ],
+                    }
+            self._notify(force=True)
+            return
+
+        self._send_json(
+            {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "error": {"code": -32601, "message": f"Unsupported method: {method}"},
+            }
+        )
+
+    @staticmethod
+    def _pick_allow_option(options: list[Any]) -> str:
+        for preferred in ("allow_always", "allow_once"):
+            for o in options:
+                if isinstance(o, dict) and o.get("kind") == preferred and o.get("optionId"):
+                    return str(o["optionId"])
+        for o in options:
+            if isinstance(o, dict) and o.get("optionId"):
+                return str(o["optionId"])
+        return "allow_once"
+
+    def resolve_permission(self, session_id: str, perm_id: str, option_id: str) -> bool:
+        with self._lock:
+            rpc_id = self._pending_perm_rpc.pop(perm_id, None)
+            w = self._workers.get(session_id)
+            if w and w.pending_permission and w.pending_permission.get("perm_id") == perm_id:
+                w.pending_permission = None
+                w.status = "running"
+                w.status_detail = "已批准，继续执行中…"
+        if rpc_id is None:
+            return False
+        self._send_json(
+            {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {"outcome": {"outcome": "selected", "optionId": option_id}},
+            }
+        )
+        self._notify(force=True)
+        return True
+
+    def _capture_session_meta(self, w: _WorkerRuntime, res: dict[str, Any]) -> None:
+        models = (res.get("models") or {}).get("availableModels") or []
+        if models:
+            parsed_models = [
+                {"id": str(m.get("modelId") or ""), "name": str(m.get("name") or m.get("modelId") or "")}
+                for m in models
+                if isinstance(m, dict) and m.get("modelId")
+            ]
+            w.available_models = parsed_models
+            self._available_models = parsed_models
+            cur_m = (res.get("models") or {}).get("currentModelId")
+            if cur_m and not w.model:
+                w.model = str(cur_m)
+                w._applied_model = str(cur_m)
+
+        modes = (res.get("modes") or {}).get("availableModes") or []
+        if modes:
+            parsed_modes = [
+                {"id": str(m.get("id") or ""), "name": str(m.get("name") or m.get("id") or "")}
+                for m in modes
+                if isinstance(m, dict) and m.get("id")
+            ]
+            w.available_modes = parsed_modes
+            self._available_modes = parsed_modes
+            cur_mode = (res.get("modes") or {}).get("currentModeId")
+            if cur_mode:
+                w._applied_mode = str(cur_mode)
+
+    def _handle_session_update(self, params: dict[str, Any]) -> None:
+        sid = str(params.get("sessionId") or "")
+        upd = params.get("update") or {}
+        if not sid or not isinstance(upd, dict):
+            return
+
+        utype = str(upd.get("sessionUpdate") or upd.get("type") or "")
+        should_force = False
+
+        with self._lock:
+            w = self._workers.get(sid)
+            if w is None:
+                return
+            now = _utc_now_iso()
+            w.last_active_at = now
+            # Receiving a live ACP session/update proves the worker is alive & connected:
+            # synchronize connection & recover stale hibernated/error state immediately.
+            if self.is_alive():
+                if not w.connected:
+                    w.connected = True
+                    should_force = True
+                if w.status == "hibernated":
+                    w.status = "running" if w._in_prompt_turn else "idle"
+                    w.last_error = None
+                    w.status_detail = "正在执行中…" if w._in_prompt_turn else "已热连接，等你下一步输入"
+                    should_force = True
+                elif w.status == "error" and utype in (
+                    "agent_message_chunk",
+                    "agent_thought_chunk",
+                    "tool_call",
+                    "tool_call_update",
+                    "plan",
+                ):
+                    w.status = "running" if w._in_prompt_turn else "idle"
+                    w.last_error = None
+                    should_force = True
+
+            if utype == "session_info_update":
+                title = str(upd.get("title") or "").strip()
+                if title:
+                    w.auto_title = title
+                    rec = self._store.get(sid)
+                    if rec and (not rec.title or rec.title.startswith("会话 ") or rec.title == "新会话"):
+                        self._store.patch_record(sid, {"title": title})
+                        should_force = True
+            elif utype == "usage_update":
+                if "used" in upd:
+                    w.used_tokens = int(upd.get("used") or 0)
+                if "size" in upd:
+                    w.context_size = int(upd.get("size") or 0)
+            elif utype == "agent_message_chunk":
+                content = upd.get("content") or {}
+                txt = content.get("text") if isinstance(content, dict) else str(content)
+                if txt:
+                    if w.streaming_message is None:
+                        w.streaming_message = ChatMessage(
+                            id=f"msg-{uuid.uuid4().hex[:8]}",
+                            role="assistant",
+                            text="",
+                            created_at=now,
+                            streaming=True,
+                        )
+                    w.streaming_message.text += txt
+                    w.status_detail = "正在流式回复中…"
+            elif utype == "agent_thought_chunk":
+                content = upd.get("content") or {}
+                txt = content.get("text") if isinstance(content, dict) else str(content)
+                if txt:
+                    if w.streaming_message is None:
+                        w.streaming_message = ChatMessage(
+                            id=f"msg-{uuid.uuid4().hex[:8]}",
+                            role="assistant",
+                            text="",
+                            created_at=now,
+                            streaming=True,
+                        )
+                    w.streaming_message.thinking += txt
+                    w.status_detail = "正在思考中…"
+            elif utype in ("tool_call", "tool_call_update"):
+                if w.streaming_message is None:
+                    w.streaming_message = ChatMessage(
+                        id=f"msg-{uuid.uuid4().hex[:8]}",
+                        role="assistant",
+                        text="",
+                        created_at=now,
+                        streaming=True,
+                    )
+                elif utype == "tool_call" and w.streaming_message.text.strip():
+                    # Move pre-tool narration into progress_logs so final report stays clean!
+                    w.streaming_message.progress_logs.append(w.streaming_message.text.strip())
+                    w.streaming_message.text = ""
+                tc_id = str(upd.get("toolCallId") or upd.get("id") or uuid.uuid4().hex[:6])
+                title = str(upd.get("title") or upd.get("name") or "")
+                status = str(upd.get("status") or ("in_progress" if utype == "tool_call" else ""))
+                existing = next((t for t in w.streaming_message.tools if t["id"] == tc_id), None)
+                if existing:
+                    if title:
+                        existing["title"] = title
+                    if status:
+                        existing["status"] = status
+                else:
+                    w.streaming_message.tools.append(
+                        {"id": tc_id, "title": title or "tool", "status": status or "in_progress"}
+                    )
+                w.status_detail = f"执行工具：{title or 'tool'}"
+                should_force = True
+            elif utype == "plan":
+                entries = upd.get("entries") or []
+                if isinstance(entries, list):
+                    w.live_plan = [
+                        {"content": str(e.get("content") or ""), "status": str(e.get("status") or "pending")}
+                        for e in entries
+                        if isinstance(e, dict)
+                    ]
+                    should_force = True
+
+        self._notify(force=should_force)
+
+    def _apply_mode_model_if_needed(self, w: _WorkerRuntime, mode: str | None, model: str | None) -> None:
+        valid_modes = {m["id"] for m in w.available_modes}
+        valid_models = {m["id"] for m in w.available_models}
+
+        if mode and mode != w._applied_mode and (not valid_modes or mode in valid_modes):
+            try:
+                self._rpc_call("session/set_mode", {"sessionId": w.session_id, "modeId": mode}, timeout=3.0)
+                w._applied_mode = mode
+                w.mode = mode
+            except Exception:
+                pass
+        if model and model != w._applied_model and (not valid_models or model in valid_models):
+            try:
+                self._rpc_call("session/set_model", {"sessionId": w.session_id, "modelId": model}, timeout=3.0)
+                w._applied_model = model
+                w.model = model
+            except Exception:
+                pass
+
+    # --- Public Managed Session Operations ---
+
+    def create_new_managed(
+        self,
+        cwd: str,
+        title: str = "",
+        project: str = "",
+        model: str | None = None,
+        mode: str = "auto",
+        prompt: str | None = None,
+        auto_approve: bool = True,
+    ) -> ManagedRecord:
+        run_cwd = cwd.strip()
+        if not run_cwd or not Path(run_cwd).is_dir():
+            raise ValueError(f"工作目录不存在：{run_cwd or '(空)'}")
+
+        self.ensure_started()
+        res = self._rpc_call("session/new", {"cwd": run_cwd, "mcpServers": []}, timeout=25.0)
+        sid = str(res.get("sessionId") or "")
+        if not sid:
+            raise RuntimeError("ACP session/new 未返回 sessionId")
+
+        rec = self._store.register_managed(
+            work_id=sid,
+            cwd=run_cwd,
+            title=title or "新会话",
+            project=project,
+            model=model,
+            mode=mode,
+            auto_approve=auto_approve,
+        )
+        w = _WorkerRuntime(sid, run_cwd, rec)
+        w.connected = True
+        w.status = "idle"
+        w.status_detail = "已就绪，可以直接发消息"
+        self._capture_session_meta(w, res)
+        with self._lock:
+            self._workers[sid] = w
+
+        self._apply_mode_model_if_needed(w, mode, model)
+        self._store.log_journal(f"[Swarm] 新建托管会话 {sid[:8]} ({run_cwd})")
+        self._notify(force=True)
+
+        if prompt and prompt.strip():
+            self.send_prompt(sid, prompt.strip(), mode=mode, model=model, auto_approve=auto_approve)
+        return self._store.get(sid) or rec
+
+    def adopt_existing_managed(
+        self,
+        session_id: str,
+        cwd: str = "",
+        title: str = "",
+        project: str = "",
+        auto_approve: bool = True,
+        mode: str = "auto",
+        release_pid: int | None = None,
+    ) -> ManagedRecord:
+        if release_pid:
+            self.terminate_external_pid(release_pid)
+            self._store.log_journal(f"[Swarm] 已关闭外部旧终端 PID {release_pid}，准备接管 {session_id[:8]}")
+
+        run_cwd = cwd.strip() if (cwd and Path(cwd.strip()).is_dir()) else str(Path.cwd())
+        self.ensure_started()
+
+        res: dict[str, Any] = {}
+        ok = False
+        last_err: Exception | None = None
+        for method in ("session/resume", "session/load"):
+            try:
+                res = self._rpc_call(
+                    method,
+                    {"sessionId": session_id, "cwd": run_cwd, "mcpServers": []},
+                    timeout=45.0,
+                )
+                ok = True
+                break
+            except Exception as exc:
+                last_err = exc
+        if not ok:
+            raise RuntimeError(f"接管历史会话失败：{last_err}")
+
+        rec = self._store.register_managed(
+            work_id=session_id,
+            cwd=run_cwd,
+            title=title,
+            project=project,
+            mode=mode,
+            auto_approve=auto_approve,
+        )
+        w = _WorkerRuntime(session_id, run_cwd, rec)
+        w.connected = True
+        w.status = "idle"
+        w.status_detail = "已接管并热连接，可以直接继续聊"
+        self._capture_session_meta(w, res)
+        with self._lock:
+            self._workers[session_id] = w
+
+        self._apply_mode_model_if_needed(w, mode, rec.model)
+        self._store.log_journal(f"[Swarm] 接管历史会话 {session_id[:8]} ({run_cwd})")
+        self._notify(force=True)
+        return self._store.get(session_id) or rec
+
+    def fork_existing_managed(
+        self,
+        session_id: str,
+        cwd: str = "",
+        title: str = "",
+        project: str = "",
+        auto_approve: bool = True,
+        mode: str = "auto",
+    ) -> ManagedRecord:
+        """Fork an existing session via ACP `session/fork` without disturbing any running external terminal."""
+        run_cwd = cwd.strip() if (cwd and Path(cwd.strip()).is_dir()) else str(Path.cwd())
+        self.ensure_started()
+
+        res = self._rpc_call(
+            "session/fork",
+            {"sessionId": session_id, "cwd": run_cwd, "mcpServers": []},
+            timeout=45.0,
+        )
+        new_sid = str(res.get("sessionId") or "")
+        if not new_sid:
+            raise RuntimeError("ACP session/fork 未返回新的 sessionId")
+
+        fork_title = f"{title.strip()} (Fork)" if title.strip() else f"Fork {session_id[:8]}"
+        rec = self._store.register_managed(
+            work_id=new_sid,
+            cwd=run_cwd,
+            title=fork_title,
+            project=project,
+            mode=mode,
+            auto_approve=auto_approve,
+        )
+        w = _WorkerRuntime(new_sid, run_cwd, rec)
+        if not w.messages:
+            # Show parent conversation history cleanly if fork transcript isn't flushed yet
+            w.messages = load_messages_from_transcript(session_id)
+        w.connected = True
+        w.status = "idle"
+        w.status_detail = f"已从 {session_id[:8]} 分叉独立会话，不干扰原终端"
+        self._capture_session_meta(w, res)
+        with self._lock:
+            self._workers[new_sid] = w
+
+        self._apply_mode_model_if_needed(w, mode, rec.model)
+        self._store.log_journal(f"[Swarm] 从 {session_id[:8]} Fork 出独立会话 {new_sid[:8]} ({run_cwd})")
+        self._notify(force=True)
+        return self._store.get(new_sid) or rec
+
+    def _resume_session_rpc(self, session_id: str, run_cwd: str) -> dict[str, Any]:
+        last_err: Exception | None = None
+        for method in ("session/resume", "session/load"):
+            try:
+                return self._rpc_call(
+                    method,
+                    {"sessionId": session_id, "cwd": run_cwd, "mcpServers": []},
+                    timeout=45.0,
+                )
+            except Exception as exc:
+                last_err = exc
+        raise RuntimeError(f"恢复会话失败：{last_err}")
+
+    def _ensure_worker_connected(self, session_id: str, force_reconnect: bool = False) -> _WorkerRuntime:
+        rec = self._store.get(session_id)
+        if rec is None:
+            raise ValueError("该会话尚未加入钟灵管理列表")
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is None:
+                w = _WorkerRuntime(session_id, rec.cwd, rec)
+                self._workers[session_id] = w
+            if not force_reconnect and w.connected and self.is_alive():
+                return w
+
+        # Transparently reconnect hibernated worker via session/resume (with session/load fallback)
+        self.ensure_started()
+        run_cwd = w.cwd if (w.cwd and Path(w.cwd).is_dir()) else str(Path.cwd())
+        try:
+            res = self._resume_session_rpc(session_id, run_cwd)
+        except Exception:
+            # Transient resume hiccup fallback: brief backoff + ensure ACP alive, then retry once
+            if self.is_alive():
+                time.sleep(0.8)
+            else:
+                self.ensure_started()
+            res = self._resume_session_rpc(session_id, run_cwd)
+        with self._lock:
+            self._sync_transcript_if_disconnected_locked(w)
+            w.connected = True
+            w.last_error = None
+            if w.status != "running":
+                w.status = "idle"
+            self._capture_session_meta(w, res)
+        return w
+
+    def _save_uploaded_images(self, images: list[dict[str, str]]) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+        """Persist uploaded images to data/uploads/ for lightweight UI rendering and build ACP image blocks."""
+        uploads_dir = DATA_DIR / "uploads"
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        ext_map = {
+            "image/png": ".png",
+            "image/jpeg": ".jpg",
+            "image/jpg": ".jpg",
+            "image/webp": ".webp",
+            "image/gif": ".gif",
+        }
+        ui_refs: list[dict[str, str]] = []
+        acp_blocks: list[dict[str, Any]] = []
+        for idx, img in enumerate(images):
+            mime = str(img.get("mime_type") or "image/png").strip() or "image/png"
+            existing_url = str(img.get("url") or "").strip()
+            if existing_url.startswith("/api/uploads/"):
+                fname = existing_url[len("/api/uploads/"):]
+                if fname and "/" not in fname and "\\" not in fname and ".." not in fname:
+                    fpath = uploads_dir / fname
+                    if fpath.is_file():
+                        try:
+                            raw_b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
+                            name = str(img.get("name") or fname)
+                            ui_refs.append({"url": f"/api/uploads/{fname}", "mime_type": mime, "name": name})
+                            acp_blocks.append({"type": "image", "mimeType": mime, "data": raw_b64})
+                            continue
+                        except Exception:
+                            pass
+            raw_b64 = str(img.get("data") or "").strip()
+            if "," in raw_b64 and raw_b64.startswith("data:"):
+                raw_b64 = raw_b64.split(",", 1)[1]
+            if not raw_b64:
+                continue
+            ext = ext_map.get(mime.lower(), ".png")
+            fname = f"img-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}{ext}"
+            try:
+                (uploads_dir / fname).write_bytes(base64.b64decode(raw_b64))
+            except Exception:
+                continue
+            name = str(img.get("name") or f"图片{idx + 1}{ext}")
+            ui_refs.append({"url": f"/api/uploads/{fname}", "mime_type": mime, "name": name})
+            acp_blocks.append({"type": "image", "mimeType": mime, "data": raw_b64})
+        return ui_refs, acp_blocks
+
+    def wake_worker(self, session_id: str) -> SwarmWorkerState:
+        """Explicitly wake a hibernated managed worker into a warm ACP connection."""
+        already_connected_state: SwarmWorkerState | None = None
+        recovered_state = False
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is not None and w.status == "running":
+                return w.to_state()
+            if w is not None and w.connected and self.is_alive():
+                if w.status in ("hibernated", "error"):
+                    w.status = "idle"
+                    w.last_error = None
+                    w.status_detail = "已热连接，等你下一步输入"
+                    w.last_active_at = _utc_now_iso()
+                    recovered_state = True
+                already_connected_state = w.to_state()
+            elif w is not None:
+                w.status_detail = "正在唤醒休眠 Worker…"
+                w.last_error = None
+        if already_connected_state is not None:
+            if recovered_state:
+                self._notify(force=True)
+            return already_connected_state
+        self._notify(force=True)
+        try:
+            w = self._ensure_worker_connected(session_id)
+        except Exception as exc:
+            with self._lock:
+                cur = self._workers.get(session_id)
+                if cur is not None and cur.status != "running":
+                    if not (cur.connected and self.is_alive()):
+                        cur.connected = False
+                        cur.status = "hibernated"
+                    cur.last_error = str(exc)
+                    cur.status_detail = f"唤醒失败：{str(exc)[:80]}"
+            self._notify(force=True)
+            raise
+        with self._lock:
+            if w.status != "running":
+                w.connected = True
+                w.status = "idle"
+                w.last_error = None
+                w.status_detail = "已热唤醒，等你下一步输入"
+                w.last_active_at = _utc_now_iso()
+            st = w.to_state()
+        self._notify(force=True)
+        return st
+
+    def send_prompt(
+        self,
+        session_id: str,
+        prompt: str = "",
+        mode: str | None = None,
+        model: str | None = None,
+        idea_id: str | None = None,
+        auto_approve: bool | None = None,
+        images: list[dict[str, str]] | None = None,
+    ) -> SwarmWorkerState:
+        clean_prompt = (prompt or "").strip()
+        ui_images, acp_image_blocks = self._save_uploaded_images(images or [])
+        if not clean_prompt and not acp_image_blocks:
+            raise ValueError("请输入文字或粘贴至少一张图片")
+
+        rec = self._store.get(session_id)
+        if rec is None:
+            raise ValueError("该会话尚未加入钟灵管理列表")
+
+        now = _utc_now_iso()
+        prompt_blocks: list[dict[str, Any]] = []
+        if clean_prompt:
+            prompt_blocks.append({"type": "text", "text": clean_prompt})
+        prompt_blocks.extend(acp_image_blocks)
+
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is None:
+                w = _WorkerRuntime(session_id, rec.cwd, rec)
+                self._workers[session_id] = w
+            if w.status == "running":
+                raise ValueError("当前轮次还在执行中，请等它说完或先点「打断」")
+            if auto_approve is not None:
+                w.auto_approve = auto_approve
+            needs_wake = not (w.connected and self.is_alive())
+            w.status = "running"
+            w.status_detail = "正在唤醒休眠 Worker…" if needs_wake else "正在思考…"
+            w.last_error = None
+            w.last_active_at = now
+            w.messages.append(
+                ChatMessage(
+                    id=f"u-{uuid.uuid4().hex[:8]}",
+                    role="user",
+                    text=clean_prompt,
+                    images=ui_images,
+                    created_at=now,
+                )
+            )
+            w.streaming_message = ChatMessage(
+                id=f"a-{uuid.uuid4().hex[:8]}",
+                role="assistant",
+                text="",
+                created_at=now,
+                streaming=True,
+            )
+            st = w.to_state()
+
+        if idea_id:
+            self._store.update_idea(session_id, idea_id, status="sent")
+        self._store.patch_record(
+            session_id,
+            {
+                "mode": mode or w.mode,
+                "model": model or w.model,
+                "auto_approve": w.auto_approve,
+            },
+        )
+        self._notify(force=True)
+
+        threading.Thread(
+            target=self._run_prompt_turn,
+            args=(session_id, prompt_blocks, mode, model),
+            daemon=True,
+        ).start()
+        return st
+
+    def _run_prompt_turn(
+        self,
+        session_id: str,
+        prompt_blocks: list[dict[str, Any]],
+        mode: str | None,
+        model: str | None,
+    ) -> None:
+        with self._lock:
+            w0 = self._workers.get(session_id)
+            if w0 is not None:
+                w0._in_prompt_turn = True
+        try:
+            with self._lock:
+                w = self._workers.get(session_id)
+                needs_wake = w is None or not (w.connected and self.is_alive())
+            if needs_wake:
+                w = self._ensure_worker_connected(session_id)
+                with self._lock:
+                    w.connected = True
+                    w.status = "running"
+                    w.last_error = None
+                    w.status_detail = "已唤醒，正在思考…"
+                self._notify(force=True)
+            if w is None:
+                return
+            self._apply_mode_model_if_needed(w, mode, model)
+            try:
+                res = self._rpc_call(
+                    "session/prompt",
+                    {
+                        "sessionId": session_id,
+                        "prompt": prompt_blocks,
+                    },
+                    timeout=None,
+                )
+            except Exception as first_exc:
+                # Auto-recover on cold-start hiccup, stale ACP session ("Session not found"),
+                # or transient network/API EOF before any assistant output has been emitted.
+                with self._lock:
+                    cur = self._workers.get(session_id)
+                    had_output = bool(
+                        cur and cur.streaming_message and (cur.streaming_message.text or cur.streaming_message.tools)
+                    )
+                    is_cold = bool(cur and cur.turn_count == 0)
+                if not had_output and (is_cold or _is_retryable_rpc_error(first_exc)):
+                    reason_tag = "冷启动首轮" if is_cold else "会话瞬断/重试"
+                    self._store.log_journal(
+                        f"[Swarm] {session_id[:8]} {reason_tag}遇到瞬态异常，自动重连重试：{first_exc}"
+                    )
+                    with self._lock:
+                        cur = self._workers.get(session_id)
+                        if cur:
+                            cur.status = "running"
+                            cur.last_error = None
+                            cur.status_detail = "检测到瞬时断连，正在自动重连重试…"
+                    self._notify(force=True)
+                    time.sleep(1.2)
+                    w = self._ensure_worker_connected(session_id, force_reconnect=True)
+                    with self._lock:
+                        w.connected = True
+                        w.status = "running"
+                        w.last_error = None
+                        w.status_detail = "自动重连成功，正在重新发送…"
+                    self._notify(force=True)
+                    self._apply_mode_model_if_needed(w, mode, model)
+                    res = self._rpc_call(
+                        "session/prompt",
+                        {
+                            "sessionId": session_id,
+                            "prompt": prompt_blocks,
+                        },
+                        timeout=None,
+                    )
+                else:
+                    raise
+            stop_reason = str(res.get("stopReason") or "end_turn")
+            should_auto_next = False
+            alert_title = ""
+            alert_reason = ""
+
+            with self._lock:
+                w = self._workers.get(session_id)
+                if w:
+                    w.connected = True
+                    w.turn_count += 1
+                    w.last_error = None
+                    w.last_active_at = _utc_now_iso()
+                    if w.streaming_message is not None:
+                        w.streaming_message.streaming = False
+                        if w.streaming_message.text or w.streaming_message.tools:
+                            w.messages.append(w.streaming_message)
+                        w.streaming_message = None
+                    w._transcript_sig = _transcript_signature(session_id)
+                    w.status = "idle"
+                    w.status_detail = (
+                        "已打断，等你下一步输入"
+                        if stop_reason == "cancelled"
+                        else "已回复完成，等你下一步输入"
+                    )
+                    should_auto_next = stop_reason != "cancelled"
+                    rec = self._store.get(session_id)
+                    alert_title = (rec.title if rec else "") or w.auto_title or session_id[:8]
+                    alert_reason = w.status_detail
+
+            if stop_reason == "cancelled":
+                self._store.revert_ready_ideas_to_draft(session_id)
+
+            queued_next = None
+            if should_auto_next:
+                rec = self._store.get(session_id)
+                queued_next = next((i for i in (rec.ideas if rec else []) if i.status == "ready"), None)
+
+            self._notify(force=True)
+            if queued_next:
+                self.send_prompt(
+                    session_id,
+                    queued_next.text,
+                    idea_id=queued_next.id,
+                    images=list(queued_next.images or []),
+                )
+            elif self._on_alert and alert_title:
+                self._on_alert(session_id, alert_title, "waiting_input", alert_reason)
+
+        except Exception as exc:
+            err_msg = str(exc).strip() or type(exc).__name__
+            self._store.log_journal(f"[Swarm ERROR] {session_id[:8]}: {err_msg[:300]}")
+            self._store.revert_ready_ideas_to_draft(session_id)
+            with self._lock:
+                w = self._workers.get(session_id)
+                if w:
+                    if w.streaming_message is not None:
+                        w.streaming_message.streaming = False
+                        if w.streaming_message.text or w.streaming_message.tools:
+                            w.messages.append(w.streaming_message)
+                        w.streaming_message = None
+                    if _is_disconnect_rpc_error(err_msg) or not self.is_alive():
+                        w.connected = False
+                    w.messages.append(
+                        ChatMessage(
+                            id=f"e-{uuid.uuid4().hex[:8]}",
+                            role="error",
+                            text=err_msg,
+                            created_at=_utc_now_iso(),
+                        )
+                    )
+                    w.status = "error"
+                    w.last_error = err_msg
+                    w.status_detail = f"出错：{err_msg[:80]}"
+                    w.last_active_at = _utc_now_iso()
+            self._notify(force=True)
+        finally:
+            with self._lock:
+                w_end = self._workers.get(session_id)
+                if w_end is not None:
+                    w_end._in_prompt_turn = False
+
+    def cancel_worker(self, session_id: str) -> bool:
+        with self._lock:
+            w = self._workers.get(session_id)
+            if not w or not w.connected or not self.is_alive():
+                return False
+            w.status_detail = "正在打断…"
+        self._rpc_notify("session/cancel", {"sessionId": session_id})
+        self._notify(force=True)
+        return True
+
+    def hibernate_worker(self, session_id: str) -> bool:
+        with self._lock:
+            w = self._workers.get(session_id)
+            if not w:
+                return False
+            was_connected = w.connected
+        if was_connected and self.is_alive():
+            try:
+                self._rpc_call("session/close", {"sessionId": session_id}, timeout=8.0)
+            except Exception:
+                pass
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w:
+                w.connected = False
+                w.status = "hibernated"
+                w.status_detail = "已休眠（发消息自动恢复）"
+                w.streaming_message = None
+        self._notify(force=True)
+        return True
+
+    def remove_worker(self, session_id: str) -> bool:
+        """Close worker (if active) and remove from Zhongling's managed list."""
+        self.hibernate_worker(session_id)
+        with self._lock:
+            self._workers.pop(session_id, None)
+        ok = self._store.remove_managed(session_id)
+        self._notify(force=True)
+        return ok
+
+    def delete_session_permanently(self, session_id: str) -> dict[str, Any]:
+        """Close worker, remove from managed store, and permanently delete agy session from disk."""
+        sid = session_id.strip()
+        if not sid or "/" in sid or "\\" in sid or ".." in sid:
+            raise ValueError("非法的 session_id")
+
+        # 1. Close active ACP worker & remove from managed list if present
+        self.remove_worker(sid)
+
+        # 2. Run official `agy conversations clean --yes <sid>`
+        cli_ok = False
+        cli_err = ""
+        if not sid.startswith("manual-"):
+            agy = _find_agy_exe()
+            try:
+                proc = subprocess.run(
+                    [agy, "conversations", "clean", "--yes", sid],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+                )
+                cli_ok = proc.returncode == 0
+                if not cli_ok:
+                    cli_err = (proc.stderr or proc.stdout or "").strip()[:240]
+            except Exception as exc:
+                cli_err = str(exc)
+
+            # 3. Also remove leftover brain/<sid> folder if still present
+            brain_dir = AGY_BRAIN_DIR / sid
+            if brain_dir.exists() and brain_dir.is_dir():
+                try:
+                    shutil.rmtree(brain_dir, ignore_errors=False)
+                except Exception as exc:
+                    if not cli_ok:
+                        raise RuntimeError(f"删除失败：{cli_err or exc}") from exc
+
+        self._store.log_journal(f"永久删除会话 {sid[:8]}")
+        self._notify(force=True)
+        return {"deleted": True, "session_id": sid, "cli_cleaned": cli_ok}
