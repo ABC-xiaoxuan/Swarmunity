@@ -163,3 +163,16 @@ def test_brand_tvhead_preserves_transparent_png(tmp_path: Path):
     assert fname.endswith(".png")
     with Image.open(dst_dir / fname) as saved:
         assert saved.mode == "RGBA"
+
+
+def test_assistant_capability_delta_injects_once_for_existing_sessions():
+    from zhongling.assistant_session import ASSISTANT_CAP_VERSION, AssistantSessionManager
+
+    delta, new_ver = AssistantSessionManager._build_capability_delta_if_changed(1)
+    assert new_ver == ASSISTANT_CAP_VERSION
+    assert "站内信" in delta
+    assert "a2a-send" in delta
+
+    delta2, new_ver2 = AssistantSessionManager._build_capability_delta_if_changed(new_ver)
+    assert delta2 == ""
+    assert new_ver2 == ASSISTANT_CAP_VERSION

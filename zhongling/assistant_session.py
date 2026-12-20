@@ -39,6 +39,17 @@ from .config import BASE_DIR, DATA_DIR, ensure_data_dirs, image_ext_for_mime, sn
 ASSISTANT_STATE_FILE = DATA_DIR / "assistant_session.json"
 UPLOADS_DIR = DATA_DIR / "uploads"
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
+ASSISTANT_CAP_VERSION = 2
+
+_CAPABILITY_DELTAS: dict[int, str] = {
+    2: (
+        "[Swarmunity 系统已升级（能力清单 v2），请自然知悉以下新功能]\n"
+        "- 新增「站内信 / 外联邮件」（SAP/1 助理间通信）：\n"
+        "  · 界面入口：页面顶部「✉️」/「✉️ 外联」按钮，可查看信箱、同中继其他节点、给其他节点的助理发信、查看处理记录，并在「联系人策略」中按联系人（仅收到过邮件的节点）单独配置先审后发 / 自动只读回复 + 自然语言放行标准（allow_rule）；收件还支持一键「转给助理」带上交代事项交由你处理。\n"
+        "  · 发信采用双通道：`for_user`（给对方主人看的简明正文）和 `for_llm`（给对方助理看的上下文与约束）。\n"
+        "  · 你可直接运行的命令：`python -m zhongling.ctl a2a-peers`（查同中继可达节点）、`a2a-inbox [--sync]`（查站内信箱）、`a2a-contacts`（查联系人及策略）、`a2a-send --to <节点> --for-user \"...\" [--for-llm \"...\"] [--kind request|reply|notify]`（发站内信）、`a2a-contact-mode <联系人> manual|auto_readonly|blocked [--allow-rule \"...\"]`（设置联系人回复策略与放行标准）。\n"
+    ),
+}
 
 AUDIO_EXT_MIME: dict[str, str] = {
     ".mp3": "audio/mpeg",
@@ -235,6 +246,8 @@ class AssistantSessionManager:
         self._connected: bool = False
         self._bootstrapped: bool = False
         self._injected_persona_ver: int = -1
+        self._injected_cap_ver: int = 0
+        self._codex_cap_ver: int = 0
         self._applied_model: str | None = None
 
         # Dedicated lightweight fast ACP session for low-latency voice calls (ephemeral per-turn; summarized on hang-up!)
@@ -278,12 +291,14 @@ class AssistantSessionManager:
                 self._session_id = str(raw.get("session_id") or "")
                 self._bootstrapped = bool(raw.get("bootstrapped", False))
                 self._injected_persona_ver = int(raw.get("injected_persona_ver", -1))
+                self._injected_cap_ver = int(raw.get("injected_cap_ver", 1 if self._bootstrapped else 0))
                 eng = str(raw.get("engine_pref") or "auto").strip().lower()
                 self._engine_pref = eng if eng in ("auto", "agy", "codex") else "auto"
                 self._codex_model = str(raw.get("codex_model") or "").strip()
                 self._codex_thread_id = str(raw.get("codex_thread_id") or "")
                 self._codex_bootstrapped = bool(raw.get("codex_bootstrapped", False))
                 self._codex_persona_ver = int(raw.get("codex_persona_ver", -1))
+                self._codex_cap_ver = int(raw.get("codex_cap_ver", 1 if self._codex_bootstrapped else 0))
                 for old_id in raw.get("known_internal_ids") or []:
                     if isinstance(old_id, str) and old_id.strip():
                         self._known_internal_ids.add(old_id.strip())
@@ -365,11 +380,13 @@ class AssistantSessionManager:
                 "session_id": self._session_id,
                 "bootstrapped": self._bootstrapped,
                 "injected_persona_ver": self._injected_persona_ver,
+                "injected_cap_ver": self._injected_cap_ver,
                 "engine_pref": self._engine_pref,
                 "codex_model": self._codex_model,
                 "codex_thread_id": self._codex_thread_id,
                 "codex_bootstrapped": self._codex_bootstrapped,
                 "codex_persona_ver": self._codex_persona_ver,
+                "codex_cap_ver": self._codex_cap_ver,
                 "known_internal_ids": sorted(self._known_internal_ids)[-120:],
                 "used_tokens": self._used_tokens,
                 "context_size": self._context_size,
@@ -984,7 +1001,7 @@ class AssistantSessionManager:
    - `python -m zhongling.ctl persona` / `persona-set --summary "..."` ：读写助理说话风格
    - `python -m zhongling.ctl brand` / `brand-set --name "<新名字>" [--undercover-name "<卧底名>"]` / `brand-image --slot portrait|avatar|undercover_portrait|undercover_avatar --file "<图片路径>" [--auto-avatar] [--no-remove-bg]` / `brand-reset` ：自定义助理名称、立绘（自动抠透明底）、头像与卧底皮肤（**仅在用户明确要求更换形象或改名时才调用，平时严禁擅自修改现有形象与人格！**）
    - `python -m zhongling.ctl assistant-engine auto|agy|codex` ：切换本助理底层引擎
-- `python -m zhongling.ctl a2a-inbox [--sync]` / `a2a-peers` / `a2a-contacts` / `a2a-send --to <节点> --for-user "<给对方主人看>" [--for-llm "<给对方助理看>"] [--kind request|reply|notify]` / `a2a-contact-mode <联系人> manual|auto_readonly|blocked [--allow-rule "<自动放行标准>"]` ：通过 SAP/1 协议与其他节点的助理收发邮件（发信时请把面向人的简明正文写进 `--for-user`，把面向对方助理的上下文/约束写进 `--for-llm`）
+   - `python -m zhongling.ctl a2a-inbox [--sync]` / `a2a-peers` / `a2a-contacts` / `a2a-send --to <节点> --for-user "<给对方主人看>" [--for-llm "<给对方助理看>"] [--kind request|reply|notify]` / `a2a-contact-mode <联系人> manual|auto_readonly|blocked [--allow-rule "<自动放行标准>"]` ：「站内信 / 外联邮件」（SAP/1 协议，界面入口在顶部 `✉️` 按钮；发信时请把面向人的简明正文写进 `--for-user`，把面向对方助理的上下文/约束写进 `--for-llm`）
 4. **严禁在本助理会话里调用内置 `schedule` 工具或 `sleep` 循环盯盘**（那会卡住当前聊天轮次导致用户输入框被锁死在停止按钮！需要「等某个 session 跑完再通知另一个/提醒我」时，一律用上面的 `python -m zhongling.ctl watch ...`，挂完立刻结束本轮回复）。
 5. 严禁修改项目源码文件或杀掉 `3722` 进程；只做聊天、听音频、查状态或通过 `zhongling.ctl` 操作。
 {chr(10) + persona_block if persona_block else ""}
@@ -1004,6 +1021,19 @@ class AssistantSessionManager:
             return f"[助理说话风格已更新为 v{ver}，后续请自然遵循]\n{block}\n", ver
         except Exception:
             return "", ref_ver
+
+    @staticmethod
+    def _build_capability_delta_if_changed(current_ver: int) -> tuple[str, int]:
+        if current_ver >= ASSISTANT_CAP_VERSION:
+            return "", current_ver
+        chunks = [
+            _CAPABILITY_DELTAS[v]
+            for v in sorted(_CAPABILITY_DELTAS.keys())
+            if v > current_ver
+        ]
+        if not chunks:
+            return "", ASSISTANT_CAP_VERSION
+        return "\n".join(chunks), ASSISTANT_CAP_VERSION
 
     def append_system_notice(self, content: str) -> dict[str, Any]:
         """Append a lightweight server-side notice (e.g. background watcher triggered) without blocking turns."""
@@ -1515,6 +1545,10 @@ class AssistantSessionManager:
             delta_txt, new_persona_ver = self._build_persona_delta_if_changed(current_ver=new_persona_ver)
             if delta_txt:
                 parts.append(delta_txt)
+            if not voice_mode:
+                cap_txt, _ = self._build_capability_delta_if_changed(getattr(self, "_injected_cap_ver", ASSISTANT_CAP_VERSION))
+                if cap_txt:
+                    parts.append(cap_txt)
 
         if voice_mode and not include_bootstrap:
             parts.append("[语音通话：口语简短回1~2句，像熟人打电话，不用Markdown或列表；闲聊不调工具。]")
@@ -1603,6 +1637,9 @@ class AssistantSessionManager:
             delta_txt, persona_ver = self._build_persona_delta_if_changed(current_ver=self._codex_persona_ver)
             if delta_txt:
                 parts.append(delta_txt)
+            cap_txt, _ = self._build_capability_delta_if_changed(self._codex_cap_ver)
+            if cap_txt:
+                parts.append(cap_txt)
 
         img_paths: list[str] = []
         notes: list[str] = []
@@ -1653,6 +1690,7 @@ class AssistantSessionManager:
         with self._lock:
             self._codex_bootstrapped = True
             self._codex_persona_ver = persona_ver
+            self._codex_cap_ver = ASSISTANT_CAP_VERSION
             self._active_turn_sid = ""
             self._active_turn_engine = ""
             smsg = self._streaming_message
@@ -1734,6 +1772,7 @@ class AssistantSessionManager:
                 else:
                     self._bootstrapped = True
                     self._injected_persona_ver = persona_ver
+                    self._injected_cap_ver = ASSISTANT_CAP_VERSION
                 self._active_turn_sid = ""
                 smsg = self._streaming_message
                 self._streaming_message = None
@@ -1841,10 +1880,12 @@ class AssistantSessionManager:
             self._connected = False
             self._bootstrapped = False
             self._injected_persona_ver = -1
+            self._injected_cap_ver = 0
             self._applied_model = None
             self._codex_thread_id = ""
             self._codex_bootstrapped = False
             self._codex_persona_ver = -1
+            self._codex_cap_ver = 0
             self._codex_voice_thread_id = ""
             self._codex_voice_bootstrapped = False
             self._voice_session_id = ""
