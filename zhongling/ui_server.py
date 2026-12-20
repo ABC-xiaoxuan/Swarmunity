@@ -159,10 +159,12 @@ class A2ASendReq(BaseModel):
     reply_to: str | None = None
     expect_reply: bool | None = None
     max_hops: int = 6
+    source: str = Field(default="user")
 
 
 class A2ADraftReq(BaseModel):
     msg_id: str = Field(min_length=1, max_length=128)
+    source: str = Field(default="user")
 
 
 class A2AContactPatchReq(BaseModel):
@@ -1761,6 +1763,7 @@ async def api_a2a_send(body: A2ASendReq):
             reply_to=body.reply_to,
             expect_reply=body.expect_reply,
             max_hops=body.max_hops,
+            source=body.source if body.source in ("user", "assistant_ctl") else "user",
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1772,7 +1775,11 @@ async def api_a2a_send(body: A2ASendReq):
 async def api_a2a_draft(body: A2ADraftReq):
     assert a2a_mgr is not None
     try:
-        draft = await asyncio.to_thread(a2a_mgr.draft_reply, body.msg_id)
+        draft = await asyncio.to_thread(
+            a2a_mgr.draft_reply,
+            body.msg_id,
+            source=body.source if body.source in ("user", "assistant_ctl") else "user",
+        )
         return {"ok": True, "draft": draft}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

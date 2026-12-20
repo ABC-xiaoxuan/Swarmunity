@@ -109,6 +109,7 @@ class A2AManager:
         self._lock = threading.RLock()
         self._contacts: dict[str, dict[str, Any]] = {}
         self._messages: list[dict[str, Any]] = []
+        self._activity_log: list[dict[str, Any]] = []
         self._thread_last_auto: dict[str, float] = {}
         self._replied_msg_ids: set[str] = set()
         self._last_sync_at: str = ""
@@ -160,6 +161,9 @@ class A2AManager:
                             rt = str((m.get("envelope") or {}).get("reply_to") or "").strip()
                             if rt:
                                 self._replied_msg_ids.add(rt)
+                act = raw.get("activity_log")
+                if isinstance(act, list):
+                    self._activity_log = [a for a in act if isinstance(a, dict)][-300:]
             except Exception:
                 pass
 
@@ -169,12 +173,46 @@ class A2AManager:
             payload = {
                 "contacts": self._contacts,
                 "messages": self._messages[-MAX_STORED_MESSAGES:],
+                "activity_log": self._activity_log[-300:],
             }
             tmp = self._store_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(self._store_path)
         except Exception:
             pass
+
+    def _record_activity_locked(
+        self,
+        *,
+        actor: str,
+        action: str,
+        peer: str,
+        thread_id: str,
+        msg_id: str = "",
+        status: str = "",
+        for_user: str = "",
+        for_llm: str = "",
+        note: str = "",
+        delivery: str = "",
+    ) -> dict[str, Any]:
+        entry = {
+            "id": f"act_{int(time.time() * 1000)}_{len(self._activity_log)}",
+            "ts": utc_now_iso(),
+            "actor": actor,
+            "action": action,
+            "peer": peer,
+            "thread_id": thread_id,
+            "msg_id": msg_id,
+            "status": status,
+            "for_user": (for_user or "")[:1000],
+            "for_llm": (for_llm or "")[:2000],
+            "note": (note or "")[:500],
+            "delivery": delivery,
+        }
+        self._activity_log.append(entry)
+        if len(self._activity_log) > 300:
+            self._activity_log = self._activity_log[-300:]
+        return entry
 
     def shutdown(self) -> None:
         self._stop_evt.set()
@@ -339,6 +377,17 @@ class A2AManager:
             self._messages.append(record)
             if len(self._messages) > MAX_STORED_MESSAGES:
                 self._messages = self._messages[-MAX_STORED_MESSAGES:]
+            self._record_activity_locked(
+                actor="peer",
+                action="blocked" if blocked else "received",
+                peer=from_addr,
+                thread_id=str(envelope.get("thread_id") or ""),
+                msg_id=msg_id,
+                status=str((envelope.get("meta") or {}).get("status") or kind),
+                for_user=for_user,
+                for_llm=for_llm,
+                note="已按联系人策略拦截" if blocked else "",
+            )
             self._save_disk_locked()
 
             if not blocked:
@@ -403,6 +452,7 @@ class A2AManager:
                 hop=int(incoming.get("hop") or 1) + 1,
                 max_hops=int(incoming.get("max_hops") or DEFAULT_MAX_HOPS),
                 meta={"code": "unsupported_proto", "supported": [SAP_PROTO]},
+                source="system",
             )
         except Exception:
             pass
@@ -423,6 +473,8 @@ class A2AManager:
         max_hops: int = DEFAULT_MAX_HOPS,
         ttl_sec: int = 86400,
         meta: dict[str, Any] | None = None,
+        source: str = "user",
+        owner_note: str = "",
     ) -> dict[str, Any]:
         base, node_id, secret = self._get_relay_conn()
         if not base or not node_id or not secret:
@@ -500,14 +552,17 @@ class A2AManager:
             "received_at": now_iso,
             "read": True,
             "local_status": "delivered" if resp_data.get("pushed") else "queued",
+            "source": source,
             "for_user": eff_u,
             "for_llm": eff_l,
             "has_explicit_for_user": has_u,
-            "auto_replied": False,
+            "auto_replied": source == "auto_assistant",
             "draft": None,
-            "owner_note": "",
+            "owner_note": owner_note,
             "envelope": envelope,
         }
+        delivery = "pushed" if resp_data.get("pushed") else "queued"
+        action_name = "auto_replied" if source == "auto_assistant" else ("error" if kind == "error" else "sent")
         with self._lock:
             self._messages.append(record)
             if len(self._messages) > MAX_STORED_MESSAGES:
@@ -519,7 +574,43 @@ class A2AManager:
                     if m.get("id") == reply_to:
                         m["read"] = True
                         m["draft"] = None
+            self._record_activity_locked(
+                actor=source,
+                action=action_name,
+                peer=envelope["to"],
+                thread_id=envelope["thread_id"],
+                msg_id=envelope["id"],
+                status=str((envelope.get("meta") or {}).get("status") or kind),
+                for_user=eff_u,
+                for_llm=eff_l,
+                note=owner_note,
+                delivery=delivery,
+            )
             self._save_disk_locked()
+
+        # Leave a clear record in the assistant chat window for every outbound execution/reply
+        if self._notify_cb is not None and source in ("auto_assistant", "user", "assistant_ctl", "system"):
+            try:
+                peer_short = normalize_node_id(envelope["to"]) or envelope["to"]
+                delivery_txt = "已实时送达" if delivery == "pushed" else "已存中继离线信箱"
+                actor_label = {
+                    "auto_assistant": "🤖 外联自动回复",
+                    "assistant_ctl": "💬 助理代发外联邮件",
+                    "user": "📤 已发送外联邮件",
+                    "system": "⚠️ 外联协议回执",
+                }.get(source, "📤 外联邮件")
+                status_tag = str((envelope.get("meta") or {}).get("status") or "").strip()
+                header = f"{actor_label} → **{peer_short}**（{delivery_txt}" + (f" · {status_tag}" if status_tag else "") + "）"
+                lines = [header]
+                if eff_u:
+                    lines.append(f"- 给对方用户：{eff_u[:220]}")
+                if eff_l and eff_l != eff_u:
+                    lines.append(f"- 给对方助理：{eff_l[:220]}")
+                if owner_note:
+                    lines.append(f"- 备注：{owner_note[:200]}")
+                self._notify_cb("\n".join(lines))
+            except Exception:
+                pass
 
         return {
             "ok": True,
@@ -609,7 +700,7 @@ class A2AManager:
         )
         return target, result
 
-    def draft_reply(self, msg_id: str) -> dict[str, Any]:
+    def draft_reply(self, msg_id: str, *, source: str = "user") -> dict[str, Any]:
         """Generate an editable draft reply for user review without sending it."""
         target, res = self._generate_reply_payload(msg_id)
         env = target.get("envelope") or {}
@@ -635,7 +726,26 @@ class A2AManager:
                     m["owner_note"] = draft["note_for_my_owner"]
                     if m.get("local_status") == "received":
                         m["local_status"] = "draft_ready"
+            self._record_activity_locked(
+                actor="assistant_ctl" if source == "assistant_ctl" else "auto_assistant",
+                action="drafted",
+                peer=str(env.get("from") or ""),
+                thread_id=str(env.get("thread_id") or ""),
+                msg_id=msg_id,
+                status=draft["status"],
+                for_user=draft["for_user"],
+                for_llm=draft["for_llm"],
+                note=draft["note_for_my_owner"] or "已生成草稿，等待主人确认发送",
+            )
             self._save_disk_locked()
+        if self._notify_cb is not None:
+            try:
+                peer_short = normalize_node_id(str(env.get("from") or "")) or str(env.get("from") or "")
+                self._notify_cb(
+                    f"📝 已为 **{peer_short}** 的来信拟好外联回复草稿（待你在「✉️ 外联」中确认发送）：{draft['for_user'][:160]}"
+                )
+            except Exception:
+                pass
         return draft
 
     def _run_auto_reply(self, msg_id: str) -> None:
@@ -665,6 +775,8 @@ class A2AManager:
                 hop=hop + 1,
                 max_hops=max_hops,
                 meta={"status": status, "auto_replied": True},
+                source="auto_assistant",
+                owner_note=owner_note,
             )
             with self._lock:
                 for m in self._messages:
@@ -674,20 +786,29 @@ class A2AManager:
                         if owner_note:
                             m["owner_note"] = owner_note
                 self._save_disk_locked()
-            if status == "need_human" and self._notify_cb is not None:
-                try:
-                    sender = normalize_node_id(str(env.get("from") or ""))
-                    self._notify_cb(
-                        f"📌 来自 **{sender}** 的助理邮件需要你拍板（已先自动礼貌答复对方等待）：{owner_note or target.get('for_user', '')[:90]}"
-                    )
-                except Exception:
-                    pass
         except Exception as exc:
             with self._lock:
+                peer_addr = ""
+                tid = ""
                 for m in self._messages:
                     if m.get("id") == msg_id:
                         m["owner_note"] = f"自动回复失败，请人工处理：{exc}"
+                        peer_addr = str((m.get("envelope") or {}).get("from") or "")
+                        tid = str((m.get("envelope") or {}).get("thread_id") or "")
+                self._record_activity_locked(
+                    actor="auto_assistant",
+                    action="error",
+                    peer=peer_addr,
+                    thread_id=tid,
+                    msg_id=msg_id,
+                    note=f"自动回复失败：{exc}",
+                )
                 self._save_disk_locked()
+            if self._notify_cb is not None:
+                try:
+                    self._notify_cb(f"⚠️ 外联自动回复失败，请打开「✉️ 外联」手动处理：{exc}")
+                except Exception:
+                    pass
 
     # --- Contact Policy & Read State ---
 
@@ -779,4 +900,5 @@ class A2AManager:
                 "last_sync_error": self._last_sync_error,
                 "contacts": contacts,
                 "threads": threads,
+                "activity_log": list(reversed(self._activity_log[-100:])),
             }

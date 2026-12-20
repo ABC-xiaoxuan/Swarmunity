@@ -150,14 +150,17 @@ def test_relay_a2a_anti_spoofing_policy_and_mailbox(tmp_path: Path, monkeypatch:
 
 def test_local_a2a_contacts_created_only_on_receive_and_per_contact_policy(tmp_path: Path):
     store_file = tmp_path / "a2a_mail.json"
+    notices: list[str] = []
     mgr = a2a.A2AManager(
         store_path=store_file,
         relay_cfg_fn=lambda: {"relay_url": "", "node_id": "bob", "secret": ""},
+        notify_cb=notices.append,
         enable_bg_sync=False,
     )
 
     # Initially no contacts
     assert mgr.get_state()["contacts"] == []
+    assert mgr.get_state()["activity_log"] == []
 
     # Cannot configure a contact we have never received mail from
     with pytest.raises(KeyError):
@@ -174,6 +177,8 @@ def test_local_a2a_contacts_created_only_on_receive_and_per_contact_policy(tmp_p
     assert res1["ok"] is True
     assert res1["duplicate"] is False
     assert res1["auto_reply_triggered"] is False
+    assert len(notices) == 1
+    assert "alice" in notices[0]
 
     # Duplicate message ID is ignored idempotently
     res_dup = mgr.handle_inbound(env)
@@ -184,6 +189,8 @@ def test_local_a2a_contacts_created_only_on_receive_and_per_contact_policy(tmp_p
     assert st["contacts"][0]["contact_key"] == "alice"
     assert st["contacts"][0]["reply_mode"] == "manual"
     assert st["unread_count"] == 1
+    assert len(st["activity_log"]) == 1
+    assert st["activity_log"][0]["action"] == "received"
 
     # Now we can set per-contact policy for alice
     updated = mgr.set_contact("alice", reply_mode="auto_readonly")

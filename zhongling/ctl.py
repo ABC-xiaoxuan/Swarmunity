@@ -431,6 +431,7 @@ def _cmd_a2a(args: argparse.Namespace) -> None:
             "for_user": args.for_user or "",
             "for_llm": args.for_llm or "",
             "kind": args.kind,
+            "source": "assistant_ctl",
         }
         if args.thread_id:
             payload["thread_id"] = args.thread_id
@@ -449,7 +450,7 @@ def _cmd_a2a(args: argparse.Namespace) -> None:
         print(json.dumps(_req("PATCH", f"/api/a2a/contacts/{args.contact}", patch), ensure_ascii=False, indent=2))
         return
     if args.cmd == "a2a-draft":
-        print(json.dumps(_req("POST", "/api/a2a/draft", {"msg_id": args.msg_id}), ensure_ascii=False, indent=2))
+        print(json.dumps(_req("POST", "/api/a2a/draft", {"msg_id": args.msg_id, "source": "assistant_ctl"}), ensure_ascii=False, indent=2))
         return
 
 
