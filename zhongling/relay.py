@@ -1558,7 +1558,7 @@ def main() -> None:
         app,
         host=args.host,
         port=args.port,
-        ws_max_size=32 * 1024 * 1024,
+        ws_max_size=40 * 1024 * 1024,
         timeout_graceful_shutdown=1,
         log_level="info",
     )

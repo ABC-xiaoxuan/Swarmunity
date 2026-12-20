@@ -13,8 +13,10 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -108,22 +110,36 @@ def _local_now_str() -> str:
 
 
 def get_windows_idle_seconds() -> float:
-    """Return seconds since last keyboard/mouse input on Windows (0.0 on error/non-Windows)."""
-    if os.name != "nt":
-        return 0.0
-    try:
-        class LASTINPUTINFO(ctypes.Structure):
-            _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+    """Return seconds since last keyboard/mouse input (Windows GetLastInputInfo + macOS ioreg)."""
+    if os.name == "nt":
+        try:
+            class LASTINPUTINFO(ctypes.Structure):
+                _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
 
-        lii = LASTINPUTINFO()
-        lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
-        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):  # type: ignore[attr-defined]
+            lii = LASTINPUTINFO()
+            lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+            if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):  # type: ignore[attr-defined]
+                return 0.0
+            tick_now = ctypes.windll.kernel32.GetTickCount()  # type: ignore[attr-defined]
+            elapsed_ms = (tick_now - lii.dwTime) & 0xFFFFFFFF
+            return elapsed_ms / 1000.0
+        except Exception:
             return 0.0
-        tick_now = ctypes.windll.kernel32.GetTickCount()  # type: ignore[attr-defined]
-        elapsed_ms = (tick_now - lii.dwTime) & 0xFFFFFFFF
-        return elapsed_ms / 1000.0
-    except Exception:
-        return 0.0
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(
+                ["ioreg", "-c", "IOHIDSystem"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            if res.returncode == 0:
+                m = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', res.stdout)
+                if m:
+                    return int(m.group(1)) / 1_000_000_000.0
+        except Exception:
+            return 0.0
+    return 0.0
 
 
 def _resolve_codex_bin() -> str:

@@ -818,16 +818,18 @@ async def patch_memory(work_id: str, body: MemoryPatchReq):
     rec = daemon_runtime.store.patch_record(work_id, patch)
     if rec is None:
         raise HTTPException(status_code=404, detail="未找到该托管项")
-    if work_id in daemon_runtime.swarm._workers:
-        w = daemon_runtime.swarm._workers[work_id]
-        if body.auto_approve is not None:
-            w.auto_approve = body.auto_approve
-        if body.auto_queue_ideas is not None:
-            w.auto_queue_ideas = body.auto_queue_ideas
-        if body.model is not None:
-            w.model = body.model
-        if body.mode is not None:
-            w.mode = body.mode
+    for live_backend in (daemon_runtime.swarm, daemon_runtime.codex):
+        with live_backend._lock:
+            w = live_backend._workers.get(work_id)
+            if w is not None:
+                if body.auto_approve is not None:
+                    w.auto_approve = body.auto_approve
+                if body.auto_queue_ideas is not None:
+                    w.auto_queue_ideas = body.auto_queue_ideas
+                if body.model is not None:
+                    w.model = body.model
+                if body.mode is not None:
+                    w.mode = body.mode
     if body.user_stage in ("paused", "archived", "done") and rec.source_type != "manual":
         backend = daemon_runtime.codex if daemon_runtime.is_codex(work_id) else daemon_runtime.swarm
         with backend._lock:

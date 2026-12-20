@@ -1,4 +1,5 @@
 import React, { useMemo } from "react";
+import { useBackdropClose } from "../hooks/useBackdropClose";
 
 function fmtTokens(n) {
   const v = Number(n || 0);
@@ -64,6 +65,7 @@ export function formatUsagePillTitle(usage) {
 }
 
 export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh }) {
+  const backdropHandlers = useBackdropClose(onClose);
   const activeContexts = useMemo(() => {
     const items = snapshot?.items || [];
     return items
@@ -99,7 +101,7 @@ export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh 
   const maxDailyCost = Math.max(0.01, ...daily.map((d) => Number(d.actual_cost || 0)));
 
   return (
-    <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose?.()}>
+    <div className="modal-backdrop" {...backdropHandlers}>
       <div className="modal modal-lg usage-modal">
         <div className="modal-head">
           <div>

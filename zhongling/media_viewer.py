@@ -22,7 +22,7 @@ import uuid
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from .config import sniff_image_mime
 
@@ -505,17 +505,18 @@ def inspect_media(raw_path: str) -> dict[str, Any]:
 def register_site_root(html_file: Path) -> str:
     """Register parent directory of an HTML file and return scoped relative URL."""
     base_dir = html_file.parent.resolve()
+    encoded_name = quote(html_file.name, safe="")
     with _SITE_LOCK:
         # Reuse existing token for same directory if present
         for tok, d in _SITE_TOKENS.items():
             if d == base_dir:
                 _SITE_TOKENS.move_to_end(tok)
-                return f"/api/media/site/{tok}/{html_file.name}"
+                return f"/api/media/site/{tok}/{encoded_name}"
         tok = uuid.uuid4().hex[:12]
         _SITE_TOKENS[tok] = base_dir
         while len(_SITE_TOKENS) > _SITE_MAX:
             _SITE_TOKENS.popitem(last=False)
-    return f"/api/media/site/{tok}/{html_file.name}"
+    return f"/api/media/site/{tok}/{encoded_name}"
 
 
 def resolve_site_asset(token: str, rel_path: str) -> Path:

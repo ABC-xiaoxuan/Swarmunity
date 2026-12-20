@@ -245,6 +245,7 @@ export function VoiceCallOverlay({
   // Persistent single AudioContext + HTMLAudioElement + WebAudio PCM capture graph
   const audioCtxRef = useRef(null);
   const audioElRef = useRef(null);
+  const previewBlobUrlRef = useRef(null);
   const currentAudioNodeRef = useRef(null);
   const wakeLockRef = useRef(null);
   const micStreamRef = useRef(null);
@@ -1220,11 +1221,38 @@ export function VoiceCallOverlay({
   useEffect(() => {
     if (!open) {
       activeTurnRef.current = false;
+      activeTurnSeqRef.current = 0;
+      consumedCharsRef.current = 0;
       stopTtsPlayback();
       stopSpeechRecognition();
       teardownMicGraph();
+      if (previewBlobUrlRef.current) {
+        try {
+          URL.revokeObjectURL(previewBlobUrlRef.current);
+        } catch (_) {}
+        previewBlobUrlRef.current = null;
+      }
+      if (audioElRef.current) {
+        try {
+          audioElRef.current.pause();
+          audioElRef.current.removeAttribute("src");
+          audioElRef.current.load();
+        } catch (_) {}
+      }
+      if (audioCtxRef.current && audioCtxRef.current.state !== "closed") {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
       setPhase("idle");
       setLiveTranscript("");
+      setLastUserLine("");
+      setAiCaption("");
+      setVoiceRunning(false);
+      setVoiceStatusDetail("");
+      setVoiceStreaming(null);
+      setVoiceLastReply(null);
+      setVoiceTurnsCount(0);
+      setPreviewingVoice("");
       setWaitHint("");
       setErrorNote("");
       setShowSettings(false);
@@ -1234,6 +1262,17 @@ export function VoiceCallOverlay({
       }
       return;
     }
+
+    // Fresh visual state on every reopen
+    setLastUserLine("");
+    setAiCaption("");
+    setVoiceStreaming(null);
+    setVoiceLastReply(null);
+    setVoiceTurnsCount(0);
+    setErrorNote("");
+    setWaitHint("");
+    activeTurnSeqRef.current = 0;
+    consumedCharsRef.current = 0;
 
     unlockAudio();
     setUndercoverConfirmed(!undercover);
@@ -1349,19 +1388,27 @@ export function VoiceCallOverlay({
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const blob = await res.blob();
+      if (previewBlobUrlRef.current) {
+        try {
+          URL.revokeObjectURL(previewBlobUrlRef.current);
+        } catch (_) {}
+        previewBlobUrlRef.current = null;
+      }
       const url = URL.createObjectURL(blob);
+      previewBlobUrlRef.current = url;
       if (!audioElRef.current) {
         audioElRef.current = new Audio();
       }
       const a = audioElRef.current;
-      a.onended = () => {
-        URL.revokeObjectURL(url);
+      const cleanupPreview = () => {
+        if (previewBlobUrlRef.current === url) previewBlobUrlRef.current = null;
+        try {
+          URL.revokeObjectURL(url);
+        } catch (_) {}
         setPreviewingVoice("");
       };
-      a.onerror = () => {
-        URL.revokeObjectURL(url);
-        setPreviewingVoice("");
-      };
+      a.onended = cleanupPreview;
+      a.onerror = cleanupPreview;
       a.src = url;
       await a.play();
     } catch (err) {

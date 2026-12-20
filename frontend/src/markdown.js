@@ -8,9 +8,11 @@ export function esc(str) {
     .replaceAll('"', "&quot;");
 }
 
+const POSIX_LOCAL_PATH_RE = /^\/(?:Users|home|Volumes|opt|srv|workspace|workspaces|projects|tmp|var|mnt|data|etc)\//i;
+
 function buildLinkHtml(rawUrl, renderedLabel, forceLocal = false, extraClass = "") {
   const url = String(rawUrl || "").trim();
-  const isLocal = forceLocal || /^file:/i.test(url) || /^[a-zA-Z]:[\\/]/.test(url);
+  const isLocal = forceLocal || /^file:/i.test(url) || /^[a-zA-Z]:[\\/]/.test(url) || POSIX_LOCAL_PATH_RE.test(url);
   const cls = ["md-local-link", extraClass].filter(Boolean).join(" ");
   if (isLocal) {
     return `<a href="#" class="${cls}" data-local-url="${esc(url)}" title="点击打开（Shift+点击定位目录）：${esc(url)}">${renderedLabel}</a>`;

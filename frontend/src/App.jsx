@@ -77,6 +77,7 @@ export default function App() {
   const undercoverRef = useRef(undercover);
   const selectedWorkIdRef = useRef(null);
   const fetchingWorkRef = useRef(null);
+  const pendingRefetchWorkRef = useRef(null);
   const lastFetchedCountRef = useRef(-1);
   const lastStreamResyncRef = useRef(0);
 
@@ -116,7 +117,11 @@ export default function App() {
   }, []);
 
   const fetchSessionMessages = useCallback(async (workId) => {
-    if (!workId || fetchingWorkRef.current === workId) return;
+    if (!workId) return;
+    if (fetchingWorkRef.current === workId) {
+      pendingRefetchWorkRef.current = workId;
+      return;
+    }
     fetchingWorkRef.current = workId;
     try {
       const detail = await api(`/api/managed/${encodeURIComponent(workId)}/messages`);
@@ -129,6 +134,12 @@ export default function App() {
       }
     } finally {
       if (fetchingWorkRef.current === workId) fetchingWorkRef.current = null;
+      if (pendingRefetchWorkRef.current === workId && selectedWorkIdRef.current === workId) {
+        pendingRefetchWorkRef.current = null;
+        setTimeout(() => {
+          if (selectedWorkIdRef.current === workId) fetchSessionMessages(workId);
+        }, 60);
+      }
     }
   }, [toast]);
 
@@ -201,6 +212,9 @@ export default function App() {
               const base = prevList.filter((m) => !m.streaming);
               return { ...prev, messages: [...base, mergedStream] };
             });
+            if (item.message_count > lastFetchedCountRef.current && Date.now() - lastStreamResyncRef.current > 1500) {
+              needProgressResync = true;
+            }
             if (needProgressResync) {
               lastStreamResyncRef.current = Date.now();
               fetchSessionMessages(curWid);
@@ -403,27 +417,64 @@ export default function App() {
     return () => clearInterval(timer);
   }, [drainState?.armed, drainState?.phase, toast, applySnapshot]);
 
-  // Global keyboard shortcuts (desktop)
+  // Layered global keyboard shortcuts (desktop)
   useEffect(() => {
     const onKey = (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         openChat();
-      } else if (e.key === "Escape") {
-        // Never close drawers/modals when pressing Esc inside an input/textarea or while macOS/Windows IME is composing!
-        const ae = document.activeElement;
-        const inField =
-          Boolean(ae) &&
-          (["INPUT", "TEXTAREA", "SELECT"].includes(ae.tagName) || Boolean(ae.isContentEditable));
-        if (e.isComposing || e.keyCode === 229 || inField) return;
-        setSelectedWorkId(null);
-        setSessionDetail(null);
-        setChatOpen(false);
-        setNewModal({ open: false, tab: "fresh", prefill: null });
-        setManualOpen(false);
-        setSettingsOpen(false);
-        setStyleOpen(false);
-      } else if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
+        return;
+      }
+      const ae = document.activeElement;
+      const inField =
+        Boolean(ae) &&
+        (["INPUT", "TEXTAREA", "SELECT"].includes(ae.tagName) || Boolean(ae.isContentEditable));
+      if (e.isComposing || e.keyCode === 229) return;
+
+      if (e.key === "Escape") {
+        if (inField) return;
+        // Layered dismissal: close ONLY the topmost open overlay
+        if (resultViewer.open) {
+          setResultViewer({ open: false, path: "", comparePath: "", extraPaths: [] });
+        } else if (voiceCallOpen) {
+          setVoiceCallOpen(false);
+        } else if (a2aOpen) {
+          setA2AOpen(false);
+        } else if (personaOpen) {
+          setPersonaOpen(false);
+        } else if (usageOpen) {
+          setUsageOpen(false);
+        } else if (styleOpen) {
+          setStyleOpen(false);
+        } else if (settingsOpen) {
+          setSettingsOpen(false);
+        } else if (manualOpen) {
+          setManualOpen(false);
+        } else if (newModal.open) {
+          setNewModal({ open: false, tab: "fresh", prefill: null });
+        } else if (chatOpen) {
+          setChatOpen(false);
+        } else if (selectedWorkId) {
+          setSelectedWorkId(null);
+          setSessionDetail(null);
+        }
+        return;
+      }
+
+      if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey && !inField) {
+        const anyModalOpen =
+          resultViewer.open ||
+          voiceCallOpen ||
+          a2aOpen ||
+          personaOpen ||
+          usageOpen ||
+          styleOpen ||
+          settingsOpen ||
+          manualOpen ||
+          newModal.open ||
+          chatOpen ||
+          Boolean(selectedWorkId);
+        if (anyModalOpen) return;
         const searchEl = document.getElementById("desktop-search-input");
         if (searchEl) {
           e.preventDefault();
@@ -433,7 +484,19 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [
+    resultViewer.open,
+    voiceCallOpen,
+    a2aOpen,
+    personaOpen,
+    usageOpen,
+    styleOpen,
+    settingsOpen,
+    manualOpen,
+    newModal.open,
+    chatOpen,
+    selectedWorkId,
+  ]);
 
   const refreshSnapshot = async () => {
     const snap = await api("/api/snapshot");
@@ -1595,7 +1658,7 @@ export default function App() {
               for (const d of oldDrafts) {
                 await api(`/api/managed/${encodeURIComponent(wid)}/ideas`, {
                   method: "POST",
-                  body: JSON.stringify({ text: d.text, status: "draft" }),
+                  body: JSON.stringify({ text: d.text || "", status: "draft", images: Array.isArray(d.images) ? d.images : [] }),
                 }).catch(() => {});
               }
               await api(`/api/managed/${encodeURIComponent(manualItem.work_id)}`, { method: "DELETE" });

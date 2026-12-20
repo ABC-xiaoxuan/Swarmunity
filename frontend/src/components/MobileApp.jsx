@@ -12,6 +12,7 @@ import {
   sortStableItems,
 } from "../api";
 import { renderInlineMd, renderMarkdown } from "../markdown";
+import { useBackdropClose } from "../hooks/useBackdropClose";
 import { AssistantAttachmentsPreview, AssistantChatTimeline, WatchersStrip } from "./AssistantChatBody";
 import { MessageList } from "./MessageList";
 import { PredictionBar } from "./PredictionBar";
@@ -112,6 +113,7 @@ export function MobileApp({
     }
   });
   const [recapOpen, setRecapOpen] = useState(false);
+  const moreSheetBackdrop = useBackdropClose(() => setShowMoreSheet(false));
 
   // Composer state for mobile session view
   const [promptText, setPromptText] = useState("");
@@ -160,18 +162,33 @@ export function MobileApp({
     if (!arr.length || !onUploadChatFile) return;
     setChatUploading(true);
     try {
+      let currentCount = chatAtts.length;
       for (const f of arr) {
-        if (chatAtts.length >= 4) {
+        if (currentCount >= 4) {
           toast("单条最多附带 4 个文件", "warn");
           break;
         }
         const saved = await onUploadChatFile(f);
-        if (saved) setChatAtts((prev) => [...prev.slice(0, 3), saved]);
+        if (saved) {
+          currentCount += 1;
+          setChatAtts((prev) => (prev.length >= 4 ? prev : [...prev, saved]));
+        }
       }
     } finally {
       setChatUploading(false);
     }
   };
+
+  useEffect(() => {
+    setPromptText("");
+    setPendingImages([]);
+    setSending(false);
+    setShowOptSheet(false);
+    setShowMoreSheet(false);
+    setConfirmDel(false);
+    setRecapOpen(false);
+    pickedPredRef.current = "";
+  }, [selectedWorkId]);
 
   useEffect(() => {
     const justEntered = navTab === "assistant" && prevNavTabRef.current !== "assistant";
@@ -752,7 +769,7 @@ export function MobileApp({
 
         {/* `⋯` Bottom Sheet for Metadata, Actions & Memory/Ideas */}
         {showMoreSheet && (
-          <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && setShowMoreSheet(false)}>
+          <div className="modal-backdrop" {...moreSheetBackdrop}>
             <div className="modal m-sheet">
               <div className="modal-head">
                 <h3>会话管理</h3>

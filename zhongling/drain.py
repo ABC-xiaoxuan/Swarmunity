@@ -58,6 +58,46 @@ def _compile_check_backend() -> tuple[bool, str]:
     return True, ""
 
 
+def _find_port_listener_pids(port: int) -> set[int]:
+    """Find listening PIDs for a TCP port with macOS/POSIX AccessDenied fallbacks."""
+    pids: set[int] = set()
+    used_global = False
+    try:
+        for conn in psutil.net_connections(kind="inet"):
+            if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port:
+                if conn.pid:
+                    pids.add(int(conn.pid))
+        used_global = True
+    except Exception:
+        used_global = False
+
+    if not used_global:
+        for proc in psutil.process_iter(["pid"]):
+            try:
+                conns = proc.net_connections(kind="inet")
+            except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess, AttributeError):
+                continue
+            for conn in conns:
+                if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port:
+                    pids.add(int(proc.pid))
+        if os.name != "nt":
+            try:
+                res = subprocess.run(
+                    ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                )
+                if res.returncode == 0:
+                    for line in res.stdout.splitlines():
+                        s = line.strip()
+                        if s.isdigit():
+                            pids.add(int(s))
+            except Exception:
+                pass
+    return pids
+
+
 def _default_restart_daemon(daemon_url: str) -> tuple[int | None, int]:
     """Gracefully stop ONLY the 3722 Swarm Daemon and launch a fresh instance."""
     host, port = _parse_daemon_host_port(daemon_url)
@@ -100,14 +140,10 @@ def _default_restart_daemon(daemon_url: str) -> tuple[int | None, int]:
                 target_pids.add(old_pid)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
-    try:
-        my_pid = os.getpid()
-        for conn in psutil.net_connections(kind="inet"):
-            if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port:
-                if conn.pid and conn.pid != my_pid:
-                    target_pids.add(int(conn.pid))
-    except Exception:
-        pass
+    my_pid = os.getpid()
+    for pid in _find_port_listener_pids(port):
+        if pid != my_pid:
+            target_pids.add(pid)
 
     for pid in sorted(target_pids):
         try:
@@ -127,15 +163,7 @@ def _default_restart_daemon(daemon_url: str) -> tuple[int | None, int]:
 
     # Wait briefly for port release
     for _ in range(16):
-        busy = False
-        try:
-            for conn in psutil.net_connections(kind="inet"):
-                if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port:
-                    busy = True
-                    break
-        except Exception:
-            break
-        if not busy:
+        if not _find_port_listener_pids(port):
             break
         time.sleep(0.25)
 
@@ -156,6 +184,7 @@ def _default_restart_daemon(daemon_url: str) -> tuple[int | None, int]:
             stdout=lf,
             stderr=lf,
             creationflags=creationflags,
+            start_new_session=(os.name != "nt"),
             close_fds=(os.name != "nt"),
         )
 
@@ -210,6 +239,7 @@ def _ensure_bridge_running_if_enabled() -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=creationflags,
+            start_new_session=(os.name != "nt"),
             close_fds=(os.name != "nt"),
         )
     except Exception:

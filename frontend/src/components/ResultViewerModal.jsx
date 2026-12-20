@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, appUrl } from "../api";
+import { useBackdropClose } from "../hooks/useBackdropClose";
 
 const TM_MODES = [
   { id: "aces", label: "ACES" },
@@ -154,6 +155,8 @@ export function ResultViewerModal({
   // Text content preview
   const [textContent, setTextContent] = useState("");
   const videoRef = useRef(null);
+  const loadSeqRef = useRef(0);
+  const stageElRef = useRef(null);
 
   const handleClose = useCallback(() => {
     const hadVideo = Boolean(videoRef.current);
@@ -177,6 +180,8 @@ export function ResultViewerModal({
       });
     }
   }, [onClose]);
+
+  const rvBackdrop = useBackdropClose(handleClose);
 
   // Sync when modal opens or target changes
   useEffect(() => {
@@ -215,27 +220,32 @@ export function ResultViewerModal({
     return () => clearTimeout(t);
   }, [evInput]);
 
-  // Inspect current path whenever curPath changes
+  // Inspect current path whenever curPath changes (race-guarded by loadSeqRef)
   const loadPath = useCallback(async (targetPath) => {
     if (!targetPath) return;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setErrMsg("");
     setTextContent("");
     try {
       const data = await api(`/api/media/inspect?path=${encodeURIComponent(targetPath)}`);
+      if (seq !== loadSeqRef.current) return;
       setInfo(data);
       if (data.kind === "text") {
         const res = await fetch(mediaRawUrl(data.path));
+        if (seq !== loadSeqRef.current) return;
         if (res.ok) {
           const txt = await res.text();
+          if (seq !== loadSeqRef.current) return;
           setTextContent(txt.slice(0, 180000));
         }
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setErrMsg(err.message || "无法读取该路径");
       setInfo(null);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, []);
 
@@ -295,6 +305,27 @@ export function ResultViewerModal({
     }
     return merged;
   }, [info?.siblings, viewer?.extraPaths]);
+
+  // Non-passive native wheel listener so zoom prevents page scroll cleanly on macOS/Chrome
+  useEffect(() => {
+    const el = stageElRef.current;
+    if (!el || !viewer?.open) return;
+    const curIsImageLike = info?.kind === "hdr" || info?.kind === "image";
+    const onNativeWheel = (e) => {
+      if (!curIsImageLike && !compareMode) return;
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+      setZoom((z) => {
+        const next = Math.max(1, Math.min(12, +(z * factor).toFixed(2)));
+        if (next <= 1.01) {
+          queueMicrotask(() => setPan({ x: 0, y: 0 }));
+        }
+        return next;
+      });
+    };
+    el.addEventListener("wheel", onNativeWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onNativeWheel);
+  }, [viewer?.open, info?.kind, compareMode, compareSub]);
 
   if (!viewer?.open) return null;
 
@@ -373,16 +404,7 @@ export function ResultViewerModal({
     }
   };
 
-  const onStageWheel = (e) => {
-    if (!isImageLike && !compareMode) return;
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
-    setZoom((z) => {
-      const next = Math.max(1, Math.min(12, +(z * factor).toFixed(2)));
-      if (next <= 1.01) setPan({ x: 0, y: 0 });
-      return next;
-    });
-  };
+  const onStageWheel = () => {};
 
   const onStageTouchStart = (e) => {
     if (e.touches.length === 2) {
@@ -454,7 +476,7 @@ export function ResultViewerModal({
   const shortName = (p) => String(p || "").split(/[\\/]/).pop() || p;
 
   return (
-    <div className="rv-overlay" onClick={(e) => e.target === e.currentTarget && handleClose()}>
+    <div className="rv-overlay" {...rvBackdrop}>
       <div className="rv-shell">
         {/* Top Bar */}
         <header className="rv-header">
@@ -703,6 +725,7 @@ export function ResultViewerModal({
                 onPointerDown={onStagePointerDown}
                 onPointerMove={onStagePointerMove}
                 onPointerUp={onStagePointerUp}
+                ref={stageElRef}
                 onWheel={onStageWheel}
                 onTouchStart={onStageTouchStart}
                 onTouchMove={onStageTouchMove}
@@ -723,6 +746,7 @@ export function ResultViewerModal({
               onPointerDown={onStagePointerDown}
               onPointerMove={onStagePointerMove}
               onPointerUp={onStagePointerUp}
+              ref={stageElRef}
               onWheel={onStageWheel}
               onTouchStart={onStageTouchStart}
               onTouchMove={onStageTouchMove}

@@ -663,11 +663,16 @@ class AssistantSessionManager:
             if method == "session/request_permission":
                 options = (msg.get("params") or {}).get("options") or []
                 chosen = "allow_once"
+                chosen = ""
                 for pref in ("allow_always", "allow_once"):
                     for o in options:
                         if isinstance(o, dict) and o.get("kind") == pref and o.get("optionId"):
                             chosen = str(o["optionId"])
                             break
+                    if chosen:
+                        break
+                if not chosen and options and isinstance(options[0], dict):
+                    chosen = str(options[0].get("optionId") or "allow")
                 self._send_json(
                     {
                         "jsonrpc": "2.0",
@@ -986,18 +991,19 @@ class AssistantSessionManager:
 [/ZHONGLING_ASSISTANT_BOOTSTRAP]"""
         return guide, persona_ver
 
-    def _build_persona_delta_if_changed(self) -> tuple[str, int]:
+    def _build_persona_delta_if_changed(self, current_ver: int | None = None) -> tuple[str, int]:
+        ref_ver = self._injected_persona_ver if current_ver is None else current_ver
         if self._persona_mgr is None:
-            return "", self._injected_persona_ver
+            return "", ref_ver
         try:
             snap = self._persona_mgr.get_snapshot()
             ver = int((snap.get("persona") or {}).get("version") or 0)
-            if ver == self._injected_persona_ver:
+            if ver == ref_ver:
                 return "", ver
             block = self._persona_mgr.build_persona_prompt() or "（已恢复默认风格）"
             return f"[助理说话风格已更新为 v{ver}，后续请自然遵循]\n{block}\n", ver
         except Exception:
-            return "", self._injected_persona_ver
+            return "", ref_ver
 
     def append_system_notice(self, content: str) -> dict[str, Any]:
         """Append a lightweight server-side notice (e.g. background watcher triggered) without blocking turns."""
@@ -1319,23 +1325,31 @@ class AssistantSessionManager:
                         break
                 time.sleep(0.08)
 
-            sid = self._ensure_voice_session_ready(model=model)
-            with self._lock:
-                self._voice_summarizing = True
-                self._voice_summary_buf = ""
-
             prompt = (
                 "刚才这通语音已经挂断。请用**一段自然连贯的话**（60~150字，不要用标题、项目符号、编号列表或代码块），"
                 "客观简洁地总结我们这通电话聊了什么、你帮用户查询或转达/操作了哪些后台任务以及结果，方便用户之后在文字聊天里一目了然地回看。"
                 "不要调用任何工具，直接输出那一段总结。"
             )
-            try:
-                self._rpc_call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]}, timeout=25.0)
-            finally:
+            if self.get_effective_engine() == "codex":
+                cc = self._ensure_codex_client()
                 with self._lock:
-                    summary_text = self._voice_summary_buf.strip()
-                    self._voice_summarizing = False
+                    vtid = self._codex_voice_thread_id
+                    cmodel = self._codex_model
+                if vtid:
+                    text_out, _ = cc.run_turn(vtid, prompt, model=cmodel or None)
+                    summary_text = (text_out or "").strip()
+            else:
+                sid = self._ensure_voice_session_ready(model=model)
+                with self._lock:
+                    self._voice_summarizing = True
                     self._voice_summary_buf = ""
+                try:
+                    self._rpc_call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]}, timeout=25.0)
+                finally:
+                    with self._lock:
+                        summary_text = self._voice_summary_buf.strip()
+                        self._voice_summarizing = False
+                        self._voice_summary_buf = ""
         except Exception:
             with self._lock:
                 self._voice_summarizing = False
@@ -1498,7 +1512,7 @@ class AssistantSessionManager:
             )
             parts.append(boot_txt)
         else:
-            delta_txt, new_persona_ver = self._build_persona_delta_if_changed()
+            delta_txt, new_persona_ver = self._build_persona_delta_if_changed(current_ver=new_persona_ver)
             if delta_txt:
                 parts.append(delta_txt)
 
@@ -1586,7 +1600,7 @@ class AssistantSessionManager:
             boot_txt, persona_ver = self._build_bootstrap_prefix()
             parts.append(boot_txt)
         else:
-            delta_txt, persona_ver = self._build_persona_delta_if_changed()
+            delta_txt, persona_ver = self._build_persona_delta_if_changed(current_ver=self._codex_persona_ver)
             if delta_txt:
                 parts.append(delta_txt)
 

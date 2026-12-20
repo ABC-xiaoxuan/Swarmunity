@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api, appUrl, fmtRelative, getBrandAssets, getEngineModels, getEngineModes } from "../api";
+import { useBackdropClose } from "../hooks/useBackdropClose";
 import { SingleMessage } from "./MessageList";
 
 export function NewSessionModal({
@@ -23,6 +24,9 @@ export function NewSessionModal({
   const [mode, setMode] = useState("auto");
   const [prompt, setPrompt] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const cwdInputRef = useRef(null);
+  const newBackdrop = useBackdropClose(onClose);
+  const previewBackdrop = useBackdropClose(() => setPreviewData(null));
 
   // Directory browser
   const [showBrowser, setShowBrowser] = useState(false);
@@ -224,7 +228,7 @@ export function NewSessionModal({
   });
 
   return (
-    <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="modal-backdrop" {...newBackdrop}>
       <div className="modal modal-wide">
         <div className="modal-head">
           <h3>{prefill?.convertManualItem ? "🚀 将手动卡转为 Agent 会话" : "+ 新建 / 接入托管会话"}</h3>
@@ -276,13 +280,42 @@ export function NewSessionModal({
 
             <label className="field-label">工作目录路径（必填）</label>
             <div className="path-input-row">
-              <input
-                type="text"
-                required
-                value={cwd}
-                onChange={(e) => setCwd(e.target.value)}
-                placeholder={dirData?.recent?.[0] ? `例如：${dirData.recent[0]}` : "输入项目目录路径，或点右侧「浏览」选择"}
-              />
+              <div style={{ position: "relative", flex: 1, display: "flex", alignItems: "center" }}>
+                <input
+                  ref={cwdInputRef}
+                  type="text"
+                  required
+                  value={cwd}
+                  onChange={(e) => setCwd(e.target.value)}
+                  placeholder={dirData?.recent?.[0] ? `例如：${dirData.recent[0]}` : "输入项目目录路径，或点右侧「浏览」选择"}
+                  style={{ width: "100%", paddingRight: cwd ? 28 : undefined }}
+                />
+                {cwd && (
+                  <button
+                    type="button"
+                    aria-label="清空路径"
+                    title="清空路径"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setCwd("");
+                      cwdInputRef.current?.focus();
+                    }}
+                    style={{
+                      position: "absolute",
+                      right: 6,
+                      background: "transparent",
+                      border: "none",
+                      color: "var(--text-muted)",
+                      cursor: "pointer",
+                      fontSize: 13,
+                      lineHeight: 1,
+                      padding: "2px 4px",
+                    }}
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
@@ -544,7 +577,7 @@ export function NewSessionModal({
 
       {/* Nested Read-Only Preview Modal */}
       {previewData && (
-        <div className="modal-backdrop" style={{ zIndex: 75 }} onClick={(e) => e.target === e.currentTarget && setPreviewData(null)}>
+        <div className="modal-backdrop" style={{ zIndex: 75 }} {...previewBackdrop}>
           <div className="modal modal-wide">
             <div className="modal-head">
               <h3>👁 {previewData.title || previewData.session_id?.slice(0, 8)}</h3>
@@ -605,6 +638,7 @@ export function ManualTaskModal({ open, onClose, onCreated, toast }) {
   const [priority, setPriority] = useState("normal");
   const [note, setNote] = useState("");
   const [idea, setIdea] = useState("");
+  const manualBackdrop = useBackdropClose(onClose);
   if (!open) return null;
 
   async function handleSubmit(e) {
@@ -634,7 +668,7 @@ export function ManualTaskModal({ open, onClose, onCreated, toast }) {
   }
 
   return (
-    <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="modal-backdrop" {...manualBackdrop}>
       <div className="modal">
         <div className="modal-head">
           <h3>📝 新建手动任务卡（无 Agent）</h3>
@@ -707,6 +741,7 @@ export function SettingsModal({
   const [confirmPw, setConfirmPw] = useState("");
   const [pwBusy, setPwBusy] = useState(false);
   const [pwMsg, setPwMsg] = useState({ ok: false, text: "" });
+  const settingsBackdrop = useBackdropClose(onClose);
 
   useEffect(() => {
     if (!open) return;
@@ -873,7 +908,7 @@ export function SettingsModal({
   const drainRestarting = drainState?.phase === "restarting";
   const effEng = assistantEngineCfg?.effective_engine || "agy";
   return (
-    <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="modal-backdrop" {...settingsBackdrop}>
       <div className="modal">
         <div className="modal-head">
           <h3>⚙️ {brand.name}设置</h3>

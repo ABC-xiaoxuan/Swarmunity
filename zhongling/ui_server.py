@@ -19,6 +19,7 @@ import py_compile
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -179,6 +180,7 @@ class A2AContactPatchReq(BaseModel):
 
 
 _EXEC_SUFFIXES = {".bat", ".cmd", ".exe", ".msi", ".ps1", ".vbs", ".com", ".scr", ".reg"}
+_POSIX_EXEC_SUFFIXES = {".sh", ".command", ".app", ".pkg", ".dmg", ".run", ".appimage"}
 _BROWSER_SUFFIXES = {".html", ".htm"}
 _CODE_SUFFIXES = {
     ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".scss",
@@ -286,10 +288,77 @@ def _open_local_path_sync(target: Path, line_num: int | None, reveal: bool) -> d
             "action": "startfile",
         }
 
-    # Non-Windows fallback
-    opener = shutil.which("open") or shutil.which("xdg-open")
+    # macOS / Linux native handling
+    is_macos = sys.platform == "darwin"
+    if is_macos:
+        if reveal or suffix in _POSIX_EXEC_SUFFIXES:
+            subprocess.Popen(["open", "-R", str(resolved)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return {
+                "ok": True,
+                "path": str(resolved),
+                "name": resolved.name,
+                "line": line_num,
+                "action": "finder",
+            }
+        if resolved.is_dir():
+            subprocess.Popen(["open", str(resolved)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return {
+                "ok": True,
+                "path": str(resolved),
+                "name": resolved.name or str(resolved),
+                "line": None,
+                "action": "folder",
+            }
+        if suffix in _BROWSER_SUFFIXES and line_num is None:
+            webbrowser.open_new_tab(resolved.as_uri())
+            return {
+                "ok": True,
+                "path": str(resolved),
+                "name": resolved.name,
+                "line": None,
+                "action": "browser",
+            }
+        code_bin = shutil.which("code") or (
+            "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
+            if Path("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code").is_file()
+            else None
+        )
+        if code_bin and (suffix in _CODE_SUFFIXES or line_num is not None):
+            arg = f"{resolved}:{line_num}" if line_num else str(resolved)
+            subprocess.Popen(
+                [code_bin, "--goto", arg] if line_num else [code_bin, arg],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return {
+                "ok": True,
+                "path": str(resolved),
+                "name": resolved.name,
+                "line": line_num,
+                "action": "vscode",
+            }
+        subprocess.Popen(["open", str(resolved)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return {"ok": True, "path": str(resolved), "name": resolved.name, "line": line_num, "action": "open"}
+
+    # Linux / other POSIX fallback
+    opener = shutil.which("xdg-open") or shutil.which("open")
+    if reveal or (resolved.is_file() and suffix in _POSIX_EXEC_SUFFIXES):
+        if opener:
+            subprocess.Popen([opener, str(resolved.parent)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return {"ok": True, "path": str(resolved), "name": resolved.name, "line": line_num, "action": "reveal"}
+    code_bin = shutil.which("code")
+    if code_bin and (suffix in _CODE_SUFFIXES or line_num is not None):
+        arg = f"{resolved}:{line_num}" if line_num else str(resolved)
+        subprocess.Popen(
+            [code_bin, "--goto", arg] if line_num else [code_bin, arg],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return {"ok": True, "path": str(resolved), "name": resolved.name, "line": line_num, "action": "vscode"}
     if opener:
-        subprocess.Popen([opener, str(resolved)])
+        subprocess.Popen([opener, str(resolved)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return {"ok": True, "path": str(resolved), "name": resolved.name, "line": line_num, "action": "open"}
 
 
@@ -300,7 +369,7 @@ class _DaemonStoreProxy:
         self._base = daemon_url.rstrip("/")
 
     def _req(self, method: str, path: str, json_body: dict[str, Any] | None = None) -> Any:
-        with httpx.Client(base_url=self._base, timeout=60.0) as c:
+        with httpx.Client(base_url=self._base, timeout=60.0, trust_env=False) as c:
             r = c.request(method, path, json=json_body)
             if r.status_code >= 400:
                 raise RuntimeError(f"Daemon HTTP {r.status_code}: {r.text[:240]}")
@@ -583,7 +652,7 @@ def _get_daemon_url() -> str:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global http_client, radar_mgr, style_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, brand_mgr, a2a_mgr, node_updater
-    http_client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0))
+    http_client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0), trust_env=False)
     radar_mgr = RadarManager()
     persona_mgr = PersonaManager()
     brand_mgr = BrandManager()
@@ -1657,7 +1726,7 @@ async def sse_multiplex(request: Request):
         base = _get_daemon_url()
         while not stop_evt.is_set():
             try:
-                async with httpx.AsyncClient(timeout=None) as stream_client:
+                async with httpx.AsyncClient(timeout=None, trust_env=False) as stream_client:
                     async with stream_client.stream("GET", f"{base}/api/events") as resp:
                         buf: list[str] = []
                         async for line in resp.aiter_lines():
@@ -1724,9 +1793,8 @@ async def api_a2a_inbound(request: Request):
     cfg = load_bridge_config()
     expected_secret = str(cfg.get("secret") or "")
     provided_secret = str(request.headers.get("x-swarmunity-bridge-push") or "")
-    if expected_secret:
-        if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
-            raise HTTPException(status_code=403, detail="仅允许本机桥接推送入站邮件")
+    if not expected_secret or not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
+        raise HTTPException(status_code=403, detail="仅允许本机桥接推送入站邮件")
     try:
         envelope = await request.json()
     except Exception as exc:

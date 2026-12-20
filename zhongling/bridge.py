@@ -101,7 +101,7 @@ async def run_bridge_forever(
                 print(f"  🔗 [Bridge] 正在连接公网中转 -> {ws_url} (node_id={node_id}) ...", flush=True)
                 async with websockets.connect(
                     ws_url,
-                    max_size=32 * 1024 * 1024,
+                    max_size=40 * 1024 * 1024,
                     ping_interval=20,
                     ping_timeout=20,
                     close_timeout=5,
@@ -280,20 +280,37 @@ async def run_bridge_forever(
 
 def _acquire_single_instance_mutex(node_id: str) -> Any:
     """Prevent two local bridge processes from fighting over the same node_id (4002 loop)."""
-    if os.name != "nt":
-        return None
-    try:
-        import ctypes
+    safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in (node_id or "default"))
+    if os.name == "nt":
+        try:
+            import ctypes
 
-        safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in (node_id or "default"))
-        name = f"Local\\ZhonglingBridge_{safe}"
-        handle = ctypes.windll.kernel32.CreateMutexW(None, False, name)  # type: ignore[attr-defined]
-        if not handle:
+            name = f"Local\\ZhonglingBridge_{safe}"
+            handle = ctypes.windll.kernel32.CreateMutexW(None, False, name)  # type: ignore[attr-defined]
+            if not handle:
+                return None
+            if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS  # type: ignore[attr-defined]
+                ctypes.windll.kernel32.CloseHandle(handle)  # type: ignore[attr-defined]
+                return False
+            return handle
+        except Exception:
             return None
-        if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS  # type: ignore[attr-defined]
-            ctypes.windll.kernel32.CloseHandle(handle)  # type: ignore[attr-defined]
+    try:
+        import fcntl
+        import tempfile
+
+        lock_path = Path(tempfile.gettempdir()) / f"swarmunity_bridge_{safe}.lock"
+        fp = open(lock_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fp.seek(0)
+            fp.truncate()
+            fp.write(str(os.getpid()))
+            fp.flush()
+            return fp
+        except BlockingIOError:
+            fp.close()
             return False
-        return handle
     except Exception:
         return None
 

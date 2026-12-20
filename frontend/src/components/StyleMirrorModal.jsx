@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
+import { useBackdropClose } from "../hooks/useBackdropClose";
 
 const CATEGORIES = ["产品与交互", "工程与实验", "沟通风格", "优先级与止损", "个人偏好"];
 
@@ -57,6 +58,7 @@ export function StyleMirrorModal({
   const [autoLearn, setAutoLearn] = useState(true);
   const [intervalHours, setIntervalHours] = useState(6);
   const [predictModel, setPredictModel] = useState("");
+  const backdropHandlers = useBackdropClose(onClose);
 
   useEffect(() => {
     if (!open) return;
@@ -157,7 +159,7 @@ export function StyleMirrorModal({
   };
 
   return (
-    <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="modal-backdrop" {...backdropHandlers}>
       <div className="modal modal-wide style-mirror-modal">
         <div className="modal-head">
           <div className="style-head-title">

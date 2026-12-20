@@ -351,6 +351,7 @@ class StyleMemoryManager:
         self._learning: bool = False
         self._learn_status: str = ""
         self._predicting_ids: set[str] = set()
+        self._predict_fail_until: dict[str, float] = {}
         self._stop_evt = threading.Event()
         self._bg_thread = threading.Thread(target=self._background_loop, name="zl-style-bg", daemon=True)
         self._bg_thread.start()
@@ -1211,6 +1212,7 @@ class StyleMemoryManager:
 
             used_model_label = (codex_model or "codex") if prefer_codex else (agy_model or "(默认)")
             with self._lock:
+                self._predict_fail_until.pop(work_id, None)
                 self._predictions[work_id] = {
                     "turn_key": tkey,
                     "generated_at": now_iso,
@@ -1227,6 +1229,8 @@ class StyleMemoryManager:
                 self._save_predictions()
         except Exception as exc:
             with self._lock:
+                # 10-minute cooldown on failure to prevent continuous retry storms
+                self._predict_fail_until[work_id] = time.monotonic() + 600.0
                 prev = self._predictions.get(work_id) or {}
                 prev["error"] = str(exc)[:140]
                 self._predictions[work_id] = prev
@@ -1945,9 +1949,10 @@ class StyleMemoryManager:
                                 with self._lock:
                                     cached = self._predictions.get(wid)
                                     busy = wid in self._predicting_ids
+                                    fail_until = self._predict_fail_until.get(wid, 0.0)
                                 if cached and cached.get("turn_key") == tkey:
                                     continue
-                                if busy:
+                                if busy or time.monotonic() < fail_until:
                                     continue
                                 with self._lock:
                                     self._predicting_ids.add(wid)

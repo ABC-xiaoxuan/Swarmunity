@@ -156,7 +156,7 @@ def _process_brand_image(src_path: Path, dst_dir: Path, slot: str, remove_bg: bo
 
         with Image.open(src_path) as im:
             im.load()
-            if slot in ("portrait", "undercover_portrait"):
+            if slot in ("portrait", "undercover_portrait", "tvhead"):
                 out = _edge_floodfill_remove_bg(im) if remove_bg else im.convert("RGBA")
                 max_h = 960
                 if out.height > max_h:

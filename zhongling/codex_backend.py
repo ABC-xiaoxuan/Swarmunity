@@ -371,6 +371,7 @@ class CodexSwarmBackend:
         self._on_update = on_update
         self._on_alert = on_alert
         self._lock = threading.RLock()
+        self._start_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._next_rpc_id = 1
@@ -439,37 +440,38 @@ class CodexSwarmBackend:
             pass
 
     def ensure_started(self) -> None:
-        with self._lock:
-            if self._proc is not None and self._proc.poll() is None and self._initialized:
-                return
-            self._start_process_locked()
+        with self._start_lock:
+            with self._lock:
+                if self._proc is not None and self._proc.poll() is None and self._initialized:
+                    return
+                self._start_process_locked()
 
-        self._rpc_call(
-            "initialize",
-            {"clientInfo": {"name": "zhongling", "version": "0.3.0"}},
-            timeout=20.0,
-        )
-        self._send_json({"jsonrpc": "2.0", "method": "initialized", "params": {}})
-        with self._lock:
-            self._initialized = True
+            self._rpc_call(
+                "initialize",
+                {"clientInfo": {"name": "zhongling", "version": "0.3.0"}},
+                timeout=20.0,
+            )
+            self._send_json({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+            with self._lock:
+                self._initialized = True
 
-        # Fetch real Codex model catalog once
-        try:
-            mres = self._rpc_call("model/list", {"limit": 50}, timeout=10.0)
-            raw_models = mres.get("data") or []
-            parsed = [
-                {
-                    "id": str(m.get("id") or ""),
-                    "name": str(m.get("displayName") or m.get("id") or ""),
-                }
-                for m in raw_models
-                if isinstance(m, dict) and m.get("id") and not m.get("hidden")
-            ]
-            if parsed:
-                with self._lock:
-                    self._available_models = parsed
-        except Exception:
-            pass
+            # Fetch real Codex model catalog once
+            try:
+                mres = self._rpc_call("model/list", {"limit": 50}, timeout=10.0)
+                raw_models = mres.get("data") or []
+                parsed = [
+                    {
+                        "id": str(m.get("id") or ""),
+                        "name": str(m.get("displayName") or m.get("id") or ""),
+                    }
+                    for m in raw_models
+                    if isinstance(m, dict) and m.get("id") and not m.get("hidden")
+                ]
+                if parsed:
+                    with self._lock:
+                        self._available_models = parsed
+            except Exception:
+                pass
 
         self._notify(force=True)
 
@@ -837,7 +839,7 @@ class CodexSwarmBackend:
                         ChatMessage(id=f"e-{uuid.uuid4().hex[:8]}", role="error", text=emsg, created_at=now)
                     )
                     self._store.revert_ready_ideas_to_draft(tid)
-                    alert_payload = (tid, rec_title, "Codex 执行报错，需要查看", "error")
+                    alert_payload = (tid, rec_title, "error", "Codex 执行报错，需要查看")
                 elif t_status == "interrupted":
                     w.status = "idle"
                     w.status_detail = "已打断，等你下一步输入"
@@ -850,7 +852,7 @@ class CodexSwarmBackend:
                         if next_ready:
                             auto_queue_next = (next_ready.id, next_ready.text, list(next_ready.images or []))
                     if not auto_queue_next:
-                        alert_payload = (tid, rec_title, "Codex 已回复完成，等你下一步输入", "waiting_input")
+                        alert_payload = (tid, rec_title, "waiting_input", "Codex 已回复完成，等你下一步输入")
                 should_force = True
 
         self._notify(force=should_force)
@@ -1211,7 +1213,15 @@ class CodexSwarmBackend:
             if w.status != "running":
                 w.status = "idle"
             if turns and not w.history_loaded:
-                w.messages = _turns_to_messages(turns)
+                loaded_msgs = _turns_to_messages(turns)
+                # Preserve locally queued user messages appended by send_prompt before wake completed
+                pending_local = [m for m in w.messages if m.role == "user" and str(m.id or "").startswith("u-")]
+                if pending_local:
+                    tail_user_texts = {m.text.strip() for m in loaded_msgs[-3:] if m.role == "user"}
+                    for lm in pending_local:
+                        if lm.text.strip() not in tail_user_texts or lm.images:
+                            loaded_msgs.append(lm)
+                w.messages = loaded_msgs
                 w.history_loaded = True
             if res.get("model") and not w.model:
                 w.model = str(res["model"])

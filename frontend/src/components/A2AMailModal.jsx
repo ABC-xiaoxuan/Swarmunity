@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api, fmtRelative, getBrandAssets } from "../api";
+import { useBackdropClose } from "../hooks/useBackdropClose";
 
 const MODE_LABELS = {
   manual: "先审后发（默认）",
@@ -57,6 +58,7 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
   const [newForLlm, setNewForLlm] = useState("");
   const [newExpectReply, setNewExpectReply] = useState(true);
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
 
   // Thread reply state
   const [replyForUser, setReplyForUser] = useState("");
@@ -66,8 +68,10 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
   const [handoffMsgId, setHandoffMsgId] = useState("");
   const [handoffInstruction, setHandoffInstruction] = useState("");
   const [handingOff, setHandingOff] = useState(false);
+  const handoffRef = useRef(false);
   const [updatingContact, setUpdatingContact] = useState("");
   const [ruleDrafts, setRuleDrafts] = useState({});
+  const backdropHandlers = useBackdropClose(onClose);
 
   const threads = a2aState?.threads || [];
   const contacts = a2aState?.contacts || [];
@@ -102,12 +106,15 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
       setReplyForLlm("");
       setReplyExpectReply(false);
     }
-    if (activeThread.unread_count > 0) {
-      api(`/api/a2a/threads/${encodeURIComponent(activeThread.thread_id)}/read`, { method: "POST" })
-        .then(() => onRefreshA2A?.())
-        .catch(() => {});
-    }
   }, [open, activeThread?.thread_id]);
+
+  // Only mark thread read when user is actually viewing the inbox tab and thread has unread mail
+  useEffect(() => {
+    if (!open || tab !== "inbox" || !activeThread || !(activeThread.unread_count > 0)) return;
+    api(`/api/a2a/threads/${encodeURIComponent(activeThread.thread_id)}/read`, { method: "POST" })
+      .then(() => onRefreshA2A?.())
+      .catch(() => {});
+  }, [open, tab, activeThread?.thread_id, activeThread?.unread_count]);
 
   if (!open) return null;
 
@@ -128,6 +135,7 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
 
   const handleSendNew = async (e) => {
     e.preventDefault();
+    if (sendingRef.current) return;
     if (!newTo.trim()) {
       toast?.("请填写或选择收件人节点 ID", "warn");
       return;
@@ -136,6 +144,7 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
       toast?.("请至少填写「给用户看」或「给助理看」内容之一", "warn");
       return;
     }
+    sendingRef.current = true;
     setSending(true);
     try {
       const res = await api("/api/a2a/send", {
@@ -158,17 +167,19 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
     } catch (err) {
       toast?.(`发送失败：${err.message}`, "error");
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
 
   const handleSendReply = async (e) => {
     e.preventDefault();
-    if (!activeThread) return;
+    if (sendingRef.current || !activeThread) return;
     if (!replyForUser.trim() && !replyForLlm.trim()) {
       toast?.("请输入回复内容", "warn");
       return;
     }
+    sendingRef.current = true;
     setSending(true);
     try {
       const res = await api("/api/a2a/send", {
@@ -191,11 +202,14 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
     } catch (err) {
       toast?.(`回复失败：${err.message}`, "error");
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
 
   const handleHandoffToAssistant = async (msgId) => {
+    if (handoffRef.current) return;
+    handoffRef.current = true;
     setHandingOff(true);
     try {
       const res = await api("/api/a2a/handoff", {
@@ -213,6 +227,7 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
     } catch (err) {
       toast?.(`转助理失败：${err.message}`, "error");
     } finally {
+      handoffRef.current = false;
       setHandingOff(false);
     }
   };
@@ -254,12 +269,12 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
   };
 
   return (
-    <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose?.()}>
+    <div className="modal-backdrop" {...backdropHandlers}>
       <div
-        className="modal modal-lg"
+        className="modal modal-lg a2a-modal"
         style={{
           width: "min(940px, 95vw)",
-          maxHeight: "88vh",
+          maxHeight: "88dvh",
           display: "flex",
           flexDirection: "column",
           background: "var(--bg-elev)",
@@ -340,9 +355,9 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
                 </button>
               </div>
             ) : (
-              <div style={{ display: "grid", gridTemplateColumns: "minmax(200px, 250px) 1fr", gap: 16, minHeight: 380 }}>
+              <div className="a2a-inbox-grid">
                 {/* Left Thread List */}
-                <div style={{ display: "flex", flexDirection: "column", gap: 8, borderRight: "1px solid var(--border)", paddingRight: 12 }}>
+                <div className="a2a-thread-list">
                   {threads.map((t) => {
                     const active = activeThread?.thread_id === t.thread_id;
                     return (

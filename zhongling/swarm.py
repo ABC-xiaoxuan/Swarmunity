@@ -38,6 +38,17 @@ from .store import ManagedStore
 INTERNAL_MARKER = "[ZHONGLING_INTERNAL]"
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _WIN_PATH_RE = re.compile(r"(?:^|[\s\"'`(\[=,:;])([A-Za-z]:[\\/][^\"'\r\n\t<>|*?]+)")
+_POSIX_PATH_RE = re.compile(
+    r"(?:^|[\s\"'`(\[=,:;])(/(?:Users|home|Volumes|opt|srv|workspace|workspaces|projects|mnt|data)/[^\"'\s\r\n\t<>|*?]+)"
+)
+
+
+def _find_candidate_paths(text: str) -> list[str]:
+    if not text:
+        return []
+    out = _WIN_PATH_RE.findall(text)
+    out.extend(_POSIX_PATH_RE.findall(text))
+    return out
 _SUBAGENT_CONTENT_RE = re.compile(r"content=(.+?)(?:\n</SYSTEM_MESSAGE>|$)", re.DOTALL)
 _TRANSIENT_ATTEMPT_ERR_RE = re.compile(r"\bapi\s+error\s*\(\s*attempt\s+\d+\s*\)", re.IGNORECASE)
 _NONFATAL_INTERNAL_ERR_MARKERS = (
@@ -187,34 +198,59 @@ def _extract_workspace_from_paths(paths: list[str]) -> str:
     for raw in paths:
         if not raw or "\\n" in raw or "\\r" in raw or "\\t" in raw:
             continue
-        norm = raw.replace("/", "\\").strip().rstrip("\\.,;:)]}")
-        # Trim trailing whitespace-separated prose if regex matched past a path with spaces
-        if len(norm) > 200:
+        cleaned = raw.strip().rstrip("\\/.,;:)]}")
+        if len(cleaned) > 200:
             continue
-        low = norm.lower()
+        low = cleaned.replace("\\", "/").lower()
         if any(
             skip in low
             for skip in (
-                "\\.gemini\\",
-                "\\appdata\\",
-                "\\windows\\",
-                "\\program files",
-                "\\temp\\",
-                "\\tmp\\",
-                "\\.codex\\",
+                "/.gemini/",
+                "/appdata/",
+                "/windows/",
+                "/program files",
+                "/temp/",
+                "/tmp/",
+                "/.codex/",
+                "/library/",
+                "/var/folders/",
+                "/system/",
+                "/applications/",
+                "/node_modules/",
             )
         ):
             continue
-        parts = [p for p in norm.split("\\") if p]
-        if len(parts) < 2 or len(parts[0]) != 2 or parts[0][1] != ":" or not parts[0][0].isalpha():
-            continue
-        # Reject bogus drive segments with colons/newlines or non-existent workspaces
-        if parts[1].lower() == "users":
-            if len(parts) < 4:
+
+        root = ""
+        if len(cleaned) >= 3 and cleaned[0].isalpha() and cleaned[1] == ":" and cleaned[2] in ("\\", "/"):
+            norm = cleaned.replace("/", "\\")
+            parts = [p for p in norm.split("\\") if p]
+            if len(parts) < 2:
                 continue
-            root = "\\".join(parts[:4])
+            if parts[1].lower() == "users":
+                if len(parts) < 4:
+                    continue
+                root = "\\".join(parts[:4])
+            else:
+                root = "\\".join(parts[:2])
+        elif cleaned.startswith("/"):
+            parts = [p for p in cleaned.split("/") if p]
+            if len(parts) < 2:
+                continue
+            top = parts[0].lower()
+            if top in ("users", "home", "volumes"):
+                if len(parts) < 3:
+                    continue
+                # e.g. /Users/alice/Swarmunity or /Users/alice/Projects/foo (prefer 3rd segment; if container dir, 4th)
+                if len(parts) >= 4 and parts[2].lower() in ("projects", "work", "workspace", "workspaces", "code", "dev", "src", "repos", "github", "documents", "desktop"):
+                    root = "/" + "/".join(parts[:4])
+                else:
+                    root = "/" + "/".join(parts[:3])
+            else:
+                root = "/" + "/".join(parts[:2])
         else:
-            root = "\\".join(parts[:2])
+            continue
+
         try:
             if not Path(root).is_dir():
                 continue
@@ -258,18 +294,18 @@ def preview_agy_session(session_id: str, limit: int = 30) -> dict[str, Any]:
         c = str(obj.get("content") or "")
         if st == "USER_INPUT":
             has_user_input = True
-            for m in _WIN_PATH_RE.findall(_clean_user_text(c)):
+            for m in _find_candidate_paths(_clean_user_text(c)):
                 paths.append(m)
         elif st == "SYSTEM_MESSAGE" and not sys_task and not has_user_input:
             extracted = _extract_subagent_prompt(c)
             if extracted:
                 sys_task = extracted
-            for m in _WIN_PATH_RE.findall(c):
+            for m in _find_candidate_paths(c):
                 paths.append(m)
         elif st == "PLANNER_RESPONSE":
             for tc in obj.get("tool_calls") or []:
                 for v in (tc.get("args") or {}).values():
-                    for m in _WIN_PATH_RE.findall(str(_unquote_arg(v))):
+                    for m in _find_candidate_paths(str(_unquote_arg(v))):
                         paths.append(m)
 
     is_subagent = (not has_user_input) and bool(sys_task)
@@ -572,12 +608,12 @@ def discover_existing_sessions(
                     last_user = clean
                     if not first_u:
                         first_u = clean
-                    for m in _WIN_PATH_RE.findall(clean):
+                    for m in _find_candidate_paths(clean):
                         paths.append(m)
             elif st == "SYSTEM_MESSAGE":
                 if not first_sys and not first_u:
                     first_sys = _extract_subagent_prompt(c)
-                for m in _WIN_PATH_RE.findall(c):
+                for m in _find_candidate_paths(c):
                     paths.append(m)
             elif st == "PLANNER_RESPONSE":
                 if c.strip():
@@ -585,7 +621,7 @@ def discover_existing_sessions(
                     last_preview = c.strip()
                 for tc in obj.get("tool_calls") or []:
                     for v in (tc.get("args") or {}).values():
-                        for m in _WIN_PATH_RE.findall(str(_unquote_arg(v))):
+                        for m in _find_candidate_paths(str(_unquote_arg(v))):
                             paths.append(m)
         if is_internal:
             continue
@@ -753,6 +789,7 @@ class SwarmManager:
         self._on_update = on_update
         self._on_alert = on_alert
         self._lock = threading.RLock()
+        self._start_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._next_rpc_id = 1
@@ -882,22 +919,23 @@ class SwarmManager:
             pass
 
     def ensure_started(self) -> None:
-        with self._lock:
-            if self._proc is not None and self._proc.poll() is None and self._initialized:
-                return
-            self._start_process_locked()
+        with self._start_lock:
+            with self._lock:
+                if self._proc is not None and self._proc.poll() is None and self._initialized:
+                    return
+                self._start_process_locked()
 
-        self._rpc_call(
-            "initialize",
-            {
-                "protocolVersion": 1,
-                "clientCapabilities": {},
-                "clientInfo": {"name": "zhongling", "version": "0.3.0"},
-            },
-            timeout=15.0,
-        )
-        with self._lock:
-            self._initialized = True
+            self._rpc_call(
+                "initialize",
+                {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {"name": "zhongling", "version": "0.3.0"},
+                },
+                timeout=15.0,
+            )
+            with self._lock:
+                self._initialized = True
         self._notify(force=True)
 
     def _start_process_locked(self) -> None:

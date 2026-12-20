@@ -81,7 +81,7 @@ def test_assistant_save_upload_and_acp_blocks_sniff_real_mime(tmp_path: Path, mo
     sess = assistant_session.AssistantSessionManager.__new__(assistant_session.AssistantSessionManager)
     sess._injected_persona_ver = 1
     sess._voice_persona_ver = 1
-    sess._build_persona_delta_if_changed = lambda: ("", 1)
+    sess._build_persona_delta_if_changed = lambda **_: ("", 1)
     blocks, _ = sess._build_prompt_blocks(
         "look",
         [{"kind": "image", "url": "/api/uploads/old.jpg", "name": "old.jpg", "mime_type": "image/jpeg"}],

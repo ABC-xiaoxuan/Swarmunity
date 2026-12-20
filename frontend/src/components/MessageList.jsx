@@ -36,7 +36,9 @@ function extractResultPaths(rawText) {
     if (out.length >= 8) return;
     const p = normalizeExtractedPath(candidate);
     if (!p || p.length > 360) return;
-    if (!/^[a-zA-Z]:[\\/]/.test(p)) return;
+    const isWinAbs = /^[a-zA-Z]:[\\/]/.test(p);
+    const isPosixAbs = /^\/(?:Users|home|Volumes|opt|srv|workspace|workspaces|projects|tmp|var|mnt|data)\//i.test(p);
+    if (!isWinAbs && !isPosixAbs) return;
     if (!RESULT_EXT_RE.test(p)) return;
     const key = p.replaceAll("\\", "/").toLowerCase();
     if (seen.has(key)) return;
@@ -65,6 +67,10 @@ function extractResultPaths(rawText) {
   // 3) Raw Windows drive paths ending in viewable media/report extension
   for (const m of cleaned.matchAll(/[a-zA-Z]:[\\/][^\s<>"'`)\]*|?,;]+\.(?:exr|hdr|pfm|png|jpe?g|webp|gif|bmp|tiff?|html?|mp4|webm|svg)/gi)) {
     push(m[0]);
+  }
+  // 4) Raw macOS/Linux POSIX absolute paths ending in viewable media/report extension
+  for (const m of cleaned.matchAll(/(?:^|[\s"'`(\[=,:;])(\/(?:Users|home|Volumes|opt|srv|workspace|workspaces|projects|tmp|var|mnt|data)\/[^\s<>"'`)\]*|?,;]+\.(?:exr|hdr|pfm|png|jpe?g|webp|gif|bmp|tiff?|html?|mp4|webm|svg))/gi)) {
+    push(m[1]);
   }
   return out;
 }

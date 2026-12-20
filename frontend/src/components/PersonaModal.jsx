@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { getBrandAssets } from "../api";
+import { useBackdropClose } from "../hooks/useBackdropClose";
 
 export function PersonaModal({
   open,
@@ -19,6 +20,7 @@ export function PersonaModal({
   const [avoidText, setAvoidText] = useState((p.avoid_rules || []).join("\n"));
   const [samples, setSamples] = useState(p.sample_dialogues || []);
   const [saving, setSaving] = useState(false);
+  const backdropHandlers = useBackdropClose(onClose);
 
   useEffect(() => {
     if (!open || !personaData?.persona) return;
@@ -67,7 +69,7 @@ export function PersonaModal({
 
   const brand = getBrandAssets(undercover);
   return (
-    <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose?.()}>
+    <div className="modal-backdrop" {...backdropHandlers}>
       <div className="modal modal-lg persona-modal">
         <div className="modal-head">
           <div>

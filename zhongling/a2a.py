@@ -281,13 +281,19 @@ class A2AManager:
                 for env in raw_msgs:
                     if not isinstance(env, dict):
                         continue
-                    res = self.handle_inbound(env)
-                    if res.get("ok"):
-                        mid = str(res.get("id") or env.get("id") or "").strip()
-                        if mid:
-                            ack_ids.append(mid)
-                        if not res.get("duplicate"):
-                            ingested += 1
+                    try:
+                        res = self.handle_inbound(env)
+                        if res.get("ok"):
+                            mid = str(res.get("id") or env.get("id") or "").strip()
+                            if mid:
+                                ack_ids.append(mid)
+                            if not res.get("duplicate"):
+                                ingested += 1
+                    except ValueError:
+                        # Poison/malformed envelope must still be acked so it does not block the whole inbox forever
+                        bad_id = str(env.get("id") or "").strip()
+                        if bad_id:
+                            ack_ids.append(bad_id)
                 if ack_ids:
                     client.post(
                         f"{base}/relay/a2a/ack",
@@ -331,6 +337,9 @@ class A2AManager:
             raise ValueError("来信缺少发件人 from")
 
         contact_key, sender_node = self._contact_key_for_sender(from_addr)
+        _, self_node_raw, _ = self._get_relay_conn()
+        self_node_key = normalize_node_id(self_node_raw).lower()
+        is_self_sender = bool(self_node_key and contact_key == self_node_key)
         now_iso = utc_now_iso()
         for_user, for_llm, has_explicit_user = extract_audiences(envelope)
 
@@ -402,7 +411,7 @@ class A2AManager:
             )
             self._save_disk_locked()
 
-            if not blocked:
+            if not blocked and not is_self_sender:
                 if proto != SAP_PROTO and kind != "error":
                     should_send_unsupported_proto = True
                 elif (
@@ -496,23 +505,34 @@ class A2AManager:
         if not to_clean:
             raise ValueError("缺少收件人节点 ID")
 
-        # Auto-compute thread_id / hop when replying to an existing message
+        # Auto-compute thread_id / hop when replying to an existing message or continuing an existing thread
         eff_thread = (thread_id or "").strip() or None
         eff_hop = hop
         eff_max_hops = max_hops
+        parent: dict[str, Any] | None = None
         if reply_to:
             with self._lock:
                 parent = next(
                     (m for m in reversed(self._messages) if str((m.get("envelope") or {}).get("id") or "") == reply_to),
                     None,
                 )
-            if parent is not None:
-                penv = parent.get("envelope") or {}
-                if not eff_thread:
-                    eff_thread = str(penv.get("thread_id") or "") or None
-                if eff_hop is None:
-                    eff_hop = int(penv.get("hop") or 1) + 1
-                eff_max_hops = min(int(penv.get("max_hops") or DEFAULT_MAX_HOPS), max_hops)
+        elif eff_thread:
+            with self._lock:
+                parent = next(
+                    (
+                        m
+                        for m in reversed(self._messages)
+                        if str((m.get("envelope") or {}).get("thread_id") or "") == eff_thread
+                    ),
+                    None,
+                )
+        if parent is not None:
+            penv = parent.get("envelope") or {}
+            if not eff_thread:
+                eff_thread = str(penv.get("thread_id") or "") or None
+            if eff_hop is None:
+                eff_hop = int(penv.get("hop") or 1) + 1
+            eff_max_hops = min(int(penv.get("max_hops") or DEFAULT_MAX_HOPS), max_hops)
         if eff_hop is None:
             eff_hop = 1
 

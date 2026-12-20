@@ -27,9 +27,10 @@ from zhongling.config import (
 
 def _check_daemon(daemon_url: str) -> dict | None:
     try:
-        r = httpx.get(f"{daemon_url}/daemon/health", timeout=1.2)
-        if r.status_code == 200:
-            return r.json()
+        with httpx.Client(trust_env=False, timeout=1.2) as c:
+            r = c.get(f"{daemon_url}/daemon/health")
+            if r.status_code == 200:
+                return r.json()
     except Exception:
         pass
     return None
@@ -65,6 +66,7 @@ def _ensure_daemon_running(host: str, port: int) -> dict:
             stdout=lf,
             stderr=lf,
             creationflags=creationflags,
+            start_new_session=(os.name != "nt"),
             close_fds=(os.name != "nt"),
         )
 
@@ -85,23 +87,61 @@ def _stop_daemon(host: str, port: int) -> None:
         print("  ℹ️ 底层 Swarm Daemon 当前未运行。")
         return
     try:
-        httpx.post(f"{url}/daemon/shutdown", timeout=3.0)
+        with httpx.Client(trust_env=False, timeout=3.0) as c:
+            c.post(f"{url}/daemon/shutdown")
         print(f"  ✓ 已通知 Swarm Daemon (PID {info.get('pid')}) 优雅关闭。")
     except Exception as exc:
         print(f"  ✗ 关闭 Swarm Daemon 失败：{exc}")
 
 
+def _find_port_listener_pids(ports: tuple[int, ...]) -> set[int]:
+    """Find listening PIDs for given TCP ports with macOS/POSIX AccessDenied fallbacks."""
+    port_set = set(ports)
+    pids: set[int] = set()
+    used_global = False
+    try:
+        for conn in psutil.net_connections(kind="inet"):
+            if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port in port_set:
+                if conn.pid:
+                    pids.add(int(conn.pid))
+        used_global = True
+    except Exception:
+        used_global = False
+
+    if not used_global:
+        # Fallback 1: per-process net_connections (works for current user's processes on macOS)
+        for proc in psutil.process_iter(["pid"]):
+            try:
+                conns = proc.net_connections(kind="inet")
+            except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess, AttributeError):
+                continue
+            for conn in conns:
+                if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port in port_set:
+                    pids.add(int(proc.pid))
+        # Fallback 2: lsof on macOS / Linux
+        if os.name != "nt":
+            for port in sorted(port_set):
+                try:
+                    res = subprocess.run(
+                        ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+                        capture_output=True,
+                        text=True,
+                        timeout=3.0,
+                    )
+                    if res.returncode == 0:
+                        for line in res.stdout.splitlines():
+                            s = line.strip()
+                            if s.isdigit():
+                                pids.add(int(s))
+                except Exception:
+                    continue
+    return pids
+
+
 def _kill_port_listeners(ports: tuple[int, ...]) -> None:
     my_pid = os.getpid()
     my_ppid = os.getppid()
-    pids: set[int] = set()
-    try:
-        for conn in psutil.net_connections(kind="inet"):
-            if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port in ports:
-                if conn.pid and conn.pid not in (my_pid, my_ppid):
-                    pids.add(conn.pid)
-    except Exception:
-        pass
+    pids = {pid for pid in _find_port_listener_pids(ports) if pid not in (my_pid, my_ppid)}
 
     # If a listener is a uvicorn --reload worker, also include its parent reloader so it doesn't respawn!
     for pid in list(pids):
@@ -163,15 +203,7 @@ def _restart_all(ui_port: int, daemon_host: str, daemon_port: int) -> None:
     _kill_existing_bridges()
     # Wait up to 4s for ports to release
     for _ in range(16):
-        busy = False
-        try:
-            for conn in psutil.net_connections(kind="inet"):
-                if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port in (ui_port, daemon_port):
-                    busy = True
-                    break
-        except Exception:
-            break
-        if not busy:
+        if not _find_port_listener_pids((ui_port, daemon_port)):
             break
         time.sleep(0.25)
     print("  [3/3] 正在拉起新版钟灵服务...\n")

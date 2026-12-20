@@ -13,6 +13,7 @@ import {
   sortStableItems,
 } from "../api";
 import { renderInlineMd, renderMarkdown } from "../markdown";
+import { useBackdropClose } from "../hooks/useBackdropClose";
 import { AssistantAttachmentsPreview, AssistantChatTimeline, WatchersStrip } from "./AssistantChatBody";
 import { MessageList } from "./MessageList";
 import { PredictionBar } from "./PredictionBar";
@@ -237,11 +238,16 @@ export function DesktopApp({
   const pickedPredRef = useRef("");
   const promptInputRef = useRef(null);
   const fileInputRef = useRef(null);
+  const drawerBackdrop = useBackdropClose(() => {
+    onCloseWork?.();
+    onCloseChat?.();
+  });
 
   // Assistant chat local input & multimodal attachments (audio / image)
   const [chatInput, setChatInput] = useState("");
   const [chatAtts, setChatAtts] = useState([]);
   const [chatUploading, setChatUploading] = useState(false);
+  const chatStickBottomRef = useRef(true);
   const chatFileInputRef = useRef(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef(null);
@@ -252,13 +258,17 @@ export function DesktopApp({
     if (!arr.length || !onUploadChatFile) return;
     setChatUploading(true);
     try {
+      let currentCount = chatAtts.length;
       for (const f of arr) {
-        if (chatAtts.length >= 4) {
+        if (currentCount >= 4) {
           toast("单条最多附带 4 个文件", "warn");
           break;
         }
         const saved = await onUploadChatFile(f);
-        if (saved) setChatAtts((prev) => [...prev.slice(0, 3), saved]);
+        if (saved) {
+          currentCount += 1;
+          setChatAtts((prev) => (prev.length >= 4 ? prev : [...prev, saved]));
+        }
       }
     } finally {
       setChatUploading(false);
@@ -291,7 +301,10 @@ export function DesktopApp({
   useEffect(() => {
     setDrawerTab("session");
     setRecapOpen(false);
+    setPromptText("");
     setPendingImages([]);
+    setSending(false);
+    setDragOver(false);
     setConfirmDel(false);
     pickedPredRef.current = "";
     if (selectedWorkId) {
@@ -300,8 +313,20 @@ export function DesktopApp({
   }, [selectedWorkId]);
 
   useEffect(() => {
-    if (chatScrollRef.current) {
-      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    if (chatOpen) {
+      chatStickBottomRef.current = true;
+    }
+  }, [chatOpen]);
+
+  useEffect(() => {
+    if (!chatOpen || !chatStickBottomRef.current) return;
+    const el = chatScrollRef.current;
+    if (el) {
+      requestAnimationFrame(() => {
+        if (chatScrollRef.current && chatStickBottomRef.current) {
+          chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+        }
+      });
     }
   }, [chatMessages, chatStreaming?.content, chatOpen]);
 
@@ -820,13 +845,7 @@ export function DesktopApp({
 
       {/* Backdrop for Slide-Over Drawers */}
       {(selectedItem || chatOpen) && (
-        <div
-          className="drawer-backdrop"
-          onClick={() => {
-            onCloseWork();
-            onCloseChat();
-          }}
-        />
+        <div className="drawer-backdrop" {...drawerBackdrop} />
       )}
 
       {/* Retro CRT Monitor-Head Agent Mascot Overlaid on the Left Blurred Backdrop */}
@@ -1457,6 +1476,10 @@ export function DesktopApp({
           <div
             className="chat-messages"
             ref={chatScrollRef}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              chatStickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+            }}
             onClick={(e) => {
               const localLink = e.target.closest("a.md-local-link, a[href^='file:']");
               if (localLink) {

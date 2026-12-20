@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
 import sys
 from typing import Any
 
@@ -242,7 +243,7 @@ def _cmd_style(args: argparse.Namespace) -> None:
             json.dumps(
                 {
                     "version": prof.get("version"),
-                    "summary": prof.get("summary"),
+                    "summary": prof.get("identity_summary") or prof.get("summary") or "",
                     "rules": prof.get("rules") or [],
                 },
                 ensure_ascii=False,
@@ -289,8 +290,10 @@ def _cmd_watchers(args: argparse.Namespace) -> None:
         res = _req("GET", f"/api/watchers?include_done={'true' if args.all else 'false'}")
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.cmd == "watch":
-        src = _resolve_work_id(args.after)
-        tgt = _resolve_work_id(args.then_send) if args.then_send else ""
+        snap = _req("GET", "/api/snapshot")
+        items = snap.get("items") or []
+        src = _resolve_work_id(args.after, items)
+        tgt = _resolve_work_id(args.then_send, items) if args.then_send else ""
         res = _req(
             "POST",
             "/api/watchers",
@@ -344,7 +347,7 @@ def _cmd_brand(args: argparse.Namespace) -> None:
 def _cmd_pack(args: argparse.Namespace) -> None:
     if args.cmd == "pack-export":
         out_path = Path(args.file).expanduser().resolve()
-        with httpx.Client(base_url=_ui_base(), trust_env=False, timeout=60.0) as c:
+        with httpx.Client(base_url=BASE_URL, trust_env=False, timeout=60.0) as c:
             r = c.get("/api/character-pack/export")
             if r.status_code >= 400:
                 raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
@@ -356,7 +359,7 @@ def _cmd_pack(args: argparse.Namespace) -> None:
         in_path = Path(args.file).expanduser().resolve()
         if not in_path.is_file():
             raise FileNotFoundError(f"找不到角色包文件：{in_path}")
-        with httpx.Client(base_url=_ui_base(), trust_env=False, timeout=60.0) as c:
+        with httpx.Client(base_url=BASE_URL, trust_env=False, timeout=60.0) as c:
             r = c.post(
                 "/api/character-pack/import",
                 content=in_path.read_bytes(),

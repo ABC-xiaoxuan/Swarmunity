@@ -1764,10 +1764,38 @@ select:focus {
   position: fixed;
   bottom: 20px;
   left: 20px;
-  z-index: 80;
+  z-index: 1400;
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.a2a-inbox-grid {
+  display: grid;
+  grid-template-columns: minmax(200px, 250px) 1fr;
+  gap: 16px;
+  min-height: 380px;
+}
+.a2a-thread-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-right: 1px solid var(--border);
+  padding-right: 12px;
+}
+@media (max-width: 720px) {
+  .a2a-inbox-grid {
+    grid-template-columns: 1fr;
+    min-height: 0;
+  }
+  .a2a-thread-list {
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    padding-right: 0;
+    padding-bottom: 10px;
+    max-height: 180px;
+    overflow-y: auto;
+  }
 }
 .toast {
   padding: 10px 14px;
