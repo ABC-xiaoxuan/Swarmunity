@@ -433,26 +433,61 @@ async def sse_events(request: Request):
     )
 
 
-@app.get("/api/fs/dirs")
-async def list_dirs(path: str = ""):
-    recent = daemon_runtime.store.get_recent_cwds()
-    if not path.strip():
-        drives = [f"{d}:\\" for d in string.ascii_uppercase if Path(f"{d}:\\").exists()]
-        return {"current": "", "parent": "", "entries": drives, "recent": recent}
+def _list_dirs_payload(path: str, recent: list[str], is_windows: bool | None = None) -> dict[str, Any]:
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    home = str(Path.home())
+    raw = (path or "").strip()
 
-    p = Path(path.strip())
-    if not p.exists() or not p.is_dir():
-        raise HTTPException(status_code=400, detail=f"目录不存在：{path}")
+    if not raw:
+        if win:
+            drives = [f"{d}:\\" for d in string.ascii_uppercase if Path(f"{d}:\\").exists()]
+            return {"current": "", "parent": "", "home": home, "entries": drives, "recent": recent}
+        p = Path.home()
+    else:
+        p = Path(raw).expanduser()
+        # If partially typed / missing path, walk up to the nearest existing directory instead of erroring
+        if not p.exists() or not p.is_dir():
+            cand = p.parent
+            while cand != cand.parent and (not cand.exists() or not cand.is_dir()):
+                cand = cand.parent
+            if cand.exists() and cand.is_dir():
+                p = cand
+            elif win:
+                drives = [f"{d}:\\" for d in string.ascii_uppercase if Path(f"{d}:\\").exists()]
+                return {"current": "", "parent": "", "home": home, "entries": drives, "recent": recent}
+            else:
+                p = Path.home()
 
     entries: list[str] = []
     try:
         for child in sorted(p.iterdir(), key=lambda c: c.name.lower()):
-            if child.is_dir() and not child.name.startswith("."):
-                entries.append(str(child))
+            try:
+                if child.is_dir() and not child.name.startswith("."):
+                    entries.append(str(child))
+            except OSError:
+                continue
     except OSError:
         pass
-    parent = str(p.parent) if p.parent != p else ""
-    return {"current": str(p), "parent": parent, "entries": entries[:120], "recent": recent}
+
+    if p.parent != p:
+        parent = str(p.parent)
+    else:
+        # On Windows, stepping up from C:\ goes back to drive-list root (""); on macOS/Linux, "/" is the top!
+        parent = ""
+    return {
+        "current": str(p),
+        "parent": parent,
+        "can_go_up": bool(parent) or (win and bool(str(p))),
+        "home": home,
+        "entries": entries[:120],
+        "recent": recent,
+    }
+
+
+@app.get("/api/fs/dirs")
+async def list_dirs(path: str = ""):
+    recent = daemon_runtime.store.get_recent_cwds()
+    return await asyncio.to_thread(_list_dirs_payload, path, recent)
 
 
 @app.get("/api/discover/sessions")

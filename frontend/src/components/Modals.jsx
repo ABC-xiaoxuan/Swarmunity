@@ -299,15 +299,46 @@ export function NewSessionModal({
             {showBrowser && (
               <div className="dir-browser">
                 <div className="dir-browser-head">
-                  <span className="mono muted-sm">{dirData.current || "选择目录"}</span>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    disabled={!dirData.current}
-                    onClick={() => loadDir(dirData.parent || "")}
-                  >
-                    ⬆ 上一级
-                  </button>
+                  <span className="mono muted-sm" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {dirData.current || "选择目录"}
+                  </span>
+                  <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                    {dirData.home && dirData.current !== dirData.home && (
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        onClick={() => {
+                          setCwd(dirData.home);
+                          loadDir(dirData.home);
+                        }}
+                      >
+                        🏠 主目录
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost"
+                      disabled={dirData.can_go_up === undefined ? !dirData.current : !dirData.can_go_up}
+                      onClick={() => {
+                        const target = dirData.parent || "";
+                        if (target) setCwd(target);
+                        loadDir(target);
+                      }}
+                    >
+                      ⬆ 上一级
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-primary"
+                      disabled={!dirData.current}
+                      onClick={() => {
+                        if (dirData.current) setCwd(dirData.current);
+                        setShowBrowser(false);
+                      }}
+                    >
+                      ✓ 选定
+                    </button>
+                  </div>
                 </div>
                 {(dirData.recent || []).length > 0 && (
                   <div className="dir-recent-bar">
@@ -327,18 +358,24 @@ export function NewSessionModal({
                   </div>
                 )}
                 <div className="dir-entries">
-                  {(dirData.entries || []).map((p) => (
-                    <div
-                      key={p}
-                      className="dir-entry"
-                      onClick={() => {
-                        setCwd(p);
-                        loadDir(p);
-                      }}
-                    >
-                      📁 {p}
+                  {(dirData.entries || []).length === 0 ? (
+                    <div className="muted-sm" style={{ padding: "10px 12px" }}>
+                      当前目录下无子文件夹，可直接点右上角「✓ 选定」使用此路径。
                     </div>
-                  ))}
+                  ) : (
+                    (dirData.entries || []).map((p) => (
+                      <div
+                        key={p}
+                        className="dir-entry"
+                        onClick={() => {
+                          setCwd(p);
+                          loadDir(p);
+                        }}
+                      >
+                        📁 {p}
+                      </div>
+                    ))
+                  )}
                 </div>
               </div>
             )}
