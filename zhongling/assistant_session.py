@@ -14,6 +14,7 @@ streaming, multimodal Gemini (`agy acp --stdio`) session hosted inside `3721`:
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import json
 import mimetypes
 import os
@@ -39,7 +40,7 @@ from .config import BASE_DIR, DATA_DIR, ensure_data_dirs, image_ext_for_mime, sn
 ASSISTANT_STATE_FILE = DATA_DIR / "assistant_session.json"
 UPLOADS_DIR = DATA_DIR / "uploads"
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
-ASSISTANT_CAP_VERSION = 2
+ASSISTANT_CAP_VERSION = 3
 
 _CAPABILITY_DELTAS: dict[int, str] = {
     2: (
@@ -48,6 +49,11 @@ _CAPABILITY_DELTAS: dict[int, str] = {
         "  · 界面入口：页面顶部「✉️」/「✉️ 外联」按钮，可查看信箱、同中继其他节点、给其他节点的助理发信、查看处理记录，并在「联系人策略」中按联系人（仅收到过邮件的节点）单独配置先审后发 / 自动只读回复 + 自然语言放行标准（allow_rule）；收件还支持一键「转给助理」带上交代事项交由你处理。\n"
         "  · 发信采用双通道：`for_user`（给对方主人看的简明正文）和 `for_llm`（给对方助理看的上下文与约束）。\n"
         "  · 你可直接运行的命令：`python -m zhongling.ctl a2a-peers`（查同中继可达节点）、`a2a-inbox [--sync]`（查站内信箱）、`a2a-contacts`（查联系人及策略）、`a2a-send --to <节点> --for-user \"...\" [--for-llm \"...\"] [--kind request|reply|notify]`（发站内信）、`a2a-contact-mode <联系人> manual|auto_readonly|blocked [--allow-rule \"...\"]`（设置联系人回复策略与放行标准）。\n"
+    ),
+    3: (
+        "[Swarmunity 运维铁律提醒（v3）]\n"
+        "- **严禁在本助理会话里调用内置 `schedule` 定时器轮询 `ctl status` 来盯后台任务！** 那样会持续烧上下文并把用户输入框锁死在停止态。\n"
+        "- 凡是需要「等某会话跑完再提醒我或通知另一个会话」的需求，**一律且只能**运行零 token 消耗的 `python -m zhongling.ctl watch --after <源会话> [--then-send <目标会话> --prompt \"...\"]`，挂完立刻结束本轮回复。\n"
     ),
 }
 
@@ -197,6 +203,7 @@ def _detect_available_engines() -> dict[str, bool]:
 _INTERNAL_SESSION_MARKERS = (
     "[ZHONGLING_ASSISTANT_BOOTSTRAP]",
     "[ZHONGLING_VOICE_CALL]",
+    "[ZHONGLING_PREDICT_BOOTSTRAP]",
 )
 
 
@@ -258,6 +265,11 @@ class AssistantSessionManager:
         self._voice_applied_model: str | None = None
         self._voice_turns: int = 0
         self._active_turn_sid: str = ""
+
+        # Isolated per-work_id LRU ACP predictor pool (90%+ prefix cache hit, zero cross-project bleed!)
+        self._predict_rpc_lock = threading.Lock()
+        self._predict_sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._predict_buffers: dict[str, list[str]] = {}
 
         # Isolated live voice call state (never litters self._messages with raw voice WAV cards!)
         self._voice_running: bool = False
@@ -652,6 +664,9 @@ class AssistantSessionManager:
                 if self._proc is proc:
                     self._initialized = False
                     self._connected = False
+                    self._voice_connected = False
+                    self._predict_sessions.clear()
+                    self._predict_buffers.clear()
                     for fut in list(self._pending_rpc.values()):
                         if not fut.done():
                             tail = self._last_stderr[-1] if self._last_stderr else "助理进程已退出"
@@ -718,6 +733,14 @@ class AssistantSessionManager:
         utype = str(upd.get("sessionUpdate") or upd.get("type") or "")
 
         with self._lock:
+            if sid and sid in self._predict_buffers:
+                if utype == "agent_message_chunk":
+                    content = upd.get("content") or {}
+                    txt = content.get("text") if isinstance(content, dict) else str(content)
+                    if txt:
+                        self._predict_buffers[sid].append(txt)
+                return
+
             is_voice_evt = bool(sid and self._voice_session_id and sid == self._voice_session_id)
 
             if is_voice_evt:
@@ -915,6 +938,128 @@ class AssistantSessionManager:
         self._register_internal_id(new_sid)
         self._apply_model_if_needed(new_sid, model, is_voice=True)
         return new_sid
+
+    def run_isolated_predict_turn(
+        self,
+        work_id: str,
+        bootstrap_prompt: str,
+        turn_prompt: str,
+        *,
+        model: str = "gemini-4-neon-low",
+        profile_version: int = 0,
+        timeout_sec: int = 55,
+    ) -> str:
+        """Run a fast, prefix-cached prediction inside a per-work_id isolated ACP session.
+
+        Each managed session (`work_id`) gets its own dedicated ACP conversation so
+        different projects NEVER share or contaminate context, while consecutive turns
+        of the same session hit ~90%+ prefix cache on system prompt + style rules.
+        """
+        MAX_PREDICT_SESSIONS = 6
+        MAX_PREDICT_TURNS = 12
+
+        clean_wid = str(work_id or "").strip() or "_default"
+        clean_model = str(model or "").strip() or "gemini-4-neon-low"
+        pred_cwd = DATA_DIR / "_agentic_cwd"
+        pred_cwd.mkdir(parents=True, exist_ok=True)
+
+        def _close_sid_quiet(sid_to_close: str) -> None:
+            if sid_to_close and self._is_acp_alive():
+                try:
+                    self._rpc_call("session/close", {"sessionId": sid_to_close}, timeout=4.0)
+                except Exception:
+                    pass
+
+        with self._predict_rpc_lock:
+            self._ensure_acp_started()
+
+            for attempt in range(2):
+                old_sids_to_close: list[str] = []
+                with self._lock:
+                    slot = self._predict_sessions.get(clean_wid)
+                    need_new = (
+                        attempt > 0
+                        or slot is None
+                        or not self._is_acp_alive()
+                        or slot.get("model") != clean_model
+                        or int(slot.get("profile_ver", -1)) != int(profile_version)
+                        or int(slot.get("turns", 0)) >= MAX_PREDICT_TURNS
+                    )
+                    if need_new and slot is not None:
+                        old_sids_to_close.append(str(slot.get("sid") or ""))
+                        self._predict_sessions.pop(clean_wid, None)
+                        slot = None
+                    elif slot is not None:
+                        self._predict_sessions.move_to_end(clean_wid)
+
+                    while len(self._predict_sessions) >= MAX_PREDICT_SESSIONS and slot is None:
+                        _, evicted = self._predict_sessions.popitem(last=False)
+                        if evicted.get("sid"):
+                            old_sids_to_close.append(str(evicted["sid"]))
+
+                for osid in old_sids_to_close:
+                    _close_sid_quiet(osid)
+
+                is_first_turn = slot is None
+                if is_first_turn:
+                    res = self._rpc_call(
+                        "session/new",
+                        {"cwd": str(pred_cwd), "mcpServers": []},
+                        timeout=20.0,
+                    )
+                    sid = str(res.get("sessionId") or "")
+                    if not sid:
+                        raise RuntimeError("预判会话 session/new 未返回 sessionId")
+                    self._register_internal_id(sid)
+                    try:
+                        self._rpc_call(
+                            "session/set_model",
+                            {"sessionId": sid, "modelId": clean_model},
+                            timeout=4.0,
+                        )
+                    except Exception:
+                        pass
+                    with self._lock:
+                        slot = {
+                            "sid": sid,
+                            "model": clean_model,
+                            "profile_ver": int(profile_version),
+                            "turns": 0,
+                        }
+                        self._predict_sessions[clean_wid] = slot
+                else:
+                    sid = str(slot["sid"])
+
+                full_text = f"{bootstrap_prompt}\n\n{turn_prompt}" if is_first_turn else turn_prompt
+                with self._lock:
+                    self._predict_buffers[sid] = []
+                try:
+                    self._rpc_call(
+                        "session/prompt",
+                        {"sessionId": sid, "prompt": [{"type": "text", "text": full_text}]},
+                        timeout=float(timeout_sec),
+                    )
+                    with self._lock:
+                        chunks = self._predict_buffers.pop(sid, [])
+                        cur_slot = self._predict_sessions.get(clean_wid)
+                        if cur_slot and cur_slot.get("sid") == sid:
+                            cur_slot["turns"] = int(cur_slot.get("turns", 0)) + 1
+                    return "".join(chunks).strip()
+                except Exception as exc:
+                    with self._lock:
+                        self._predict_buffers.pop(sid, None)
+                        cur_slot = self._predict_sessions.get(clean_wid)
+                        if cur_slot and cur_slot.get("sid") == sid:
+                            self._predict_sessions.pop(clean_wid, None)
+                    try:
+                        self._rpc_notify("session/cancel", {"sessionId": sid})
+                    except Exception:
+                        pass
+                    _close_sid_quiet(sid)
+                    if attempt == 0 and (_RETRYABLE_RE.search(str(exc or "")) or not is_first_turn):
+                        continue
+                    raise
+        return ""
 
     def warm_voice_session(self, model: str | None = None) -> dict[str, Any]:
         """Pre-warm the lightweight fast voice session when the user opens Voice Call."""

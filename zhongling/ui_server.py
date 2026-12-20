@@ -669,6 +669,7 @@ async def lifespan(_app: FastAPI):
     style_mgr = StyleMemoryManager(
         daemon_url_fn=_get_daemon_url,
         engine_cfg_fn=lambda: assistant_mgr.get_engine_config() if assistant_mgr else {},
+        acp_predict_fn=assistant_mgr.run_isolated_predict_turn,
     )
     voice_mgr = VoiceManager()
     watcher_mgr = WatcherManager(

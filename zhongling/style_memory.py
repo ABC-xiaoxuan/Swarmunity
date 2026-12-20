@@ -26,7 +26,7 @@ from typing import Any
 
 import httpx
 
-from .agentic import _has_agy_exe, run_structured_llm
+from .agentic import _has_agy_exe, _try_parse_json_str, _unwrap_payload, run_structured_llm
 from .config import DAEMON_URL, DATA_DIR, DEFAULT_AGENTIC_MODEL, ensure_data_dirs
 
 STYLE_DIR = DATA_DIR / "style_memory"
@@ -39,12 +39,16 @@ SNAPSHOTS_DIR = STYLE_DIR / "snapshots"
 
 MAX_ACTIVE_RULES = 60
 MAX_ACTIVE_EXEMPLARS = 30
-AUTO_MILESTONE_EVERY_REVIEWS = 6
+AUTO_MILESTONE_EVERY_REVIEWS = 12
+AUTO_LEARN_MIN_FEEDBACK = 25
+AUTO_PREDICT_STALE_HOURS = 18
+AUTO_PREDICT_DISMISS_STREAK_LIMIT = 2
+DEFAULT_PREDICT_MODEL = "gemini-4-neon-low"
 
 DEFAULT_STYLE_CONFIG: dict[str, Any] = {
     "auto_predict": True,
     "auto_learn": True,
-    "learn_interval_hours": 6,
+    "learn_interval_hours": 24,
     "predict_model": "",
 }
 
@@ -337,12 +341,13 @@ def _dedup_append_str(existing: list[str], additions: list[str], limit: int = 30
 
 
 class StyleMemoryManager:
-    def __init__(self, daemon_url_fn=None, engine_cfg_fn=None) -> None:
+    def __init__(self, daemon_url_fn=None, engine_cfg_fn=None, acp_predict_fn=None) -> None:
         ensure_data_dirs()
         STYLE_DIR.mkdir(parents=True, exist_ok=True)
         SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
         self._daemon_url_fn = daemon_url_fn or (lambda: DAEMON_URL)
         self._engine_cfg_fn = engine_cfg_fn
+        self._acp_predict_fn = acp_predict_fn
         self._id_recorder = _InternalIdRecorder(self._daemon_url_fn)
         self._lock = threading.RLock()
         self._profile: dict[str, Any] = self._load_profile()
@@ -395,6 +400,11 @@ class StyleMemoryManager:
                 cfg = dict(DEFAULT_STYLE_CONFIG)
                 if isinstance(raw.get("config"), dict):
                     cfg.update(raw["config"])
+                # One-time migration: relax old aggressive 6h auto-learn default to 24h
+                if not raw.get("config_cadence_v2"):
+                    if int(cfg.get("learn_interval_hours") or 6) == 6:
+                        cfg["learn_interval_hours"] = 24
+                    raw["config_cadence_v2"] = True
                 stats = dict(base["stats"])
                 if isinstance(raw.get("stats"), dict):
                     stats.update(raw["stats"])
@@ -500,9 +510,9 @@ class StyleMemoryManager:
 
     # --- Model & Engine Resolution ---
 
-    def _resolve_engine_and_models(self) -> tuple[bool, str, str]:
+    def _resolve_engine_and_models(self, *, for_predict: bool = False) -> tuple[bool, str, str]:
         """Return (prefer_codex, agy_model, codex_model)."""
-        agy_model = self._resolve_model()
+        agy_model = self._resolve_model(for_predict=for_predict)
         prefer_codex = not _has_agy_exe()
         codex_model = ""
         if self._engine_cfg_fn is not None:
@@ -515,11 +525,13 @@ class StyleMemoryManager:
                 pass
         return prefer_codex, agy_model, codex_model
 
-    def _resolve_model(self) -> str:
+    def _resolve_model(self, *, for_predict: bool = False) -> str:
         with self._lock:
             pm = str((self._profile.get("config") or {}).get("predict_model") or "").strip()
         if pm:
             return pm
+        if for_predict:
+            return DEFAULT_PREDICT_MODEL
         try:
             with httpx.Client(trust_env=False, timeout=5.0) as c:
                 r = c.get(f"{self._daemon_url_fn()}/api/preferences")
@@ -1113,18 +1125,22 @@ class StyleMemoryManager:
                     snippet = txt[:750]
                 recent_lines.append(f"[{role}] {snippet}")
 
-            # Prefix-cache-friendly layout:
-            # 1) Static global instructions + stable style profile FIRST (byte-identical across sessions -> hits Prefix Cache!)
-            # 2) Dynamic per-session recall, notes & recent messages LAST
+            # Prefix-cache-friendly & project-isolated split:
+            # 1) `bootstrap_prompt` (sent ONCE per isolated per-work_id ACP session) holds static rules + style profile + THIS session's recall
+            # 2) `turn_prompt` (sent each turn) holds ONLY THIS session's latest notes & recent messages
+            with self._lock:
+                prof_ver = int(self._profile.get("version") or 0)
             static_style_prefix = self.build_static_style_prefix()
             session_recall = self.build_session_context_recall(
                 work_id=work_id,
                 project=str(item.get("project") or ""),
             )
-            prompt = f"""你是用户的个人多 Agent 思维预测副驾。请站在用户本人的视角完成两件事：
+            bootstrap_prompt = f"""[ZHONGLING_PREDICT_BOOTSTRAP]
+你是用户的个人多 Agent 思维预测副驾（仅服务于单一指定会话，绝不混入其他项目）。每轮请站在用户本人的视角完成两件事：
 1) 顺手提炼该会话的**一句话外层卡片战报**（`recap_one_line`，<=24字）与 **2~3 句干货备忘**（`recap_paragraph`），写清刚完成什么、现在卡在哪或等你拍板啥（不要空话）；
 2) 判断当前这个会话**下一步怎么走最有效**。
-不要调用任何工具，直接按 JSON Schema 输出。
+严禁调用任何工具！每轮只输出一个合法 JSON 对象（不要 Markdown 围栏或额外解释文字），字段严格为：
+{{"recap_one_line":"...","recap_paragraph":"...","decision":"reply|park|skip","park_reason":"...","suggestions":[{{"text":"...","reason":"...","confidence":0.85}}]}}
 
 【核心心法：追求「有效」而非「安全」；不怕猜错，越错越要大胆猜！】
 1. **猜错零成本，保守才致命**：你猜错了用户直接忽略或自己打字，没有任何损失；但如果你为了“稳妥不错”去猜“先摸底/先跑诊断/挑最稳的/先别改代码/再确认一下”，虽然安全，却对推进毫无价值！
@@ -1140,32 +1156,52 @@ class StyleMemoryManager:
 4. **绝不问 Agent 刚刚已经明确写出来或已经做完的事！** 动笔前完整核对最后一条 Agent 回复。
 5. **严禁把其他项目的专有名词乱塞进当前会话**，风格档案只用于判断取舍力度与第一性原理视角。
 
-【用户长期稳定风格档案（跨会话复用）】
+【用户长期稳定风格档案】
 {static_style_prefix}
+{f'{chr(10)}【本项目/本会话历史记忆召回】{chr(10)}{session_recall}' if session_recall else ''}"""
 
----
-【以下为本次需要分析的具体会话】
+            turn_prompt = f"""---
+【本轮需要分析的当前会话状态（仅针对本会话）】
 - 标题：{item.get('title', '')} | 项目：{item.get('project', '')} | 引擎：{item.get('source_type', '')} | 目录：{item.get('cwd', '')}
 - 当前状态：{item.get('state', '')} ({item.get('attention_reason', '')})
-{f'{chr(10)}【本项目/本会话历史记忆召回】{chr(10)}{session_recall}' if session_recall else ''}
 
 【用户为本会话记的笔记与草稿】
 {chr(10).join(notes_parts) if notes_parts else '（暂无笔记或草稿）'}
 
 【最近对话记录（请完整阅读最后一条 Agent 回复）】
 {chr(10).join(recent_lines)}
-"""
-            prefer_codex, agy_model, codex_model = self._resolve_engine_and_models()
-            res = run_structured_llm(
-                prompt,
-                PREDICT_SCHEMA,
-                self._id_recorder,
-                model=agy_model,
-                timeout_sec=55,
-                expected_keys=("decision", "suggestions"),
-                prefer_codex=prefer_codex,
-                codex_model=codex_model,
-            )
+
+请不要调用工具，直接输出严格 JSON 对象（含 recap_one_line / recap_paragraph / decision / park_reason / suggestions）。"""
+
+            prefer_codex, agy_model, codex_model = self._resolve_engine_and_models(for_predict=True)
+            res: dict[str, Any] | None = None
+            if not prefer_codex and self._acp_predict_fn is not None:
+                try:
+                    raw_reply = self._acp_predict_fn(
+                        work_id,
+                        bootstrap_prompt,
+                        turn_prompt,
+                        model=agy_model,
+                        profile_version=prof_ver,
+                        timeout_sec=55,
+                    )
+                    parsed_acp = _try_parse_json_str(raw_reply or "")
+                    if parsed_acp:
+                        res = _unwrap_payload(parsed_acp, expected_keys=("decision", "suggestions"))
+                except Exception:
+                    res = None
+
+            if res is None:
+                res = run_structured_llm(
+                    f"{bootstrap_prompt}\n\n{turn_prompt}",
+                    PREDICT_SCHEMA,
+                    self._id_recorder,
+                    model=agy_model,
+                    timeout_sec=55,
+                    expected_keys=("decision", "suggestions"),
+                    prefer_codex=prefer_codex,
+                    codex_model=codex_model,
+                )
             recap_one = str(res.get("recap_one_line") or "").strip()[:60]
             recap_para = str(res.get("recap_paragraph") or "").strip()[:260]
             decision = str(res.get("decision") or "skip").strip().lower()
@@ -1897,6 +1933,14 @@ class StyleMemoryManager:
 
     # --- Background Silent Loop ---
 
+    def _has_dismiss_streak(self, work_id: str, limit: int = AUTO_PREDICT_DISMISS_STREAK_LIMIT) -> bool:
+        """Skip silent auto-predict on sessions the user explicitly dismissed consecutively."""
+        if limit <= 0:
+            return False
+        fb = self._read_feedback_lines()
+        recent = [x for x in reversed(fb) if str(x.get("work_id") or "") == work_id][:limit]
+        return len(recent) >= limit and all(x.get("outcome") == "dismissed" for x in recent)
+
     def _background_loop(self) -> None:
         if self._stop_evt.wait(10.0):
             return
@@ -1907,7 +1951,7 @@ class StyleMemoryManager:
                     cfg = dict(self._profile.get("config") or DEFAULT_STYLE_CONFIG)
                     auto_predict = bool(cfg.get("auto_predict", True))
                     auto_learn = bool(cfg.get("auto_learn", True))
-                    interval_sec = max(1, int(cfg.get("learn_interval_hours") or 6)) * 3600
+                    interval_sec = max(1, int(cfg.get("learn_interval_hours") or 24)) * 3600
                     prof_ver = int(self._profile.get("version") or 0)
                     last_learned_iso = str((self._profile.get("stats") or {}).get("last_learned_at") or "")
                     fb_cursor = int(self._profile.get("learned_feedback_cursor") or 0)
@@ -1924,7 +1968,7 @@ class StyleMemoryManager:
                         except Exception:
                             elapsed = 999999.0
                     unlearned_fb = max(0, len(self._read_feedback_lines()) - fb_cursor)
-                    if prof_ver == 0 or elapsed >= interval_sec or unlearned_fb >= 6:
+                    if prof_ver == 0 or elapsed >= interval_sec or unlearned_fb >= AUTO_LEARN_MIN_FEEDBACK:
                         self.trigger_learn(force_full=False)
 
                 if auto_predict:
@@ -1944,6 +1988,16 @@ class StyleMemoryManager:
                                     continue
                                 if int(it.get("message_count") or 0) <= 0:
                                     continue
+                                # Skip stale waiting sessions untouched for >18h (user can still click Refresh anytime)
+                                upd_iso = str(it.get("updated_at") or "").strip()
+                                if upd_iso:
+                                    try:
+                                        s_iso = upd_iso[:-1] + "+00:00" if upd_iso.endswith("Z") else upd_iso
+                                        age_h = (now - datetime.fromisoformat(s_iso).timestamp()) / 3600.0
+                                        if age_h > AUTO_PREDICT_STALE_HOURS:
+                                            continue
+                                    except Exception:
+                                        pass
                                 wid = str(it.get("work_id") or "")
                                 tkey = _turn_key_for_item(it)
                                 with self._lock:
@@ -1953,6 +2007,8 @@ class StyleMemoryManager:
                                 if cached and cached.get("turn_key") == tkey:
                                     continue
                                 if busy or time.monotonic() < fail_until:
+                                    continue
+                                if self._has_dismiss_streak(wid):
                                     continue
                                 with self._lock:
                                     self._predicting_ids.add(wid)
