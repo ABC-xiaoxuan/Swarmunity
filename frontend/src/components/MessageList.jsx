@@ -57,19 +57,22 @@ function extractResultPaths(rawText) {
   };
 
   // 1) Codex file citations
-  for (const m of cleaned.matchAll(/:codex-file-citation\{[^}\n]*path=["']([^"'\n]+)["'][^}\n]*\}/gi)) {
-    push(m[1]);
-  }
-  // 2) file:// URLs
-  for (const m of cleaned.matchAll(/file:\/\/\/[^\s<>"'`)\]]+/gi)) {
-    push(m[0]);
-  }
+  let rest = cleaned.replace(/:codex-file-citation\{[^}\n]*path=["']([^"'\n]+)["'][^}\n]*\}/gi, (_, p) => {
+    push(p);
+    return " ";
+  });
+  // 2) file:// URLs (strip matched spans so raw drive/POSIX regexes don't re-match `e:///...` or `/Users/...`)
+  rest = rest.replace(/file:\/\/\/[^\s<>"'`)\]]+/gi, (m) => {
+    push(m);
+    return " ";
+  });
   // 3) Raw Windows drive paths ending in viewable media/report extension
-  for (const m of cleaned.matchAll(/[a-zA-Z]:[\\/][^\s<>"'`)\]*|?,;]+\.(?:exr|hdr|pfm|png|jpe?g|webp|gif|bmp|tiff?|html?|mp4|webm|svg)/gi)) {
-    push(m[0]);
-  }
+  rest = rest.replace(/(?<![a-zA-Z])[a-zA-Z]:[\\/][^\s<>"'`)\]*|?,;]+\.(?:exr|hdr|pfm|png|jpe?g|webp|gif|bmp|tiff?|html?|mp4|webm|svg)/gi, (m) => {
+    push(m);
+    return " ";
+  });
   // 4) Raw macOS/Linux POSIX absolute paths ending in viewable media/report extension
-  for (const m of cleaned.matchAll(/(?:^|[\s"'`(\[=,:;])(\/(?:Users|home|Volumes|opt|srv|workspace|workspaces|projects|tmp|var|mnt|data)\/[^\s<>"'`)\]*|?,;]+\.(?:exr|hdr|pfm|png|jpe?g|webp|gif|bmp|tiff?|html?|mp4|webm|svg))/gi)) {
+  for (const m of rest.matchAll(/(?:^|[\s"'`(\[=,:;])(\/(?:Users|home|Volumes|opt|srv|workspace|workspaces|projects|tmp|var|mnt|data)\/[^\s<>"'`)\]*|?,;]+\.(?:exr|hdr|pfm|png|jpe?g|webp|gif|bmp|tiff?|html?|mp4|webm|svg))/gi)) {
     push(m[1]);
   }
   return out;
@@ -486,8 +489,10 @@ export function MessageList({
               }}
             >
               <summary className="older-turns-summary">
-                📜 展开查看更早的 {Math.max(olderMsgs.length, Math.max(0, totalMessages - latestMsgs.length))} 条历史对话
-                {loadingOlder ? "（加载中…）" : ""}
+                {hasMoreOlder
+                  ? `📜 展开按需加载更早的 ${Math.max(olderMsgs.length, Math.max(0, totalMessages - latestMsgs.length))} 条历史（当前仅载入最近 ${messages.length} 条）`
+                  : `📜 展开查看更早的 ${Math.max(olderMsgs.length, Math.max(0, totalMessages - latestMsgs.length))} 条历史对话`}
+                {loadingOlder ? " · 加载中…" : ""}
               </summary>
               <div className="older-turns-list">
                 {loadingOlder && (

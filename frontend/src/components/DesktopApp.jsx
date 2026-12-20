@@ -554,7 +554,11 @@ export function DesktopApp({
             className="topbar-icon-btn"
             disabled={reloadingUi}
             onClick={onReloadUi}
-            title="安全重新加载 Web UI（不打断底层 3722 任务）"
+            title={
+              remoteMode
+                ? "刷新当前页面（远程模式仅刷新浏览器，不重启家里主机 3721）"
+                : "安全重新加载 Web UI（不打断底层 3722 任务）"
+            }
           >
             {reloadingUi ? "…" : "🔄"}
           </button>

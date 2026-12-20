@@ -81,11 +81,14 @@ export default function App() {
   const pendingRefetchWorkRef = useRef(null);
   const fullLoadedWorkIdRef = useRef(null);
   const lastFetchedCountRef = useRef(-1);
+  const lastSnapCountRef = useRef(-1);
+  const latestSnapRef = useRef(null);
   const lastStreamResyncRef = useRef(0);
   const lastWatchersSigRef = useRef("");
   const lastA2ASigRef = useRef("");
   const lastPredSigRef = useRef("");
   const lastChatMsgsSigRef = useRef("");
+  const lastChatStreamSigRef = useRef("");
   const lastRadarSigRef = useRef("");
 
   useEffect(() => {
@@ -140,6 +143,10 @@ export default function App() {
         fullLoadedWorkIdRef.current = workId;
       }
       lastFetchedCountRef.current = Number(detail.total_messages ?? (detail.messages || []).length);
+      const snapItem = (latestSnapRef.current?.items || []).find((i) => i.work_id === workId);
+      if (snapItem && typeof snapItem.message_count === "number") {
+        lastSnapCountRef.current = snapItem.message_count;
+      }
       setSessionDetail(detail);
     } catch (err) {
       if (selectedWorkIdRef.current === workId) {
@@ -166,6 +173,7 @@ export default function App() {
   const applySnapshot = useCallback(
     (snap, isInitial = false) => {
       if (!snap) return;
+      latestSnapRef.current = snap;
       setSnapshot(snap);
 
       const parts = [];
@@ -239,7 +247,12 @@ export default function App() {
               lastStreamResyncRef.current = Date.now();
               fetchSessionMessages(curWid);
             }
-          } else if (item.message_count !== lastFetchedCountRef.current) {
+          } else if (
+            lastSnapCountRef.current >= 0
+              ? item.message_count !== lastSnapCountRef.current
+              : item.message_count !== lastFetchedCountRef.current
+          ) {
+            lastSnapCountRef.current = item.message_count;
             fetchSessionMessages(curWid);
           }
         }
@@ -321,10 +334,27 @@ export default function App() {
 
       if (cancelled) return;
       es = new EventSource(appUrl("/api/events"));
+      let pendingSnap = null;
+      let snapTimer = null;
+      let lastSnapTs = 0;
+      const flushSnap = () => {
+        snapTimer = null;
+        if (cancelled || !pendingSnap) return;
+        const s = pendingSnap;
+        pendingSnap = null;
+        lastSnapTs = Date.now();
+        applySnapshot(s, false);
+      };
       es.addEventListener("snapshot", (ev) => {
         setConnected(true);
         try {
-          applySnapshot(JSON.parse(ev.data), false);
+          pendingSnap = JSON.parse(ev.data);
+          const elapsed = Date.now() - lastSnapTs;
+          if (elapsed >= 160 && !snapTimer) {
+            flushSnap();
+          } else if (!snapTimer) {
+            snapTimer = setTimeout(flushSnap, Math.max(40, 160 - elapsed));
+          }
         } catch (_) {}
       });
       es.addEventListener("daemon_status", (ev) => {
@@ -337,11 +367,18 @@ export default function App() {
         } catch (_) {}
       });
       es.onerror = () => setConnected(false);
+      return () => {
+        if (snapTimer) clearTimeout(snapTimer);
+      };
     }
 
-    boot();
+    let stopCoalesce = null;
+    boot().then((fn) => {
+      if (typeof fn === "function") stopCoalesce = fn;
+    });
     return () => {
       cancelled = true;
+      if (stopCoalesce) stopCoalesce();
       if (es) es.close();
     };
   }, [applySnapshot, fetchSessionMessages, toast]);
@@ -539,6 +576,8 @@ export default function App() {
     fullLoadedWorkIdRef.current = null;
     setLoadingOlderMessages(false);
     lastFetchedCountRef.current = -1;
+    const snapItem = (latestSnapRef.current?.items || []).find((i) => i.work_id === workId);
+    lastSnapCountRef.current = snapItem && typeof snapItem.message_count === "number" ? snapItem.message_count : -1;
     fetchSessionMessages(workId);
   };
 
@@ -554,7 +593,16 @@ export default function App() {
     }
     const running = Boolean(data.running);
     setChatBusy(running);
-    setChatStreaming(data.streaming_message || null);
+    const sm = data.streaming_message || null;
+    const smTools = Array.isArray(sm?.tools) ? sm.tools : [];
+    const lastTool = smTools[smTools.length - 1];
+    const smSig = sm
+      ? `${sm.id || ""}:${String(sm.content || "").length}:${smTools.length}:${lastTool?.id || ""}:${lastTool?.status || ""}:${sm.created_at || ""}`
+      : "";
+    if (smSig !== lastChatStreamSigRef.current) {
+      lastChatStreamSigRef.current = smSig;
+      setChatStreaming(sm);
+    }
     setChatStatusDetail(data.status_detail || "");
     prevChatBusyRef.current = running;
   }, []);
@@ -645,11 +693,12 @@ export default function App() {
     return () => clearInterval(timer);
   }, [watchers.length, applyChatState, applySnapshot]);
 
-  // Live streaming poll ONLY while Zhongling Assistant is actively generating (faster 220ms during voice calls!)
+  // Live streaming poll ONLY while Zhongling Assistant is actively generating (faster 220ms during voice calls; slow 2.5s when background timer-sleeping or drawer closed!)
   useEffect(() => {
     if (!chatBusy) return;
     let alive = true;
-    const intervalMs = voiceCallOpen ? 220 : 450;
+    const isTimerSleeping = String(chatStatusDetail || "").includes("定时等待");
+    const intervalMs = voiceCallOpen ? 220 : !isTimerSleeping && (chatOpen || isMobile) ? 450 : 2500;
     const timer = setInterval(async () => {
       try {
         const data = await api("/api/chat");
@@ -671,7 +720,7 @@ export default function App() {
       alive = false;
       clearInterval(timer);
     };
-  }, [chatBusy, voiceCallOpen, applyChatState, applySnapshot]);
+  }, [chatBusy, voiceCallOpen, chatOpen, isMobile, chatStatusDetail, applyChatState, applySnapshot, refreshWatchers, refreshBrandAndEngine]);
 
   const openChat = async () => {
     setSelectedWorkId(null);
