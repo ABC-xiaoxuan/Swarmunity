@@ -139,25 +139,49 @@ def _try_parse_json_str(s: str) -> dict[str, Any] | None:
     return None
 
 
+_WRAPPER_KEYS = (
+    "structured_output",
+    "structuredOutput",
+    "result",
+    "response",
+    "text",
+    "output",
+    "content",
+    "message",
+    "data",
+)
+
+
 def _unwrap_payload(obj: dict[str, Any], expected_keys: tuple[str, ...] | None = None) -> dict[str, Any] | None:
     target_keys = expected_keys or ("recap_one_line", "current_status_note", "reply", "actions")
-    if any(k in obj for k in target_keys):
-        return obj
-    for key in ("structured_output", "structuredOutput", "result", "response", "text", "output", "content", "message", "data"):
+    self_hits = sum(1 for k in target_keys if k in obj)
+
+    best_nested: dict[str, Any] | None = None
+    best_nested_hits = 0
+    for key in _WRAPPER_KEYS:
         val = obj.get(key)
+        candidate: dict[str, Any] | None = None
         if isinstance(val, dict):
-            nested = _unwrap_payload(val, expected_keys=expected_keys)
-            if nested:
-                return nested
+            candidate = _unwrap_payload(val, expected_keys=expected_keys)
         elif isinstance(val, str) and val.strip():
             parsed = _try_parse_json_str(val)
             if parsed:
-                nested = _unwrap_payload(parsed, expected_keys=expected_keys)
-                if nested:
-                    return nested
-            if key in ("result", "response", "text", "output") and expected_keys is None:
-                return {"reply": val.strip()}
-    return None
+                candidate = _unwrap_payload(parsed, expected_keys=expected_keys)
+            elif key in ("result", "response", "text", "output") and expected_keys is None and self_hits == 0:
+                candidate = {"reply": val.strip()}
+        if candidate is not None:
+            cand_hits = sum(1 for k in target_keys if k in candidate)
+            if cand_hits > best_nested_hits or (cand_hits == best_nested_hits and best_nested is None):
+                best_nested = candidate
+                best_nested_hits = cand_hits
+
+    # Prefer nested payload when it matches at least as many target keys as the outer envelope,
+    # preventing outer CLI wrapper keys (e.g. {"status": "success", "structured_output": {...}}) from hijacking unwrap.
+    if best_nested is not None and best_nested_hits >= self_hits and (best_nested_hits > 0 or self_hits == 0):
+        return best_nested
+    if self_hits > 0:
+        return obj
+    return best_nested
 
 
 def _extract_json_from_agy_output(

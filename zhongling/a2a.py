@@ -729,8 +729,6 @@ class A2AManager:
             expected_keys=(
                 "policy_passed",
                 "policy_reason",
-                "status",
-                "expect_reply",
                 "for_user",
                 "for_llm",
                 "note_for_my_owner",

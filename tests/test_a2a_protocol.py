@@ -279,3 +279,51 @@ def test_per_contact_allow_rule_blocks_auto_send_when_policy_fails(tmp_path: Pat
     st2 = mgr.get_state()
     assert st2["threads"][0]["messages"][0]["local_status"] == "handed_off"
     assert any(a["action"] == "handoff" for a in st2["activity_log"])
+
+
+def test_agentic_unwrap_payload_not_hijacked_by_outer_status_envelope():
+    from zhongling.agentic import _extract_json_from_agy_output, _unwrap_payload
+
+    inner = {
+        "policy_passed": True,
+        "policy_reason": "符合普通问候放行标准",
+        "status": "answered",
+        "expect_reply": False,
+        "for_user": "你好，已收到！",
+        "for_llm": "Greeting acknowledged.",
+        "note_for_my_owner": "",
+    }
+
+    # Case 1: outer agy JSON envelope with top-level "status" + "structured_output" dict
+    envelope_structured = {
+        "status": "success",
+        "conversation_id": "conv-123",
+        "structured_output": inner,
+    }
+    unwrapped = _unwrap_payload(
+        envelope_structured,
+        expected_keys=("policy_passed", "policy_reason", "status", "for_user", "for_llm"),
+    )
+    assert unwrapped == inner
+
+    # Case 2: outer agy JSON envelope with top-level "status" + stringified JSON inside "result"
+    envelope_result = {
+        "status": "success",
+        "conversation_id": "conv-456",
+        "result": json.dumps(inner, ensure_ascii=False),
+    }
+    parsed, conv_id = _extract_json_from_agy_output(
+        json.dumps(envelope_result, ensure_ascii=False),
+        expected_keys=("policy_passed", "policy_reason", "status", "for_user", "for_llm"),
+    )
+    assert conv_id == "conv-456"
+    assert parsed == inner
+
+    # Case 3: direct unwrapped payload still returns intact even if it contains non-JSON "content"/"text"
+    direct = {
+        "policy_passed": True,
+        "policy_reason": "ok",
+        "for_user": "hello",
+        "content": "plain text field",
+    }
+    assert _unwrap_payload(direct, expected_keys=("policy_passed", "for_user")) == direct
