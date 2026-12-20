@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api, fmtRelative, getBrandAssets } from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
+import { useIsMobile } from "../hooks/useMediaQuery";
 
 const MODE_LABELS = {
   manual: "先审后发（默认）",
@@ -41,11 +42,23 @@ const ACTOR_LABELS = {
   system: "⚙️ 协议系统",
 };
 
-export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffToAssistant, undercover = false, brandConfig = null, toast }) {
+export function A2AMailModal({
+  open,
+  onClose,
+  a2aState,
+  onRefreshA2A,
+  onHandoffToAssistant,
+  undercover = false,
+  brandConfig = null,
+  toast,
+}) {
+  const isCompact = useIsMobile(720);
   const brand = getBrandAssets(undercover, brandConfig);
   const assistantLabel = undercover || !brand?.name || brand.name === "Swarmunity" ? "助理" : brand.name;
+
   const [tab, setTab] = useState("inbox"); // "inbox" | "compose" | "contacts" | "activity"
   const [selectedThreadId, setSelectedThreadId] = useState("");
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [expandedLlmIds, setExpandedLlmIds] = useState({});
   const [peers, setPeers] = useState([]);
   const [peersLoading, setPeersLoading] = useState(false);
@@ -84,6 +97,7 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
 
   useEffect(() => {
     if (!open) return;
+    setMobileDetailOpen(false);
     onRefreshA2A?.();
     setPeersLoading(true);
     api("/api/a2a/peers")
@@ -108,13 +122,14 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
     }
   }, [open, activeThread?.thread_id]);
 
-  // Only mark thread read when user is actually viewing the inbox tab and thread has unread mail
+  // Only mark thread read when user is actually viewing that thread in the inbox
+  const viewingActiveThread = open && tab === "inbox" && Boolean(activeThread) && (!isCompact || mobileDetailOpen);
   useEffect(() => {
-    if (!open || tab !== "inbox" || !activeThread || !(activeThread.unread_count > 0)) return;
+    if (!viewingActiveThread || !(activeThread.unread_count > 0)) return;
     api(`/api/a2a/threads/${encodeURIComponent(activeThread.thread_id)}/read`, { method: "POST" })
       .then(() => onRefreshA2A?.())
       .catch(() => {});
-  }, [open, tab, activeThread?.thread_id, activeThread?.unread_count]);
+  }, [viewingActiveThread, activeThread?.thread_id, activeThread?.unread_count]);
 
   if (!open) return null;
 
@@ -163,6 +178,7 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
       await onRefreshA2A?.();
       setSelectedThreadId(res.thread_id || "");
       setTab("inbox");
+      if (isCompact) setMobileDetailOpen(true);
       toast?.(res.pushed ? `✉️ 已实时送达 ${newTo.trim()}` : `✉️ 已存入中继离线信箱（等待 ${newTo.trim()} 上线）`);
     } catch (err) {
       toast?.(`发送失败：${err.message}`, "error");
@@ -268,384 +284,319 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
     setExpandedLlmIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const openThread = (tid) => {
+    setSelectedThreadId(tid);
+    setTab("inbox");
+    if (isCompact) setMobileDetailOpen(true);
+  };
+
+  const renderThreadList = () => (
+    <div className="a2a-thread-list">
+      {threads.map((t) => {
+        const active = !isCompact && activeThread?.thread_id === t.thread_id;
+        return (
+          <button
+            key={t.thread_id}
+            type="button"
+            className={`a2a-thread-item ${active ? "is-active" : ""} ${t.unread_count > 0 ? "has-unread" : ""}`}
+            onClick={() => openThread(t.thread_id)}
+          >
+            <div className="a2a-thread-top">
+              <span className="a2a-thread-peer">{t.peer_key}</span>
+              <span className="a2a-thread-time">{t.last_at ? fmtRelative(t.last_at) : ""}</span>
+            </div>
+            <div className="a2a-thread-preview">{t.last_preview || "（无摘要）"}</div>
+            <div className="a2a-thread-meta">
+              <span>{KIND_LABELS[t.last_kind] || t.last_kind} · {t.message_count} 条</span>
+              {t.unread_count > 0 ? (
+                <span className="a2a-unread-pill">{t.unread_count} 新</span>
+              ) : isCompact ? (
+                <span className="a2a-chev">›</span>
+              ) : null}
+            </div>
+          </button>
+        );
+      })}
+    </div>
+  );
+
+  const renderThreadDetail = () => {
+    if (!activeThread) return null;
+    return (
+      <div className="a2a-detail-pane">
+        <div className="a2a-detail-head">
+          <div className="a2a-detail-peer-row">
+            {isCompact && (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                onClick={() => setMobileDetailOpen(false)}
+              >
+                ← 返回
+              </button>
+            )}
+            <strong className="a2a-detail-peer">{activeThread.peer_address || activeThread.peer_key}</strong>
+            <span className="a2a-hop-pill">
+              {activeThread.last_hop}/{activeThread.max_hops}
+            </span>
+          </div>
+          {activeThread.contact ? (
+            <label className="a2a-policy-inline">
+              <span>策略</span>
+              <select
+                value={activeThread.contact.reply_mode}
+                disabled={updatingContact === activeThread.contact.contact_key}
+                onChange={(e) => handleChangeContactMode(activeThread.contact.contact_key, e.target.value)}
+              >
+                <option value="manual">先审后发</option>
+                <option value="auto_readonly">自动只读</option>
+                <option value="blocked">拉黑拒收</option>
+              </select>
+            </label>
+          ) : (
+            <span className="a2a-sub-hint">收到对方回信后可配置自动回复</span>
+          )}
+        </div>
+
+        <div className="a2a-msg-scroll">
+          {(activeThread.messages || []).map((m) => {
+            const env = m.envelope || {};
+            const isOut = m.direction === "out";
+            const hasSeparateLlm = Boolean(m.for_llm && m.for_llm !== m.for_user);
+            const llmOpen = Boolean(expandedLlmIds[m.id]);
+            return (
+              <div key={m.id} className={`a2a-msg-card ${isOut ? "is-out" : "is-in"}`}>
+                <div className="a2a-msg-meta">
+                  <div className="a2a-msg-badges">
+                    <strong>
+                      {isOut
+                        ? m.source === "auto_assistant"
+                          ? `⚡ ${assistantLabel}自动回复`
+                          : m.source === "assistant_ctl"
+                          ? `💬 ${assistantLabel}代发`
+                          : "我方发信"
+                        : `${env.from || m.contact_key}`}
+                    </strong>
+                    <span className="tag-chip">{KIND_LABELS[env.kind] || env.kind}</span>
+                    {env.meta?.status && <span className="tag-chip">{env.meta.status}</span>}
+                    {m.local_status === "policy_held" && (
+                      <span className="tag-chip" style={{ color: "var(--coral)" }}>🛡️ 放行拦截</span>
+                    )}
+                    {m.local_status === "handed_off" && (
+                      <span className="tag-chip" style={{ color: "var(--indigo)" }}>✨ 已转{assistantLabel}</span>
+                    )}
+                    {m.local_status === "blocked" && <span className="tag-chip">🚫 已拦截</span>}
+                  </div>
+                  <span className="a2a-msg-time">{m.received_at ? fmtRelative(m.received_at) : ""}</span>
+                </div>
+
+                <div className="a2a-msg-body">
+                  {!m.has_explicit_for_user && (
+                    <span className="a2a-sub-hint" style={{ display: "block", marginBottom: 4 }}>
+                      （对方未单独填写 for_user，以下为自动摘要）
+                    </span>
+                  )}
+                  {m.for_user || "（空正文）"}
+                </div>
+
+                {m.owner_note && <div className="a2a-owner-note">💡 {m.owner_note}</div>}
+
+                <div className="a2a-msg-actions">
+                  {(hasSeparateLlm || !m.has_explicit_for_user) && m.for_llm && (
+                    <button type="button" className="btn btn-xs btn-ghost" onClick={() => toggleLlm(m.id)}>
+                      {llmOpen ? "▾ 收起 for_llm" : "▸ 📎 查看 for_llm"}
+                    </button>
+                  )}
+                  {!isOut && m.local_status !== "blocked" && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-accent"
+                      onClick={() => {
+                        if (handoffMsgId === m.id) {
+                          setHandoffMsgId("");
+                        } else {
+                          setHandoffMsgId(m.id);
+                          setHandoffInstruction("");
+                        }
+                      }}
+                    >
+                      {handoffMsgId === m.id ? "收起" : `✨ 转给${assistantLabel}`}
+                    </button>
+                  )}
+                </div>
+
+                {handoffMsgId === m.id && (
+                  <div className="a2a-handoff-box">
+                    <div className="a2a-sub-hint">
+                      交代{assistantLabel}怎么处理（留空则默认查核后处理）：
+                    </div>
+                    <textarea
+                      rows={2}
+                      autoFocus
+                      value={handoffInstruction}
+                      onChange={(e) => setHandoffInstruction(e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                          e.preventDefault();
+                          handleHandoffToAssistant(m.id);
+                        }
+                      }}
+                      placeholder="例如：查一下 xx 会话进展再礼貌回对方 / 先查完给我汇报"
+                    />
+                    <div className="a2a-handoff-acts">
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        disabled={handingOff}
+                        onClick={() => setHandoffMsgId("")}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-primary"
+                        disabled={handingOff}
+                        onClick={() => handleHandoffToAssistant(m.id)}
+                      >
+                        {handingOff ? "转交中…" : `✨ 转给${assistantLabel}`}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {llmOpen && m.for_llm && <pre className="a2a-llm-pre">{m.for_llm}</pre>}
+              </div>
+            );
+          })}
+        </div>
+
+        <form onSubmit={handleSendReply} className="a2a-reply-form">
+          <textarea
+            rows={2}
+            value={replyForUser}
+            onChange={(e) => setReplyForUser(e.target.value)}
+            placeholder="回复正文（给对方用户看 · for_user）…"
+          />
+          <textarea
+            rows={2}
+            value={replyForLlm}
+            onChange={(e) => setReplyForLlm(e.target.value)}
+            placeholder="可选：给对方助理看的上下文/约束（for_llm）…"
+            style={{ fontSize: 12 }}
+          />
+          <div className="a2a-reply-foot">
+            <label className="a2a-check-label">
+              <input
+                type="checkbox"
+                checked={replyExpectReply}
+                onChange={(e) => setReplyExpectReply(e.target.checked)}
+              />
+              <span>期待对方继续回复</span>
+            </label>
+            <button type="submit" className="btn btn-sm btn-primary" disabled={sending || !a2aState?.configured}>
+              {sending ? "发送中…" : "发送回复"}
+            </button>
+          </div>
+        </form>
+      </div>
+    );
+  };
+
   return (
     <div className="modal-backdrop" {...backdropHandlers}>
-      <div
-        className="modal modal-lg a2a-modal"
-        style={{
-          width: "min(940px, 95vw)",
-          maxHeight: "88dvh",
-          display: "flex",
-          flexDirection: "column",
-          background: "var(--bg-elev)",
-          color: "var(--text)",
-          border: "1px solid var(--border-strong)",
-          boxShadow: "var(--shadow)",
-        }}
-      >
-        <div className="modal-head">
-          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flexWrap: "wrap" }}>
-            <h3 style={{ margin: 0 }}>✉️ 助理间通信 (SAP/1)</h3>
+      <div className="modal modal-lg a2a-modal">
+        <div className="modal-head a2a-head">
+          <div className="a2a-head-left">
+            <h3>✉️ 站内信</h3>
             {a2aState?.self_node ? (
-              <span className="tag-chip mono" title="当前中继认证节点">
-                本机: {a2aState.self_node}
-              </span>
+              <span className="tag-chip mono a2a-self-pill">{a2aState.self_node}</span>
             ) : (
               <span className="tag-chip">未配置中继</span>
             )}
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <button type="button" className="btn btn-sm btn-ghost" disabled={syncing} onClick={handleSync}>
-              {syncing ? "同步中…" : "🔄 同步信箱"}
+          <div className="a2a-head-right">
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              disabled={syncing}
+              onClick={handleSync}
+              title="与中继同步信箱"
+            >
+              {syncing ? "…" : "🔄 同步"}
             </button>
-            <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
+            <button type="button" className="btn btn-xs btn-icon" onClick={onClose} aria-label="关闭">
               ✕
             </button>
           </div>
         </div>
 
-        <div className="drawer-tabs" style={{ padding: "0 20px", flexShrink: 0, background: "var(--bg-subtle)" }}>
-          <button type="button" className={`dtab ${tab === "inbox" ? "active" : ""}`} onClick={() => setTab("inbox")}>
-            📥 信箱{a2aState?.unread_count > 0 ? ` (${a2aState.unread_count})` : ""}
+        <div className="a2a-tabs" role="tablist">
+          <button
+            type="button"
+            className={`a2a-tab ${tab === "inbox" ? "active" : ""}`}
+            onClick={() => {
+              setTab("inbox");
+              if (isCompact) setMobileDetailOpen(false);
+            }}
+          >
+            信箱{a2aState?.unread_count > 0 ? ` (${a2aState.unread_count})` : ""}
           </button>
-          <button type="button" className={`dtab ${tab === "compose" ? "active" : ""}`} onClick={() => setTab("compose")}>
-            ✍️ 发邮件
+          <button type="button" className={`a2a-tab ${tab === "compose" ? "active" : ""}`} onClick={() => setTab("compose")}>
+            发信
           </button>
-          <button type="button" className={`dtab ${tab === "contacts" ? "active" : ""}`} onClick={() => setTab("contacts")}>
-            👥 联系人策略 ({contacts.length})
+          <button type="button" className={`a2a-tab ${tab === "contacts" ? "active" : ""}`} onClick={() => setTab("contacts")}>
+            联系人 ({contacts.length})
           </button>
-          <button type="button" className={`dtab ${tab === "activity" ? "active" : ""}`} onClick={() => setTab("activity")}>
-            📜 处理记录 ({activityLog.length})
+          <button type="button" className={`a2a-tab ${tab === "activity" ? "active" : ""}`} onClick={() => setTab("activity")}>
+            记录 ({activityLog.length})
           </button>
         </div>
 
-        <div className="modal-body" style={{ overflowY: "auto", flex: 1, padding: "18px 20px", background: "var(--bg-elev)" }}>
+        <div className="modal-body a2a-body">
           {!a2aState?.configured && (
-            <div
-              style={{
-                padding: "12px 14px",
-                borderRadius: 10,
-                background: "var(--amber-bg)",
-                border: "1px solid var(--amber-border)",
-                color: "var(--text)",
-                fontSize: 13,
-                marginBottom: 14,
-              }}
-            >
+            <div className="a2a-warn-banner">
               当前节点尚未配置 <code>relay.json</code>，配置公网中继后即可与其他节点助理互通。
             </div>
           )}
 
           {tab === "inbox" && (
             threads.length === 0 ? (
-              <div
-                style={{
-                  padding: "44px 20px",
-                  textAlign: "center",
-                  borderRadius: 12,
-                  border: "1px dashed var(--border-strong)",
-                  background: "var(--bg-card)",
-                }}
-              >
-                <div style={{ fontSize: 14, color: "var(--text-soft)", marginBottom: 14 }}>
-                  信箱还是空的。你可以给同中继上的其他节点打个招呼，或直接跟助理说「帮我给某节点发封邮件」。
-                </div>
-                <button type="button" className="btn btn-primary" onClick={() => setTab("compose")}>
-                  ✍️ 发送第一封助理邮件
+              <div className="a2a-empty-box">
+                <div className="a2a-empty-text">信箱还是空的。你可以给同中继上的其他节点打个招呼。</div>
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => setTab("compose")}>
+                  ✍️ 发送第一封站内信
                 </button>
               </div>
+            ) : isCompact ? (
+              mobileDetailOpen ? renderThreadDetail() : renderThreadList()
             ) : (
               <div className="a2a-inbox-grid">
-                {/* Left Thread List */}
-                <div className="a2a-thread-list">
-                  {threads.map((t) => {
-                    const active = activeThread?.thread_id === t.thread_id;
-                    return (
-                      <button
-                        key={t.thread_id}
-                        type="button"
-                        onClick={() => setSelectedThreadId(t.thread_id)}
-                        style={{
-                          textAlign: "left",
-                          padding: "10px 12px",
-                          borderRadius: 10,
-                          border: active ? "1px solid var(--amber-border)" : "1px solid var(--border)",
-                          background: active ? "var(--amber-bg)" : "var(--bg-card)",
-                          color: "var(--text)",
-                          cursor: "pointer",
-                        }}
-                      >
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                          <strong style={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {t.peer_key}
-                          </strong>
-                          {t.unread_count > 0 && (
-                            <span className="state-badge state-waiting_input" style={{ fontSize: 10, padding: "1px 6px" }}>
-                              {t.unread_count} 新
-                            </span>
-                          )}
-                        </div>
-                        <div style={{ fontSize: 12, color: "var(--text-soft)", marginTop: 4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {t.last_preview || "（无摘要）"}
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 5, display: "flex", justifyContent: "space-between" }}>
-                          <span>{KIND_LABELS[t.last_kind] || t.last_kind} · {t.message_count} 条</span>
-                          <span>{t.last_at ? fmtRelative(t.last_at) : ""}</span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Right Thread Detail & Reply */}
-                {activeThread && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 12, minWidth: 0 }}>
-                    <div
-                      style={{
-                        display: "flex",
-                        flexWrap: "wrap",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                        paddingBottom: 10,
-                        borderBottom: "1px solid var(--border)",
-                      }}
-                    >
-                      <div>
-                        <strong style={{ fontSize: 14, color: "var(--text)" }}>{activeThread.peer_address || activeThread.peer_key}</strong>
-                        <span style={{ marginLeft: 8, fontSize: 11, color: "var(--text-muted)" }}>
-                          轮次 {activeThread.last_hop}/{activeThread.max_hops}
-                        </span>
-                      </div>
-                      {activeThread.contact ? (
-                        <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--text-soft)" }}>
-                          <span>此联系人策略:</span>
-                          <select
-                            value={activeThread.contact.reply_mode}
-                            disabled={updatingContact === activeThread.contact.contact_key}
-                            onChange={(e) => handleChangeContactMode(activeThread.contact.contact_key, e.target.value)}
-                            style={{ fontSize: 12, padding: "4px 8px" }}
-                          >
-                            <option value="manual">先审后发（默认）</option>
-                            <option value="auto_readonly">自动只读回复</option>
-                            <option value="blocked">拉黑拒收</option>
-                          </select>
-                        </label>
-                      ) : (
-                        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          尚未收到对方回信（收到来信后可配置自动回复）
-                        </span>
-                      )}
-                    </div>
-
-                    <div style={{ display: "flex", flexDirection: "column", gap: 10, maxHeight: 320, overflowY: "auto", paddingRight: 4 }}>
-                      {(activeThread.messages || []).map((m) => {
-                        const env = m.envelope || {};
-                        const isOut = m.direction === "out";
-                        const hasSeparateLlm = Boolean(m.for_llm && m.for_llm !== m.for_user);
-                        const llmOpen = Boolean(expandedLlmIds[m.id]);
-                        return (
-                          <div
-                            key={m.id}
-                            style={{
-                              padding: "11px 13px",
-                              borderRadius: 10,
-                              border: isOut ? "1px solid var(--amber-border)" : "1px solid var(--border)",
-                              background: isOut ? "var(--amber-bg)" : "var(--bg-card)",
-                            }}
-                          >
-                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 6, fontSize: 11 }}>
-                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                                <strong style={{ color: "var(--text)" }}>
-                                  {isOut
-                                    ? m.source === "auto_assistant"
-                                      ? `⚡ ${assistantLabel}自动回复`
-                                      : m.source === "assistant_ctl"
-                                      ? `💬 ${assistantLabel}代发`
-                                      : "👤 我方发信"
-                                    : `📨 来自 ${env.from || m.contact_key}`}
-                                </strong>
-                                <span className="tag-chip">{KIND_LABELS[env.kind] || env.kind}</span>
-                                <span className="tag-chip">hop {env.hop || 1}</span>
-                                {env.meta?.status && <span className="tag-chip">{env.meta.status}</span>}
-                                {m.local_status === "policy_held" && <span className="tag-chip" style={{ color: "var(--coral)" }}>🛡️ 放行拦截</span>}
-                                {m.local_status === "handed_off" && <span className="tag-chip" style={{ color: "var(--indigo)" }}>✨ 已转{assistantLabel}</span>}
-                                {m.local_status === "blocked" && <span className="tag-chip">🚫 已拦截</span>}
-                              </div>
-                              <span style={{ color: "var(--text-muted)" }}>{m.received_at ? fmtRelative(m.received_at) : ""}</span>
-                            </div>
-
-                            <div style={{ whiteSpace: "pre-wrap", fontSize: 13, lineHeight: 1.6, color: "var(--text)" }}>
-                              {!m.has_explicit_for_user && (
-                                <span style={{ display: "block", fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>
-                                  （对方未单独填写 for_user，以下为自动摘要）
-                                </span>
-                              )}
-                              {m.for_user || "（空正文）"}
-                            </div>
-
-                            {m.owner_note && (
-                              <div style={{ marginTop: 6, fontSize: 12, color: "var(--amber)" }}>
-                                💡 助理备注：{m.owner_note}
-                              </div>
-                            )}
-
-                            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
-                              {(hasSeparateLlm || !m.has_explicit_for_user) && m.for_llm && (
-                                <button type="button" className="btn btn-xs btn-ghost" onClick={() => toggleLlm(m.id)}>
-                                  {llmOpen ? "▾ 收起 for_llm 原文" : "▸ 📎 查看发给助理原文 (for_llm)"}
-                                </button>
-                              )}
-                              {!isOut && m.local_status !== "blocked" && (
-                                <button
-                                  type="button"
-                                  className="btn btn-xs btn-accent"
-                                  onClick={() => {
-                                    if (handoffMsgId === m.id) {
-                                      setHandoffMsgId("");
-                                    } else {
-                                      setHandoffMsgId(m.id);
-                                      setHandoffInstruction("");
-                                    }
-                                  }}
-                                >
-                                  {handoffMsgId === m.id ? "收起" : `✨ 转给${assistantLabel}`}
-                                </button>
-                              )}
-                            </div>
-
-                            {handoffMsgId === m.id && (
-                              <div
-                                style={{
-                                  marginTop: 8,
-                                  padding: "10px 11px",
-                                  borderRadius: 8,
-                                  background: "var(--bg-subtle)",
-                                  border: "1px solid var(--amber-border)",
-                                  display: "flex",
-                                  flexDirection: "column",
-                                  gap: 8,
-                                }}
-                              >
-                                <div style={{ fontSize: 12, color: "var(--text-soft)" }}>
-                                  交代助理怎么处理这封信（助理会结合本机真实会话/资料处理并回复，留空则默认查核后处理）：
-                                </div>
-                                <textarea
-                                  rows={2}
-                                  autoFocus
-                                  value={handoffInstruction}
-                                  onChange={(e) => setHandoffInstruction(e.target.value)}
-                                  onKeyDown={(e) => {
-                                    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-                                      e.preventDefault();
-                                      handleHandoffToAssistant(m.id);
-                                    }
-                                  }}
-                                  placeholder="例如：帮我查一下 xx 会话跑完没，把最新结果礼貌回复对方 / 先别发，查完给我汇报"
-                                  style={{ width: "100%", resize: "vertical", fontSize: 12 }}
-                                />
-                                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                                  <button
-                                    type="button"
-                                    className="btn btn-xs btn-ghost"
-                                    disabled={handingOff}
-                                    onClick={() => setHandoffMsgId("")}
-                                  >
-                                    取消
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn btn-xs btn-primary"
-                                    disabled={handingOff}
-                                    onClick={() => handleHandoffToAssistant(m.id)}
-                                  >
-                                    {handingOff ? "转交中…" : `✨ 转给${assistantLabel}`}
-                                  </button>
-                                </div>
-                              </div>
-                            )}
-
-                            {llmOpen && m.for_llm && (
-                              <pre
-                                style={{
-                                  marginTop: 8,
-                                  padding: "9px 11px",
-                                  borderRadius: 8,
-                                  background: "var(--bg-subtle)",
-                                  border: "1px solid var(--border)",
-                                  color: "var(--text-soft)",
-                                  fontSize: 12,
-                                  whiteSpace: "pre-wrap",
-                                  wordBreak: "break-word",
-                                  marginBottom: 0,
-                                }}
-                              >
-                                {m.for_llm}
-                              </pre>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    {/* Reply form */}
-                    <form onSubmit={handleSendReply} style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
-                      <textarea
-                        rows={2}
-                        value={replyForUser}
-                        onChange={(e) => setReplyForUser(e.target.value)}
-                        placeholder="回复正文（给对方用户看 · for_user）…"
-                        style={{ width: "100%", resize: "vertical" }}
-                      />
-                      <textarea
-                        rows={2}
-                        value={replyForLlm}
-                        onChange={(e) => setReplyForLlm(e.target.value)}
-                        placeholder="可选：给对方助理 LLM 看的上下文/约束（for_llm，留空则默认与上文一致）…"
-                        style={{ width: "100%", resize: "vertical", fontSize: 12 }}
-                      />
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                        <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--text-soft)" }}>
-                          <input
-                            type="checkbox"
-                            checked={replyExpectReply}
-                            onChange={(e) => setReplyExpectReply(e.target.checked)}
-                          />
-                          <span>需要对方助理继续回复（expect_reply）</span>
-                        </label>
-                        <button type="submit" className="btn btn-sm btn-primary" disabled={sending || !a2aState?.configured}>
-                          {sending ? "发送中…" : "📤 发送回复"}
-                        </button>
-                      </div>
-                    </form>
-                  </div>
-                )}
+                {renderThreadList()}
+                {renderThreadDetail()}
               </div>
             )
           )}
 
           {tab === "compose" && (
-            <form onSubmit={handleSendNew} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <form onSubmit={handleSendNew} className="a2a-compose-form">
               <div>
-                <label className="field-label">收件人节点（中继校验身份防伪造）</label>
-                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 8 }}>
+                <label className="field-label">收件人节点</label>
+                <div className="a2a-compose-to-row">
                   <input
                     type="text"
                     value={newTo}
                     onChange={(e) => setNewTo(e.target.value)}
-                    placeholder="输入目标 node_id（如 zassist、mike、chris）"
-                    style={{ flex: 1, minWidth: 220 }}
+                    placeholder="输入目标 node_id（如 zassist、mike）"
                   />
                   <select value={newKind} onChange={(e) => setNewKind(e.target.value)}>
-                    <option value="request">请求 (request)</option>
-                    <option value="notify">单向通知 (notify)</option>
+                    <option value="request">请求</option>
+                    <option value="notify">通知</option>
                   </select>
                 </div>
                 {peersLoading ? (
-                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>正在查询同中继可达节点…</div>
+                  <div className="a2a-sub-hint" style={{ marginTop: 6 }}>正在查询同中继节点…</div>
                 ) : peers.length > 0 ? (
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
-                    <span style={{ fontSize: 11, color: "var(--text-muted)" }}>同中继节点：</span>
+                  <div className="a2a-peer-chips">
                     {peers.map((p) => (
                       <button
                         key={p.node_id}
@@ -661,65 +612,53 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
               </div>
 
               <div>
-                <label className="field-label">给对方用户看的正文（audience.for_user）</label>
+                <label className="field-label">给对方用户看（for_user）</label>
                 <textarea
                   rows={3}
                   value={newForUser}
                   onChange={(e) => setNewForUser(e.target.value)}
                   placeholder="简短直白、对方主人一眼看懂的话…"
-                  style={{ width: "100%", resize: "vertical" }}
                 />
               </div>
 
               <div>
-                <label className="field-label">给对方助理 LLM 看的说明（audience.for_llm，可选）</label>
+                <label className="field-label">给对方助理看（for_llm，可选）</label>
                 <textarea
                   rows={3}
                   value={newForLlm}
                   onChange={(e) => setNewForLlm(e.target.value)}
-                  placeholder="精确背景、约束、期望动作（如：若不确定日程请回 need_human）；留空则对方助理直接读 for_user"
-                  style={{ width: "100%", resize: "vertical", fontSize: 12 }}
+                  placeholder="精确背景、约束、期望动作；留空则对方助理直接读 for_user"
+                  style={{ fontSize: 12 }}
                 />
               </div>
 
-              {newKind !== "notify" && (
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--text-soft)" }}>
-                  <input
-                    type="checkbox"
-                    checked={newExpectReply}
-                    onChange={(e) => setNewExpectReply(e.target.checked)}
-                  />
-                  <span>期待对方回复（expect_reply=true）</span>
-                </label>
-              )}
-
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                <button type="submit" className="btn btn-primary" disabled={sending || !a2aState?.configured}>
-                  {sending ? "发送中…" : "📤 发送 SAP/1 邮件"}
+              <div className="a2a-reply-foot">
+                {newKind !== "notify" ? (
+                  <label className="a2a-check-label">
+                    <input
+                      type="checkbox"
+                      checked={newExpectReply}
+                      onChange={(e) => setNewExpectReply(e.target.checked)}
+                    />
+                    <span>期待对方回复</span>
+                  </label>
+                ) : (
+                  <span />
+                )}
+                <button type="submit" className="btn btn-sm btn-primary" disabled={sending || !a2aState?.configured}>
+                  {sending ? "发送中…" : "发送站内信"}
                 </button>
               </div>
             </form>
           )}
 
           {tab === "contacts" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <div style={{ fontSize: 12, lineHeight: 1.6, color: "var(--text-soft)" }}>
-                只有<strong style={{ color: "var(--text)" }}>实际收到过对方邮件</strong>的节点才会出现在这里。每位联系人默认是「先审后发」；开启「自动只读回复」后，还可以为该联系人单独写一段<strong style={{ color: "var(--text)" }}>放行标准</strong>——助理先审核来信是否满足标准，不满足则直接拦截留草稿、绝不自动发出。
+            <div className="a2a-list-stack">
+              <div className="a2a-sub-hint">
+                仅收到过对方来信的节点才会成为联系人，默认均为「先审后发」。开启自动回复后可单独写一段放行标准，不满足时静默拦截留草稿。
               </div>
               {contacts.length === 0 ? (
-                <div
-                  style={{
-                    padding: 32,
-                    textAlign: "center",
-                    borderRadius: 12,
-                    border: "1px dashed var(--border-strong)",
-                    background: "var(--bg-card)",
-                    color: "var(--text-muted)",
-                    fontSize: 13,
-                  }}
-                >
-                  还没有收到过任何其他节点的邮件，暂未生成联系人。
-                </div>
+                <div className="a2a-empty-box">还没有收到过其他节点的来信。</div>
               ) : (
                 contacts.map((c) => {
                   const ck = c.contact_key;
@@ -728,23 +667,12 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
                     : c.allow_rule || "";
                   const dirty = currentRule.trim() !== String(c.allow_rule || "").trim();
                   return (
-                    <div
-                      key={ck}
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 10,
-                        padding: "13px 15px",
-                        borderRadius: 10,
-                        border: "1px solid var(--border)",
-                        background: "var(--bg-card)",
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-                        <div>
-                          <div style={{ fontWeight: 600, fontSize: 14, color: "var(--text)" }}>{c.address || c.node_id}</div>
-                          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 3 }}>
-                            累计收信 {c.received_count || 1} 封 · 最近来信 {c.last_seen_at ? fmtRelative(c.last_seen_at) : "—"}
+                    <div key={ck} className="a2a-contact-card">
+                      <div className="a2a-contact-head">
+                        <div style={{ minWidth: 0 }}>
+                          <div className="a2a-contact-name">{c.address || c.node_id}</div>
+                          <div className="a2a-sub-hint">
+                            收信 {c.received_count || 1} 封 · {c.last_seen_at ? fmtRelative(c.last_seen_at) : "—"}
                           </div>
                         </div>
                         <select
@@ -752,19 +680,17 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
                           disabled={updatingContact === ck}
                           onChange={(e) => handleChangeContactMode(ck, e.target.value)}
                         >
-                          <option value="manual">先审后发（默认）</option>
-                          <option value="auto_readonly">自动只读回复</option>
+                          <option value="manual">先审后发</option>
+                          <option value="auto_readonly">自动只读</option>
                           <option value="blocked">拉黑拒收</option>
                         </select>
                       </div>
 
                       {c.reply_mode !== "blocked" && (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 8, borderTop: "1px solid var(--border)" }}>
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-soft)" }}>
-                              🛡️ 自动放行标准（{c.reply_mode === "auto_readonly" ? "自动回复时强制审核" : "开启自动回复后生效"}）
-                            </span>
-                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        <div className="a2a-rule-box">
+                          <div className="a2a-rule-head">
+                            <span>🛡️ 放行标准</span>
+                            <div className="a2a-preset-row">
                               {ALLOW_RULE_PRESETS.map((pr) => (
                                 <button
                                   key={pr.label}
@@ -781,17 +707,16 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
                             rows={2}
                             value={currentRule}
                             onChange={(e) => setRuleDrafts((prev) => ({ ...prev, [ck]: e.target.value }))}
-                            placeholder="留空则用默认保守标准（仅礼貌打招呼/确认收到；涉及隐私、日程承诺、文件、决策一律拦截转你）"
-                            style={{ width: "100%", resize: "vertical", fontSize: 12 }}
+                            placeholder="留空用默认保守标准（仅问候/确认收到，其余转人工）"
                           />
-                          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                          <div className="a2a-handoff-acts">
                             <button
                               type="button"
                               className={`btn btn-xs ${dirty ? "btn-primary" : "btn-ghost"}`}
                               disabled={updatingContact === ck || !dirty}
                               onClick={() => handleSaveAllowRule(ck, currentRule)}
                             >
-                              {updatingContact === ck ? "保存中…" : dirty ? "💾 保存放行标准" : "✓ 已保存"}
+                              {updatingContact === ck ? "保存中…" : dirty ? "保存标准" : "✓ 已保存"}
                             </button>
                           </div>
                         </div>
@@ -804,98 +729,39 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, onHandoffT
           )}
 
           {tab === "activity" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <div style={{ fontSize: 12, lineHeight: 1.6, color: "var(--text-soft)" }}>
-                助理处理外联邮件的所有动作（自动回复、助理代发、手动发送、拟稿与收信）都会在这里永久留档，并同步报备到助理聊天窗口。
-              </div>
+            <div className="a2a-list-stack">
               {activityLog.length === 0 ? (
-                <div
-                  style={{
-                    padding: 32,
-                    textAlign: "center",
-                    borderRadius: 12,
-                    border: "1px dashed var(--border-strong)",
-                    background: "var(--bg-card)",
-                    color: "var(--text-muted)",
-                    fontSize: 13,
-                  }}
-                >
-                  暂无外联处理记录。
-                </div>
+                <div className="a2a-empty-box">暂无处理记录。</div>
               ) : (
                 activityLog.map((item) => {
                   const meta = ACTIVITY_META[item.action] || { label: item.action, color: "var(--text)" };
                   const llmOpen = Boolean(expandedLlmIds[item.id]);
                   const hasSeparateLlm = Boolean(item.for_llm && item.for_llm !== item.for_user);
                   return (
-                    <div
-                      key={item.id}
-                      style={{
-                        padding: "11px 13px",
-                        borderRadius: 10,
-                        border: "1px solid var(--border)",
-                        background: "var(--bg-card)",
-                      }}
-                    >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 12 }}>
+                    <div key={item.id} className="a2a-msg-card is-in">
+                      <div className="a2a-msg-meta">
+                        <div className="a2a-msg-badges">
                           <strong style={{ color: meta.color }}>{meta.label}</strong>
                           <span className="tag-chip">{ACTOR_LABELS[item.actor] || item.actor}</span>
                           <span className="tag-chip mono">{item.peer}</span>
-                          {item.status && <span className="tag-chip">{item.status}</span>}
-                          {item.delivery && (
-                            <span className="tag-chip">{item.delivery === "pushed" ? "实时送达" : "离线信箱"}</span>
-                          )}
                         </div>
-                        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{item.ts ? fmtRelative(item.ts) : ""}</span>
+                        <span className="a2a-msg-time">{item.ts ? fmtRelative(item.ts) : ""}</span>
                       </div>
-                      {item.for_user && (
-                        <div style={{ fontSize: 13, color: "var(--text)", whiteSpace: "pre-wrap", lineHeight: 1.5 }}>
-                          {item.for_user}
-                        </div>
-                      )}
-                      {item.note && (
-                        <div style={{ fontSize: 12, color: "var(--amber)", marginTop: 4 }}>
-                          备注：{item.note}
-                        </div>
-                      )}
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+                      {item.for_user && <div className="a2a-msg-body">{item.for_user}</div>}
+                      {item.note && <div className="a2a-owner-note">{item.note}</div>}
+                      <div className="a2a-msg-actions">
                         {hasSeparateLlm && (
                           <button type="button" className="btn btn-xs btn-ghost" onClick={() => toggleLlm(item.id)}>
                             {llmOpen ? "▾ 收起 for_llm" : "▸ 📎 查看 for_llm"}
                           </button>
                         )}
                         {item.thread_id && (
-                          <button
-                            type="button"
-                            className="btn btn-xs btn-ghost"
-                            onClick={() => {
-                              setSelectedThreadId(item.thread_id);
-                              setTab("inbox");
-                            }}
-                          >
+                          <button type="button" className="btn btn-xs btn-ghost" onClick={() => openThread(item.thread_id)}>
                             查看会话 →
                           </button>
                         )}
                       </div>
-                      {llmOpen && item.for_llm && (
-                        <pre
-                          style={{
-                            marginTop: 8,
-                            padding: "8px 10px",
-                            borderRadius: 8,
-                            background: "var(--bg-subtle)",
-                            border: "1px solid var(--border)",
-                            color: "var(--text-soft)",
-                            fontSize: 12,
-                            whiteSpace: "pre-wrap",
-                            wordBreak: "break-word",
-                            marginBottom: 0,
-                          }}
-                        >
-                          {item.for_llm}
-                        </pre>
-                      )}
+                      {llmOpen && item.for_llm && <pre className="a2a-llm-pre">{item.for_llm}</pre>}
                     </div>
                   );
                 })

@@ -80,6 +80,11 @@ export default function App() {
   const pendingRefetchWorkRef = useRef(null);
   const lastFetchedCountRef = useRef(-1);
   const lastStreamResyncRef = useRef(0);
+  const lastWatchersSigRef = useRef("");
+  const lastA2ASigRef = useRef("");
+  const lastPredSigRef = useRef("");
+  const lastChatMsgsSigRef = useRef("");
+  const lastRadarSigRef = useRef("");
 
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
@@ -348,7 +353,11 @@ export default function App() {
         }
         wasScanningRef.current = Boolean(rd?.scanning);
         prevPendingRadarRef.current = newPending;
-        setRadar(rd);
+        const sig = JSON.stringify(rd);
+        if (sig !== lastRadarSigRef.current) {
+          lastRadarSigRef.current = sig;
+          setRadar(rd);
+        }
       } catch (_) {}
     }, ms);
     return () => clearInterval(timer);
@@ -372,7 +381,11 @@ export default function App() {
           });
         } else {
           const ps = await api("/api/style/predictions");
-          setPredictionsState(ps);
+          const sig = JSON.stringify(ps);
+          if (sig !== lastPredSigRef.current) {
+            lastPredSigRef.current = sig;
+            setPredictionsState(ps);
+          }
         }
       } catch (_) {}
     }, ms);
@@ -514,7 +527,14 @@ export default function App() {
 
   const applyChatState = useCallback((data) => {
     if (!data) return;
-    if (Array.isArray(data.messages)) setChatMessages(data.messages);
+    if (Array.isArray(data.messages)) {
+      const last = data.messages[data.messages.length - 1];
+      const sig = `${data.messages.length}:${last?.id || ""}:${String(last?.content || "").length}`;
+      if (sig !== lastChatMsgsSigRef.current) {
+        lastChatMsgsSigRef.current = sig;
+        setChatMessages(data.messages);
+      }
+    }
     const running = Boolean(data.running);
     setChatBusy(running);
     setChatStreaming(data.streaming_message || null);
@@ -525,7 +545,13 @@ export default function App() {
   const refreshWatchers = useCallback(async () => {
     try {
       const res = await api("/api/watchers");
-      if (Array.isArray(res?.watchers)) setWatchers(res.watchers);
+      if (Array.isArray(res?.watchers)) {
+        const sig = JSON.stringify(res.watchers);
+        if (sig !== lastWatchersSigRef.current) {
+          lastWatchersSigRef.current = sig;
+          setWatchers(res.watchers);
+        }
+      }
     } catch (_) {}
   }, []);
 
@@ -592,7 +618,11 @@ export default function App() {
           api("/api/chat").then((d) => applyChatState(d)).catch(() => {});
           api("/api/snapshot").then((s) => applySnapshot(s, false)).catch(() => {});
         }
-        setWatchers(next);
+        const sig = JSON.stringify(next);
+        if (sig !== lastWatchersSigRef.current) {
+          lastWatchersSigRef.current = sig;
+          setWatchers(next);
+        }
       } catch (_) {}
     }, 6000);
     return () => clearInterval(timer);
@@ -640,7 +670,11 @@ export default function App() {
   const refreshA2A = useCallback(async () => {
     try {
       const data = await api("/api/a2a/state");
-      setA2AState(data);
+      const sig = JSON.stringify(data);
+      if (sig !== lastA2ASigRef.current) {
+        lastA2ASigRef.current = sig;
+        setA2AState(data);
+      }
     } catch (_) {}
   }, []);
 
