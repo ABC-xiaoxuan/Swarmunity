@@ -33,7 +33,7 @@ import psutil
 
 from .assistant_codex import AssistantCodexClient
 from .codex_backend import resolve_codex_runtime
-from .config import BASE_DIR, DATA_DIR, ensure_data_dirs
+from .config import BASE_DIR, DATA_DIR, ensure_data_dirs, image_ext_for_mime, sniff_image_mime
 
 
 ASSISTANT_STATE_FILE = DATA_DIR / "assistant_session.json"
@@ -111,6 +111,9 @@ def save_assistant_upload(raw_bytes: bytes, filename: str, mime_type: str = "") 
         raise ValueError(f"文件过大（{len(raw_bytes) / (1024 * 1024):.1f}MB），单文件上限 24MB")
 
     kind, ext, norm_mime = _guess_attachment_kind(filename, mime_type)
+    if kind == "image":
+        norm_mime = sniff_image_mime(raw_bytes, norm_mime)
+        ext = image_ext_for_mime(norm_mime, ext)
     ensure_data_dirs()
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     prefix = "aud" if kind == "audio" else "img"
@@ -1526,8 +1529,10 @@ class AssistantSessionManager:
                 audio_notes.append(f"[用户附带音频（请务必先用 read_file 聆听再回应）: {fpath} （文件名：{name}）]")
             elif kind == "image":
                 try:
-                    b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
-                    acp_media_blocks.append({"type": "image", "mimeType": mime or "image/png", "data": b64})
+                    raw_bytes = fpath.read_bytes()
+                    real_mime = sniff_image_mime(raw_bytes, mime or "image/png")
+                    b64 = base64.b64encode(raw_bytes).decode("ascii")
+                    acp_media_blocks.append({"type": "image", "mimeType": real_mime, "data": b64})
                     audio_notes.append(f"[用户附带本地图片路径（如需设为立绘/头像可直接传给 ctl brand-image --file）: {fpath} （文件名：{name}）]")
                 except Exception:
                     audio_notes.append(f"[用户附带图片: {fpath} （文件名：{name}）]")

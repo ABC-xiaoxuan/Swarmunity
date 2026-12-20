@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+from .config import sniff_image_mime
+
 os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
 
 import numpy as np
@@ -308,8 +310,9 @@ def render_media_image(
     # Fast-path for standard LDR images when no EV/tonemap/resize needed
     if kind == "image" and abs(ev) < 1e-4 and tm in ("none", "aces", "auto", ""):
         if max_dim <= 0 and p.stat().st_size <= MAX_RAW_BYTES and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
-            mime = mimetypes.guess_type(str(p))[0] or "image/png"
-            return p.read_bytes(), mime
+            raw = p.read_bytes()
+            mime = sniff_image_mime(raw, mimetypes.guess_type(str(p))[0] or "image/png")
+            return raw, mime
         with Image.open(p) as im:
             im_rgb = im.convert("RGB")
             arr = np.asarray(im_rgb, dtype=np.uint8)

@@ -71,3 +71,37 @@ DEFAULT_AVAILABLE_MODES: list[dict[str, str]] = [
 def ensure_data_dirs() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+
+
+IMAGE_MIME_TO_EXT: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/bmp": ".bmp",
+}
+
+
+def sniff_image_mime(raw: bytes, fallback: str = "image/png") -> str:
+    """Detect real image MIME type from raw file magic bytes instead of trusting filename/header."""
+    if raw:
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if raw.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if raw.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+            return "image/webp"
+        if raw.startswith(b"BM"):
+            return "image/bmp"
+    norm = (fallback or "image/png").split(";", 1)[0].strip().lower()
+    if norm == "image/jpg":
+        return "image/jpeg"
+    return norm or "image/png"
+
+
+def image_ext_for_mime(mime: str, default: str = ".png") -> str:
+    norm = (mime or "").split(";", 1)[0].strip().lower()
+    return IMAGE_MIME_TO_EXT.get(norm, default)

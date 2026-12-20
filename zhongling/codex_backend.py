@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import DATA_DIR
+from .config import DATA_DIR, image_ext_for_mime, sniff_image_mime
 from .models import ChatMessage, DiscoveredSession, ManagedRecord, SwarmWorkerState
 from .store import ManagedStore
 
@@ -988,13 +988,6 @@ class CodexSwarmBackend:
     def _save_uploaded_images(self, images: list[dict[str, str]]) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
         uploads_dir = DATA_DIR / "uploads"
         uploads_dir.mkdir(parents=True, exist_ok=True)
-        ext_map = {
-            "image/png": ".png",
-            "image/jpeg": ".jpg",
-            "image/jpg": ".jpg",
-            "image/webp": ".webp",
-            "image/gif": ".gif",
-        }
         ui_refs: list[dict[str, str]] = []
         codex_blocks: list[dict[str, Any]] = []
         for idx, img in enumerate(images):
@@ -1005,8 +998,12 @@ class CodexSwarmBackend:
                 if fname and "/" not in fname and "\\" not in fname and ".." not in fname:
                     fpath = uploads_dir / fname
                     if fpath.is_file():
+                        try:
+                            real_mime = sniff_image_mime(fpath.read_bytes(), mime)
+                        except Exception:
+                            real_mime = mime
                         name = str(img.get("name") or fname)
-                        ui_refs.append({"url": f"/api/uploads/{fname}", "mime_type": mime, "name": name})
+                        ui_refs.append({"url": f"/api/uploads/{fname}", "mime_type": real_mime, "name": name})
                         codex_blocks.append({"type": "localImage", "path": str(fpath.resolve())})
                         continue
             raw_b64 = str(img.get("data") or "").strip()
@@ -1014,15 +1011,20 @@ class CodexSwarmBackend:
                 raw_b64 = raw_b64.split(",", 1)[1]
             if not raw_b64:
                 continue
-            ext = ext_map.get(mime.lower(), ".png")
+            try:
+                raw_bytes = base64.b64decode(raw_b64)
+            except Exception:
+                continue
+            real_mime = sniff_image_mime(raw_bytes, mime)
+            ext = image_ext_for_mime(real_mime)
             fname = f"img-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}{ext}"
             fpath = uploads_dir / fname
             try:
-                fpath.write_bytes(base64.b64decode(raw_b64))
+                fpath.write_bytes(raw_bytes)
             except Exception:
                 continue
             name = str(img.get("name") or f"图片{idx + 1}{ext}")
-            ui_refs.append({"url": f"/api/uploads/{fname}", "mime_type": mime, "name": name})
+            ui_refs.append({"url": f"/api/uploads/{fname}", "mime_type": real_mime, "name": name})
             codex_blocks.append({"type": "localImage", "path": str(fpath.resolve())})
         return ui_refs, codex_blocks
 

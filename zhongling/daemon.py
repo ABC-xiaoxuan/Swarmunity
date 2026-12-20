@@ -33,7 +33,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .codex_backend import CodexSwarmBackend
-from .config import DAEMON_HOST, DAEMON_PORT, DATA_DIR, ensure_data_dirs
+from .config import DAEMON_HOST, DAEMON_PORT, DATA_DIR, ensure_data_dirs, image_ext_for_mime, sniff_image_mime
 from .models import DashboardSnapshot, ManagedWorkSnapshot, WorkState
 from .store import ManagedStore
 from .swarm import SwarmManager, discover_existing_sessions, preview_agy_session
@@ -845,13 +845,6 @@ def _persist_idea_images(images: list[ImageInput]) -> list[dict[str, str]]:
         return []
     uploads_dir = DATA_DIR / "uploads"
     uploads_dir.mkdir(parents=True, exist_ok=True)
-    ext_map = {
-        "image/png": ".png",
-        "image/jpeg": ".jpg",
-        "image/jpg": ".jpg",
-        "image/webp": ".webp",
-        "image/gif": ".gif",
-    }
     refs: list[dict[str, str]] = []
     for idx, img in enumerate(images[:4]):
         mime = (img.mime_type or "image/png").strip() or "image/png"
@@ -859,11 +852,16 @@ def _persist_idea_images(images: list[ImageInput]) -> list[dict[str, str]]:
         if existing_url.startswith("/api/uploads/"):
             fname = existing_url[len("/api/uploads/"):]
             if fname and "/" not in fname and "\\" not in fname and ".." not in fname:
-                if (uploads_dir / fname).is_file():
+                fpath = uploads_dir / fname
+                if fpath.is_file():
+                    try:
+                        real_mime = sniff_image_mime(fpath.read_bytes(), mime)
+                    except Exception:
+                        real_mime = mime
                     refs.append(
                         {
                             "url": f"/api/uploads/{fname}",
-                            "mime_type": mime,
+                            "mime_type": real_mime,
                             "name": (img.name or fname).strip(),
                         }
                     )
@@ -873,14 +871,19 @@ def _persist_idea_images(images: list[ImageInput]) -> list[dict[str, str]]:
             raw_b64 = raw_b64.split(",", 1)[1]
         if not raw_b64:
             continue
-        ext = ext_map.get(mime.lower(), ".png")
+        try:
+            raw_bytes = base64.b64decode(raw_b64)
+        except Exception:
+            continue
+        real_mime = sniff_image_mime(raw_bytes, mime)
+        ext = image_ext_for_mime(real_mime)
         fname = f"img-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}{ext}"
         try:
-            (uploads_dir / fname).write_bytes(base64.b64decode(raw_b64))
+            (uploads_dir / fname).write_bytes(raw_bytes)
         except Exception:
             continue
         name = (img.name or f"图片{idx + 1}{ext}").strip()
-        refs.append({"url": f"/api/uploads/{fname}", "mime_type": mime, "name": name})
+        refs.append({"url": f"/api/uploads/{fname}", "mime_type": real_mime, "name": name})
     return refs
 
 

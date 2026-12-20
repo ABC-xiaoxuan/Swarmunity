@@ -188,21 +188,45 @@ export function notifyDesktop(enabled, title, body) {
   }
 }
 
+export function sniffImageMimeFromBase64(b64, fallback = "image/png") {
+  const s = String(b64 || "").trim();
+  if (s.startsWith("iVBORw0KGgo")) return "image/png";
+  if (s.startsWith("/9j/")) return "image/jpeg";
+  if (s.startsWith("R0lGODdh") || s.startsWith("R0lGODlh")) return "image/gif";
+  if (s.startsWith("UklGR") && s.length >= 16) {
+    try {
+      const hdr = atob(s.slice(0, 16));
+      if (hdr.slice(0, 4) === "RIFF" && hdr.slice(8, 12) === "WEBP") return "image/webp";
+    } catch (_) {}
+  }
+  if (s.startsWith("Qk")) {
+    try {
+      const hdr = atob(s.slice(0, 4));
+      if (hdr.startsWith("BM")) return "image/bmp";
+    } catch (_) {}
+  }
+  const norm = String(fallback || "image/png").split(";")[0].trim().toLowerCase();
+  return norm === "image/jpg" ? "image/jpeg" : norm || "image/png";
+}
+
 export function readImageFileToPending(file) {
   return new Promise((resolve) => {
     if (!file || !file.type?.startsWith("image/")) return resolve(null);
     if (file.size > 12 * 1024 * 1024) return resolve({ error: "单张图片不能超过 12MB" });
     const reader = new FileReader();
     reader.onload = () => {
-      const dataUrl = String(reader.result || "");
-      const idx = dataUrl.indexOf(",");
+      const rawDataUrl = String(reader.result || "");
+      const idx = rawDataUrl.indexOf(",");
       if (idx === -1) return resolve(null);
+      const base64 = rawDataUrl.slice(idx + 1);
+      const realMime = sniffImageMimeFromBase64(base64, file.type);
+      const dataUrl = `data:${realMime};base64,${base64}`;
       resolve({
         id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        name: file.name || `粘贴图片.${(file.type.split("/")[1] || "png").replace("jpeg", "jpg")}`,
-        mime_type: file.type,
+        name: file.name || `粘贴图片.${(realMime.split("/")[1] || "png").replace("jpeg", "jpg")}`,
+        mime_type: realMime,
         dataUrl,
-        base64: dataUrl.slice(idx + 1),
+        base64,
       });
     };
     reader.onerror = () => resolve(null);

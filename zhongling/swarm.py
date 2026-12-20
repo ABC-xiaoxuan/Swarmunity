@@ -24,7 +24,14 @@ from typing import Any, Callable
 
 import psutil
 
-from .config import AGY_BRAIN_DIR, DATA_DIR, DEFAULT_AVAILABLE_MODELS, DEFAULT_AVAILABLE_MODES
+from .config import (
+    AGY_BRAIN_DIR,
+    DATA_DIR,
+    DEFAULT_AVAILABLE_MODELS,
+    DEFAULT_AVAILABLE_MODES,
+    image_ext_for_mime,
+    sniff_image_mime,
+)
 from .models import ChatMessage, DiscoveredSession, ManagedRecord, SwarmWorkerState
 from .store import ManagedStore
 
@@ -1493,13 +1500,6 @@ class SwarmManager:
         """Persist uploaded images to data/uploads/ for lightweight UI rendering and build ACP image blocks."""
         uploads_dir = DATA_DIR / "uploads"
         uploads_dir.mkdir(parents=True, exist_ok=True)
-        ext_map = {
-            "image/png": ".png",
-            "image/jpeg": ".jpg",
-            "image/jpg": ".jpg",
-            "image/webp": ".webp",
-            "image/gif": ".gif",
-        }
         ui_refs: list[dict[str, str]] = []
         acp_blocks: list[dict[str, Any]] = []
         for idx, img in enumerate(images):
@@ -1511,10 +1511,12 @@ class SwarmManager:
                     fpath = uploads_dir / fname
                     if fpath.is_file():
                         try:
-                            raw_b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
+                            raw_bytes = fpath.read_bytes()
+                            real_mime = sniff_image_mime(raw_bytes, mime)
+                            raw_b64 = base64.b64encode(raw_bytes).decode("ascii")
                             name = str(img.get("name") or fname)
-                            ui_refs.append({"url": f"/api/uploads/{fname}", "mime_type": mime, "name": name})
-                            acp_blocks.append({"type": "image", "mimeType": mime, "data": raw_b64})
+                            ui_refs.append({"url": f"/api/uploads/{fname}", "mime_type": real_mime, "name": name})
+                            acp_blocks.append({"type": "image", "mimeType": real_mime, "data": raw_b64})
                             continue
                         except Exception:
                             pass
@@ -1523,15 +1525,20 @@ class SwarmManager:
                 raw_b64 = raw_b64.split(",", 1)[1]
             if not raw_b64:
                 continue
-            ext = ext_map.get(mime.lower(), ".png")
+            try:
+                raw_bytes = base64.b64decode(raw_b64)
+            except Exception:
+                continue
+            real_mime = sniff_image_mime(raw_bytes, mime)
+            ext = image_ext_for_mime(real_mime)
             fname = f"img-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}{ext}"
             try:
-                (uploads_dir / fname).write_bytes(base64.b64decode(raw_b64))
+                (uploads_dir / fname).write_bytes(raw_bytes)
             except Exception:
                 continue
             name = str(img.get("name") or f"图片{idx + 1}{ext}")
-            ui_refs.append({"url": f"/api/uploads/{fname}", "mime_type": mime, "name": name})
-            acp_blocks.append({"type": "image", "mimeType": mime, "data": raw_b64})
+            ui_refs.append({"url": f"/api/uploads/{fname}", "mime_type": real_mime, "name": name})
+            acp_blocks.append({"type": "image", "mimeType": real_mime, "data": raw_b64})
         return ui_refs, acp_blocks
 
     def wake_worker(self, session_id: str) -> SwarmWorkerState:
