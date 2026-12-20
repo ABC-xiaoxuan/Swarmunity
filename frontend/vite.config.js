@@ -10,8 +10,23 @@ const staticSubpathPrefix = () => ({
   },
 });
 
+// Keep only modern .woff2 KaTeX fonts (saves ~1.1MB / 40 legacy .woff/.ttf files in dist & OTA)
+const katexWoff2Only = () => ({
+  name: "katex-woff2-only",
+  enforce: "pre",
+  transform(code, id) {
+    if (id.split("?")[0].replaceAll("\\", "/").endsWith("katex/dist/katex.min.css")) {
+      return {
+        code: code.replace(/,url\(fonts\/[^)]+\.(?:woff|ttf)\)\s*format\("[^"]+"\)/g, ""),
+        map: null,
+      };
+    }
+    return null;
+  },
+});
+
 export default defineConfig({
-  plugins: [react(), staticSubpathPrefix()],
+  plugins: [react(), staticSubpathPrefix(), katexWoff2Only()],
   // Relative base + static/ prefix so `static/dist/...` resolves cleanly at BOTH `/` (local) and `/zl/` (public subpath)!
   base: "./",
   build: {

@@ -14,7 +14,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import mimetypes
 import os
+
+mimetypes.add_type("font/woff2", ".woff2")
 import py_compile
 import re
 import shutil

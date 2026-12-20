@@ -20,6 +20,8 @@ import hmac
 import json
 import mimetypes
 import os
+
+mimetypes.add_type("font/woff2", ".woff2")
 import secrets
 import threading
 import time

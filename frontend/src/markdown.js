@@ -1,4 +1,245 @@
-/* Guaranteed O(N) Markdown renderer (zero catastrophic backtracking / ReDoS). */
+/* Guaranteed O(N) Markdown + KaTeX math renderer (zero catastrophic backtracking / ReDoS). */
+import katex from "katex";
+
+const KATEX_OPTS_INLINE = { displayMode: false, throwOnError: false, strict: "ignore", trust: false };
+const KATEX_OPTS_DISPLAY = { displayMode: true, throwOnError: false, strict: "ignore", trust: false };
+
+function renderLatex(expr, displayMode = false) {
+  const clean = String(expr || "").trim();
+  if (!clean) return "";
+  try {
+    const rendered = katex.renderToString(clean, displayMode ? KATEX_OPTS_DISPLAY : KATEX_OPTS_INLINE);
+    return displayMode
+      ? `<div class="md-math-block">${rendered}</div>`
+      : `<span class="md-math-inline">${rendered}</span>`;
+  } catch (_) {
+    return displayMode ? `<pre><code>${esc(clean)}</code></pre>` : `<code>${esc(clean)}</code>`;
+  }
+}
+
+function isEscaped(str, pos) {
+  let slashes = 0;
+  let k = pos - 1;
+  while (k >= 0 && str[k] === "\\") {
+    slashes++;
+    k--;
+  }
+  return (slashes & 1) === 1;
+}
+
+/* Linear O(N) scanner for inline/single-line LaTeX:
+   $$...$$, \[...\], \(...\), and $...$ (with currency false-positive guards). */
+function replaceInlineMath(str, pushMath) {
+  let out = "";
+  let i = 0;
+  const n = str.length;
+
+  while (i < n) {
+    const ch = str[i];
+
+    // 1) \[ ... \] or \( ... \)
+    if (ch === "\\" && i + 1 < n && !isEscaped(str, i)) {
+      const next = str[i + 1];
+      if (next === "[" || next === "(") {
+        const isDisplay = next === "[";
+        const closeSeq = isDisplay ? "\\]" : "\\)";
+        let j = i + 2;
+        let closePos = -1;
+        while (j < n - 1) {
+          if (str[j] === "\u0000") break;
+          if (str[j] === "\\" && str[j + 1] === closeSeq[1] && !isEscaped(str, j)) {
+            closePos = j;
+            break;
+          }
+          j++;
+        }
+        if (closePos !== -1) {
+          const expr = str.slice(i + 2, closePos);
+          if (expr.trim()) {
+            out += pushMath(expr, isDisplay);
+            i = closePos + 2;
+            continue;
+          }
+        }
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+
+    // 2) $$ ... $$ or $ ... $
+    if (ch === "$" && !isEscaped(str, i)) {
+      if (i + 1 < n && str[i + 1] === "$") {
+        // Inline display math $$...$$
+        let j = i + 2;
+        let closePos = -1;
+        while (j < n - 1) {
+          if (str[j] === "\u0000") break;
+          if (str[j] === "$" && str[j + 1] === "$" && !isEscaped(str, j)) {
+            closePos = j;
+            break;
+          }
+          j++;
+        }
+        if (closePos !== -1) {
+          const expr = str.slice(i + 2, closePos);
+          if (expr.trim()) {
+            out += pushMath(expr, true);
+            i = closePos + 2;
+            continue;
+          }
+        }
+        out += "$$";
+        i += 2;
+        continue;
+      }
+
+      // Single $...$: opening $ cannot be followed by whitespace
+      if (i + 1 < n && !/\s/.test(str[i + 1])) {
+        let j = i + 1;
+        let closePos = -1;
+        while (j < n) {
+          const c = str[j];
+          if (c === "\n" || c === "\r" || c === "\u0000") break;
+          if (c === "$" && !isEscaped(str, j)) {
+            // Closing $ cannot be preceded by whitespace or followed by a digit ($5 and $10)
+            const prevOk = j > i + 1 && !/\s/.test(str[j - 1]);
+            const nextOk = j + 1 >= n || !/[0-9$]/.test(str[j + 1]);
+            if (prevOk && nextOk) {
+              closePos = j;
+              break;
+            }
+          }
+          j++;
+        }
+        if (closePos !== -1) {
+          const expr = str.slice(i + 1, closePos);
+          if (expr.trim()) {
+            out += pushMath(expr, false);
+            i = closePos + 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+const DISPLAY_MATH_ENVS = new Set([
+  "equation",
+  "equation*",
+  "align",
+  "align*",
+  "aligned",
+  "gather",
+  "gather*",
+  "multline",
+  "multline*",
+]);
+
+/* Linear O(N) block extractor for multi-line / standalone display math:
+   $$...$$, \[...\], and \begin{equation|align|gather|...}...\end{...} */
+function extractDisplayMathBlocks(src, pushBlock) {
+  let out = "";
+  let i = 0;
+  const n = src.length;
+
+  const isLineStart = (pos) => {
+    let k = pos - 1;
+    while (k >= 0 && (src[k] === " " || src[k] === "\t")) k--;
+    return k < 0 || src[k] === "\n";
+  };
+
+  while (i < n) {
+    // Skip already-extracted fence placeholders
+    if (src[i] === "\u0000" && src.startsWith("\u0000FENCE", i)) {
+      const end = src.indexOf("\u0000", i + 1);
+      if (end !== -1) {
+        out += src.slice(i, end + 1);
+        i = end + 1;
+        continue;
+      }
+    }
+
+    // 1) Block $$ ... $$ (starting on its own line)
+    if (src[i] === "$" && i + 1 < n && src[i + 1] === "$" && !isEscaped(src, i) && isLineStart(i)) {
+      let j = i + 2;
+      let closePos = -1;
+      while (j < n - 1) {
+        if (src[j] === "\u0000" && src.startsWith("\u0000FENCE", j)) break;
+        if (src[j] === "$" && src[j + 1] === "$" && !isEscaped(src, j)) {
+          closePos = j;
+          break;
+        }
+        j++;
+      }
+      if (closePos !== -1) {
+        const expr = src.slice(i + 2, closePos);
+        // Only treat as standalone block if multi-line OR rest of closing line is blank
+        let lineEnd = closePos + 2;
+        while (lineEnd < n && (src[lineEnd] === " " || src[lineEnd] === "\t")) lineEnd++;
+        const endsLine = lineEnd >= n || src[lineEnd] === "\n";
+        if (expr.trim() && (expr.includes("\n") || endsLine)) {
+          out += `\n${pushBlock(renderLatex(expr, true))}\n`;
+          i = endsLine && lineEnd < n ? lineEnd + 1 : closePos + 2;
+          continue;
+        }
+      }
+    }
+
+    // 2) Block \[ ... \] (starting on its own line)
+    if (src[i] === "\\" && i + 1 < n && src[i + 1] === "[" && !isEscaped(src, i) && isLineStart(i)) {
+      let j = i + 2;
+      let closePos = -1;
+      while (j < n - 1) {
+        if (src[j] === "\u0000" && src.startsWith("\u0000FENCE", j)) break;
+        if (src[j] === "\\" && src[j + 1] === "]" && !isEscaped(src, j)) {
+          closePos = j;
+          break;
+        }
+        j++;
+      }
+      if (closePos !== -1) {
+        const expr = src.slice(i + 2, closePos);
+        let lineEnd = closePos + 2;
+        while (lineEnd < n && (src[lineEnd] === " " || src[lineEnd] === "\t")) lineEnd++;
+        const endsLine = lineEnd >= n || src[lineEnd] === "\n";
+        if (expr.trim() && (expr.includes("\n") || endsLine)) {
+          out += `\n${pushBlock(renderLatex(expr, true))}\n`;
+          i = endsLine && lineEnd < n ? lineEnd + 1 : closePos + 2;
+          continue;
+        }
+      }
+    }
+
+    // 3) Bare \begin{equation|align|...} ... \end{...} starting on its own line
+    if (src[i] === "\\" && src.startsWith("\\begin{", i) && !isEscaped(src, i) && isLineStart(i)) {
+      const closeName = src.indexOf("}", i + 7);
+      if (closeName !== -1 && closeName - (i + 7) <= 20) {
+        const envName = src.slice(i + 7, closeName);
+        if (DISPLAY_MATH_ENVS.has(envName)) {
+          const endTag = `\\end{${envName}}`;
+          const endPos = src.indexOf(endTag, closeName + 1);
+          const fencePos = src.indexOf("\u0000FENCE", closeName + 1);
+          if (endPos !== -1 && (fencePos === -1 || endPos < fencePos)) {
+            const fullExpr = src.slice(i, endPos + endTag.length);
+            out += `\n${pushBlock(renderLatex(fullExpr, true))}\n`;
+            i = endPos + endTag.length;
+            continue;
+          }
+        }
+      }
+    }
+
+    out += src[i];
+    i++;
+  }
+  return out;
+}
 
 export function esc(str) {
   return String(str ?? "")
@@ -181,10 +422,20 @@ export function renderInlineMd(raw) {
     return `\u0000CODE${idx}\u0000`;
   });
 
+  const mathTokens = [];
+  const pushMath = (expr, displayMode) => {
+    const idx = mathTokens.length;
+    mathTokens.push(renderLatex(expr, displayMode));
+    return `\u0000MATH${idx}\u0000`;
+  };
+  s = replaceInlineMath(s, pushMath);
+
   const linkTokens = [];
   const pushLink = (url, labelRaw) => {
     const idx = linkTokens.length;
-    const labelHtml = esc(labelRaw).replace(/\u0000CODE(\d+)\u0000/g, (_, ci) => codeTokens[Number(ci)] || "");
+    const labelHtml = esc(labelRaw)
+      .replace(/\u0000MATH(\d+)\u0000/g, (_, mi) => mathTokens[Number(mi)] || "")
+      .replace(/\u0000CODE(\d+)\u0000/g, (_, ci) => codeTokens[Number(ci)] || "");
     linkTokens.push(buildLinkHtml(url, labelHtml));
     return `\u0000LINK${idx}\u0000`;
   };
@@ -220,6 +471,7 @@ export function renderInlineMd(raw) {
   s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
   s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
   s = s.replace(/\u0000LINK(\d+)\u0000/g, (_, i) => linkTokens[Number(i)] || "");
+  s = s.replace(/\u0000MATH(\d+)\u0000/g, (_, i) => mathTokens[Number(i)] || "");
   s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeTokens[Number(i)] || "");
   return s;
 }
@@ -229,14 +481,19 @@ export function renderMarkdown(mdText) {
   if (!src) return "";
 
   const blocks = [];
-  const textWithPlaceholders = src.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+  const pushBlock = (htmlStr) => {
     const idx = blocks.length;
+    blocks.push(htmlStr);
+    return `\u0000FENCE${idx}\u0000`;
+  };
+  let textWithPlaceholders = src.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
     const cleanCode = code.replace(/\n$/, "");
-    blocks.push(
+    const tok = pushBlock(
       `<div class="md-code-wrap"><div class="md-code-bar"><span>${esc(lang || "code")}</span><button type="button" class="btn btn-sm btn-ghost" data-copy-code="1">复制</button></div><pre><code>${esc(cleanCode)}</code></pre></div>`
     );
-    return `\n\u0000FENCE${idx}\u0000\n`;
+    return `\n${tok}\n`;
   });
+  textWithPlaceholders = extractDisplayMathBlocks(textWithPlaceholders, pushBlock);
 
   const lines = textWithPlaceholders.split("\n");
   const html = [];
@@ -285,7 +542,31 @@ export function renderMarkdown(mdText) {
       i + 1 < lines.length &&
       /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(lines[i + 1])
     ) {
-      const parseCells = (row) => row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+      const parseCells = (row) => {
+        const trimmedRow = row.trim().replace(/^\|/, "").replace(/\|$/, "");
+        const cells = [];
+        let cur = "";
+        let inCode = false;
+        let inMath = false;
+        for (let k = 0; k < trimmedRow.length; k++) {
+          const ch = trimmedRow[k];
+          if (ch === "\\" && k + 1 < trimmedRow.length) {
+            cur += ch + trimmedRow[k + 1];
+            k++;
+            continue;
+          }
+          if (ch === "`" && !inMath) inCode = !inCode;
+          else if (ch === "$" && !inCode) inMath = !inMath;
+          else if (ch === "|" && !inCode && !inMath) {
+            cells.push(cur.trim());
+            cur = "";
+            continue;
+          }
+          cur += ch;
+        }
+        cells.push(cur.trim());
+        return cells;
+      };
       const headers = parseCells(line);
       i += 2;
       const bodyRows = [];

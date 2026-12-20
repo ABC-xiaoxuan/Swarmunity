@@ -1855,6 +1855,23 @@ select:focus {
   background: var(--bg-subtle);
   font-weight: 650;
 }
+.md-math-block {
+  margin: 10px 0;
+  padding: 6px 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  -webkit-overflow-scrolling: touch;
+}
+.md-math-block .katex-display {
+  margin: 0;
+}
+.md-math-inline .katex {
+  font-size: 1.04em;
+}
+.md-body .katex {
+  color: inherit;
+}
 
 /* Desktop Sticky Composer & Image Bar */
 .reply-composer {
