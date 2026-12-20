@@ -169,6 +169,7 @@ class A2ADraftReq(BaseModel):
 
 class A2AContactPatchReq(BaseModel):
     reply_mode: str | None = None
+    allow_rule: str | None = None
     note: str | None = None
 
 
@@ -1795,6 +1796,7 @@ async def api_a2a_patch_contact(contact_key: str, body: A2AContactPatchReq):
             a2a_mgr.set_contact,
             contact_key,
             reply_mode=body.reply_mode,
+            allow_rule=body.allow_rule,
             note=body.note,
         )
         return {"ok": True, "contact": c}

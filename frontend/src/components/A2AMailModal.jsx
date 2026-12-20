@@ -17,12 +17,19 @@ const KIND_LABELS = {
 
 const ACTIVITY_META = {
   auto_replied: { label: "🤖 自动回复", color: "var(--jade)" },
+  policy_held: { label: "🛡️ 放行拦截", color: "var(--coral)" },
   sent: { label: "📤 已发邮件", color: "var(--amber)" },
   drafted: { label: "📝 助理拟稿", color: "var(--indigo)" },
   received: { label: "📥 收到来信", color: "var(--text)" },
   blocked: { label: "🚫 已拦截", color: "var(--text-muted)" },
   error: { label: "⚠️ 异常", color: "var(--coral)" },
 };
+
+const ALLOW_RULE_PRESETS = [
+  { label: "仅问候与确认收到", text: "仅允许礼貌打招呼和确认收到；其他所有具体问题、邀约、询问进展一律拦截转我处理。" },
+  { label: "仅同步公开进度", text: "仅允许讨论或同步一般性项目公开进度与技术问答；严禁透露隐私、密钥、文件路径、客户信息或替我承诺时间。" },
+  { label: "本人多机协作", text: "这是我自己的另一台机器，允许同步任务状态与普通汇报；严禁执行危险操作、修改代码或泄露凭据。" },
+];
 
 const ACTOR_LABELS = {
   auto_assistant: "🤖 助理自动执行",
@@ -55,6 +62,7 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, toast }) {
   const [replyTargetMsgId, setReplyTargetMsgId] = useState("");
   const [draftingId, setDraftingId] = useState("");
   const [updatingContact, setUpdatingContact] = useState("");
+  const [ruleDrafts, setRuleDrafts] = useState({});
 
   const threads = a2aState?.threads || [];
   const contacts = a2aState?.contacts || [];
@@ -214,6 +222,22 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, toast }) {
       toast?.(`已更新 ${contactKey} 策略为：${MODE_LABELS[replyMode] || replyMode}`);
     } catch (err) {
       toast?.(`更新失败：${err.message}`, "error");
+    } finally {
+      setUpdatingContact("");
+    }
+  };
+
+  const handleSaveAllowRule = async (contactKey, ruleText) => {
+    setUpdatingContact(contactKey);
+    try {
+      await api(`/api/a2a/contacts/${encodeURIComponent(contactKey)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ allow_rule: String(ruleText || "").trim() }),
+      });
+      await onRefreshA2A?.();
+      toast?.(`🛡️ 已保存 ${contactKey} 的自动放行标准`);
+    } catch (err) {
+      toast?.(`保存放行标准失败：${err.message}`, "error");
     } finally {
       setUpdatingContact("");
     }
@@ -423,6 +447,7 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, toast }) {
                                 <span className="tag-chip">{KIND_LABELS[env.kind] || env.kind}</span>
                                 <span className="tag-chip">hop {env.hop || 1}</span>
                                 {env.meta?.status && <span className="tag-chip">{env.meta.status}</span>}
+                                {m.local_status === "policy_held" && <span className="tag-chip" style={{ color: "var(--coral)" }}>🛡️ 放行拦截·已留草稿</span>}
                                 {m.local_status === "blocked" && <span className="tag-chip">🚫 已拦截</span>}
                               </div>
                               <span style={{ color: "var(--text-muted)" }}>{m.received_at ? fmtRelative(m.received_at) : ""}</span>
@@ -598,9 +623,9 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, toast }) {
           )}
 
           {tab === "contacts" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div style={{ fontSize: 12, lineHeight: 1.6, color: "var(--text-soft)" }}>
-                只有<strong style={{ color: "var(--text)" }}>实际收到过对方邮件</strong>的节点才会出现在这里。每位联系人默认是「先审后发」，你可以按联系人单独开启「自动只读回复」（无工具隔离、拿不准自动转你拍板）或「拉黑拒收」。
+                只有<strong style={{ color: "var(--text)" }}>实际收到过对方邮件</strong>的节点才会出现在这里。每位联系人默认是「先审后发」；开启「自动只读回复」后，还可以为该联系人单独写一段<strong style={{ color: "var(--text)" }}>放行标准</strong>——助理先审核来信是否满足标准，不满足则直接拦截留草稿、绝不自动发出。
               </div>
               {contacts.length === 0 ? (
                 <div
@@ -617,38 +642,84 @@ export function A2AMailModal({ open, onClose, a2aState, onRefreshA2A, toast }) {
                   还没有收到过任何其他节点的邮件，暂未生成联系人。
                 </div>
               ) : (
-                contacts.map((c) => (
-                  <div
-                    key={c.contact_key}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      flexWrap: "wrap",
-                      padding: "12px 14px",
-                      borderRadius: 10,
-                      border: "1px solid var(--border)",
-                      background: "var(--bg-card)",
-                    }}
-                  >
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: 14, color: "var(--text)" }}>{c.address || c.node_id}</div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 3 }}>
-                        累计收信 {c.received_count || 1} 封 · 最近来信 {c.last_seen_at ? fmtRelative(c.last_seen_at) : "—"}
-                      </div>
-                    </div>
-                    <select
-                      value={c.reply_mode}
-                      disabled={updatingContact === c.contact_key}
-                      onChange={(e) => handleChangeContactMode(c.contact_key, e.target.value)}
+                contacts.map((c) => {
+                  const ck = c.contact_key;
+                  const currentRule = Object.prototype.hasOwnProperty.call(ruleDrafts, ck)
+                    ? ruleDrafts[ck]
+                    : c.allow_rule || "";
+                  const dirty = currentRule.trim() !== String(c.allow_rule || "").trim();
+                  return (
+                    <div
+                      key={ck}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                        padding: "13px 15px",
+                        borderRadius: 10,
+                        border: "1px solid var(--border)",
+                        background: "var(--bg-card)",
+                      }}
                     >
-                      <option value="manual">先审后发（默认）</option>
-                      <option value="auto_readonly">自动只读回复</option>
-                      <option value="blocked">拉黑拒收</option>
-                    </select>
-                  </div>
-                ))
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                        <div>
+                          <div style={{ fontWeight: 600, fontSize: 14, color: "var(--text)" }}>{c.address || c.node_id}</div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 3 }}>
+                            累计收信 {c.received_count || 1} 封 · 最近来信 {c.last_seen_at ? fmtRelative(c.last_seen_at) : "—"}
+                          </div>
+                        </div>
+                        <select
+                          value={c.reply_mode}
+                          disabled={updatingContact === ck}
+                          onChange={(e) => handleChangeContactMode(ck, e.target.value)}
+                        >
+                          <option value="manual">先审后发（默认）</option>
+                          <option value="auto_readonly">自动只读回复</option>
+                          <option value="blocked">拉黑拒收</option>
+                        </select>
+                      </div>
+
+                      {c.reply_mode !== "blocked" && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 8, borderTop: "1px solid var(--border)" }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-soft)" }}>
+                              🛡️ 自动放行标准（{c.reply_mode === "auto_readonly" ? "自动回复时强制审核" : "开启自动回复后生效"}）
+                            </span>
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                              {ALLOW_RULE_PRESETS.map((pr) => (
+                                <button
+                                  key={pr.label}
+                                  type="button"
+                                  className="btn btn-xs btn-ghost"
+                                  onClick={() => setRuleDrafts((prev) => ({ ...prev, [ck]: pr.text }))}
+                                >
+                                  + {pr.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                          <textarea
+                            rows={2}
+                            value={currentRule}
+                            onChange={(e) => setRuleDrafts((prev) => ({ ...prev, [ck]: e.target.value }))}
+                            placeholder="留空则用默认保守标准（仅礼貌打招呼/确认收到；涉及隐私、日程承诺、文件、决策一律拦截转你）"
+                            style={{ width: "100%", resize: "vertical", fontSize: 12 }}
+                          />
+                          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                            <button
+                              type="button"
+                              className={`btn btn-xs ${dirty ? "btn-primary" : "btn-ghost"}`}
+                              disabled={updatingContact === ck || !dirty}
+                              onClick={() => handleSaveAllowRule(ck, currentRule)}
+                            >
+                              {updatingContact === ck ? "保存中…" : dirty ? "💾 保存放行标准" : "✓ 已保存"}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
               )}
             </div>
           )}

@@ -445,6 +445,8 @@ def _cmd_a2a(args: argparse.Namespace) -> None:
         return
     if args.cmd == "a2a-contact-mode":
         patch: dict[str, Any] = {"reply_mode": args.mode}
+        if args.allow_rule is not None:
+            patch["allow_rule"] = args.allow_rule
         if args.note is not None:
             patch["note"] = args.note
         print(json.dumps(_req("PATCH", f"/api/a2a/contacts/{args.contact}", patch), ensure_ascii=False, indent=2))
@@ -629,6 +631,7 @@ def main() -> None:
     acm = sub.add_parser("a2a-contact-mode")
     acm.add_argument("contact")
     acm.add_argument("mode", choices=["manual", "auto_readonly", "blocked"])
+    acm.add_argument("--allow-rule", dest="allow_rule", default=None)
     acm.add_argument("--note", default=None)
     acm.set_defaults(func=_cmd_a2a)
 
