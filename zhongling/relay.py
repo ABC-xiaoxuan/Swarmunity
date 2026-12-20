@@ -28,6 +28,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -93,6 +94,8 @@ class _RelayState:
         self.cookie_secret: bytes = b""
         self.cookie_ttl_sec: int = 7 * 24 * 3600
         self.failed_logins: dict[str, list[float]] = {}
+        self.failed_node_logins: dict[str, list[float]] = {}
+        self.pending_ws_handshakes: int = 0
         # Per-node bounded LRU cache for content-hashed Vite bundles (`dist/*`) fetched over tunnels
         self.dist_cache: OrderedDict[tuple[str, str], tuple[str, bytes]] = OrderedDict()
         self.dist_cache_max_entries: int = 64
@@ -198,30 +201,64 @@ class _RelayState:
         else:
             self.cookie_secret = secrets.token_bytes(32)
 
-    def check_rate_limit(self, client_ip: str) -> bool:
+    def check_rate_limit(self, client_ip: str, node_id: str = "") -> bool:
         now = time.time()
         window = [t for t in self.failed_logins.get(client_ip, []) if now - t < 300.0]
-        self.failed_logins[client_ip] = window
-        return len(window) < 10
+        if window:
+            self.failed_logins[client_ip] = window
+        else:
+            self.failed_logins.pop(client_ip, None)
+        if len(window) >= 10:
+            return False
 
-    def record_failed_login(self, client_ip: str) -> None:
+        nid = (node_id or "").strip()
+        if nid:
+            nwin = [t for t in self.failed_node_logins.get(nid, []) if now - t < 300.0]
+            if nwin:
+                self.failed_node_logins[nid] = nwin
+            else:
+                self.failed_node_logins.pop(nid, None)
+            if len(nwin) >= 15:
+                return False
+        return True
+
+    def record_failed_login(self, client_ip: str, node_id: str = "") -> None:
         now = time.time()
+        # Prevent unbounded memory growth under distributed random-IP scans
+        if len(self.failed_logins) > 5000:
+            cutoff = now - 300.0
+            self.failed_logins = {
+                k: [t for t in v if t >= cutoff]
+                for k, v in self.failed_logins.items()
+                if any(t >= cutoff for t in v)
+            }
         window = [t for t in self.failed_logins.get(client_ip, []) if now - t < 300.0]
         window.append(now)
         self.failed_logins[client_ip] = window
 
-    def clear_failed_logins(self, client_ip: str) -> None:
+        nid = (node_id or "").strip()
+        if nid:
+            nwin = [t for t in self.failed_node_logins.get(nid, []) if now - t < 300.0]
+            nwin.append(now)
+            self.failed_node_logins[nid] = nwin
+
+    def clear_failed_logins(self, client_ip: str, node_id: str = "") -> None:
         self.failed_logins.pop(client_ip, None)
+        nid = (node_id or "").strip()
+        if nid:
+            self.failed_node_logins.pop(nid, None)
 
     def verify_login(self, node_id: str, password: str) -> bool:
         cred = self.nodes.get(node_id.strip())
         if cred is None:
+            hmac.compare_digest(b"dummy-constant-time-pad-00000000", password.encode("utf-8"))
             return False
         return hmac.compare_digest(cred.access_password.encode("utf-8"), password.encode("utf-8"))
 
     def verify_tunnel(self, node_id: str, secret: str) -> bool:
         cred = self.nodes.get(node_id.strip())
         if cred is None:
+            hmac.compare_digest(b"dummy-constant-time-pad-00000000", secret.encode("utf-8"))
             return False
         return hmac.compare_digest(cred.tunnel_secret.encode("utf-8"), secret.encode("utf-8"))
 
@@ -344,12 +381,56 @@ async def lifespan(_app: FastAPI):
         relay_state.tunnels.clear()
 
 
-app = FastAPI(title="钟灵公网中转服务 (Zhongling Relay)", version=__version__, lifespan=lifespan)
+app = FastAPI(title="Swarmunity 公网中转服务 (Swarmunity Relay)", version=__version__, lifespan=lifespan)
+
+
+def _get_client_ip(headers: Any, client: Any) -> str:
+    """Extract unspoofable real client IP behind Nginx (prefer X-Real-IP, then rightmost XFF, never leftmost XFF)."""
+    real_ip = str(headers.get("x-real-ip") or "").strip()
+    if real_ip:
+        return real_ip
+    xff = str(headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
+    return str(getattr(client, "host", "") or "unknown")
+
+
+def _check_same_origin_csrf(request: Request) -> str | None:
+    """Reject cross-site state-changing browser requests (defense-in-depth alongside SameSite=Lax)."""
+    if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return None
+    sfs = str(request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sfs and sfs not in ("same-origin", "none"):
+        return f"跨站请求已被拦截 (Sec-Fetch-Site={sfs})"
+    origin = str(request.headers.get("origin") or "").strip()
+    if origin:
+        if origin.lower() == "null":
+            return "跨站空来源请求已被拦截"
+        orig_host = (urlparse(origin).netloc or "").strip().lower()
+        req_host = (
+            str(request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
+            or str(request.headers.get("host") or "").strip().lower()
+        )
+        if orig_host and req_host and orig_host != req_host:
+            return "跨站来源请求已被拦截"
+    return None
 
 
 @app.middleware("http")
-async def _no_cache_frontend(request: Request, call_next):
+async def _security_and_cache_middleware(request: Request, call_next):
+    csrf_err = _check_same_origin_csrf(request)
+    if csrf_err:
+        return JSONResponse({"detail": csrf_err}, status_code=403)
+
     resp = await call_next(request)
+    # Standard security response headers (SAMEORIGIN preserves same-origin PDF/HTML iframe previews)
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    resp.headers.setdefault("Permissions-Policy", "camera=(), geolocation=()")
+
     p = request.url.path
     # Content-hashed Vite bundles under /static/dist/ are immutable; keep HTML & non-hashed assets no-store
     if p.startswith("/static/dist/"):
@@ -395,19 +476,34 @@ RELEASES_DIR = Path(os.environ.get("ZHONGLING_RELEASES_DIR", str(BASE_DIR / "rel
 
 
 def _require_release_auth(request: Request) -> str:
-    """Authenticate release API via either signed web cookie or node tunnel credentials."""
+    """Authenticate release API via either signed web cookie or node tunnel credentials (with rate limit)."""
     nid = _get_authed_node(request)
     if nid:
         return nid
+    client_ip = _get_client_ip(request.headers, request.client)
+    if not relay_state.check_rate_limit(client_ip):
+        raise HTTPException(status_code=429, detail="鉴权失败次数过多，请 5 分钟后再试")
     hdr_nid = (request.headers.get("x-zhongling-node-id") or "").strip()
     hdr_sec = request.headers.get("x-zhongling-tunnel-secret") or ""
     if hdr_nid and hdr_sec and relay_state.verify_tunnel(hdr_nid, hdr_sec):
+        relay_state.clear_failed_logins(client_ip)
         return hdr_nid
+    if hdr_nid or hdr_sec:
+        relay_state.record_failed_login(client_ip)
     raise HTTPException(status_code=401, detail="缺少有效节点凭证或登录会话")
 
 
 @app.get("/relay/health")
-async def relay_health():
+async def relay_health(request: Request):
+    # Hide internal node counts & version from anonymous internet scanners; show full details when authenticated
+    authed = bool(_get_authed_node(request))
+    if not authed:
+        hdr_nid = (request.headers.get("x-zhongling-node-id") or "").strip()
+        hdr_sec = request.headers.get("x-zhongling-tunnel-secret") or ""
+        if hdr_nid and hdr_sec and relay_state.verify_tunnel(hdr_nid, hdr_sec):
+            authed = True
+    if not authed:
+        return {"status": "ok", "role": "relay_server"}
     return {
         "status": "ok",
         "role": "relay_server",
@@ -478,10 +574,9 @@ async def login_page(request: Request):
 
 @app.post("/api/auth/login")
 async def api_login(body: LoginReq, request: Request):
-    client_ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (
-        request.client.host if request.client else "unknown"
-    )
-    if not relay_state.check_rate_limit(client_ip):
+    client_ip = _get_client_ip(request.headers, request.client)
+    node_id = body.node_id.strip()
+    if not relay_state.check_rate_limit(client_ip, node_id):
         raise HTTPException(status_code=429, detail="失败次数过多，请 5 分钟后再试")
 
     if not relay_state.nodes:
@@ -490,12 +585,11 @@ async def api_login(body: LoginReq, request: Request):
             detail="中转服务器尚未配置 ZHONGLING_NODE_ID 和 ZHONGLING_ACCESS_PASSWORD",
         )
 
-    node_id = body.node_id.strip()
     if not relay_state.verify_login(node_id, body.password):
-        relay_state.record_failed_login(client_ip)
+        relay_state.record_failed_login(client_ip, node_id)
         raise HTTPException(status_code=401, detail="主机识别码或访问密码错误")
 
-    relay_state.clear_failed_logins(client_ip)
+    relay_state.clear_failed_logins(client_ip, node_id)
     token = relay_state.sign_session_token(node_id)
     tunnel = relay_state.tunnels.get(node_id)
     resp = JSONResponse(
@@ -523,21 +617,19 @@ async def api_login(body: LoginReq, request: Request):
 @app.post("/api/auth/change-password")
 async def api_change_password(body: ChangePasswordReq, request: Request):
     nid = _require_authed_node(request)
-    client_ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (
-        request.client.host if request.client else "unknown"
-    )
-    if not relay_state.check_rate_limit(client_ip):
+    client_ip = _get_client_ip(request.headers, request.client)
+    if not relay_state.check_rate_limit(client_ip, nid):
         raise HTTPException(status_code=429, detail="失败次数过多，请 5 分钟后再试")
 
     if not relay_state.verify_login(nid, body.current_password):
-        relay_state.record_failed_login(client_ip)
+        relay_state.record_failed_login(client_ip, nid)
         raise HTTPException(status_code=401, detail="当前访问密码错误")
 
     new_pw = body.new_password.strip()
     if len(new_pw) < 6 or len(new_pw) > 128:
         raise HTTPException(status_code=400, detail="新密码长度需在 6~128 位之间（不能全为空格）")
 
-    relay_state.clear_failed_logins(client_ip)
+    relay_state.clear_failed_logins(client_ip, nid)
     try:
         pw_ts = relay_state.change_access_password(nid, new_pw)
     except Exception as exc:
@@ -692,7 +784,14 @@ async def serve_static(subpath: str, request: Request):
 
 @app.websocket("/tunnel/ws")
 async def tunnel_websocket(ws: WebSocket):
+    client_ip = _get_client_ip(ws.headers, ws.client)
+    if not relay_state.check_rate_limit(client_ip) or relay_state.pending_ws_handshakes >= 16:
+        await ws.close(code=4029, reason="Too many failed attempts or handshakes")
+        return
+
     await ws.accept()
+    relay_state.pending_ws_handshakes += 1
+    handshake_released = False
     node_id = ""
     tunnel: _NodeTunnel | None = None
     ping_task: asyncio.Task[None] | None = None
@@ -702,6 +801,7 @@ async def tunnel_websocket(ws: WebSocket):
         raw_first = await asyncio.wait_for(ws.receive_text(), timeout=10.0)
         first = json.loads(raw_first)
         if first.get("type") != "auth":
+            relay_state.record_failed_login(client_ip)
             await ws.close(code=4000, reason="Expected auth frame")
             return
         node_id = str(first.get("node_id") or "").strip()
@@ -709,9 +809,14 @@ async def tunnel_websocket(ws: WebSocket):
         hostname = str(first.get("hostname") or "")
 
         if not node_id or not relay_state.verify_tunnel(node_id, secret):
+            relay_state.record_failed_login(client_ip)
             await ws.send_text(json.dumps({"type": "auth_error", "detail": "识别码或隧道密钥错误"}))
             await ws.close(code=4001, reason="Unauthorized")
             return
+
+        relay_state.clear_failed_logins(client_ip)
+        relay_state.pending_ws_handshakes = max(0, relay_state.pending_ws_handshakes - 1)
+        handshake_released = True
 
         # Replace any stale tunnel for the same node_id
         prev = relay_state.tunnels.get(node_id)
@@ -776,6 +881,8 @@ async def tunnel_websocket(ws: WebSocket):
     except (WebSocketDisconnect, asyncio.TimeoutError, Exception):
         pass
     finally:
+        if not handshake_released:
+            relay_state.pending_ws_handshakes = max(0, relay_state.pending_ws_handshakes - 1)
         if ping_task:
             ping_task.cancel()
         if tunnel is not None and relay_state.tunnels.get(node_id) is tunnel:
