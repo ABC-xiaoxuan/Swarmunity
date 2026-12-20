@@ -845,7 +845,7 @@ async def ui_open_local_file(body: LocalOpenReq):
 
 
 def _enrich_agy_messages_with_progress(work_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Attach true `progress_logs` vs final report split from disk transcript (zero 3722 restart needed)."""
+    """Attach true `progress_logs` split & hydrate `<truncated N bytes>` from transcript_full (zero 3722 restart needed)."""
     mem = payload.get("memory") or {}
     if mem.get("source_type") != "agy":
         return payload
@@ -853,15 +853,15 @@ def _enrich_agy_messages_with_progress(work_id: str, payload: dict[str, Any]) ->
     if not isinstance(msgs, list) or not msgs:
         return payload
 
-    disk_msgs = load_messages_from_transcript(work_id, limit=120)
+    disk_msgs = load_messages_from_transcript(work_id, limit=200)
     if not disk_msgs:
-        return payload
-    disk_asst = [dm for dm in disk_msgs if dm.role == "assistant" and dm.progress_logs]
-    if not disk_asst:
         return payload
 
     def _compact(s: str) -> str:
         return re.sub(r"\s+", "", s or "")
+
+    disk_by_id = {dm.id: dm for dm in disk_msgs}
+    disk_asst = [dm for dm in disk_msgs if dm.role == "assistant" and dm.progress_logs]
 
     by_id = {dm.id: dm for dm in disk_asst}
     by_compact: dict[str, Any] = {}
@@ -876,15 +876,40 @@ def _enrich_agy_messages_with_progress(work_id: str, payload: dict[str, Any]) ->
         disk_entries.append((dm, p0, t_end))
 
     for m in msgs:
-        if not isinstance(m, dict) or m.get("role") != "assistant":
+        if not isinstance(m, dict):
             continue
-        if m.get("progress_logs"):
-            continue
+        mid = str(m.get("id") or "")
         raw_txt = str(m.get("text") or "").strip()
+        raw_progs = m.get("progress_logs") or []
+        has_trunc = ("<truncated " in raw_txt) or any("<truncated " in str(p or "") for p in raw_progs)
+
+        # Hydrate any `<truncated N bytes>` messages directly from full transcript (works even before 3722 restarts!)
+        if has_trunc:
+            dm_full = disk_by_id.get(mid)
+            if dm_full is None and raw_txt:
+                head_c = _compact(raw_txt.split("<truncated ", 1)[0])[:40]
+                tail_c = _compact(raw_txt.rsplit(">", 1)[-1])[-40:]
+                for cand in reversed(disk_msgs):
+                    if cand.role != m.get("role"):
+                        continue
+                    cc = _compact(cand.text)
+                    if (head_c and cc.startswith(head_c)) and (not tail_c or cc.endswith(tail_c)):
+                        dm_full = cand
+                        break
+            if dm_full is not None:
+                m["text"] = dm_full.text
+                if dm_full.progress_logs:
+                    m["progress_logs"] = list(dm_full.progress_logs)
+                continue
+
+        if m.get("role") != "assistant":
+            continue
+        if m.get("progress_logs") or not disk_asst:
+            continue
         if not raw_txt:
             continue
         c_raw = _compact(raw_txt)
-        dm = by_id.get(str(m.get("id") or "")) or by_compact.get(c_raw)
+        dm = by_id.get(mid) or by_compact.get(c_raw)
         if dm is None:
             # Fuzzy whitespace-tolerant match for live-streamed turns whose chunks concatenated without \n\n
             for cand, p0, t_end in reversed(disk_entries):

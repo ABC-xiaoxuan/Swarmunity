@@ -343,15 +343,78 @@ def preview_agy_session(session_id: str, limit: int = 30) -> dict[str, Any]:
     }
 
 
+def _hydrate_truncated_contents(tf_full: Path, needed_lines: dict[int, int]) -> dict[int, str]:
+    """Read ONLY the specific truncated lines from transcript_full.jsonl (streaming, zero full-file parse)."""
+    if not needed_lines or not tf_full.is_file():
+        return {}
+    out: dict[int, str] = {}
+    want_steps = {step: idx for idx, step in needed_lines.items()}
+    max_idx = max(needed_lines.keys())
+    try:
+        with tf_full.open("r", encoding="utf-8", errors="replace") as fp:
+            for idx, raw in enumerate(fp):
+                if idx in needed_lines:
+                    try:
+                        obj = json.loads(raw)
+                        if int(obj.get("step_index") or 0) == needed_lines[idx]:
+                            out[idx] = str(obj.get("content") or "")
+                    except json.JSONDecodeError:
+                        pass
+                if idx >= max_idx and len(out) == len(needed_lines):
+                    break
+        # Fallback if compact/full line numbers ever drifted: match remaining by step_index
+        if len(out) < len(needed_lines):
+            missing_steps = {step for idx, step in needed_lines.items() if idx not in out}
+            with tf_full.open("r", encoding="utf-8", errors="replace") as fp:
+                for raw in fp:
+                    if '"content"' not in raw:
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    st = int(obj.get("step_index") or 0)
+                    if st in missing_steps:
+                        out[want_steps[st]] = str(obj.get("content") or "")
+                        missing_steps.discard(st)
+                        if not missing_steps:
+                            break
+    except OSError:
+        pass
+    return out
+
+
 def load_messages_from_transcript(session_id: str, limit: int = 80) -> list[ChatMessage]:
-    """Load clean human/assistant conversation turns from local transcript.jsonl."""
-    tf = AGY_BRAIN_DIR / session_id / ".system_generated" / "logs" / "transcript.jsonl"
+    """Load clean human/assistant conversation turns from local transcript.jsonl (hydrating truncated content from transcript_full.jsonl)."""
+    logs_dir = AGY_BRAIN_DIR / session_id / ".system_generated" / "logs"
+    tf = logs_dir / "transcript.jsonl"
+    tf_full = logs_dir / "transcript_full.jsonl"
     try:
         if not tf.exists():
             return []
         lines = tf.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
+
+    parsed_rows: list[tuple[int, dict[str, Any]]] = []
+    needed_full: dict[int, int] = {}
+    for idx, raw_line in enumerate(lines):
+        s_line = raw_line.strip()
+        if not s_line:
+            continue
+        try:
+            obj = json.loads(s_line)
+        except json.JSONDecodeError:
+            continue
+        parsed_rows.append((idx, obj))
+        stype = str(obj.get("type") or "")
+        if stype in ("USER_INPUT", "PLANNER_RESPONSE"):
+            tfields = obj.get("truncated_fields") or []
+            raw_c = str(obj.get("content") or "")
+            if ("content" in tfields) or ("<truncated " in raw_c):
+                needed_full[idx] = int(obj.get("step_index") or 0)
+
+    hydrated = _hydrate_truncated_contents(tf_full, needed_full) if needed_full else {}
 
     messages: list[ChatMessage] = []
     cur_assistant: ChatMessage | None = None
@@ -367,20 +430,12 @@ def load_messages_from_transcript(session_id: str, limit: int = 80) -> list[Chat
         cur_assistant = None
         messages.append(last_err)
 
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-
+    for idx, obj in parsed_rows:
         stype = str(obj.get("type") or "")
         status = str(obj.get("status") or "").upper()
         created_at = str(obj.get("created_at") or "")
         step_idx = int(obj.get("step_index") or 0)
-        raw_content = str(obj.get("content") or "")
+        raw_content = hydrated.get(idx, str(obj.get("content") or ""))
 
         if stype == "USER_INPUT":
             _flush_pending_errors()
