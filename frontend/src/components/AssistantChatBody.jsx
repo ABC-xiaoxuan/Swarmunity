@@ -206,9 +206,26 @@ export function AssistantChatTimeline({
     );
   }
 
+  const list = messages || [];
+  const streamTs = streamingMessage?.created_at ? Date.parse(streamingMessage.created_at) : NaN;
+  const beforeStream = [];
+  const afterStream = [];
+  if ((running || streamingMessage) && !Number.isNaN(streamTs)) {
+    for (const m of list) {
+      const mt = m?.created_at ? Date.parse(m.created_at) : NaN;
+      if (!Number.isNaN(mt) && mt > streamTs) {
+        afterStream.push(m);
+      } else {
+        beforeStream.push(m);
+      }
+    }
+  } else {
+    beforeStream.push(...list);
+  }
+
   return (
     <>
-      {(messages || []).map((m, idx) => (
+      {beforeStream.map((m, idx) => (
         <AssistantMessageBubble key={m.id || idx} msg={m} />
       ))}
       {(running || streamingMessage) && (
@@ -233,6 +250,9 @@ export function AssistantChatTimeline({
           )}
         </div>
       )}
+      {afterStream.map((m, idx) => (
+        <AssistantMessageBubble key={m.id || `after-${idx}`} msg={m} />
+      ))}
     </>
   );
 }

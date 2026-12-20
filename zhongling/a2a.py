@@ -620,8 +620,9 @@ class A2AManager:
             )
             self._save_disk_locked()
 
-        # Leave a clear record in the assistant chat window for every outbound execution/reply
-        if self._notify_cb is not None and source in ("auto_assistant", "user", "assistant_ctl", "system"):
+        # Leave a clear record in the assistant chat window only when assistant/system sent the mail
+        # (user-initiated manual sends from UI are already visible in the mail thread & activity_log).
+        if self._notify_cb is not None and source in ("auto_assistant", "assistant_ctl", "system"):
             try:
                 peer_short = normalize_node_id(envelope["to"]) or envelope["to"]
                 delivery_txt = "已实时送达" if delivery == "pushed" else "已存中继离线信箱"
