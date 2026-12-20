@@ -912,12 +912,23 @@ def _enrich_agy_messages_with_progress(work_id: str, payload: dict[str, Any]) ->
 
 
 @app.get("/api/managed/{work_id}/messages")
-async def ui_get_managed_messages(work_id: str):
+async def ui_get_managed_messages(work_id: str, limit: int = 0):
     assert http_client is not None
-    r = await http_client.get(f"{_get_daemon_url()}/api/managed/{work_id}/messages")
+    eff_limit = max(0, int(limit or 0))
+    params = {"limit": eff_limit} if eff_limit > 0 else None
+    r = await http_client.get(f"{_get_daemon_url()}/api/managed/{work_id}/messages", params=params)
     if r.status_code >= 400:
         raise HTTPException(status_code=r.status_code, detail=r.text)
     data = r.json()
+    msgs = data.get("messages")
+    if isinstance(msgs, list):
+        total = int(data.get("total_messages") or len(msgs))
+        if eff_limit > 0 and len(msgs) > eff_limit:
+            data["messages"] = msgs[-eff_limit:]
+            data["has_more"] = True
+        else:
+            data.setdefault("has_more", False)
+        data["total_messages"] = max(total, len(msgs))
     try:
         data = await asyncio.to_thread(_enrich_agy_messages_with_progress, work_id, data)
     except Exception:

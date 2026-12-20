@@ -33,6 +33,7 @@ export default function App() {
 
   const [selectedWorkId, setSelectedWorkId] = useState(null);
   const [sessionDetail, setSessionDetail] = useState(null);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
 
   const [chatOpen, setChatOpen] = useState(false);
   const [voiceCallOpen, setVoiceCallOpen] = useState(false);
@@ -78,6 +79,7 @@ export default function App() {
   const selectedWorkIdRef = useRef(null);
   const fetchingWorkRef = useRef(null);
   const pendingRefetchWorkRef = useRef(null);
+  const fullLoadedWorkIdRef = useRef(null);
   const lastFetchedCountRef = useRef(-1);
   const lastStreamResyncRef = useRef(0);
   const lastWatchersSigRef = useRef("");
@@ -121,23 +123,30 @@ export default function App() {
     setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 3500);
   }, []);
 
-  const fetchSessionMessages = useCallback(async (workId) => {
+  const fetchSessionMessages = useCallback(async (workId, opts = {}) => {
     if (!workId) return;
-    if (fetchingWorkRef.current === workId) {
+    const loadAll = Boolean(opts?.loadAll) || fullLoadedWorkIdRef.current === workId;
+    if (fetchingWorkRef.current === workId && !opts?.loadAll) {
       pendingRefetchWorkRef.current = workId;
       return;
     }
     fetchingWorkRef.current = workId;
+    if (opts?.loadAll) setLoadingOlderMessages(true);
     try {
-      const detail = await api(`/api/managed/${encodeURIComponent(workId)}/messages`);
+      const qs = loadAll ? "" : "?limit=16";
+      const detail = await api(`/api/managed/${encodeURIComponent(workId)}/messages${qs}`);
       if (selectedWorkIdRef.current !== workId) return;
-      lastFetchedCountRef.current = (detail.messages || []).length;
+      if (loadAll || !detail.has_more) {
+        fullLoadedWorkIdRef.current = workId;
+      }
+      lastFetchedCountRef.current = Number(detail.total_messages ?? (detail.messages || []).length);
       setSessionDetail(detail);
     } catch (err) {
       if (selectedWorkIdRef.current === workId) {
         toast(`加载消息失败: ${err.message}`, "warn");
       }
     } finally {
+      if (opts?.loadAll) setLoadingOlderMessages(false);
       if (fetchingWorkRef.current === workId) fetchingWorkRef.current = null;
       if (pendingRefetchWorkRef.current === workId && selectedWorkIdRef.current === workId) {
         pendingRefetchWorkRef.current = null;
@@ -147,6 +156,12 @@ export default function App() {
       }
     }
   }, [toast]);
+
+  const handleLoadOlderMessages = useCallback(() => {
+    const wid = selectedWorkIdRef.current;
+    if (!wid) return;
+    fetchSessionMessages(wid, { loadAll: true });
+  }, [fetchSessionMessages]);
 
   const applySnapshot = useCallback(
     (snap, isInitial = false) => {
@@ -521,6 +536,8 @@ export default function App() {
     setChatOpen(false);
     setSelectedWorkId(workId);
     setSessionDetail(null);
+    fullLoadedWorkIdRef.current = null;
+    setLoadingOlderMessages(false);
     lastFetchedCountRef.current = -1;
     fetchSessionMessages(workId);
   };
@@ -1605,10 +1622,14 @@ export default function App() {
     onDeleteRadarItem: handleDeleteRadarItem,
     selectedWorkId,
     sessionDetail,
+    loadingOlderMessages,
+    onLoadOlderMessages: handleLoadOlderMessages,
     onSelectWork: handleSelectWork,
     onCloseWork: () => {
       setSelectedWorkId(null);
       setSessionDetail(null);
+      fullLoadedWorkIdRef.current = null;
+      setLoadingOlderMessages(false);
     },
     onSendPrompt: handleSendPrompt,
     onWake: handleWake,

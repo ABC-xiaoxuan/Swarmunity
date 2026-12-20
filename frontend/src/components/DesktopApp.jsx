@@ -175,6 +175,8 @@ export function DesktopApp({
   onDeleteRadarItem,
   selectedWorkId,
   sessionDetail,
+  loadingOlderMessages,
+  onLoadOlderMessages,
   onSelectWork,
   onCloseWork,
   onSendPrompt,
@@ -1109,6 +1111,10 @@ export function DesktopApp({
               ) : (
                 <MessageList
                   messages={sessionDetail?.messages || []}
+                  hasMoreOlder={Boolean(sessionDetail?.has_more)}
+                  totalMessages={Number(sessionDetail?.total_messages || 0)}
+                  loadingOlder={loadingOlderMessages}
+                  onLoadOlder={onLoadOlderMessages}
                   onCopyText={onCopyText}
                   onLocalLink={onLocalLink}
                   onPreviewMedia={onPreviewMedia}

@@ -672,7 +672,7 @@ async def delete_session_permanently(session_id: str, engine: str = ""):
 
 
 @app.get("/api/managed/{work_id}/messages")
-async def get_managed_messages(work_id: str):
+async def get_managed_messages(work_id: str, limit: int = 0):
     rec = daemon_runtime.store.get(work_id)
     if rec is None:
         raise HTTPException(status_code=404, detail="未找到该托管项")
@@ -710,6 +710,15 @@ async def get_managed_messages(work_id: str):
             parts.append(f"当前共 {len(msgs)} 条消息记录。")
         recap_para = "\n".join(parts) or "点击「✨ 用钟灵提炼」可自动生成一段话前情回顾。"
 
+    total_messages = len(msgs)
+    eff_limit = max(0, int(limit or 0))
+    if eff_limit > 0 and total_messages > eff_limit:
+        out_msgs = msgs[-eff_limit:]
+        has_more = True
+    else:
+        out_msgs = msgs
+        has_more = False
+
     return {
         "work_id": work_id,
         "memory": rec.model_dump(),
@@ -717,7 +726,9 @@ async def get_managed_messages(work_id: str):
         "recap_one_line": recap_one,
         "recap_paragraph": recap_para,
         "recap_source": recap_source,
-        "messages": [m.model_dump() for m in msgs],
+        "total_messages": total_messages,
+        "has_more": has_more,
+        "messages": [m.model_dump() for m in out_msgs],
     }
 
 

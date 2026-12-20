@@ -310,6 +310,10 @@ export function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
 
 export function MessageList({
   messages,
+  hasMoreOlder = false,
+  totalMessages = 0,
+  loadingOlder = false,
+  onLoadOlder,
   emptyText,
   onCopyText,
   onLocalLink,
@@ -469,10 +473,28 @@ export function MessageList({
         <div className="empty-state">{emptyText || "新会话已就绪，直接在下方输入消息开始对话。"}</div>
       ) : (
         <div className="session-messages">
-          {olderMsgs.length > 0 && (
-            <details className="older-turns-box" open={showOlder} onToggle={(e) => setShowOlder(e.currentTarget.open)}>
-              <summary className="older-turns-summary">📜 展开查看更早的 {olderMsgs.length} 条历史对话</summary>
+          {(olderMsgs.length > 0 || hasMoreOlder) && (
+            <details
+              className="older-turns-box"
+              open={showOlder}
+              onToggle={(e) => {
+                const nextOpen = e.currentTarget.open;
+                setShowOlder(nextOpen);
+                if (nextOpen && hasMoreOlder && !loadingOlder) {
+                  onLoadOlder?.();
+                }
+              }}
+            >
+              <summary className="older-turns-summary">
+                📜 展开查看更早的 {Math.max(olderMsgs.length, Math.max(0, totalMessages - latestMsgs.length))} 条历史对话
+                {loadingOlder ? "（加载中…）" : ""}
+              </summary>
               <div className="older-turns-list">
+                {loadingOlder && (
+                  <div className="muted-sm" style={{ padding: "8px 4px", textAlign: "center" }}>
+                    正在加载更早历史…
+                  </div>
+                )}
                 {olderMsgs.map((m, idx) => (
                   <SingleMessage key={m.id || `old-${idx}`} msg={m} onCopyText={onCopyText} onPreviewMedia={onPreviewMedia} />
                 ))}
