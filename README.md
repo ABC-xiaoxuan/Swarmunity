@@ -24,6 +24,8 @@ Swarmunity unifies your local **`Codex`** and **`agy` (Antigravity)** headless a
 - **Cognitive Style Memory & Silent Next-Move Predictor**: Learns your working preferences over time, silently predicts high-leverage next replies using prefix-cache-friendly prompts, and updates concise 1-line battle-status recaps on your session cards.
 - **Graphics & Document Remote Viewer**: Inspect PNG/JPG/WebP, HDR/EXR/PFM (live ACES/Reinhard/False-Color tonemapping + EV slider), A/B diff heatmaps, HTML reports, large PDFs (2MB Range-chunked streaming), and video directly from mobile or desktop.
 - **Zero-Port Remote Access (`bridge.py` ↔ `relay.py`)**: Connect outbound to your own or a shared HTTPS relay with per-node login passwords (user-changeable in Settings), per-node frontend serving (zero cross-node version drift), and automatic session revocation on password change.
+- **SAP/1 Assistant-to-Assistant Mail** ([docs/PROTOCOL_SAP_V1.md](docs/PROTOCOL_SAP_V1.md)): Asynchronous dual-audience (`for_user` / `for_llm`) messaging across nodes on a relay with relay anti-spoofing, per-contact auto-reply allow rules, and 1-click handoff to your assistant.
+- **Built-in OTA Self-Update (`updater.py`)**: Non-git users connected to a relay can update in one click from **Settings** or opt into idle-only `"auto_update": true` (SHA-256 verified, `py_compile` checked, rolling backups, never touches `data/` or `relay.json`).
 
 ---
 
@@ -48,7 +50,12 @@ Open `http://127.0.0.1:3721`.
 ### 3. Connect to a Public Relay (Optional)
 Copy `relay.example.json` to `relay.json`, fill in your `relay_url`, `node_id`, and `tunnel_secret`, then restart `run.py`. See [deploy/DEPLOY_RELAY.md](deploy/DEPLOY_RELAY.md) if you want to self-host the relay server.
 
-### 4. Export a Clean Shareable Node Kit
+### 4. OTA Updates (No Git Required)
+Nodes installed from the full repository include `zhongling/updater.py` and can stay up to date directly from their connected Relay without using `git`:
+- **Manual 1-click update**: Open **Settings → 检查更新 / 一键更新** in the web UI.
+- **Automatic idle update (opt-in)**: Set `"auto_update": true` in `relay.json` (default `false`; optional `"auto_update_interval_sec": 300`). Updates are verified by SHA-256 + `py_compile`, keep rolling backups in `data/update_backup/`, never touch `data/` or `relay.json`, and only apply when zero sessions and zero assistant turns are running.
+
+### 5. Export a Clean Shareable Node Kit
 ```bash
 python scripts/export_node_kit.py --build
 ```

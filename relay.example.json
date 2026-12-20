@@ -3,5 +3,6 @@
   "relay_url": "https://your-vps-domain-or-ip:8721",
   "node_id": "my-home-pc",
   "tunnel_secret": "change-me-to-a-strong-password",
-  "local_ui_url": "http://127.0.0.1:3721"
+  "local_ui_url": "http://127.0.0.1:3721",
+  "auto_update": false
 }
