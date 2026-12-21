@@ -15,6 +15,8 @@ from typing import Any
 SAP_PROTO = "sap/1"
 SAP_KINDS = ("request", "reply", "notify", "ack", "error")
 MAX_ENVELOPE_BYTES = 32 * 1024
+MAX_SUMMARY_CHARS = 300
+MAX_BODY_CHARS = 8000
 MAX_FOR_USER_CHARS = 4000
 MAX_FOR_LLM_CHARS = 8000
 DEFAULT_MAX_HOPS = 6
@@ -52,6 +54,44 @@ def format_address(node_id: str, relay_host: str = "") -> str:
     return f"{nid}@{host}" if host else nid
 
 
+def _auto_summary(text: str, limit: int = 120) -> str:
+    flat = " ".join(str(text or "").replace("\r", " ").replace("\n", " ").split()).strip()
+    if len(flat) <= limit:
+        return flat
+    return flat[: limit - 1].rstrip() + "…"
+
+
+def extract_mail_content(envelope: dict[str, Any]) -> tuple[str, str]:
+    """Return canonical (summary, body) for pure Assistant-to-Assistant SAP/1 envelopes.
+
+    Reads top-level `summary` + `body` first; transparently upgrades legacy
+    `audience.for_user` / `audience.for_llm` / `text` envelopes without data loss.
+    """
+    raw_summary = str(envelope.get("summary") or "").strip()[:MAX_SUMMARY_CHARS]
+    raw_body = str(envelope.get("body") or "").strip()[:MAX_BODY_CHARS]
+    if raw_body:
+        return (raw_summary or _auto_summary(raw_body)), raw_body
+
+    aud = envelope.get("audience") if isinstance(envelope.get("audience"), dict) else {}
+    raw_user = str(aud.get("for_user") or "").strip()[:MAX_FOR_USER_CHARS]
+    raw_llm = str(aud.get("for_llm") or "").strip()[:MAX_FOR_LLM_CHARS]
+    legacy_text = str(envelope.get("text") or "").strip()[:MAX_BODY_CHARS]
+
+    if raw_user and raw_llm:
+        if raw_llm == raw_user or raw_user in raw_llm:
+            body = raw_llm
+        elif raw_llm in raw_user:
+            body = raw_user
+        else:
+            body = f"{raw_user}\n\n{raw_llm}"[:MAX_BODY_CHARS]
+        summary = raw_summary or _auto_summary(raw_user)
+        return summary, body
+
+    body = raw_llm or raw_user or legacy_text
+    summary = raw_summary or _auto_summary(body)
+    return summary, body
+
+
 def extract_audiences(envelope: dict[str, Any]) -> tuple[str, str, bool]:
     """Return (effective_for_user, effective_for_llm, has_explicit_for_user) with SAP/1 fallbacks."""
     aud = envelope.get("audience")
@@ -60,19 +100,19 @@ def extract_audiences(envelope: dict[str, Any]) -> tuple[str, str, bool]:
     if isinstance(aud, dict):
         raw_user = str(aud.get("for_user") or "").strip()
         raw_llm = str(aud.get("for_llm") or "").strip()
+    raw_summary = str(envelope.get("summary") or "").strip()
+    raw_body = str(envelope.get("body") or "").strip()
     legacy_text = str(envelope.get("text") or "").strip()
 
-    has_explicit_user = bool(raw_user)
-    if not raw_user and not raw_llm and legacy_text:
-        raw_user = legacy_text[:MAX_FOR_USER_CHARS]
-        raw_llm = legacy_text[:MAX_FOR_LLM_CHARS]
-        has_explicit_user = True
-    else:
-        if not raw_llm:
-            raw_llm = (raw_user or legacy_text)[:MAX_FOR_LLM_CHARS]
-        if not raw_user:
-            preview = (raw_llm or legacy_text).replace("\r", " ").replace("\n", " ").strip()
-            raw_user = (preview[:160] + "…") if len(preview) > 160 else preview
+    has_explicit_user = bool(raw_user or raw_summary)
+    if not raw_user and not raw_llm:
+        eff_body = raw_body or legacy_text
+        eff_user = raw_summary or _auto_summary(eff_body, 160) or eff_body[:MAX_FOR_USER_CHARS]
+        return eff_user[:MAX_FOR_USER_CHARS], eff_body[:MAX_FOR_LLM_CHARS], bool(raw_summary or legacy_text)
+    if not raw_llm:
+        raw_llm = (raw_body or raw_user or legacy_text)[:MAX_FOR_LLM_CHARS]
+    if not raw_user:
+        raw_user = raw_summary or _auto_summary(raw_llm or raw_body or legacy_text, 160)
     return raw_user[:MAX_FOR_USER_CHARS], raw_llm[:MAX_FOR_LLM_CHARS], has_explicit_user
 
 
@@ -138,15 +178,17 @@ def normalize_envelope(
         ttl_sec = DEFAULT_TTL_SEC
     ttl_sec = max(MIN_TTL_SEC, min(ttl_sec, MAX_TTL_SEC))
 
-    # Preserve raw audience & optional legacy text while capping lengths
+    # Preserve canonical body/summary + legacy audience/text while capping lengths
     raw_aud = raw.get("audience") if isinstance(raw.get("audience"), dict) else {}
     aud_user = str(raw_aud.get("for_user") or "").strip()[:MAX_FOR_USER_CHARS]
     aud_llm = str(raw_aud.get("for_llm") or "").strip()[:MAX_FOR_LLM_CHARS]
-    legacy_text = str(raw.get("text") or "").strip()[:MAX_FOR_LLM_CHARS]
+    raw_summary = str(raw.get("summary") or "").strip()[:MAX_SUMMARY_CHARS]
+    raw_body = str(raw.get("body") or "").strip()[:MAX_BODY_CHARS]
+    legacy_text = str(raw.get("text") or "").strip()[:MAX_BODY_CHARS]
 
     if require_content and kind in ("request", "reply", "notify"):
-        if not aud_user and not aud_llm and not legacy_text:
-            raise ValueError("消息内容不能为空（需至少提供 audience.for_user、audience.for_llm 或 text 之一）")
+        if not raw_body and not raw_summary and not aud_user and not aud_llm and not legacy_text:
+            raise ValueError("消息内容不能为空（需提供 body/summary 或 legacy audience/text）")
 
     meta = dict(raw.get("meta")) if isinstance(raw.get("meta"), dict) else {}
 
@@ -165,13 +207,25 @@ def normalize_envelope(
     out["max_hops"] = max_hops
     out["ttl_sec"] = ttl_sec
 
+    if raw_body:
+        out["body"] = raw_body
+    if raw_summary:
+        out["summary"] = raw_summary
+    elif raw_body:
+        out["summary"] = _auto_summary(raw_body)
+
+    # Mirror into audience for 100% compatibility with older SAP/1 peers & relays
     audience_out = dict(raw_aud)
     if aud_user:
         audience_out["for_user"] = aud_user
+    elif raw_body or raw_summary:
+        audience_out["for_user"] = (raw_summary or _auto_summary(raw_body))[:MAX_FOR_USER_CHARS]
     elif "for_user" in audience_out:
         audience_out.pop("for_user", None)
     if aud_llm:
         audience_out["for_llm"] = aud_llm
+    elif raw_body:
+        audience_out["for_llm"] = raw_body[:MAX_FOR_LLM_CHARS]
     elif "for_llm" in audience_out:
         audience_out.pop("for_llm", None)
     if not audience_out and legacy_text:
@@ -187,6 +241,8 @@ def build_envelope(
     from_addr: str,
     to_addr: str,
     kind: str = "request",
+    body: str = "",
+    summary: str = "",
     for_user: str = "",
     for_llm: str = "",
     thread_id: str | None = None,
@@ -197,6 +253,21 @@ def build_envelope(
     ttl_sec: int = DEFAULT_TTL_SEC,
     meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    clean_body = (body or "").strip()
+    clean_summary = (summary or "").strip()
+    clean_fu = (for_user or "").strip()
+    clean_fl = (for_llm or "").strip()
+    if not clean_body:
+        if clean_fu and clean_fl and clean_fl != clean_fu:
+            clean_body = f"{clean_fu}\n\n{clean_fl}" if clean_fu not in clean_fl else clean_fl
+        else:
+            clean_body = clean_fl or clean_fu
+    if not clean_summary and (clean_fu or clean_body):
+        clean_summary = _auto_summary(clean_fu or clean_body)
+
+    meta_out = dict(meta or {})
+    meta_out.setdefault("authored_by", "assistant")
+
     raw: dict[str, Any] = {
         "proto": SAP_PROTO,
         "id": f"msg_{uuid.uuid4().hex[:16]}",
@@ -209,15 +280,17 @@ def build_envelope(
         "hop": hop,
         "max_hops": max_hops,
         "ttl_sec": ttl_sec,
+        "summary": clean_summary,
+        "body": clean_body,
         "audience": {
             k: v
             for k, v in (
-                ("for_user", (for_user or "").strip()),
-                ("for_llm", (for_llm or "").strip()),
+                ("for_user", clean_fu or clean_summary or _auto_summary(clean_body)),
+                ("for_llm", clean_fl or clean_body),
             )
             if v
         },
-        "meta": dict(meta or {}),
+        "meta": meta_out,
     }
     if expect_reply is not None:
         raw["expect_reply"] = bool(expect_reply)

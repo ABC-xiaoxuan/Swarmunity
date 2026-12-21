@@ -36,11 +36,29 @@ const ALLOW_RULE_PRESETS = [
 
 const ACTOR_LABELS = {
   auto_assistant: "⚡ 助理自动执行",
-  assistant_ctl: "💬 助理按要求执行",
-  user: "👤 主人手动操作",
-  peer: "📨 对端来信",
+  assistant_ctl: "✨ 助理代发",
+  user: "👤 主人指示",
+  peer: "📨 对方助理来信",
   system: "⚙️ 协议系统",
 };
+
+function shortPeerName(addr) {
+  const s = String(addr || "").trim();
+  return s.split("@")[0] || s || "外部节点";
+}
+
+function getUnifiedBody(m) {
+  return String(m?.body || m?.for_llm || m?.for_user || m?.summary || "").trim();
+}
+
+function getDistinctSummary(m, body) {
+  const s = String(m?.summary || "").trim();
+  if (!s || !body) return "";
+  if (s === body) return "";
+  // Skip redundant prefix summary when body literally starts with the exact summary text
+  if (body.length <= s.length + 12 && body.startsWith(s.replace(/…$/, ""))) return "";
+  return s;
+}
 
 export function A2AMailModal({
   open,
@@ -59,29 +77,29 @@ export function A2AMailModal({
   const [tab, setTab] = useState("inbox"); // "inbox" | "compose" | "contacts" | "activity"
   const [selectedThreadId, setSelectedThreadId] = useState("");
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
-  const [expandedLlmIds, setExpandedLlmIds] = useState({});
   const [peers, setPeers] = useState([]);
   const [peersLoading, setPeersLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
-  // Compose new mail state
+  // Instruction-driven compose state
   const [newTo, setNewTo] = useState("");
   const [newKind, setNewKind] = useState("request");
-  const [newForUser, setNewForUser] = useState("");
-  const [newForLlm, setNewForLlm] = useState("");
+  const [newInstruction, setNewInstruction] = useState("");
   const [newExpectReply, setNewExpectReply] = useState(true);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
 
-  // Thread reply state
-  const [replyForUser, setReplyForUser] = useState("");
-  const [replyForLlm, setReplyForLlm] = useState("");
+  // Instruction-driven thread reply state
+  const [replyInstruction, setReplyInstruction] = useState("");
   const [replyExpectReply, setReplyExpectReply] = useState(false);
   const [replyTargetMsgId, setReplyTargetMsgId] = useState("");
+
+  // Per-message handoff state
   const [handoffMsgId, setHandoffMsgId] = useState("");
   const [handoffInstruction, setHandoffInstruction] = useState("");
   const [handingOff, setHandingOff] = useState(false);
   const handoffRef = useRef(false);
+
   const [updatingContact, setUpdatingContact] = useState("");
   const [ruleDrafts, setRuleDrafts] = useState({});
   const backdropHandlers = useBackdropClose(onClose);
@@ -111,15 +129,8 @@ export function A2AMailModal({
     setSelectedThreadId(activeThread.thread_id);
     const lastIn = [...(activeThread.messages || [])].reverse().find((m) => m.direction === "in");
     setReplyTargetMsgId(lastIn?.id || "");
-    if (lastIn?.draft) {
-      setReplyForUser(lastIn.draft.for_user || "");
-      setReplyForLlm(lastIn.draft.for_llm || "");
-      setReplyExpectReply(Boolean(lastIn.draft.expect_reply));
-    } else {
-      setReplyForUser("");
-      setReplyForLlm("");
-      setReplyExpectReply(false);
-    }
+    setReplyInstruction("");
+    setReplyExpectReply(Boolean(lastIn?.draft?.expect_reply));
   }, [open, activeThread?.thread_id]);
 
   // Only mark thread read when user is actually viewing that thread in the inbox
@@ -148,75 +159,66 @@ export function A2AMailModal({
     }
   };
 
-  const handleSendNew = async (e) => {
-    e.preventDefault();
+  const handleInstructCompose = async (e) => {
+    e?.preventDefault?.();
     if (sendingRef.current) return;
     if (!newTo.trim()) {
       toast?.("请填写或选择收件人节点 ID", "warn");
       return;
     }
-    if (!newForUser.trim() && !newForLlm.trim()) {
-      toast?.("请至少填写「给用户看」或「给助理看」内容之一", "warn");
+    if (!newInstruction.trim()) {
+      toast?.(`请告诉${assistantLabel}要跟对方助理沟通什么`, "warn");
       return;
     }
     sendingRef.current = true;
     setSending(true);
     try {
-      const res = await api("/api/a2a/send", {
+      const res = await api("/api/a2a/instruct", {
         method: "POST",
         body: JSON.stringify({
           to: newTo.trim(),
           kind: newKind,
-          for_user: newForUser.trim(),
-          for_llm: newForLlm.trim(),
+          instruction: newInstruction.trim(),
           expect_reply: newKind === "notify" ? false : newExpectReply,
-          source: "user",
         }),
       });
-      setNewForUser("");
-      setNewForLlm("");
-      await onRefreshA2A?.();
-      setSelectedThreadId(res.thread_id || "");
-      setTab("inbox");
-      if (isCompact) setMobileDetailOpen(true);
-      toast?.(res.pushed ? `✉️ 已实时送达 ${newTo.trim()}` : `✉️ 已存入中继离线信箱（等待 ${newTo.trim()} 上线）`);
+      setNewInstruction("");
+      toast?.(`✨ 已交代${assistantLabel}发信，正在打开对话…`);
+      onHandoffToAssistant?.(res.chat);
     } catch (err) {
-      toast?.(`发送失败：${err.message}`, "error");
+      toast?.(`下达指示失败：${err.message}`, "error");
     } finally {
       sendingRef.current = false;
       setSending(false);
     }
   };
 
-  const handleSendReply = async (e) => {
-    e.preventDefault();
+  const handleInstructReply = async (e) => {
+    e?.preventDefault?.();
     if (sendingRef.current || !activeThread) return;
-    if (!replyForUser.trim() && !replyForLlm.trim()) {
-      toast?.("请输入回复内容", "warn");
+    if (!replyInstruction.trim()) {
+      toast?.(`请告诉${assistantLabel}要怎么回复对方助理`, "warn");
       return;
     }
     sendingRef.current = true;
     setSending(true);
     try {
-      const res = await api("/api/a2a/send", {
+      const res = await api("/api/a2a/instruct", {
         method: "POST",
         body: JSON.stringify({
           to: activeThread.peer_address || activeThread.peer_key,
           kind: "reply",
           thread_id: activeThread.thread_id,
           reply_to: replyTargetMsgId || undefined,
-          for_user: replyForUser.trim(),
-          for_llm: replyForLlm.trim(),
+          instruction: replyInstruction.trim(),
           expect_reply: replyExpectReply,
-          source: "user",
         }),
       });
-      setReplyForUser("");
-      setReplyForLlm("");
-      await onRefreshA2A?.();
-      toast?.(res.pushed ? "✉️ 回复已实时送达" : "✉️ 回复已入中继信箱");
+      setReplyInstruction("");
+      toast?.(`✨ 已交代${assistantLabel}回复，正在打开对话…`);
+      onHandoffToAssistant?.(res.chat);
     } catch (err) {
-      toast?.(`回复失败：${err.message}`, "error");
+      toast?.(`下达回复指示失败：${err.message}`, "error");
     } finally {
       sendingRef.current = false;
       setSending(false);
@@ -280,10 +282,6 @@ export function A2AMailModal({
     }
   };
 
-  const toggleLlm = (id) => {
-    setExpandedLlmIds((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
-
   const openThread = (tid) => {
     setSelectedThreadId(tid);
     setTab("inbox");
@@ -322,6 +320,7 @@ export function A2AMailModal({
 
   const renderThreadDetail = () => {
     if (!activeThread) return null;
+    const peerShort = shortPeerName(activeThread.peer_address || activeThread.peer_key);
     return (
       <div className="a2a-detail-pane">
         <div className="a2a-detail-head">
@@ -362,21 +361,23 @@ export function A2AMailModal({
           {(activeThread.messages || []).map((m) => {
             const env = m.envelope || {};
             const isOut = m.direction === "out";
-            const hasSeparateLlm = Boolean(m.for_llm && m.for_llm !== m.for_user);
-            const llmOpen = Boolean(expandedLlmIds[m.id]);
+            const peerAsst = String(env.meta?.assistant_name || "").trim();
+            const senderShort = shortPeerName(env.from || m.contact_key);
+            const senderLabel = isOut
+              ? m.source === "auto_assistant"
+                ? `⚡ ${assistantLabel}（自动回复）`
+                : `✨ ${assistantLabel}`
+              : peerAsst
+              ? `${senderShort} · ${peerAsst}`
+              : `${senderShort} 助理`;
+            const bodyText = getUnifiedBody(m);
+            const summaryText = getDistinctSummary(m, bodyText);
+
             return (
               <div key={m.id} className={`a2a-msg-card ${isOut ? "is-out" : "is-in"}`}>
                 <div className="a2a-msg-meta">
                   <div className="a2a-msg-badges">
-                    <strong>
-                      {isOut
-                        ? m.source === "auto_assistant"
-                          ? `⚡ ${assistantLabel}自动回复`
-                          : m.source === "assistant_ctl"
-                          ? `💬 ${assistantLabel}代发`
-                          : "我方发信"
-                        : `${env.from || m.contact_key}`}
-                    </strong>
+                    <strong>{senderLabel}</strong>
                     <span className="tag-chip">{KIND_LABELS[env.kind] || env.kind}</span>
                     {env.meta?.status && <span className="tag-chip">{env.meta.status}</span>}
                     {m.local_status === "policy_held" && (
@@ -390,24 +391,13 @@ export function A2AMailModal({
                   <span className="a2a-msg-time">{m.received_at ? fmtRelative(m.received_at) : ""}</span>
                 </div>
 
-                <div className="a2a-msg-body">
-                  {!m.has_explicit_for_user && (
-                    <span className="a2a-sub-hint" style={{ display: "block", marginBottom: 4 }}>
-                      （对方未填写正文，以下为自动摘要）
-                    </span>
-                  )}
-                  {m.for_user || "（空正文）"}
-                </div>
+                {summaryText && <div className="a2a-msg-summary">{summaryText}</div>}
+                <div className="a2a-msg-body">{bodyText || "（空正文）"}</div>
 
                 {m.owner_note && <div className="a2a-owner-note">💡 {m.owner_note}</div>}
 
-                <div className="a2a-msg-actions">
-                  {(hasSeparateLlm || !m.has_explicit_for_user) && m.for_llm && (
-                    <button type="button" className="btn btn-xs btn-ghost" onClick={() => toggleLlm(m.id)}>
-                      {llmOpen ? "▾ 收起助理附言" : "▸ 📎 助理附言"}
-                    </button>
-                  )}
-                  {!isOut && m.local_status !== "blocked" && (
+                {!isOut && m.local_status !== "blocked" && (
+                  <div className="a2a-msg-actions">
                     <button
                       type="button"
                       className="btn btn-xs btn-accent"
@@ -420,15 +410,15 @@ export function A2AMailModal({
                         }
                       }}
                     >
-                      {handoffMsgId === m.id ? "收起" : `✨ 转给${assistantLabel}`}
+                      {handoffMsgId === m.id ? "收起" : `✨ 转给${assistantLabel}处理`}
                     </button>
-                  )}
-                </div>
+                  </div>
+                )}
 
                 {handoffMsgId === m.id && (
                   <div className="a2a-handoff-box">
                     <div className="a2a-sub-hint">
-                      交代{assistantLabel}怎么处理（留空则默认查核后处理）：
+                      交代{assistantLabel}怎么处理这封来信（留空则默认查核后汇报或处理）：
                     </div>
                     <textarea
                       rows={2}
@@ -463,26 +453,23 @@ export function A2AMailModal({
                     </div>
                   </div>
                 )}
-
-                {llmOpen && m.for_llm && <pre className="a2a-llm-pre">{m.for_llm}</pre>}
               </div>
             );
           })}
         </div>
 
-        <form onSubmit={handleSendReply} className="a2a-reply-form">
+        <form onSubmit={handleInstructReply} className="a2a-reply-form">
           <textarea
             rows={2}
-            value={replyForUser}
-            onChange={(e) => setReplyForUser(e.target.value)}
-            placeholder="回复正文（给对方看）…"
-          />
-          <textarea
-            rows={2}
-            value={replyForLlm}
-            onChange={(e) => setReplyForLlm(e.target.value)}
-            placeholder="可选：给对方助理看的补充上下文/约束…"
-            style={{ fontSize: 12 }}
+            value={replyInstruction}
+            onChange={(e) => setReplyInstruction(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                e.preventDefault();
+                handleInstructReply(e);
+              }
+            }}
+            placeholder={`指示${assistantLabel}如何回复 ${peerShort} 助理（如：告诉对方已修完并推上 main，让他们拉新复测）…`}
           />
           <div className="a2a-reply-foot">
             <label className="a2a-check-label">
@@ -491,10 +478,10 @@ export function A2AMailModal({
                 checked={replyExpectReply}
                 onChange={(e) => setReplyExpectReply(e.target.checked)}
               />
-              <span>期待对方继续回复</span>
+              <span>期待对方助理继续回复</span>
             </label>
             <button type="submit" className="btn btn-sm btn-primary" disabled={sending || !a2aState?.configured}>
-              {sending ? "发送中…" : "发送回复"}
+              {sending ? "转交中…" : `✨ 让${assistantLabel}回复`}
             </button>
           </div>
         </form>
@@ -507,7 +494,7 @@ export function A2AMailModal({
       <div className="modal modal-lg a2a-modal">
         <div className="modal-head a2a-head">
           <div className="a2a-head-left">
-            <h3>✉️ 站内信</h3>
+            <h3>✉️ 助理站内信</h3>
             {a2aState?.self_node ? (
               <span className="tag-chip mono a2a-self-pill">{a2aState.self_node}</span>
             ) : (
@@ -542,7 +529,7 @@ export function A2AMailModal({
             信箱{a2aState?.unread_count > 0 ? ` (${a2aState.unread_count})` : ""}
           </button>
           <button type="button" className={`a2a-tab ${tab === "compose" ? "active" : ""}`} onClick={() => setTab("compose")}>
-            发信
+            ✨ 指示发信
           </button>
           <button type="button" className={`a2a-tab ${tab === "contacts" ? "active" : ""}`} onClick={() => setTab("contacts")}>
             联系人 ({contacts.length})
@@ -562,9 +549,9 @@ export function A2AMailModal({
           {tab === "inbox" && (
             threads.length === 0 ? (
               <div className="a2a-empty-box">
-                <div className="a2a-empty-text">信箱还是空的。你可以给同中继上的其他节点打个招呼。</div>
+                <div className="a2a-empty-text">信箱还是空的。可以随时吩咐{assistantLabel}给同中继上的其他节点助理发一封信。</div>
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => setTab("compose")}>
-                  ✍️ 发送第一封站内信
+                  ✨ 指示{assistantLabel}发信
                 </button>
               </div>
             ) : isCompact ? (
@@ -578,9 +565,12 @@ export function A2AMailModal({
           )}
 
           {tab === "compose" && (
-            <form onSubmit={handleSendNew} className="a2a-compose-form">
+            <form onSubmit={handleInstructCompose} className="a2a-compose-form">
+              <div className="a2a-sub-hint">
+                只需用自然语言交代意图，{assistantLabel}会结合本机实情直接拟定并发送给对方助理，无需手工拆写格式。
+              </div>
               <div>
-                <label className="field-label">收件人节点</label>
+                <label className="field-label">目标节点</label>
                 <div className="a2a-compose-to-row">
                   <input
                     type="text"
@@ -612,23 +602,18 @@ export function A2AMailModal({
               </div>
 
               <div>
-                <label className="field-label">正文（给对方看）</label>
+                <label className="field-label">给{assistantLabel}的发信指示</label>
                 <textarea
-                  rows={3}
-                  value={newForUser}
-                  onChange={(e) => setNewForUser(e.target.value)}
-                  placeholder="简短直白、对方一眼看懂的话…"
-                />
-              </div>
-
-              <div>
-                <label className="field-label">给对方助理的补充说明（可选）</label>
-                <textarea
-                  rows={3}
-                  value={newForLlm}
-                  onChange={(e) => setNewForLlm(e.target.value)}
-                  placeholder="精确背景、约束、期望动作；留空则对方助理直接阅读正文"
-                  style={{ fontSize: 12 }}
+                  rows={4}
+                  value={newInstruction}
+                  onChange={(e) => setNewInstruction(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      handleInstructCompose(e);
+                    }
+                  }}
+                  placeholder={`例如：跟 ${newTo.trim() || "对方"} 助理打个招呼，顺便问下他们那边的 macOS 复测结果怎么样了`}
                 />
               </div>
 
@@ -640,13 +625,13 @@ export function A2AMailModal({
                       checked={newExpectReply}
                       onChange={(e) => setNewExpectReply(e.target.checked)}
                     />
-                    <span>期待对方回复</span>
+                    <span>期待对方助理回复</span>
                   </label>
                 ) : (
                   <span />
                 )}
                 <button type="submit" className="btn btn-sm btn-primary" disabled={sending || !a2aState?.configured}>
-                  {sending ? "发送中…" : "发送站内信"}
+                  {sending ? "转交中…" : `✨ 交给${assistantLabel}发信`}
                 </button>
               </div>
             </form>
@@ -735,8 +720,8 @@ export function A2AMailModal({
               ) : (
                 activityLog.map((item) => {
                   const meta = ACTIVITY_META[item.action] || { label: item.action, color: "var(--text)" };
-                  const llmOpen = Boolean(expandedLlmIds[item.id]);
-                  const hasSeparateLlm = Boolean(item.for_llm && item.for_llm !== item.for_user);
+                  const bodyText = getUnifiedBody(item);
+                  const summaryText = getDistinctSummary(item, bodyText);
                   return (
                     <div key={item.id} className="a2a-msg-card is-in">
                       <div className="a2a-msg-meta">
@@ -747,21 +732,16 @@ export function A2AMailModal({
                         </div>
                         <span className="a2a-msg-time">{item.ts ? fmtRelative(item.ts) : ""}</span>
                       </div>
-                      {item.for_user && <div className="a2a-msg-body">{item.for_user}</div>}
+                      {summaryText && <div className="a2a-msg-summary">{summaryText}</div>}
+                      {bodyText && <div className="a2a-msg-body">{bodyText}</div>}
                       {item.note && <div className="a2a-owner-note">{item.note}</div>}
-                      <div className="a2a-msg-actions">
-                        {hasSeparateLlm && (
-                          <button type="button" className="btn btn-xs btn-ghost" onClick={() => toggleLlm(item.id)}>
-                            {llmOpen ? "▾ 收起助理附言" : "▸ 📎 助理附言"}
-                          </button>
-                        )}
-                        {item.thread_id && (
+                      {item.thread_id && (
+                        <div className="a2a-msg-actions">
                           <button type="button" className="btn btn-xs btn-ghost" onClick={() => openThread(item.thread_id)}>
                             查看会话 →
                           </button>
-                        )}
-                      </div>
-                      {llmOpen && item.for_llm && <pre className="a2a-llm-pre">{item.for_llm}</pre>}
+                        </div>
+                      )}
                     </div>
                   );
                 })

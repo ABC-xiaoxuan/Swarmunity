@@ -156,6 +156,8 @@ class LocalOpenReq(BaseModel):
 
 class A2ASendReq(BaseModel):
     to: str = Field(min_length=1, max_length=192)
+    summary: str = Field(default="", max_length=300)
+    body: str = Field(default="", max_length=8000)
     for_user: str = Field(default="", max_length=4000)
     for_llm: str = Field(default="", max_length=8000)
     kind: str = Field(default="request")
@@ -163,7 +165,16 @@ class A2ASendReq(BaseModel):
     reply_to: str | None = None
     expect_reply: bool | None = None
     max_hops: int = 6
-    source: str = Field(default="user")
+    source: str = Field(default="assistant_ctl")
+
+
+class A2AInstructReq(BaseModel):
+    to: str = Field(min_length=1, max_length=192)
+    instruction: str = Field(min_length=1, max_length=2000)
+    kind: str = Field(default="request")
+    thread_id: str | None = None
+    reply_to: str | None = None
+    expect_reply: bool | None = None
 
 
 class A2ADraftReq(BaseModel):
@@ -1870,6 +1881,8 @@ async def api_a2a_send(body: A2ASendReq):
         return await asyncio.to_thread(
             a2a_mgr.send_message,
             to=body.to,
+            summary=body.summary,
+            body=body.body,
             for_user=body.for_user,
             for_llm=body.for_llm,
             kind=body.kind,
@@ -1877,12 +1890,46 @@ async def api_a2a_send(body: A2ASendReq):
             reply_to=body.reply_to,
             expect_reply=body.expect_reply,
             max_hops=body.max_hops,
-            source=body.source if body.source in ("user", "assistant_ctl") else "user",
+            source=body.source if body.source in ("user", "assistant_ctl") else "assistant_ctl",
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/a2a/instruct")
+async def api_a2a_instruct(body: A2AInstructReq):
+    assert a2a_mgr is not None
+    assert assistant_mgr is not None
+    try:
+        handoff = await asyncio.to_thread(
+            a2a_mgr.build_compose_instruction_prompt,
+            to=body.to,
+            instruction=body.instruction,
+            kind=body.kind,
+            thread_id=body.thread_id or "",
+            reply_to=body.reply_to or "",
+            expect_reply=body.expect_reply,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        chat_snap = await asyncio.to_thread(
+            assistant_mgr.send_message,
+            message=handoff["prompt"],
+            attachments=[],
+            display_content=handoff.get("display") or "",
+            handoff_meta=handoff.get("meta"),
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "to": handoff["to"],
+        "thread_id": handoff.get("thread_id") or "",
+        "chat": chat_snap,
+    }
 
 
 @app.post("/api/a2a/handoff")

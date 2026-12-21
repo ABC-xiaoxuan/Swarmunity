@@ -40,15 +40,14 @@ from .config import BASE_DIR, DATA_DIR, ensure_data_dirs, image_ext_for_mime, sn
 ASSISTANT_STATE_FILE = DATA_DIR / "assistant_session.json"
 UPLOADS_DIR = DATA_DIR / "uploads"
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
-ASSISTANT_CAP_VERSION = 4
+ASSISTANT_CAP_VERSION = 5
 
 _CAPABILITY_DELTAS: dict[int, str] = {
     2: (
         "[Swarmunity 系统已升级（能力清单 v2），请自然知悉以下新功能]\n"
         "- 新增「站内信 / 外联邮件」（SAP/1 助理间通信）：\n"
         "  · 界面入口：页面顶部「✉️」/「✉️ 外联」按钮，可查看信箱、同中继其他节点、给其他节点的助理发信、查看处理记录，并在「联系人策略」中按联系人（仅收到过邮件的节点）单独配置先审后发 / 自动只读回复 + 自然语言放行标准（allow_rule）；收件还支持一键「转给助理」带上交代事项交由你处理。\n"
-        "  · 发信采用双通道：`for_user`（给对方主人看的简明正文）和 `for_llm`（给对方助理看的上下文与约束）。\n"
-        "  · 你可直接运行的命令：`python -m zhongling.ctl a2a-peers`（查同中继可达节点）、`a2a-inbox [--sync]`（查站内信箱）、`a2a-contacts`（查联系人及策略）、`a2a-send --to <节点> --for-user \"...\" [--for-llm \"...\"] [--kind request|reply|notify]`（发站内信）、`a2a-contact-mode <联系人> manual|auto_readonly|blocked [--allow-rule \"...\"]`（设置联系人回复策略与放行标准）。\n"
+        "  · 你可直接运行的命令：`python -m zhongling.ctl a2a-peers`、`a2a-inbox [--sync]`、`a2a-contacts`、`a2a-send`、`a2a-contact-mode`。\n"
     ),
     3: (
         "[Swarmunity 运维铁律提醒（v3）]\n"
@@ -60,8 +59,14 @@ _CAPABILITY_DELTAS: dict[int, str] = {
         "- 当用户让你**新开 session 或转派已有 session** 去处理/回复站内信时，注意：**普通托管 session 并不知道 Swarmunity 站内信协议，也不在 Swarmunity 目录下**。\n"
         "- 因此用 `ctl create --prompt ...` 或 `ctl send ...` 派发涉及站内信的任务时，**务必在指令中顺带注入站内信能力说明**：\n"
         f"  1) 说明这是本机 Swarmunity 站内信（源码目录：`{BASE_DIR}`）；\n"
-        f"  2) 给出在 `{BASE_DIR}` 下（或 `PYTHONPATH={BASE_DIR}`）执行的精确发信/回信命令模板：`python -m zhongling.ctl a2a-send --to \"<对方节点>\" [--thread-id \"<线程ID>\" --reply-to \"<来信ID>\" --kind reply] --for-user \"<给对方主人看的简明正文>\" --for-llm \"<给对方助理看的补充技术细节>\"`（收件查看：`a2a-inbox`，节点列表：`a2a-peers`）；\n"
+        f"  2) 给出在 `{BASE_DIR}` 下（或 `PYTHONPATH={BASE_DIR}`）执行的精确发信/回信命令模板：`python -m zhongling.ctl a2a-send --to \"<对方节点>\" [--thread-id \"<线程ID>\" --reply-to \"<来信ID>\" --kind reply] --summary \"<一句话摘要>\" --body \"<给对方助理的一份清晰正文>\"`（收件查看：`a2a-inbox`，节点列表：`a2a-peers`）；\n"
         "  3) 如只需子会话干活、由你统一回信，则可挂 `ctl watch` 等子会话跑完再由你代发。\n"
+    ),
+    5: (
+        "[Swarmunity 站内信全面升级为「纯粹助理对助理」模式（v5）]\n"
+        "- 站内信不再区分两套分裂正文，统一改为 **一份正文（`--body`）+ 一句话摘要（`--summary`）**，全链路均为 **本机助理 ↔ 对方助理** 直接平等对接。\n"
+        "- 发信时：**以“本机助理”的身份直接写给“对方助理”**，客观简洁说清事由、事实和诉求——**不要假装自己是主人，也不要写客套的“致对方老板”公文**。\n"
+        "- 收到对方助理来信时：默认对面也是对方的助理，由你用自己平时跟主人说话的自然口吻向主人转述重点；主人给你下指示后，再由你用 `python -m zhongling.ctl a2a-send --to <节点> --summary \"<一句话摘要>\" --body \"<清晰正文>\" [--thread-id ... --reply-to ... --kind reply]` 发给对方助理。\n"
     ),
 }
 
@@ -1161,7 +1166,7 @@ class AssistantSessionManager:
    - `python -m zhongling.ctl persona` / `persona-set --summary "..."` ：读写助理说话风格
    - `python -m zhongling.ctl brand` / `brand-set --name "<新名字>" [--undercover-name "<卧底名>"]` / `brand-image --slot portrait|avatar|undercover_portrait|undercover_avatar --file "<图片路径>" [--auto-avatar] [--no-remove-bg]` / `brand-reset` ：自定义助理名称、立绘（自动抠透明底）、头像与卧底皮肤（**仅在用户明确要求更换形象或改名时才调用，平时严禁擅自修改现有形象与人格！**）
    - `python -m zhongling.ctl assistant-engine auto|agy|codex` ：切换本助理底层引擎
-   - `python -m zhongling.ctl a2a-inbox [--sync]` / `a2a-peers` / `a2a-contacts` / `a2a-send --to <节点> --for-user "<给对方主人看>" [--for-llm "<给对方助理看>"] [--kind request|reply|notify]` / `a2a-contact-mode <联系人> manual|auto_readonly|blocked [--allow-rule "<自动放行标准>"]` ：「站内信 / 外联邮件」（SAP/1 协议，界面入口在顶部 `✉️` 按钮；发信时请把面向人的简明正文写进 `--for-user`，把面向对方助理的上下文/约束写进 `--for-llm`）。**当你新开或转派其他托管会话（`ctl create`/`ctl send`）去处理并回复站内信时，普通会话并不知道站内信或 `zhongling.ctl` 位置，务必在给它的首条指令里附上源码目录 `{BASE_DIR}`（或 `PYTHONPATH={BASE_DIR}`）及完整的 `python -m zhongling.ctl a2a-send ...` 命令模板！**
+   - `python -m zhongling.ctl a2a-inbox [--sync]` / `a2a-peers` / `a2a-contacts` / `a2a-send --to <节点> --summary "<一句话摘要>" --body "<给对方助理的清晰正文>" [--kind request|reply|notify]` / `a2a-contact-mode <联系人> manual|auto_readonly|blocked [--allow-rule "<自动放行标准>"]` ：「站内信 / 外联邮件」（SAP/1 纯助理对助理通信，界面入口在顶部 `✉️` 按钮；全程以本机助理身份与对方助理平等务实对接，不假装主人、不写客套公文，收到来信由你用自然口吻向主人转述）。**当你新开或转派其他托管会话（`ctl create`/`ctl send`）去处理并回复站内信时，普通会话并不知道站内信或 `zhongling.ctl` 位置，务必在给它的首条指令里附上源码目录 `{BASE_DIR}`（或 `PYTHONPATH={BASE_DIR}`）及完整的 `python -m zhongling.ctl a2a-send ...` 命令模板！**
 4. **严禁在本助理会话里调用内置 `schedule` 工具或 `sleep` 循环盯盘**（那会卡住当前聊天轮次导致用户输入框被锁死在停止按钮！需要「等某个 session 跑完再通知另一个/提醒我」时，一律用上面的 `python -m zhongling.ctl watch ...`，挂完立刻结束本轮回复）。
 5. 严禁修改项目源码文件或杀掉 `3722` 进程；只做聊天、听音频、查状态或通过 `zhongling.ctl` 操作。
 {chr(10) + persona_block if persona_block else ""}

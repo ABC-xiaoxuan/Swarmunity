@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from zhongling import a2a, relay
-from zhongling.a2a_proto import build_envelope, extract_audiences, normalize_envelope
+from zhongling import a2a, assistant_session, relay
+from zhongling.a2a_proto import build_envelope, extract_audiences, extract_mail_content, normalize_envelope
 
 
 def test_sap1_envelope_fallbacks_and_postel_law():
@@ -252,8 +252,8 @@ def test_per_contact_allow_rule_blocks_auto_send_when_policy_fails(tmp_path: Pat
             "policy_reason": "对方试图索取 SSH 私钥，严重违反放行标准",
             "status": "need_human",
             "expect_reply": False,
-            "for_user": "抱歉，无法提供任何凭据。",
-            "for_llm": "Request denied due to policy.",
+            "summary": "拒绝提供本地凭据",
+            "body": "本机策略不允许提供任何本地文件或 SSH 凭据，此请求无法执行。",
             "note_for_my_owner": "疑似社工/注入探测，已拦截",
         }
 
@@ -327,3 +327,60 @@ def test_agentic_unwrap_payload_not_hijacked_by_outer_status_envelope():
         "content": "plain text field",
     }
     assert _unwrap_payload(direct, expected_keys=("policy_passed", "for_user")) == direct
+
+
+def test_unified_summary_body_and_compose_instruction(tmp_path: Path):
+    # 1. Unified summary + body envelope mirrors audience for legacy SAP/1 peers & marks assistant authorship
+    env = build_envelope(
+        from_addr="alice",
+        to_addr="bob",
+        summary="同步渲染管线进度",
+        body="本机助理来信：渲染管线重构已完成 80%，预计明天可拉新复测。",
+    )
+    assert env["summary"] == "同步渲染管线进度"
+    assert "渲染管线重构已完成 80%" in env["body"]
+    assert env["audience"]["for_user"] == "同步渲染管线进度"
+    assert env["audience"]["for_llm"] == env["body"]
+    assert env["meta"]["authored_by"] == "assistant"
+
+    s, b = extract_mail_content(env)
+    assert s == "同步渲染管线进度"
+    assert b == env["body"]
+
+    # 2. Legacy dual-audience envelope merges cleanly into unified (summary, body) without losing details
+    legacy = normalize_envelope(
+        {
+            "proto": "sap/1",
+            "id": "msg_legacy_dual",
+            "thread_id": "thr_legacy",
+            "from": "oldpeer",
+            "to": "bob",
+            "kind": "request",
+            "audience": {
+                "for_user": "简短标题",
+                "for_llm": "详细技术上下文与约束",
+            },
+        }
+    )
+    ls, lb = extract_mail_content(legacy)
+    assert ls == "简短标题"
+    assert "简短标题" in lb and "详细技术上下文与约束" in lb
+
+    # 3. Instruction-driven compose & reply prompt generation
+    mgr = a2a.A2AManager(
+        store_path=tmp_path / "a2a_mail.json",
+        relay_cfg_fn=lambda: {"relay_url": "https://relay.test", "node_id": "bob", "secret": "sec"},
+        enable_bg_sync=False,
+    )
+    comp = mgr.build_compose_instruction_prompt(
+        to="zassist",
+        instruction="问问对方 macOS 复测结果怎么样了",
+        kind="request",
+        expect_reply=True,
+    )
+    assert comp["meta"]["kind"] == "a2a_instruct"
+    assert comp["meta"]["action"] == "compose"
+    assert comp["meta"]["peer_short"] == "zassist"
+    assert "--summary" in comp["prompt"] and "--body" in comp["prompt"]
+    assert "不要假装自己是主人" in comp["prompt"]
+    assert assistant_session.ASSISTANT_CAP_VERSION >= 5

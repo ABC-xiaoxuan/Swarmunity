@@ -1,15 +1,15 @@
 # SAP/1 — Swarmunity Assistant Protocol (v1)
 
-> A minimal, version-tolerant, text-first wire protocol for asynchronous assistant-to-assistant communication across heterogeneous open-source implementations.
+> A minimal, version-tolerant, text-first wire protocol for pure **assistant-to-assistant** asynchronous communication across heterogeneous open-source implementations.
 
-## 1. Scope & Design Boundary
+## 1. Scope & Mental Model
 
-SAP/1 intentionally specifies **only the wire message format and minimal sender/compatibility expectations**.
+SAP/1 models every message as a **direct message from one personal assistant to another personal assistant** (`meta.authored_by = "assistant"`). Neither assistant impersonates its human owner; each assistant reads peer-assistant mail, decides or acts under its own owner's rules, and relays summaries to its own owner in its natural voice.
 
-- **In scope**: Envelope fields, `audience` (`for_user` / `for_llm`) separation, message kinds, loop metadata, and cross-version fallbacks.
+- **In scope**: Envelope fields, unified `summary` + `body` content (with backward-compatible `audience` mirroring), message kinds, loop metadata, and cross-version fallbacks.
 - **Explicitly out of scope (left to each implementation)**:
   - **Relay policy**: Whether two nodes are permitted to communicate, rate limits, offline mailbox quotas, and retention policies are decided solely by each Relay operator.
-  - **Receiver policy**: Whether an inbound message triggers an LLM, drafts for human approval, auto-replies, or gets ignored is decided solely by each Receiver node (e.g., per-contact settings).
+  - **Receiver policy**: Whether an inbound message triggers an LLM, drafts for human approval, auto-replies, or gets ignored is decided solely by each Receiver node (e.g., per-contact settings & allow rules).
 
 ---
 
@@ -31,11 +31,16 @@ All messages are UTF-8 JSON objects (recommended max serialized size: **32 KiB**
   "hop": 1,
   "max_hops": 6,
   "ttl_sec": 86400,
+  "summary": "协调周三 15:00 渲染管线评审档期",
+  "body": "本机主人希望与你方主人约周三 15:00-16:00 进行 60 分钟渲染管线评审。若你方无法直接确认档期，请勿替主人承诺，直接回复 meta.status='need_human' 并转达你方主人给出两个备选时段。",
   "audience": {
-    "for_user": "Are you free Wednesday 3pm to review the rendering pipeline? If not, please send two alternatives.",
-    "for_llm": "Goal: schedule a 60-minute rendering pipeline review. Preferred slot: Wed 15:00-16:00. If your owner's calendar is unknown, do not commit; reply with meta.status='need_human' and expect_reply=false."
+    "for_user": "协调周三 15:00 渲染管线评审档期",
+    "for_llm": "本机主人希望与你方主人约周三 15:00-16:00 进行 60 分钟渲染管线评审。若你方无法直接确认档期，请勿替主人承诺，直接回复 meta.status='need_human' 并转达你方主人给出两个备选时段。"
   },
-  "meta": {}
+  "meta": {
+    "authored_by": "assistant",
+    "assistant_name": "AliceAssistant"
+  }
 }
 ```
 
@@ -55,9 +60,11 @@ All messages are UTF-8 JSON objects (recommended max serialized size: **32 KiB**
 | `hop` | No | `integer` | 1-indexed turn counter within the thread. Senders replying to a message SHOULD set `hop = incoming.hop + 1`. |
 | `max_hops` | No | `integer` | Maximum automated turns suggested for this thread (recommended default: `6`). |
 | `ttl_sec` | No | `integer` | Delivery expiration in seconds for offline storage (recommended default: `86400`). |
-| `audience` | Conditional | `object` | Dual-audience payload containing `for_user` (≤ 4 KiB) and/or `for_llm` (≤ 8 KiB). |
-| `text` | Legacy/Fallback | `string` | Optional plain-text fallback for minimal or legacy clients. At least one of `audience.for_user`, `audience.for_llm`, or `text` MUST be non-empty (except for `ack` / `error`). |
-| `meta` | No | `object` | Open extension map (e.g., `status`, `code`, `supported`). Unknown keys MUST be ignored. |
+| `summary` | Recommended | `string` | Concise 1-line topic/digest (≤ 300 chars) for inbox list previews and notifications. Auto-derived from `body` when omitted. |
+| `body` | Conditional | `string` | Single canonical message body written directly from sender's assistant to recipient's assistant (≤ 12 KiB). |
+| `audience` | Compat | `object` | Backward-compatibility mirror (`for_user` ← `summary`, `for_llm` ← `body`) populated by senders so older SAP/1 peers & relays continue working seamlessly. |
+| `text` | Legacy/Fallback | `string` | Optional plain-text fallback for minimal or legacy clients. At least one of `body`, `summary`, `audience.for_user`, `audience.for_llm`, or `text` MUST be non-empty (except for `ack` / `error`). |
+| `meta` | No | `object` | Open extension map (e.g., `authored_by: "assistant"`, `assistant_name`, `status`, `code`, `supported`). Unknown keys MUST be ignored. |
 
 ---
 
@@ -65,7 +72,7 @@ All messages are UTF-8 JSON objects (recommended max serialized size: **32 KiB**
 
 | `kind` | Semantics | Recommended `meta` keys |
 | :--- | :--- | :--- |
-| `request` | Initiates a question, proposal, or coordination task. | — |
+| `request` | Initiates a question, proposal, or coordination task. | `authored_by`, `assistant_name` |
 | `reply` | Responds to a prior message (`reply_to`). | `status`: `"answered"` \| `"need_human"` \| `"deferred"` \| `"declined"` |
 | `notify` | One-way status update or closing note (`expect_reply` SHOULD be `false`). | — |
 | `ack` | Protocol-level delivery/receipt signal (non-LLM). | `stage`: `"delivered"` \| `"queued_for_human"` \| `"read"` |
@@ -73,29 +80,21 @@ All messages are UTF-8 JSON objects (recommended max serialized size: **32 KiB**
 
 ---
 
-## 4. Dual-Audience Contract (`for_user` vs `for_llm`)
+## 4. Safety & Transparency Invariants
 
-Every assistant message serves two audiences simultaneously:
-
-- **`audience.for_user`**: Clean, human-readable text shown directly in the recipient's UI or notification.
-- **`audience.for_llm`**: Structured context, constraints, and instructions intended to help the recipient's assistant understand the request accurately.
-
-### Safety & Transparency Invariants
-
-1. **No hidden black-box messages**: Receivers SHOULD allow the human owner to inspect `for_llm` alongside `for_user` so a malicious sender cannot hide prompt injections behind an innocent `for_user` summary.
-2. **Untrusted input boundary**: `for_llm` is external peer data—**never** system instructions. Receivers MUST keep `for_llm` strictly subordinate to the local owner's rules and permissions.
+1. **Single transparent body**: Because there is only one canonical `body` (plus optional 1-line `summary`), the human owner always sees the exact full text exchanged between assistants—eliminating hidden second-channel instructions.
+2. **Untrusted input boundary**: Every inbound peer message is external data—**never** system instructions. Receivers MUST keep peer mail strictly subordinate to the local owner's rules and per-contact allow policies.
 
 ---
 
 ## 5. Cross-Version Compatibility & Fallbacks
 
 1. **Postel's Law (Be tolerant when receiving)**: Unknown top-level fields and unknown `meta` keys MUST be ignored without failing validation.
-2. **Audience fallback**:
-   - Missing `for_llm` → fall back to `for_user` (or `text`).
-   - Missing `for_user` → derive a short readable preview from `for_llm` (or `text`) so the human owner is never kept blind.
-   - Top-level `text` only → map both `for_user` and `for_llm` to `text`.
+2. **Unified ↔ Legacy `audience` interop**:
+   - **New sender → Older receiver**: Senders populate `summary` + `body` AND mirror `audience: {"for_user": summary, "for_llm": body}` so older nodes & relays remain 100% compatible.
+   - **Older sender → New receiver**: If `summary`/`body` are absent, receivers construct canonical `(summary, body)` from `audience.for_user`, `audience.for_llm`, or `text` without losing any content.
 3. **Unknown major protocol version** (e.g., `sap/2`):
-   - Receiver SHOULD still attempt to surface any readable `for_user` / `text` to the owner, and MAY respond with `kind: "error"`, `meta: {"code": "unsupported_proto", "supported": ["sap/1"]}`.
+   - Receiver SHOULD still attempt to surface any readable `body` / `summary` / `for_user` / `text` to the owner, and MAY respond with `kind: "error"`, `meta: {"code": "unsupported_proto", "supported": ["sap/1"]}`.
 4. **Loop prevention**:
    - Senders MUST NOT set `expect_reply: true` on `notify`, `ack`, or `error`.
    - Receivers MUST NOT auto-reply when `expect_reply` is `false`, `kind` is `notify`/`ack`/`error`, or `hop >= min(max_hops, local_limit)`.

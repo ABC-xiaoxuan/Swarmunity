@@ -409,8 +409,8 @@ def _cmd_a2a(args: argparse.Namespace) -> None:
                             "kind": (m.get("envelope") or {}).get("kind"),
                             "hop": (m.get("envelope") or {}).get("hop"),
                             "expect_reply": (m.get("envelope") or {}).get("expect_reply"),
-                            "for_user": m.get("for_user"),
-                            "for_llm": m.get("for_llm"),
+                            "summary": m.get("summary") or m.get("for_user"),
+                            "body": m.get("body") or m.get("for_llm") or m.get("for_user"),
                             "local_status": m.get("local_status"),
                         }
                         for m in (t.get("messages") or [])[-6:]
@@ -431,6 +431,8 @@ def _cmd_a2a(args: argparse.Namespace) -> None:
     if args.cmd == "a2a-send":
         payload: dict[str, Any] = {
             "to": args.to,
+            "summary": args.summary or "",
+            "body": args.body or "",
             "for_user": args.for_user or "",
             "for_llm": args.for_llm or "",
             "kind": args.kind,
@@ -622,6 +624,8 @@ def main() -> None:
 
     asend = sub.add_parser("a2a-send")
     asend.add_argument("--to", required=True)
+    asend.add_argument("--summary", default="")
+    asend.add_argument("--body", default="")
     asend.add_argument("--for-user", dest="for_user", default="")
     asend.add_argument("--for-llm", dest="for_llm", default="")
     asend.add_argument("--kind", default="request", choices=["request", "reply", "notify"])

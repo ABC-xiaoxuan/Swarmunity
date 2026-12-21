@@ -6016,6 +6016,13 @@ select:focus {
   color: var(--text-muted);
   flex-shrink: 0;
 }
+.a2a-msg-summary {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 4px;
+  line-height: 1.45;
+}
 .a2a-msg-body {
   font-size: 13px;
   line-height: 1.6;

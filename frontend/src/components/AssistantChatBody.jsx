@@ -50,16 +50,32 @@ export function AssistantAttachmentsPreview({ attachments, onRemove }) {
 
 function parseLegacyA2AHandoff(content) {
   const s = String(content || "");
+  if (s.startsWith("【主人指示：代发站内信")) {
+    const peerM = s.match(/^- 目标节点：(.+)$/m);
+    const instM = s.match(/^- 主人指示：(.+)$/m);
+    const actM = s.match(/^- 动作类型：(.+)$/m);
+    const peerRaw = (peerM?.[1] || "").trim();
+    const peerShort = peerRaw.split("@")[0] || peerRaw || "外部节点";
+    return {
+      kind: "a2a_instruct",
+      action: (actM?.[1] || "").includes("回复") ? "reply" : "compose",
+      peer_short: peerShort,
+      peer: peerRaw,
+      instruction: (instM?.[1] || "").trim(),
+      preview: "",
+    };
+  }
   if (!s.startsWith("【转交处理外联邮件")) return null;
-  const peerM = s.match(/^- 来信人：(.+)$/m);
+  const peerM = s.match(/^- 来信(?:节点|人)：(.+)$/m);
   const instM = s.match(/^- 我的交代事项：(.+)$/m);
-  const bodyM = s.match(/【最新来信 · 给用户看[^\n]*】\n([\s\S]*?)(?:\n【最新来信|\n<\/EXTERNAL_PEER_MAIL>)/);
+  const bodyM = s.match(/【最新来信[^\n]*】\n([\s\S]*?)(?:\n【最新来信|\n<\/EXTERNAL_PEER_MAIL>)/);
   const peerRaw = (peerM?.[1] || "").trim();
   const peerShort = peerRaw.split("@")[0] || peerRaw || "外部节点";
   const inst = (instM?.[1] || "").trim();
   const isDefaultInst = inst.startsWith("请结合本机实际情况帮我处理这封外联来信");
   const preview = (bodyM?.[1] || "").replace(/\s+/g, " ").trim().slice(0, 110);
   return {
+    kind: "a2a_mail",
     peer_short: peerShort,
     peer: peerRaw,
     instruction: isDefaultInst ? "" : inst,
@@ -73,10 +89,16 @@ export function AssistantMessageBubble({ msg }) {
   const toolSummary = summarizeTools(tools);
   const handoff =
     msg.role === "user"
-      ? msg.handoff && msg.handoff.kind === "a2a_mail"
+      ? msg.handoff && (msg.handoff.kind === "a2a_mail" || msg.handoff.kind === "a2a_instruct")
         ? msg.handoff
         : parseLegacyA2AHandoff(msg.content)
       : null;
+  const handoffTitle =
+    handoff?.kind === "a2a_instruct"
+      ? handoff.action === "reply"
+        ? "✉️ 指示回复"
+        : "✉️ 指示发信"
+      : "✉️ 转交站内信";
 
   return (
     <div className={`chat-bubble ${msg.role} ${msg.error ? "is-error" : ""} ${msg.streaming ? "is-streaming" : ""}`}>
@@ -122,7 +144,7 @@ export function AssistantMessageBubble({ msg }) {
       {handoff ? (
         <div className="chat-handoff-card">
           <div className="chat-handoff-head">
-            <span>✉️ 转交站内信</span>
+            <span>{handoffTitle}</span>
             <span className="chat-handoff-peer">{handoff.peer_short || handoff.peer}</span>
           </div>
           {handoff.preview ? <div className="chat-handoff-preview">“{handoff.preview}”</div> : null}
