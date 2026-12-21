@@ -1898,6 +1898,8 @@ async def api_a2a_handoff(body: A2AHandoffReq):
             assistant_mgr.send_message,
             message=handoff["prompt"],
             attachments=[],
+            display_content=handoff.get("display") or "",
+            handoff_meta=handoff.get("meta"),
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

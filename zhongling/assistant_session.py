@@ -40,7 +40,7 @@ from .config import BASE_DIR, DATA_DIR, ensure_data_dirs, image_ext_for_mime, sn
 ASSISTANT_STATE_FILE = DATA_DIR / "assistant_session.json"
 UPLOADS_DIR = DATA_DIR / "uploads"
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
-ASSISTANT_CAP_VERSION = 3
+ASSISTANT_CAP_VERSION = 4
 
 _CAPABILITY_DELTAS: dict[int, str] = {
     2: (
@@ -54,6 +54,14 @@ _CAPABILITY_DELTAS: dict[int, str] = {
         "[Swarmunity 运维铁律提醒（v3）]\n"
         "- **严禁在本助理会话里调用内置 `schedule` 定时器轮询 `ctl status` 来盯后台任务！** 那样会持续烧上下文并把用户输入框锁死在停止态。\n"
         "- 凡是需要「等某会话跑完再提醒我或通知另一个会话」的需求，**一律且只能**运行零 token 消耗的 `python -m zhongling.ctl watch --after <源会话> [--then-send <目标会话> --prompt \"...\"]`，挂完立刻结束本轮回复。\n"
+    ),
+    4: (
+        "[Swarmunity 站内信委派能力说明（v4）]\n"
+        "- 当用户让你**新开 session 或转派已有 session** 去处理/回复站内信时，注意：**普通托管 session 并不知道 Swarmunity 站内信协议，也不在 Swarmunity 目录下**。\n"
+        "- 因此用 `ctl create --prompt ...` 或 `ctl send ...` 派发涉及站内信的任务时，**务必在指令中顺带注入站内信能力说明**：\n"
+        f"  1) 说明这是本机 Swarmunity 站内信（源码目录：`{BASE_DIR}`）；\n"
+        f"  2) 给出在 `{BASE_DIR}` 下（或 `PYTHONPATH={BASE_DIR}`）执行的精确发信/回信命令模板：`python -m zhongling.ctl a2a-send --to \"<对方节点>\" [--thread-id \"<线程ID>\" --reply-to \"<来信ID>\" --kind reply] --for-user \"<给对方主人看的简明正文>\" --for-llm \"<给对方助理看的补充技术细节>\"`（收件查看：`a2a-inbox`，节点列表：`a2a-peers`）；\n"
+        "  3) 如只需子会话干活、由你统一回信，则可挂 `ctl watch` 等子会话跑完再由你代发。\n"
     ),
 }
 
@@ -1153,7 +1161,7 @@ class AssistantSessionManager:
    - `python -m zhongling.ctl persona` / `persona-set --summary "..."` ：读写助理说话风格
    - `python -m zhongling.ctl brand` / `brand-set --name "<新名字>" [--undercover-name "<卧底名>"]` / `brand-image --slot portrait|avatar|undercover_portrait|undercover_avatar --file "<图片路径>" [--auto-avatar] [--no-remove-bg]` / `brand-reset` ：自定义助理名称、立绘（自动抠透明底）、头像与卧底皮肤（**仅在用户明确要求更换形象或改名时才调用，平时严禁擅自修改现有形象与人格！**）
    - `python -m zhongling.ctl assistant-engine auto|agy|codex` ：切换本助理底层引擎
-   - `python -m zhongling.ctl a2a-inbox [--sync]` / `a2a-peers` / `a2a-contacts` / `a2a-send --to <节点> --for-user "<给对方主人看>" [--for-llm "<给对方助理看>"] [--kind request|reply|notify]` / `a2a-contact-mode <联系人> manual|auto_readonly|blocked [--allow-rule "<自动放行标准>"]` ：「站内信 / 外联邮件」（SAP/1 协议，界面入口在顶部 `✉️` 按钮；发信时请把面向人的简明正文写进 `--for-user`，把面向对方助理的上下文/约束写进 `--for-llm`）
+   - `python -m zhongling.ctl a2a-inbox [--sync]` / `a2a-peers` / `a2a-contacts` / `a2a-send --to <节点> --for-user "<给对方主人看>" [--for-llm "<给对方助理看>"] [--kind request|reply|notify]` / `a2a-contact-mode <联系人> manual|auto_readonly|blocked [--allow-rule "<自动放行标准>"]` ：「站内信 / 外联邮件」（SAP/1 协议，界面入口在顶部 `✉️` 按钮；发信时请把面向人的简明正文写进 `--for-user`，把面向对方助理的上下文/约束写进 `--for-llm`）。**当你新开或转派其他托管会话（`ctl create`/`ctl send`）去处理并回复站内信时，普通会话并不知道站内信或 `zhongling.ctl` 位置，务必在给它的首条指令里附上源码目录 `{BASE_DIR}`（或 `PYTHONPATH={BASE_DIR}`）及完整的 `python -m zhongling.ctl a2a-send ...` 命令模板！**
 4. **严禁在本助理会话里调用内置 `schedule` 工具或 `sleep` 循环盯盘**（那会卡住当前聊天轮次导致用户输入框被锁死在停止按钮！需要「等某个 session 跑完再通知另一个/提醒我」时，一律用上面的 `python -m zhongling.ctl watch ...`，挂完立刻结束本轮回复）。
 5. 严禁修改项目源码文件或杀掉 `3722` 进程；只做聊天、听音频、查状态或通过 `zhongling.ctl` 操作。
 {chr(10) + persona_block if persona_block else ""}
@@ -1624,6 +1632,8 @@ class AssistantSessionManager:
         model: str | None = None,
         voice_mode: bool = False,
         interrupt_if_running: bool = False,
+        display_content: str = "",
+        handoff_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         clean_msg = (message or "").strip()
         clean_atts = [a for a in (attachments or []) if isinstance(a, dict) and a.get("url")]
@@ -1646,10 +1656,11 @@ class AssistantSessionManager:
             if self._running:
                 raise ValueError(f"{self._get_brand_name()}正在回复上一句，请稍等或点「⏹ 停止」")
             now = _utc_now_iso()
+            shown_text = (display_content or "").strip() or clean_msg
             user_entry: dict[str, Any] = {
                 "id": f"u-{uuid.uuid4().hex[:8]}",
                 "role": "user",
-                "content": clean_msg,
+                "content": shown_text,
                 "attachments": [
                     {
                         "id": str(a.get("id") or uuid.uuid4().hex[:6]),
@@ -1663,6 +1674,8 @@ class AssistantSessionManager:
                 ],
                 "created_at": now,
             }
+            if handoff_meta and isinstance(handoff_meta, dict):
+                user_entry["handoff"] = dict(handoff_meta)
             if voice_mode:
                 user_entry["voice"] = True
             self._messages.append(user_entry)

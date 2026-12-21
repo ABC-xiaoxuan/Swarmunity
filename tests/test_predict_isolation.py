@@ -160,3 +160,31 @@ def test_voice_summary_and_system_notice_sync_into_main_chat_context(tmp_path: P
     assert "现在就让助理session改" in prompt_text
     assert prompt_text.index("贝叶斯方法") < prompt_text.index("现在就让助理session改")
 
+
+def test_a2a_delegation_cap_v4_and_compact_handoff_display(tmp_path: Path) -> None:
+    assert ASSISTANT_CAP_VERSION >= 4
+    delta, ver = AssistantSessionManager._build_capability_delta_if_changed(3)
+    assert ver == ASSISTANT_CAP_VERSION
+    assert "a2a-send" in delta and "PYTHONPATH" in delta
+
+    mgr, _ = _make_mock_assistant(tmp_path)
+    sent_to_llm: list[str] = []
+    mgr._run_turn = lambda msg, *a, **kw: sent_to_llm.append(msg)  # type: ignore[method-assign]
+
+    snap = mgr.send_message(
+        message="【转交处理外联邮件（SAP/1）】\n<EXTERNAL_PEER_MAIL>\n超长邮件正文...",
+        display_content="✉️ 转交来自 daiweixuan 的站内信\n交代：开个 session 修好并回复",
+        handoff_meta={"kind": "a2a_mail", "peer_short": "daiweixuan", "instruction": "开个 session 修好并回复", "preview": "发来一份清单"},
+    )
+    # Wait briefly for background thread stub
+    import time
+    for _ in range(20):
+        if sent_to_llm:
+            break
+        time.sleep(0.02)
+    assert sent_to_llm and "<EXTERNAL_PEER_MAIL>" in sent_to_llm[0]
+    ui_msg = snap["messages"][-1]
+    assert ui_msg["content"] == "✉️ 转交来自 daiweixuan 的站内信\n交代：开个 session 修好并回复"
+    assert ui_msg["handoff"]["peer_short"] == "daiweixuan"
+
+

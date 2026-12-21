@@ -393,7 +393,7 @@ export function A2AMailModal({
                 <div className="a2a-msg-body">
                   {!m.has_explicit_for_user && (
                     <span className="a2a-sub-hint" style={{ display: "block", marginBottom: 4 }}>
-                      （对方未单独填写 for_user，以下为自动摘要）
+                      （对方未填写正文，以下为自动摘要）
                     </span>
                   )}
                   {m.for_user || "（空正文）"}
@@ -404,7 +404,7 @@ export function A2AMailModal({
                 <div className="a2a-msg-actions">
                   {(hasSeparateLlm || !m.has_explicit_for_user) && m.for_llm && (
                     <button type="button" className="btn btn-xs btn-ghost" onClick={() => toggleLlm(m.id)}>
-                      {llmOpen ? "▾ 收起 for_llm" : "▸ 📎 查看 for_llm"}
+                      {llmOpen ? "▾ 收起助理附言" : "▸ 📎 助理附言"}
                     </button>
                   )}
                   {!isOut && m.local_status !== "blocked" && (
@@ -475,13 +475,13 @@ export function A2AMailModal({
             rows={2}
             value={replyForUser}
             onChange={(e) => setReplyForUser(e.target.value)}
-            placeholder="回复正文（给对方用户看 · for_user）…"
+            placeholder="回复正文（给对方看）…"
           />
           <textarea
             rows={2}
             value={replyForLlm}
             onChange={(e) => setReplyForLlm(e.target.value)}
-            placeholder="可选：给对方助理看的上下文/约束（for_llm）…"
+            placeholder="可选：给对方助理看的补充上下文/约束…"
             style={{ fontSize: 12 }}
           />
           <div className="a2a-reply-foot">
@@ -612,22 +612,22 @@ export function A2AMailModal({
               </div>
 
               <div>
-                <label className="field-label">给对方用户看（for_user）</label>
+                <label className="field-label">正文（给对方看）</label>
                 <textarea
                   rows={3}
                   value={newForUser}
                   onChange={(e) => setNewForUser(e.target.value)}
-                  placeholder="简短直白、对方主人一眼看懂的话…"
+                  placeholder="简短直白、对方一眼看懂的话…"
                 />
               </div>
 
               <div>
-                <label className="field-label">给对方助理看（for_llm，可选）</label>
+                <label className="field-label">给对方助理的补充说明（可选）</label>
                 <textarea
                   rows={3}
                   value={newForLlm}
                   onChange={(e) => setNewForLlm(e.target.value)}
-                  placeholder="精确背景、约束、期望动作；留空则对方助理直接读 for_user"
+                  placeholder="精确背景、约束、期望动作；留空则对方助理直接阅读正文"
                   style={{ fontSize: 12 }}
                 />
               </div>
@@ -752,7 +752,7 @@ export function A2AMailModal({
                       <div className="a2a-msg-actions">
                         {hasSeparateLlm && (
                           <button type="button" className="btn btn-xs btn-ghost" onClick={() => toggleLlm(item.id)}>
-                            {llmOpen ? "▾ 收起 for_llm" : "▸ 📎 查看 for_llm"}
+                            {llmOpen ? "▾ 收起助理附言" : "▸ 📎 助理附言"}
                           </button>
                         )}
                         {item.thread_id && (

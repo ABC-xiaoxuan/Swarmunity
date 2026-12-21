@@ -30,7 +30,7 @@ from .a2a_proto import (
 )
 from .agentic import run_structured_llm
 from .bridge import load_bridge_config
-from .config import DATA_DIR, DAEMON_URL, ensure_data_dirs
+from .config import BASE_DIR, DATA_DIR, DAEMON_URL, ensure_data_dirs
 
 
 A2A_STORE_FILE = DATA_DIR / "a2a_mail.json"
@@ -806,6 +806,10 @@ class A2AManager:
             prior_lines.append(f"- [{who} | hop={menv.get('hop')}] {mfu[:220]}")
 
         inst_text = clean_inst or "请结合本机实际情况帮我处理这封外联来信；如需查会话/文件请先查核，再决定直接用 ctl a2a-send 回复对方或向我汇报建议。"
+        reply_cmd = (
+            f'python -m zhongling.ctl a2a-send --to "{peer_addr}" --thread-id "{tid}" '
+            f'--reply-to "{msg_id}" --kind reply --for-user "<给对方用户看>" --for-llm "<给对方助理看>" --no-expect-reply'
+        )
         prompt_parts = [
             "【转交处理外联邮件（SAP/1）】",
             f"- 来信人：{peer_addr}",
@@ -826,15 +830,36 @@ class A2AManager:
             [
                 "</EXTERNAL_PEER_MAIL>",
                 "",
-                "若需要回信给对方，请执行：",
-                f'`python -m zhongling.ctl a2a-send --to "{peer_addr}" --thread-id "{tid}" --reply-to "{msg_id}" --kind reply --for-user "<给对方用户看>" --for-llm "<给对方助理看>" --no-expect-reply`',
+                "若由你直接回信给对方，请在 Swarmunity 目录执行：",
+                f"`{reply_cmd}`",
+                "",
+                "若你需要新开或转派其他托管会话（`ctl create` / `ctl send`）来处理并回信，**务必把下面这段站内信能力说明原样附在给子会话的指令里**（普通托管会话默认不知道站内信与 `zhongling.ctl` 的路径）：",
+                f"- 站内信是本机 Swarmunity 的跨节点通信（源码目录：`{BASE_DIR}`）。",
+                f"- 需要回信给 `{peer_addr}` 时，先切到 `{BASE_DIR}`（或设 `PYTHONPATH={BASE_DIR}`）后运行：`{reply_cmd}`。",
             ]
         )
+        peer_short = normalize_node_id(peer_addr) or peer_addr
+        preview = (fu or fl or "").replace("\n", " ").strip()[:120]
+        display_lines = [f"✉️ 转交来自 {peer_short} 的站内信"]
+        if clean_inst:
+            display_lines.append(f"交代：{clean_inst}")
+        elif preview:
+            display_lines.append(f"来信：{preview}")
         return {
             "msg_id": msg_id,
             "thread_id": tid,
             "peer": peer_addr,
             "prompt": "\n".join(prompt_parts),
+            "display": "\n".join(display_lines),
+            "meta": {
+                "kind": "a2a_mail",
+                "peer": peer_addr,
+                "peer_short": peer_short,
+                "msg_id": msg_id,
+                "thread_id": tid,
+                "preview": preview,
+                "instruction": clean_inst,
+            },
         }
 
     def draft_reply(self, msg_id: str, *, source: str = "user") -> dict[str, Any]:
