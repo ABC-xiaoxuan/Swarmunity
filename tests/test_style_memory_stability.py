@@ -91,6 +91,29 @@ class StyleMemoryStabilityTests(unittest.TestCase):
                 self.assertEqual(mgr._profile["long_term_chronicle"], "跨越全部项目沉淀出的长期演进年鉴。")
                 self.assertEqual(len(mgr._profile["milestone_reviews"]), 1)
 
+    def test_extract_stream_json_result_and_nested_conversation_id(self) -> None:
+        from zhongling.agentic import _extract_json_from_agy_output
+
+        ndjson = "\n".join(
+            [
+                json.dumps({"event": "step_update", "step_update": {"conversation_id": "conv-abc", "state": "DONE"}}),
+                json.dumps(
+                    {
+                        "event": "result",
+                        "result": {
+                            "conversation_id": "conv-abc",
+                            "status": "SUCCESS",
+                            "structured_output": {"learn_summary": "ok", "upsert_rules": []},
+                        },
+                    }
+                ),
+            ]
+        )
+        parsed, cid = _extract_json_from_agy_output(ndjson, expected_keys=("learn_summary", "upsert_rules"))
+        self.assertEqual(cid, "conv-abc")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["learn_summary"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

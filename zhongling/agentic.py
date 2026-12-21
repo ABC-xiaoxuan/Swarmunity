@@ -204,7 +204,16 @@ def _extract_json_from_agy_output(
         if obj:
             candidates.append(obj)
     for cand in candidates:
-        cid = cand.get("conversation_id") or cand.get("conversationId") or cand.get("session_id") or cand.get("sessionId")
+        res_obj = cand.get("result") if isinstance(cand.get("result"), dict) else {}
+        cid = (
+            cand.get("conversation_id")
+            or cand.get("conversationId")
+            or cand.get("session_id")
+            or cand.get("sessionId")
+            or res_obj.get("conversation_id")
+            or res_obj.get("conversationId")
+            or res_obj.get("session_id")
+        )
         if cid and not conv_id:
             conv_id = str(cid)
         unwrapped = _unwrap_payload(cand, expected_keys=expected_keys)
@@ -237,18 +246,25 @@ def _run_agy_structured(
         schema_path = sf.name
 
     full_prompt = f"{INTERNAL_MARKER}\n{prompt}"
-    # Guard against Windows CreateProcess 32,767-char command-line ceiling
-    if os.name == "nt" and len(full_prompt) > 25000:
-        full_prompt = full_prompt[:24800] + "\n\n（注：输入较长已按安全上限截断末尾）"
+    stdin_payload = (
+        json.dumps(
+            {"event": "user", "message": {"role": "user", "content": full_prompt}},
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
 
     try:
+        # Pass prompt via stream-json stdin instead of CLI argv:
+        # avoids Windows 32KB command-line ceiling AND agy.exe Windows argv exit-code 4294967295 crashes!
         cmd = [
             agy,
-            "--print",
-            full_prompt,
-            "--disable-slash-commands",
+            "--print=",
+            "--input-format",
+            "stream-json",
             "--output-format",
-            "json",
+            "stream-json",
+            "--disable-slash-commands",
             "--json-schema",
             schema_path,
             "--print-timeout",
@@ -262,7 +278,7 @@ def _run_agy_structured(
             proc = subprocess.run(
                 cmd,
                 cwd=str(scratch_dir),
-                stdin=subprocess.DEVNULL,
+                input=stdin_payload,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

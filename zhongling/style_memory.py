@@ -1451,6 +1451,7 @@ class StyleMemoryManager:
             total_batches = len(batches)
             last_summary = ""
             sessions_meta = {s["work_id"]: s for s in sessions}
+            fb_consumed = fb_cursor
 
             for b_idx, (batch_sessions, batch_fb) in enumerate(batches, 1):
                 with self._lock:
@@ -1705,6 +1706,8 @@ class StyleMemoryManager:
                     st["last_learned_local"] = local_now
                     st["last_learn_summary"] = last_summary
                     self._profile["stats"] = st
+                    fb_consumed += len(batch_fb)
+                    self._profile["learned_feedback_cursor"] = min(len(all_fb), fb_consumed)
                     if b_idx == total_batches:
                         self._profile["watermarks"] = new_watermarks
                         self._profile["learned_feedback_cursor"] = len(all_fb)
