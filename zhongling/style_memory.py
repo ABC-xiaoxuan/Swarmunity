@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
 import threading
 import time
 import uuid
@@ -41,9 +43,38 @@ MAX_ACTIVE_RULES = 60
 MAX_ACTIVE_EXEMPLARS = 30
 AUTO_MILESTONE_EVERY_REVIEWS = 12
 AUTO_LEARN_MIN_FEEDBACK = 25
+AUTO_LEARN_MIN_SURPRISE_BITS = 22.0
+BETA_MAX_EFFECTIVE_N = 30.0
 AUTO_PREDICT_STALE_HOURS = 18
 AUTO_PREDICT_DISMISS_STREAK_LIMIT = 2
 DEFAULT_PREDICT_MODEL = "gemini-4-neon-low"
+
+_ROUTINE_ACK_RE = re.compile(
+    r"^(?:好|好的|行|可以|嗯|对|是的|收到|继续|ok|okay|yes|yep|sure|go|done|继续吧|好吧|行吧|就这样|没问题)[。！!.,，~～]*$",
+    re.IGNORECASE,
+)
+_PIVOT_SIGNAL_TOKENS = (
+    "不要",
+    "别",
+    "换",
+    "砍掉",
+    "删掉",
+    "重新",
+    "太慢",
+    "太丑",
+    "不对",
+    "为什么",
+    "必须",
+    "严禁",
+    "直接",
+    "先别",
+    "不行",
+    "没用",
+    "太贵",
+    "太重",
+    "改成",
+    "改用",
+)
 
 DEFAULT_STYLE_CONFIG: dict[str, Any] = {
     "auto_predict": True,
@@ -293,6 +324,123 @@ def _overlap_score(query: str, text: str) -> float:
     if not bq:
         return 0.0
     return len(bq & bt) / max(1.0, min(len(bq), 40))
+
+
+def _ensure_rule_beta(rule: dict[str, Any]) -> tuple[float, float]:
+    """Ensure conjugate Beta(alpha, beta) posterior parameters exist on a rule (backward-compatible)."""
+    try:
+        a = float(rule.get("alpha") or 0.0)
+        b = float(rule.get("beta") or 0.0)
+    except Exception:
+        a, b = 0.0, 0.0
+    if a > 0.0 and b > 0.0:
+        return a, b
+    conf = min(0.95, max(0.1, float(rule.get("confidence") or 0.65)))
+    ev = max(1, int(rule.get("evidence_count") or 1))
+    eff_n = min(BETA_MAX_EFFECTIVE_N, max(3.0, float(ev) + 2.0))
+    a = round(conf * eff_n, 3)
+    b = round((1.0 - conf) * eff_n, 3)
+    rule["alpha"] = a
+    rule["beta"] = b
+    return a, b
+
+
+def _bayesian_update_rule(
+    rule: dict[str, Any],
+    *,
+    pos_weight: float = 0.0,
+    neg_weight: float = 0.0,
+) -> float:
+    """Apply Beta-Binomial conjugate update with soft forgetting cap (natural diminishing returns for routine hits)."""
+    a, b = _ensure_rule_beta(rule)
+    a = max(0.25, a + max(0.0, float(pos_weight)))
+    b = max(0.25, b + max(0.0, float(neg_weight)))
+    total = a + b
+    if total > BETA_MAX_EFFECTIVE_N:
+        scale = BETA_MAX_EFFECTIVE_N / total
+        a = max(0.25, a * scale)
+        b = max(0.25, b * scale)
+    rule["alpha"] = round(a, 3)
+    rule["beta"] = round(b, 3)
+    post_mean = a / (a + b)
+    rule["confidence"] = round(min(0.98, max(0.05, post_mean)), 2)
+    return rule["confidence"]
+
+
+def _prior_match_against_profile(
+    text: str,
+    rules: list[dict[str, Any]],
+    exemplars: list[dict[str, Any]],
+) -> tuple[float, str]:
+    """Estimate how strongly `text` is already explained by existing prior rules/exemplars."""
+    clean = str(text or "").strip()
+    if not clean:
+        return 0.0, ""
+    best_score = 0.0
+    best_rule_id = ""
+    for r in rules or []:
+        blob = f"{r.get('trigger', '')} {r.get('pattern', '')}"
+        sc = max(_overlap_score(clean, blob), _char_similarity(clean, blob))
+        # Weight slightly by rule confidence so uncertain rules don't suppress novelty
+        weighted = sc * (0.55 + 0.45 * float(r.get("confidence") or 0.6))
+        if weighted > best_score:
+            best_score = weighted
+            best_rule_id = str(r.get("id") or "")
+    for ex in exemplars or []:
+        blob = f"{ex.get('context', '')} {ex.get('user_quote', '')} {ex.get('takeaway', '')}"
+        sc = max(_overlap_score(clean, blob), _char_similarity(clean, blob)) * 0.85
+        if sc > best_score:
+            best_score = sc
+    return round(min(1.0, best_score), 3), best_rule_id
+
+
+def _feedback_surprise_bits(
+    fb: dict[str, Any],
+    rules: list[dict[str, Any]],
+    exemplars: list[dict[str, Any]],
+) -> tuple[float, float, str]:
+    """Compute Bayesian self-information I = -log2(P(event | prior)) in bits for a feedback event."""
+    outc = str(fb.get("outcome") or "")
+    sim = min(1.0, max(0.0, float(fb.get("similarity") or 0.0)))
+    actual = str(fb.get("actual_user_text") or fb.get("chosen_text") or "").strip()
+    prior_match, matched_rid = _prior_match_against_profile(actual, rules, exemplars)
+
+    if outc == "accepted_direct":
+        # Prior already predicted this verbatim -> high P(e|prior), low surprise!
+        p = min(0.94, 0.78 + 0.16 * prior_match)
+    elif outc == "accepted_edited":
+        # Direction matched, wording/scope edited -> moderate surprise scaled by edit distance
+        p = max(0.16, min(0.76, 0.24 + 0.42 * sim + 0.14 * prior_match))
+    elif outc == "dismissed":
+        # Explicit negative signal against prediction -> consistently high information
+        p = 0.25
+    else:
+        # ignored_overridden: largest surprise when user diverges from both prediction and existing rules
+        p = max(0.06, min(0.75, 0.48 * sim + 0.24 * prior_match))
+        if any(tok in actual for tok in _PIVOT_SIGNAL_TOKENS):
+            p = max(0.05, p * 0.72)
+
+    bits = round(-math.log2(max(0.04, min(0.98, p))), 2)
+    return bits, round(p, 3), matched_rid
+
+
+def _turn_surprise_bits(
+    user_text: str,
+    rules: list[dict[str, Any]],
+    exemplars: list[dict[str, Any]],
+) -> tuple[float, str]:
+    """Compute Bayesian self-information I = -log2(P(turn | prior)) for a raw conversation user turn."""
+    clean = str(user_text or "").strip()
+    if not clean:
+        return 0.0, ""
+    has_pivot = any(tok in clean for tok in _PIVOT_SIGNAL_TOKENS)
+    if len(clean) <= 8 and _ROUTINE_ACK_RE.match(clean) and not has_pivot:
+        return 0.15, ""
+    prior_match, matched_rid = _prior_match_against_profile(clean, rules, exemplars)
+    p = max(0.08, min(0.86, 0.18 + 0.72 * prior_match))
+    if has_pivot:
+        p = max(0.06, p * 0.62)
+    return round(-math.log2(p), 2), matched_rid
 
 
 def _turn_key_for_item(item: dict[str, Any]) -> str:
@@ -612,7 +760,15 @@ class StyleMemoryManager:
             tail20 = fb[-20:]
             recent_adopted = sum(1 for x in tail20 if x.get("outcome") in ("accepted_direct", "accepted_edited"))
             recent_adoption_rate = round((recent_adopted / len(tail20)) * 100, 1) if tail20 else 0.0
-            unlearned_fb = max(0, total_fb - int(self._profile.get("learned_feedback_cursor") or 0))
+            fb_cursor = int(self._profile.get("learned_feedback_cursor") or 0)
+            unlearned_fb_items = fb[fb_cursor:]
+            unlearned_fb = len(unlearned_fb_items)
+            rules_ref = list(self._profile.get("rules") or [])
+            exs_ref = list(self._profile.get("exemplars") or [])
+            unlearned_surprise_bits = round(
+                sum(_feedback_surprise_bits(x, rules_ref, exs_ref)[0] for x in unlearned_fb_items),
+                1,
+            )
 
             digests_list = sorted(
                 self._session_digests.values(),
@@ -647,6 +803,7 @@ class StyleMemoryManager:
                 "metrics": {
                     "total_feedback": total_fb,
                     "unlearned_feedback": unlearned_fb,
+                    "unlearned_surprise_bits": unlearned_surprise_bits,
                     "accepted_direct": direct,
                     "accepted_edited": edited,
                     "dismissed": dismissed,
@@ -1438,6 +1595,8 @@ class StyleMemoryManager:
             all_fb = self._read_feedback_lines()
             with self._lock:
                 fb_cursor = 0 if force_full else int(self._profile.get("learned_feedback_cursor") or 0)
+                rules_snapshot = list(self._profile.get("rules") or [])
+                exs_snapshot = list(self._profile.get("exemplars") or [])
             new_fb = all_fb[fb_cursor:]
 
             if not sessions and not new_fb:
@@ -1446,18 +1605,108 @@ class StyleMemoryManager:
                     self._learning = False
                 return
 
-            batches = self._chunk_learn_payloads(sessions, new_fb)
-            model = self._resolve_model()
+            # --- Bayesian Surprise / Information-Gain Filtering ---
+            # High-probability routine hits (low self-information I = -log2 P) directly update
+            # Beta(alpha, beta) posteriors in Python without burning LLM tokens or bloating rules;
+            # LLM learning capacity concentrates on low-probability, high-surprise events!
+            high_info_fb: list[dict[str, Any]] = []
+            routine_fb_by_title: dict[str, int] = {}
+            routine_rule_hits: dict[str, float] = {}
+            routine_fb_count = 0
+            fb_actual_texts: list[str] = []
+
+            for f in new_fb:
+                bits, prior_p, matched_rid = _feedback_surprise_bits(f, rules_snapshot, exs_snapshot)
+                act_txt = str(f.get("actual_user_text") or f.get("chosen_text") or "").strip()
+                if act_txt:
+                    fb_actual_texts.append(act_txt)
+                is_routine_hit = (not force_full) and f.get("outcome") == "accepted_direct" and bits < 0.8
+                if is_routine_hit:
+                    routine_fb_count += 1
+                    tname = str(f.get("title") or "未命名")[:20]
+                    routine_fb_by_title[tname] = routine_fb_by_title.get(tname, 0) + 1
+                    if matched_rid:
+                        routine_rule_hits[matched_rid] = routine_rule_hits.get(matched_rid, 0.0) + 0.5
+                else:
+                    enriched = dict(f)
+                    enriched["_surprise_bits"] = bits
+                    enriched["_prior_p"] = prior_p
+                    high_info_fb.append(enriched)
+
+            high_info_fb.sort(key=lambda x: float(x.get("_surprise_bits") or 0.0), reverse=True)
+
+            filtered_sessions: list[dict[str, Any]] = []
+            routine_turn_count = 0
+            for s in sessions:
+                kept_pairs: list[tuple[float, str]] = []
+                for pair_str in s.get("pairs") or []:
+                    u_part = pair_str.rsplit("用户：「", 1)[-1].rstrip("」") if "用户：「" in pair_str else pair_str
+                    # Deduplicate user turns already represented in feedback samples
+                    if any(_char_similarity(u_part, ft) > 0.82 for ft in fb_actual_texts):
+                        continue
+                    t_bits, t_rid = _turn_surprise_bits(u_part, rules_snapshot, exs_snapshot)
+                    if (not force_full) and t_bits < 0.85:
+                        routine_turn_count += 1
+                        if t_rid and t_bits >= 0.25:
+                            routine_rule_hits[t_rid] = routine_rule_hits.get(t_rid, 0.0) + 0.25
+                        continue
+                    if t_bits <= 0.2:
+                        routine_turn_count += 1
+                        continue
+                    kept_pairs.append((t_bits, f"  - [信息量 {t_bits:.1f}bit] {pair_str.lstrip(' -')}"))
+                if kept_pairs:
+                    kept_pairs.sort(key=lambda kv: kv[0], reverse=True)
+                    filtered_sessions.append({**s, "pairs": [p for _, p in kept_pairs]})
+
+            # Apply zero-token Beta posterior updates for routine high-probability confirmations!
+            if routine_rule_hits:
+                with self._lock:
+                    now_bay = _utc_now_iso()
+                    for r in self._profile.get("rules") or []:
+                        w_hit = routine_rule_hits.get(str(r.get("id") or ""), 0.0)
+                        if w_hit > 0:
+                            _bayesian_update_rule(r, pos_weight=w_hit)
+                            r["evidence_count"] = int(r.get("evidence_count") or 1) + max(1, int(round(w_hit)))
+                            r["updated_at"] = now_bay
+
+            # If EVERY new event was high-probability routine confirmation (zero high-surprise signal),
+            # skip the LLM call completely (0 tokens!) and persist the Beta posterior updates + cursors!
+            if not filtered_sessions and not high_info_fb:
+                with self._lock:
+                    self._profile["watermarks"] = new_watermarks
+                    self._profile["learned_feedback_cursor"] = len(all_fb)
+                    st = dict(self._profile.get("stats") or {})
+                    st["last_learned_at"] = _utc_now_iso()
+                    st["last_learned_local"] = _local_now_str()
+                    st["last_learn_summary"] = (
+                        f"贝叶斯过滤跳过大模型：新增 {routine_fb_count} 次常规命中 + {routine_turn_count} 轮常规对话均为高概率已知模式，已直接更新 Beta 后验"
+                    )
+                    self._profile["stats"] = st
+                    self._save_profile(snapshot_version=False)
+                    self._learn_status = f"✓ {st['last_learn_summary']}"
+                    self._learning = False
+                return
+
+            routine_summary_parts: list[str] = []
+            if routine_fb_count > 0:
+                top_proj = "、".join(f"{k}({v})" for k, v in sorted(routine_fb_by_title.items(), key=lambda kv: -kv[1])[:5])
+                routine_summary_parts.append(f"常规高概率直接命中 {routine_fb_count} 次（{top_proj}，已直接计入 Beta 后验）")
+            if routine_turn_count > 0:
+                routine_summary_parts.append(f"常规低信息量对话 {routine_turn_count} 轮（已压缩省略）")
+            routine_summary_line = "；".join(routine_summary_parts)
+
+            batches = self._chunk_learn_payloads(filtered_sessions, high_info_fb)
             total_batches = len(batches)
             last_summary = ""
-            sessions_meta = {s["work_id"]: s for s in sessions}
-            fb_consumed = fb_cursor
+            sessions_meta = {s["work_id"]: s for s in filtered_sessions}
+            fb_consumed = fb_cursor + routine_fb_count
 
             for b_idx, (batch_sessions, batch_fb) in enumerate(batches, 1):
                 with self._lock:
                     self._learn_status = (
-                        f"🧠 分批全量提炼中（第 {b_idx}/{total_batches} 批 · "
-                        f"{len(batch_sessions)} 段会话 / {len(batch_fb)} 条反馈，绝不截断）…"
+                        f"🧠 贝叶斯高信息量提炼中（第 {b_idx}/{total_batches} 批 · "
+                        f"{len(batch_sessions)} 段高新奇度会话 / {len(batch_fb)} 条高意外反馈，"
+                        f"已零开销压缩 {routine_fb_count + routine_turn_count} 条常规样本）…"
                     )
                     current_digest = self.build_prompt_digest(include_ids=True)
 
@@ -1471,39 +1720,41 @@ class StyleMemoryManager:
                 fb_lines: list[str] = []
                 for f in batch_fb:
                     outc = f.get("outcome")
+                    bits_tag = f"信息量 {float(f.get('_surprise_bits') or 1.0):.1f}bit · "
                     preds = [str(x)[:110] for x in (f.get("predicted_options") or [])[:2] if str(x).strip()]
                     pred_str = " / ".join(preds) if preds else ""
                     act = str(f.get("actual_user_text") or "")[:160]
                     if outc == "accepted_direct":
-                        fb_lines.append(f"- [✓直接采纳] 会话「{f.get('title')}」猜中：「{f.get('chosen_text') or pred_str}」")
+                        fb_lines.append(f"- [{bits_tag}✓新模式命中] 会话「{f.get('title')}」猜中：「{f.get('chosen_text') or pred_str}」")
                     elif outc == "accepted_edited":
-                        fb_lines.append(f"- [✏️微调采纳] 会话「{f.get('title')}」猜：「{f.get('chosen_text') or pred_str}」→ 用户改成：「{act}」")
+                        fb_lines.append(f"- [{bits_tag}✏️微调采纳] 会话「{f.get('title')}」猜：「{f.get('chosen_text') or pred_str}」→ 用户改成：「{act}」")
                     elif outc == "ignored_overridden":
-                        fb_lines.append(f"- [✗猜歪被覆盖] 会话「{f.get('title')}」猜：「{pred_str}」→ 用户实际说：「{act}」")
+                        fb_lines.append(f"- [{bits_tag}✗高意外覆盖] 会话「{f.get('title')}」猜：「{pred_str}」→ 用户实际说：「{act}」")
                     elif outc == "dismissed":
-                        fb_lines.append(f"- [×用户关闭] 会话「{f.get('title')}」不采纳：「{pred_str}」")
+                        fb_lines.append(f"- [{bits_tag}×用户否决] 会话「{f.get('title')}」不采纳：「{pred_str}」")
 
-                prompt = f"""你是 Swarmunity 的长效风格记忆与复盘提炼引擎。你的任务是从本批新增对话与预测反馈中做**结构化复盘、会话长期记忆沉淀、规则更新与冗余归并**。
+                prompt = f"""你是 Swarmunity 的贝叶斯长效风格记忆与复盘提炼引擎。你的任务是从本批筛选出的**低概率、高信息量（High Surprise）**新增对话与预测偏差中，做结构化贝叶斯后验更新、会话决策沉淀与规则归并。
 不要调用任何工具，直接按 JSON Schema 输出。
 
-【科学提炼原则 — 反保守进化 & 永不遗忘铁律】
-1. **绝不把「猜错」惩罚成「变保守」！（最高优先级）**：
-   - 用户追求「有效」而非「安全」；越猜错，越要反思是不是预测太保守、太顺着 Agent 菜单或停留在局部诊断，而用户直接跳到了更高杠杆方案！
-   - 当 `[✏️微调采纳]` 中用户删掉了防御性安全垫，应提炼为「去废话、直给核心动作」，绝不能反向学成求稳规则。
+【核心原则 — 贝叶斯信息增益 & 反保守进化】
+1. **只学「意外 / 新边界」，不重复记录高频已知习惯**：
+   - 高概率常规重复命中已由系统在本地直接计入 Beta 后验计数（见下方汇总），**严禁为已经学过的高频常规行为重复新建规则或塞范例**！
+   - 把注意力集中在标注了高 `bit` 信息量的 `[✗高意外覆盖]`、`[×用户否决]`、`[✏️微调采纳]` 与高新奇度对话上：提炼「为什么先验没猜到？这里藏着哪条新的触发条件或决策边界？」。
+2. **绝不把「猜错」惩罚成「变保守」**：
+   - 用户追求「有效」而非「安全」；猜错时优先反思是不是先验预测太保守、太顺着 Agent 菜单或停留在局部诊断，而用户直接跳到了更高杠杆方案！
    - 若现有非铁律规则把用户描绘成畏手畏脚的保守派，将其 ID 放入 `weaken_rule_ids` 或用 `merge_rules` 升级重写。
-2. **沉淀每个会话的长期决策卡 (`session_updates`)**：把本批涉及的每个 `work_id` 里用户做出的关键拍板、否决、换路与避坑教训沉淀出来，避免未来只记得最近对话而忘掉早期重要会话！
-3. **归并而非碎片化 (`merge_rules`)**：如果已有规则里出现 2 条以上高度重叠的细碎非铁律规则，用 `merge_rules` 归并成 1 条高杠杆元规则（旧规则会自动归档而非删除）；带 `[铁律]` 的规则绝不要削弱或归并覆盖。
-4. **绝不覆写顶层总体风格 (`identity_summary`)**：增量批只看局部近期样本，若已有总体风格，`identity_summary` 请直接输出空字符串 `""`（总体风格仅在全量阶段总复盘时跨全周期提炼，彻底杜绝近因偏见/金鱼记忆）。
-5. **绝不写空泛废话**，每一条规则必须是具体的 `trigger → pattern`，`new_exemplars` 选最犀利、最敢跳出框架的真实原话。
+3. **沉淀每个会话的长期决策卡 (`session_updates`)**：仅沉淀本批涉及 `work_id` 里的关键拍板、否决、换路与避坑教训。
+4. **归并而非碎片化 (`merge_rules`)**：遇到 2 条以上高度重叠的细碎非铁律规则，归并成 1 条高杠杆元规则（绝不碰 `[铁律]`）。
+5. **绝不覆写顶层总体风格 (`identity_summary`)**：若已有总体风格，直接输出空字符串 `""`（仅在阶段总复盘时跨全周期提炼）。
 
-【当前已有风格档案】
+【当前已有风格档案（先验 Prior）】
 {current_digest}
 
-【本批新增预测反馈样本（共 {len(batch_fb)} 条，未截断）】
-{chr(10).join(fb_lines) if fb_lines else '（本批无新增反馈）'}
+{f'【高概率常规样本贝叶斯汇总（无需重复建规则）】{chr(10)}{routine_summary_line}{chr(10)}' if routine_summary_line and b_idx == 1 else ''}【本批低概率高信息量反馈样本（按信息量降序，共 {len(batch_fb)} 条）】
+{chr(10).join(fb_lines) if fb_lines else '（本批无高意外反馈）'}
 
-【本批新增会话对话上下文（共 {len(batch_sessions)} 段，未截断）】
-{chr(10).join(sess_blocks) if sess_blocks else '（本批无新增对话）'}
+【本批高新奇度会话对话上下文（已过滤常规确认，共 {len(batch_sessions)} 段）】
+{chr(10).join(sess_blocks) if sess_blocks else '（本批无高新奇度对话）'}
 """
                 prefer_codex, agy_model, codex_model = self._resolve_engine_and_models()
                 res = run_structured_llm(
@@ -1557,12 +1808,13 @@ class StyleMemoryManager:
                     if res.get("session_updates"):
                         self._save_session_digests()
 
-                    # 2. Gentle decay on unreinforced unlocked rules (only once on last batch)
+                    # 2. Gentle Beta prior softening on unreinforced unlocked rules (only once on last batch)
                     rules_by_id: dict[str, dict[str, Any]] = {}
                     for r in self._profile.get("rules") or []:
                         rcopy = dict(r)
+                        _ensure_rule_beta(rcopy)
                         if b_idx == total_batches and not rcopy.get("locked"):
-                            rcopy["confidence"] = round(max(0.1, float(rcopy.get("confidence") or 0.6) - 0.015), 2)
+                            _bayesian_update_rule(rcopy, neg_weight=0.12)
                         rules_by_id[rcopy["id"]] = rcopy
 
                     # 3. Apply explicit merges (old rules archived, never deleted!)
@@ -1570,14 +1822,14 @@ class StyleMemoryManager:
                     if merged_archived:
                         self._append_archived_rules(merged_archived, reason="merged")
 
-                    # 4. Weaken list (never touch locked rules)
+                    # 4. Weaken list via Beta negative evidence (never touch locked rules)
                     for wid_r in res.get("weaken_rule_ids") or []:
                         r = rules_by_id.get(str(wid_r).strip())
                         if r and not r.get("locked"):
-                            r["confidence"] = round(max(0.05, float(r.get("confidence") or 0.5) - 0.16), 2)
+                            _bayesian_update_rule(r, neg_weight=2.0)
                             r["updated_at"] = now
 
-                    # 5. Upsert rules
+                    # 5. Upsert rules via Beta conjugate posterior (diminishing returns on repeated hits)
                     added_cnt = 0
                     reinf_cnt = 0
                     for up in res.get("upsert_rules") or []:
@@ -1595,7 +1847,7 @@ class StyleMemoryManager:
                                 r["trigger"] = trig
                                 r["pattern"] = pat
                                 r["category"] = cat
-                            r["confidence"] = round(min(0.98, float(r.get("confidence") or 0.6) + 0.08), 2)
+                            _bayesian_update_rule(r, pos_weight=1.0)
                             r["evidence_count"] = int(r.get("evidence_count") or 1) + 1
                             r["updated_at"] = now
                             reinf_cnt += 1
@@ -1609,7 +1861,7 @@ class StyleMemoryManager:
                                 None,
                             )
                             if dup:
-                                dup["confidence"] = round(min(0.98, float(dup.get("confidence") or 0.6) + 0.08), 2)
+                                _bayesian_update_rule(dup, pos_weight=1.0)
                                 dup["evidence_count"] = int(dup.get("evidence_count") or 1) + 1
                                 dup["updated_at"] = now
                                 reinf_cnt += 1
@@ -1618,7 +1870,7 @@ class StyleMemoryManager:
                                 init_conf = float(up.get("confidence_delta") or 0.68)
                                 if init_conf < 0.35 or init_conf > 0.9:
                                     init_conf = 0.68
-                                rules_by_id[new_id] = {
+                                new_rule: dict[str, Any] = {
                                     "id": new_id,
                                     "category": cat,
                                     "trigger": trig,
@@ -1630,6 +1882,8 @@ class StyleMemoryManager:
                                     "created_at": now,
                                     "updated_at": now,
                                 }
+                                _ensure_rule_beta(new_rule)
+                                rules_by_id[new_id] = new_rule
                                 added_cnt += 1
 
                     active_rules, overflow_rules = self._split_active_and_archived_rules(list(rules_by_id.values()))
@@ -1970,8 +2224,16 @@ class StyleMemoryManager:
                             elapsed = max(0.0, now - datetime.fromisoformat(s).timestamp())
                         except Exception:
                             elapsed = 999999.0
-                    unlearned_fb = max(0, len(self._read_feedback_lines()) - fb_cursor)
-                    if prof_ver == 0 or elapsed >= interval_sec or unlearned_fb >= AUTO_LEARN_MIN_FEEDBACK:
+                    unlearned_items = self._read_feedback_lines()[fb_cursor:]
+                    with self._lock:
+                        r_snap = list(self._profile.get("rules") or [])
+                        e_snap = list(self._profile.get("exemplars") or [])
+                    surprise_bits = sum(_feedback_surprise_bits(x, r_snap, e_snap)[0] for x in unlearned_items)
+                    if (
+                        prof_ver == 0
+                        or surprise_bits >= AUTO_LEARN_MIN_SURPRISE_BITS
+                        or (elapsed >= interval_sec and (surprise_bits >= 6.0 or len(unlearned_items) >= 3))
+                    ):
                         self.trigger_learn(force_full=False)
 
                 if auto_predict:

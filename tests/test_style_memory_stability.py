@@ -114,6 +114,88 @@ class StyleMemoryStabilityTests(unittest.TestCase):
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed["learn_summary"], "ok")
 
+    def test_bayesian_surprise_scoring_and_beta_posterior_diminishing_returns(self) -> None:
+        rules = [
+            {
+                "id": "r-1",
+                "trigger": "提交推送前",
+                "pattern": "先跑单测并打包提交推送",
+                "confidence": 0.7,
+                "evidence_count": 3,
+            }
+        ]
+        hit_bits, _, hit_rid = sm._feedback_surprise_bits(
+            {"outcome": "accepted_direct", "similarity": 1.0, "actual_user_text": "先跑单测并打包提交推送"},
+            rules,
+            [],
+        )
+        miss_bits, _, _ = sm._feedback_surprise_bits(
+            {"outcome": "ignored_overridden", "similarity": 0.05, "actual_user_text": "不要用常规计数，改用贝叶斯信息增益过滤"},
+            rules,
+            [],
+        )
+        ack_bits, _ = sm._turn_surprise_bits("好的", rules, [])
+        pivot_bits, _ = sm._turn_surprise_bits("先别改底层架构，换个更轻的方案直接测", rules, [])
+
+        self.assertEqual(hit_rid, "r-1")
+        self.assertLess(hit_bits, 0.5)
+        self.assertGreater(miss_bits, 3.0)
+        self.assertLess(ack_bits, 0.25)
+        self.assertGreater(pivot_bits, 2.0)
+
+        # Beta posterior diminishing returns & soft forgetting cap
+        r_low = {"id": "r-a", "confidence": 0.6, "evidence_count": 1}
+        r_high = {"id": "r-b", "confidence": 0.85, "evidence_count": 20}
+        sm._ensure_rule_beta(r_low)
+        sm._ensure_rule_beta(r_high)
+        d_low = sm._bayesian_update_rule(r_low, pos_weight=1.0) - 0.6
+        d_high = sm._bayesian_update_rule(r_high, pos_weight=1.0) - 0.85
+        self.assertGreater(d_low, d_high)
+        for _ in range(50):
+            sm._bayesian_update_rule(r_high, pos_weight=1.0)
+        self.assertLessEqual(r_high["alpha"] + r_high["beta"], sm.BETA_MAX_EFFECTIVE_N + 0.05)
+
+    def test_bayesian_routine_hits_skip_llm_call_and_update_posterior(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                mock.patch.object(sm, "STYLE_DIR", root),
+                mock.patch.object(sm, "PROFILE_FILE", root / "profile.json"),
+                mock.patch.object(sm, "FEEDBACK_FILE", root / "feedback.jsonl"),
+                mock.patch.object(sm, "REVIEWS_FILE", root / "reviews.jsonl"),
+                mock.patch.object(sm, "SESSION_DIGESTS_FILE", root / "session_digests.json"),
+                mock.patch.object(sm, "PREDICTIONS_FILE", root / "predictions.json"),
+                mock.patch.object(sm, "SNAPSHOTS_DIR", root / "snapshots"),
+                mock.patch.object(sm.StyleMemoryManager, "_background_loop", lambda self: None),
+            ):
+                mgr = sm.StyleMemoryManager(daemon_url_fn=lambda: "http://127.0.0.1:3722")
+                mgr.add_rule("提交推送", "跑通测试后直接提交推送", locked=False, confidence=0.72)
+                for _ in range(4):
+                    mgr._append_feedback(
+                        {
+                            "id": "fb-hit",
+                            "work_id": "w1",
+                            "title": "修ci",
+                            "outcome": "accepted_direct",
+                            "similarity": 1.0,
+                            "chosen_text": "跑通测试后直接提交推送",
+                            "actual_user_text": "跑通测试后直接提交推送",
+                        }
+                    )
+                fake_batches = (
+                    [{"work_id": "w1", "title": "修ci", "project": "P", "engine": "agy", "note": "", "pairs": ["  - 用户：「好的」"]}],
+                    {"w1": 5},
+                    1,
+                )
+                with (
+                    mock.patch.object(mgr, "_collect_delta_batches", return_value=fake_batches),
+                    mock.patch.object(sm, "run_structured_llm") as mock_llm,
+                ):
+                    mgr._learn_worker(force_full=False)
+                    mock_llm.assert_not_called()
+                self.assertEqual(mgr._profile["learned_feedback_cursor"], 4)
+                self.assertGreater(mgr._profile["rules"][0]["confidence"], 0.72)
+
 
 if __name__ == "__main__":
     unittest.main()
