@@ -133,3 +133,30 @@ def test_predict_defaults_to_neon_low_and_cadence_guards(tmp_path: Path) -> None
             assert sm._has_dismiss_streak("w2") is False
         finally:
             sm.shutdown()
+
+
+def test_voice_summary_and_system_notice_sync_into_main_chat_context(tmp_path: Path) -> None:
+    mgr, _ = _make_mock_assistant(tmp_path)
+    mgr.append_system_notice("📞 **语音通话小结**（共 2 轮）\n\n建议用贝叶斯方法总结风格。")
+    assert len(mgr._pending_context_events) == 1
+
+    # Persisted to disk so even a 3721 hot-reload preserves unsynced context
+    mgr2 = AssistantSessionManager(
+        daemon_url_fn=lambda: "http://127.0.0.1:1",
+        state_file=tmp_path / "assistant_session.json",
+    )
+    assert len(mgr2._pending_context_events) == 1
+    assert "贝叶斯方法" in mgr2._pending_context_events[0]
+
+    blocks, _ = mgr2._build_prompt_blocks(
+        "现在就让助理session改",
+        attachments=[],
+        include_bootstrap=False,
+        voice_mode=False,
+        context_events=list(mgr2._pending_context_events),
+    )
+    prompt_text = blocks[0]["text"]
+    assert "贝叶斯方法" in prompt_text
+    assert "现在就让助理session改" in prompt_text
+    assert prompt_text.index("贝叶斯方法") < prompt_text.index("现在就让助理session改")
+

@@ -265,6 +265,9 @@ class AssistantSessionManager:
         self._voice_applied_model: str | None = None
         self._voice_turns: int = 0
         self._active_turn_sid: str = ""
+        # Out-of-band bubbles (voice call summaries, watcher/A2A notices) displayed in UI
+        # that must be synced into the main LLM thread on the very next user turn.
+        self._pending_context_events: list[str] = []
 
         # Isolated per-work_id LRU ACP predictor pool (90%+ prefix cache hit, zero cross-project bleed!)
         self._predict_rpc_lock = threading.Lock()
@@ -319,6 +322,9 @@ class AssistantSessionManager:
                         self._known_internal_ids.add(cur_id)
                 self._used_tokens = int(raw.get("used_tokens") or 0)
                 self._context_size = int(raw.get("context_size") or 0)
+                p_evts = raw.get("pending_context_events")
+                if isinstance(p_evts, list):
+                    self._pending_context_events = [str(x).strip() for x in p_evts[-8:] if str(x).strip()]
                 msgs = raw.get("messages")
                 if isinstance(msgs, list):
                     raw_list = [m for m in msgs[-120:] if isinstance(m, dict)]
@@ -402,6 +408,7 @@ class AssistantSessionManager:
                 "known_internal_ids": sorted(self._known_internal_ids)[-120:],
                 "used_tokens": self._used_tokens,
                 "context_size": self._context_size,
+                "pending_context_events": list(self._pending_context_events[-8:]),
                 "messages": self._messages[-120:],
                 "updated_at": _utc_now_iso(),
             }
@@ -1180,6 +1187,32 @@ class AssistantSessionManager:
             return "", ASSISTANT_CAP_VERSION
         return "\n".join(chunks), ASSISTANT_CAP_VERSION
 
+    def _queue_context_event_locked(self, text: str) -> None:
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        self._pending_context_events.append(clean[:1200])
+        if len(self._pending_context_events) > 8:
+            self._pending_context_events = self._pending_context_events[-8:]
+
+    def _format_pending_context_block(self, events: list[str]) -> str:
+        if not events:
+            return ""
+        lines = [
+            "[近期已展示在聊天框上方的系统通知 / 语音通话小结（你的主对话线程尚未收到过这些内容，以下同步给你，用户接下来的话很可能直接承接这里）]"
+        ]
+        for idx, ev in enumerate(events, 1):
+            lines.append(f"({idx}) {ev}")
+        return "\n".join(lines)
+
+    def _wait_voice_summary_if_busy(self, max_wait_sec: float = 4.0) -> None:
+        deadline = time.monotonic() + max_wait_sec
+        while time.monotonic() < deadline:
+            with self._lock:
+                if not self._voice_summarizing:
+                    return
+            time.sleep(0.1)
+
     def append_system_notice(self, content: str) -> dict[str, Any]:
         """Append a lightweight server-side notice (e.g. background watcher triggered) without blocking turns."""
         clean = str(content or "").strip()
@@ -1194,6 +1227,7 @@ class AssistantSessionManager:
                     "created_at": _utc_now_iso(),
                 }
             )
+            self._queue_context_event_locked(clean)
             self._save_disk_locked()
             return self.get_state()
 
@@ -1553,6 +1587,7 @@ class AssistantSessionManager:
                         "created_at": _utc_now_iso(),
                     }
                 )
+            self._queue_context_event_locked(final_content)
             self._save_disk_locked()
 
     def get_state(self) -> dict[str, Any]:
@@ -1677,6 +1712,7 @@ class AssistantSessionManager:
         attachments: list[dict[str, Any]],
         include_bootstrap: bool,
         voice_mode: bool = False,
+        context_events: list[str] | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         parts: list[str] = []
         new_persona_ver = self._voice_persona_ver if voice_mode else self._injected_persona_ver
@@ -1694,6 +1730,11 @@ class AssistantSessionManager:
                 cap_txt, _ = self._build_capability_delta_if_changed(getattr(self, "_injected_cap_ver", ASSISTANT_CAP_VERSION))
                 if cap_txt:
                     parts.append(cap_txt)
+
+        if not voice_mode and context_events:
+            ctx_blk = self._format_pending_context_block(context_events)
+            if ctx_blk:
+                parts.append(ctx_blk)
 
         if voice_mode and not include_bootstrap:
             parts.append("[语音通话：口语简短回1~2句，像熟人打电话，不用Markdown或列表；闲聊不调工具。]")
@@ -1754,11 +1795,14 @@ class AssistantSessionManager:
         attachments: list[dict[str, Any]],
         voice_mode: bool = False,
     ) -> None:
+        if not voice_mode:
+            self._wait_voice_summary_if_busy()
         cc = self._get_codex_client()
         with self._lock:
             existing_tid = self._codex_thread_id
             cmodel = self._codex_model
             need_boot = not self._codex_bootstrapped
+            pending_ctx = [] if voice_mode else list(self._pending_context_events)
             self._active_turn_engine = "codex"
 
         tid, is_new = cc.ensure_thread(existing_tid=existing_tid, model=cmodel or None)
@@ -1785,6 +1829,11 @@ class AssistantSessionManager:
             cap_txt, _ = self._build_capability_delta_if_changed(self._codex_cap_ver)
             if cap_txt:
                 parts.append(cap_txt)
+
+        if pending_ctx:
+            ctx_blk = self._format_pending_context_block(pending_ctx)
+            if ctx_blk:
+                parts.append(ctx_blk)
 
         img_paths: list[str] = []
         notes: list[str] = []
@@ -1836,6 +1885,8 @@ class AssistantSessionManager:
             self._codex_bootstrapped = True
             self._codex_persona_ver = persona_ver
             self._codex_cap_ver = ASSISTANT_CAP_VERSION
+            if pending_ctx:
+                self._pending_context_events = self._pending_context_events[len(pending_ctx) :]
             self._active_turn_sid = ""
             self._active_turn_engine = ""
             smsg = self._streaming_message
@@ -1868,8 +1919,11 @@ class AssistantSessionManager:
             if self.get_effective_engine() == "codex":
                 self._run_codex_turn(clean_msg, attachments, voice_mode=voice_mode)
                 return
+            if not voice_mode:
+                self._wait_voice_summary_if_busy()
             with self._lock:
                 self._active_turn_engine = "agy"
+                pending_ctx = [] if voice_mode else list(self._pending_context_events)
             if voice_mode:
                 sid = self._ensure_voice_session_ready(model=model)
             else:
@@ -1879,7 +1933,7 @@ class AssistantSessionManager:
                 self._active_turn_sid = sid
                 need_boot = (not self._voice_bootstrapped) if voice_mode else (not self._bootstrapped)
             blocks, persona_ver = self._build_prompt_blocks(
-                clean_msg, attachments, include_bootstrap=need_boot, voice_mode=voice_mode
+                clean_msg, attachments, include_bootstrap=need_boot, voice_mode=voice_mode, context_events=pending_ctx
             )
 
             try:
@@ -1902,7 +1956,7 @@ class AssistantSessionManager:
                         need_boot2 = (not self._voice_bootstrapped) if voice_mode else (not self._bootstrapped)
                     if need_boot2 != need_boot:
                         blocks, persona_ver = self._build_prompt_blocks(
-                            clean_msg, attachments, include_bootstrap=need_boot2, voice_mode=voice_mode
+                            clean_msg, attachments, include_bootstrap=need_boot2, voice_mode=voice_mode, context_events=pending_ctx
                         )
                     res = self._rpc_call("session/prompt", {"sessionId": sid, "prompt": blocks}, timeout=None)
                 else:
@@ -1918,6 +1972,8 @@ class AssistantSessionManager:
                     self._bootstrapped = True
                     self._injected_persona_ver = persona_ver
                     self._injected_cap_ver = ASSISTANT_CAP_VERSION
+                    if pending_ctx:
+                        self._pending_context_events = self._pending_context_events[len(pending_ctx) :]
                 self._active_turn_sid = ""
                 smsg = self._streaming_message
                 self._streaming_message = None
@@ -2046,6 +2102,7 @@ class AssistantSessionManager:
             self._last_error = ""
             self._used_tokens = 0
             self._context_size = 0
+            self._pending_context_events = []
             self._messages = []
             self._streaming_message = None
             self._save_disk_locked()
