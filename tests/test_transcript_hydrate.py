@@ -66,12 +66,17 @@ def test_trailing_wakeup_ack_does_not_demote_final_report_into_progress_logs(tmp
         {"step_index": 8, "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": "2026-12-22T08:01:15Z", "content": "pytest passed"},
         {"step_index": 9, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-22T08:01:16Z", "content": "", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "git push"}}]},
         {"step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-22T08:01:20Z", "content": "单测全过，已提交推送！"},
+        # Turn 3: short bridge note ("uploading OTA, wait a few seconds") -> wakeup -> NO more tools -> full final report
+        {"step_index": 11, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-22T08:02:00Z", "content": "修 bug 发版"},
+        {"step_index": 12, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-22T08:02:05Z", "content": "正在上传 OTA，稍等几秒完成后统一汇报。"},
+        {"step_index": 13, "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": "2026-12-22T08:02:20Z", "content": "OTA uploaded"},
+        {"step_index": 14, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-22T08:02:21Z", "content": "是真 Bug，已经精准定位修掉并热重载 3721 生效（已推 main 并发布 OTA 2026.12.22-1700）：\n\n### 根因\n之前没有区分过程旁白和正式汇报，导致后台唤醒后的尾随确认把正式汇报折叠了。\n\n### 验证\n全量 pytest 77 passed，已实测恢复正常。"},
     ]
     (logs / "transcript.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
 
     with patch.object(swarm, "AGY_BRAIN_DIR", tmp_path):
         msgs = swarm.load_messages_from_transcript(sid, limit=20)
-        assert len(msgs) == 4
+        assert len(msgs) == 6
         # Turn 1: pre-tool narration stays in progress_logs; full report + trailing OTA ack stay together in final text!
         asst1 = msgs[1]
         assert asst1.progress_logs == ["先检查代码并修改。"]
@@ -82,3 +87,9 @@ def test_trailing_wakeup_ack_does_not_demote_final_report_into_progress_logs(tmp
         asst2 = msgs[3]
         assert asst2.progress_logs == ["等待单测跑完后继续提交。"]
         assert asst2.text == "单测全过，已提交推送！"
+
+        # Turn 3: short bridge note followed by wakeup + substantial final report (even with no extra tools) moves bridge to progress_logs!
+        asst3 = msgs[5]
+        assert asst3.progress_logs == ["正在上传 OTA，稍等几秒完成后统一汇报。"]
+        assert asst3.text.startswith("是真 Bug，已经精准定位修掉")
+        assert "稍等几秒" not in asst3.text

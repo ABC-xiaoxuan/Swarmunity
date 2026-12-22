@@ -543,13 +543,17 @@ def load_messages_from_transcript(session_id: str, limit: int = 80) -> list[Chat
                         cur_assistant.text = text
                         cur_text_is_progress = True
                     elif cur_assistant.text:
-                        if cur_text_is_progress:
+                        is_short_bridge_before_full_report = (
+                            len(cur_assistant.text) <= 160
+                            and len(text) >= max(80, int(len(cur_assistant.text) * 1.5))
+                        )
+                        if cur_text_is_progress or is_short_bridge_before_full_report:
                             cur_assistant.progress_logs.append(cur_assistant.text)
                             cur_assistant.text = text
                             cur_text_is_progress = False
                         else:
-                            # Consecutive tool-less replies (e.g. main report + trailing background-task ack):
-                            # append to final report instead of demoting the real report into progress_logs!
+                            # Consecutive tool-less replies where earlier text is already a substantial report
+                            # (e.g. main report + trailing short background-task ack): keep both in final text!
                             cur_assistant.text = f"{cur_assistant.text}\n\n{text}"
                     else:
                         cur_assistant.text = text
