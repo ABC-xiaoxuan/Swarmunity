@@ -49,6 +49,7 @@ export default function App() {
   const [styleOpen, setStyleOpen] = useState(false);
   const [a2aOpen, setA2AOpen] = useState(false);
   const [a2aState, setA2AState] = useState(null);
+  const [forkingWorkId, setForkingWorkId] = useState(null);
   const [jumpAssistantSeq, setJumpAssistantSeq] = useState(0);
   const [personaOpen, setPersonaOpen] = useState(false);
   const [personaData, setPersonaData] = useState(null);
@@ -970,6 +971,34 @@ export default function App() {
     }
   };
 
+  const handleForkManaged = async (item) => {
+    if (!item?.work_id || item.source_type === "manual" || forkingWorkId) return;
+    setForkingWorkId(item.work_id);
+    toast("🔀 正在从当前会话分叉独立分支…");
+    try {
+      const rec = await api("/api/managed/fork", {
+        method: "POST",
+        body: JSON.stringify({
+          session_id: item.work_id,
+          engine: item.source_type === "codex" ? "codex" : "agy",
+          cwd: item.cwd || "",
+          title: item.title || "",
+          project: item.project || "",
+          mode: item.mode || "auto",
+        }),
+      });
+      await refreshSnapshot();
+      if (rec?.work_id) {
+        await handleSelectWork(rec.work_id);
+      }
+      toast(`🔀 已分叉出新会话「${rec?.title || "Fork"}」`);
+    } catch (err) {
+      toast(`Fork 失败: ${err.message}`, "warn");
+    } finally {
+      setForkingWorkId(null);
+    }
+  };
+
   const handleDeletePermanent = async (item) => {
     try {
       const eng = item.source_type === "codex" ? "codex" : "agy";
@@ -1684,6 +1713,8 @@ export default function App() {
     onWake: handleWake,
     onCancel: handleCancel,
     onHibernate: handleHibernate,
+    forkingWorkId,
+    onForkManaged: handleForkManaged,
     onRemoveManaged: handleRemoveManaged,
     onDeletePermanent: handleDeletePermanent,
     onResolvePermission: handleResolvePermission,

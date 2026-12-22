@@ -183,6 +183,8 @@ export function DesktopApp({
   onWake,
   onCancel,
   onHibernate,
+  forkingWorkId,
+  onForkManaged,
   onRemoveManaged,
   onDeletePermanent,
   onResolvePermission,
@@ -964,6 +966,17 @@ export function DesktopApp({
                   title="浏览该项目目录里的图片 / EXR / HTML 报告"
                 >
                   🖼 画廊
+                </button>
+              )}
+              {selectedItem.source_type !== "manual" && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  disabled={Boolean(forkingWorkId)}
+                  onClick={() => onForkManaged?.(selectedItem)}
+                  title="保留完整对话上下文，分叉出一个独立并行会话（不干扰当前会话）"
+                >
+                  {forkingWorkId === selectedItem.work_id ? "🔀 分叉中…" : "🔀 Fork"}
                 </button>
               )}
               {selectedItem.source_type === "manual" && (

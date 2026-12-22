@@ -71,6 +71,8 @@ export function MobileApp({
   onWake,
   onCancel,
   onHibernate,
+  forkingWorkId,
+  onForkManaged,
   onRemoveManaged,
   onDeletePermanent,
   onResolvePermission,
@@ -838,6 +840,19 @@ export function MobileApp({
                           }}
                         >
                           🖼 浏览目录结果画廊
+                        </button>
+                      )}
+                      {selectedItem.source_type !== "manual" && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          disabled={Boolean(forkingWorkId)}
+                          onClick={() => {
+                            setShowMoreSheet(false);
+                            onForkManaged?.(selectedItem);
+                          }}
+                        >
+                          {forkingWorkId === selectedItem.work_id ? "🔀 正在分叉…" : "🔀 Fork 分叉新会话"}
                         </button>
                       )}
                       {selectedItem.source_type === "manual" && (
