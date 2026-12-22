@@ -47,7 +47,7 @@ from .config import (
 ASSISTANT_STATE_FILE = DATA_DIR / "assistant_session.json"
 UPLOADS_DIR = DATA_DIR / "uploads"
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
-ASSISTANT_CAP_VERSION = 5
+ASSISTANT_CAP_VERSION = 6
 
 _CAPABILITY_DELTAS: dict[int, str] = {
     2: (
@@ -74,6 +74,11 @@ _CAPABILITY_DELTAS: dict[int, str] = {
         "- 站内信不再区分两套分裂正文，统一改为 **一份正文（`--body`）+ 一句话摘要（`--summary`）**，全链路均为 **本机助理 ↔ 对方助理** 直接平等对接。\n"
         "- 发信时：**以“本机助理”的身份直接写给“对方助理”**，客观简洁说清事由、事实和诉求——**不要假装自己是主人，也不要写客套的“致对方老板”公文**。\n"
         "- 收到对方助理来信时：默认对面也是对方的助理，由你用自己平时跟主人说话的自然口吻向主人转述重点；主人给你下指示后，再由你用 `python -m zhongling.ctl a2a-send --to <节点> --summary \"<一句话摘要>\" --body \"<清晰正文>\" [--thread-id ... --reply-to ... --kind reply]` 发给对方助理。\n"
+    ),
+    6: (
+        "[Swarmunity 站内信严禁滥用传输大块数据铁律（v6）]\n"
+        "- 站内信仅用于简短沟通、结论同步与链接传达！**严禁**把大段代码、git diff/patch、base64、日志或文件转成文本拆成多封连续邮件（如 `1/13`~`13/13`）发送，本地出站和中继均已启用硬拦截与防刷屏限流。\n"
+        "- 需要传递补丁、代码或大文件时，一律改用 Git 分支 / PR / Gist / 网盘等外链，在站内信里只发简洁摘要与链接/commit hash。\n"
     ),
 }
 

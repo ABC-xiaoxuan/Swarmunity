@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import re
 import uuid
 from typing import Any
 
@@ -234,6 +235,71 @@ def normalize_envelope(
     out["audience"] = audience_out
     out["meta"] = meta
     return out
+
+
+_CHUNK_MARKER_RE = re.compile(
+    r"(?:patch|diff|part|chunk|segment|file|tar|zip|base64|分段|分片|片段)\s*[:#：]?\s*(\d{1,3})\s*/\s*(\d{1,3})"
+    r"|(?<!\d)(\d{1,3})\s*/\s*(\d{1,3})(?!\d)",
+    re.IGNORECASE,
+)
+_BASE64_LINE_RE = re.compile(r"^[A-Za-z0-9+/=_-]{60,}$")
+_LONG_BLOB_RE = re.compile(r"[A-Za-z0-9+/=]{400,}")
+
+
+def detect_bulk_payload_abuse(summary: str, body: str) -> str | None:
+    """Detect agents abusing A2A mail to smuggle raw patches, multi-part chunk dumps, or base64 blobs.
+
+    Returns a short human-readable rejection reason if abuse is detected, else None.
+    Normal human/assistant messages and Markdown proposals (even 2-3KB) are NOT affected.
+    """
+    s = str(summary or "").strip()
+    b = str(body or "").strip()
+    if len(b) < 1000:
+        return None
+
+    # 1. Multi-part chunked payload transfer (e.g. "OpenCode patch 1/13", "分段 2/13", "part 3/10")
+    head = f"{s}\n{b[:260]}"
+    if len(b) >= 1200:
+        for m in _CHUNK_MARKER_RE.finditer(head):
+            a_str = m.group(1) or m.group(3)
+            t_str = m.group(2) or m.group(4)
+            if not a_str or not t_str:
+                continue
+            idx, total = int(a_str), int(t_str)
+            # Avoid matching dates like 12/22 or small ratios like 1/2
+            if 1 <= idx <= total and total >= 3:
+                low_head = head.lower()
+                if any(
+                    kw in low_head
+                    for kw in ("patch", "diff", "part", "chunk", "base64", "分段", "分片", "拼接", "围栏", "```diff")
+                ):
+                    return f"检测到分片传输大块数据（{idx}/{total}）"
+
+    # 2. Raw unified diff / git patch dump (>= 1.5KB)
+    if len(b) >= 1500:
+        has_diff_header = (
+            "diff --git " in b
+            or ("--- a/" in b and "+++ b/" in b)
+            or "```diff" in b.lower()
+        )
+        lines = b.splitlines()
+        diff_lines = sum(
+            1
+            for ln in lines
+            if (ln.startswith("+") and not ln.startswith("+++"))
+            or (ln.startswith("-") and not ln.startswith("---"))
+        )
+        if (has_diff_header and diff_lines >= 10) or ("@@ -" in b and diff_lines >= 15):
+            return "检测到直接灌入大段 git diff / patch 源码"
+
+    # 3. Base64 / binary blob smuggling
+    if _LONG_BLOB_RE.search(b):
+        return "检测到超长连续编码数据块（疑似 base64/二进制转文本传输）"
+    b64_lines = sum(1 for ln in b.splitlines() if _BASE64_LINE_RE.match(ln.strip()))
+    if b64_lines >= 6:
+        return "检测到多行连续 base64/编码载荷（疑似文件转文本传输）"
+
+    return None
 
 
 def build_envelope(

@@ -196,6 +196,53 @@ class StyleMemoryStabilityTests(unittest.TestCase):
                 self.assertEqual(mgr._profile["learned_feedback_cursor"], 4)
                 self.assertGreater(mgr._profile["rules"][0]["confidence"], 0.72)
 
+    def test_stratified_sample_and_locked_identity_summary_prevent_drift(self) -> None:
+        # 1. Stratified sampling covers start, middle, and end evenly instead of tail-only slicing
+        items = [f"item-{i}" for i in range(100)]
+        sampled = sm._stratified_sample(items, 10)
+        self.assertEqual(len(sampled), 10)
+        self.assertEqual(sampled[0], "item-0")
+        self.assertEqual(sampled[-1], "item-99")
+        self.assertTrue(any("item-4" in x or "item-5" in x for x in sampled))
+
+        # 2. Manual update_summary auto-locks identity_summary and run_deep_rollup refuses to overwrite it
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                mock.patch.object(sm, "STYLE_DIR", root),
+                mock.patch.object(sm, "PROFILE_FILE", root / "profile.json"),
+                mock.patch.object(sm, "FEEDBACK_FILE", root / "feedback.jsonl"),
+                mock.patch.object(sm, "REVIEWS_FILE", root / "reviews.jsonl"),
+                mock.patch.object(sm, "SESSION_DIGESTS_FILE", root / "session_digests.json"),
+                mock.patch.object(sm, "PREDICTIONS_FILE", root / "predictions.json"),
+                mock.patch.object(sm, "SNAPSHOTS_DIR", root / "snapshots"),
+                mock.patch.object(sm.StyleMemoryManager, "_background_loop", lambda self: None),
+            ):
+                mgr = sm.StyleMemoryManager(daemon_url_fn=lambda: "http://127.0.0.1:3722")
+                snap = mgr.update_summary("手动定稿的稳定总体风格")
+                self.assertTrue(snap["profile"]["identity_summary_locked"])
+                self.assertEqual(snap["profile"]["identity_summary"], "手动定稿的稳定总体风格")
+
+                fake_rollup = {
+                    "milestone_title": "阶段总复盘",
+                    "long_term_chronicle": "长期演进记录",
+                    "identity_summary": "试图覆写的新短窗口风格",
+                    "core_insights": ["洞察1"],
+                    "anti_patterns": [],
+                }
+                with mock.patch.object(sm, "run_structured_llm", return_value=fake_rollup):
+                    mgr._run_deep_rollup_core()
+                # Locked summary MUST remain untouched!
+                self.assertEqual(mgr._profile["identity_summary"], "手动定稿的稳定总体风格")
+
+                # When unlocked and LLM returns empty string "", existing summary STILL stays untouched
+                mgr.update_summary(locked=False)
+                self.assertFalse(mgr._profile["identity_summary_locked"])
+                fake_rollup_empty = dict(fake_rollup, identity_summary="")
+                with mock.patch.object(sm, "run_structured_llm", return_value=fake_rollup_empty):
+                    mgr._run_deep_rollup_core()
+                self.assertEqual(mgr._profile["identity_summary"], "手动定稿的稳定总体风格")
+
 
 if __name__ == "__main__":
     unittest.main()

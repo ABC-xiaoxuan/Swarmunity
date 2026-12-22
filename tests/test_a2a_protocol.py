@@ -383,4 +383,70 @@ def test_unified_summary_body_and_compose_instruction(tmp_path: Path):
     assert comp["meta"]["peer_short"] == "zassist"
     assert "--summary" in comp["prompt"] and "--body" in comp["prompt"]
     assert "不要假装自己是主人" in comp["prompt"]
-    assert assistant_session.ASSISTANT_CAP_VERSION >= 5
+    assert assistant_session.ASSISTANT_CAP_VERSION >= 6
+
+
+def test_a2a_anti_bulk_payload_abuse_and_burst_rate_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from zhongling.a2a_proto import detect_bulk_payload_abuse
+
+    # 1. Normal technical proposal passes cleanly (zero false positives)
+    normal_proposal = "## UI 改版建议\n" + "\n".join(f"- 第 {i} 点优化说明：保持主题一致并精简间距。" for i in range(40))
+    assert detect_bulk_payload_abuse("站内信弹窗 UI 排版改版方案", normal_proposal) is None
+
+    # 2. Multi-part chunked patch transfer (e.g. 1/13) is rejected immediately
+    chunk_patch = "OpenCode unified diff，分段 1/13；按序拼接：\n```diff\n" + ("+line\n-old\n" * 160) + "```"
+    assert detect_bulk_payload_abuse("OpenCode patch 1/13", chunk_patch) is not None
+
+    # 3. Raw unified diff dump is rejected
+    raw_diff = "diff --git a/foo.py b/foo.py\n--- a/foo.py\n+++ b/foo.py\n@@ -1,20 +1,20 @@\n" + ("-old_code_line()\n+new_code_line()\n" * 80)
+    assert detect_bulk_payload_abuse("同步最新改动", raw_diff) is not None
+
+    # 4. Base64 blob smuggling is rejected
+    b64_blob = "Here is the file:\n" + ("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5+/==" * 30)
+    assert detect_bulk_payload_abuse("发你个文件", b64_blob) is not None
+
+    # 5. Local A2AManager.send_message blocks abuse before hitting network AND enforces per-peer burst limit
+    mgr = a2a.A2AManager(
+        store_path=tmp_path / "a2a_mail.json",
+        relay_cfg_fn=lambda: {"relay_url": "https://relay.test", "node_id": "alice", "secret": "sec"},
+        enable_bg_sync=False,
+    )
+    with pytest.raises(ValueError, match="拒绝发送"):
+        mgr.send_message(to="bob", summary="OpenCode patch 1/13", body=chunk_patch)
+
+    # 6. Relay rejects both payload_abuse (400) and per-pair burst flooding (429)
+    cfg_file = tmp_path / "relay_server.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "nodes": [
+                    {"node_id": "alice", "access_password": "pw1", "tunnel_secret": "sec-alice"},
+                    {"node_id": "bob", "access_password": "pw2", "tunnel_secret": "sec-bob"},
+                ],
+                "a2a": {"policy": "open", "relay_host": "relay.test"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ZHONGLING_RELAY_SERVER_CONFIG", str(cfg_file))
+    relay.relay_state._load_config()
+    relay.relay_state.a2a_send_times.clear()
+    relay.relay_state.a2a_pair_send_times.clear()
+    client = TestClient(relay.app)
+    hdrs = {"X-Swarmunity-Node": "alice", "X-Swarmunity-Secret": "sec-alice"}
+
+    abuse_env = build_envelope(from_addr="alice", to_addr="bob", summary="OpenCode patch 1/13", body=chunk_patch)
+    r_abuse = client.post("/relay/a2a/send", headers=hdrs, json=abuse_env)
+    assert r_abuse.status_code == 400
+    assert r_abuse.json()["code"] == "payload_abuse"
+
+    # Per-pair burst limit: 4 normal messages succeed, 5th within 60s returns 429 rate_limited
+    relay.relay_state.a2a_send_times.clear()
+    relay.relay_state.a2a_pair_send_times.clear()
+    for i in range(4):
+        env = build_envelope(from_addr="alice", to_addr="bob", summary=f"msg {i}", body=f"normal hello {i}")
+        assert client.post("/relay/a2a/send", headers=hdrs, json=env).status_code == 200
+    env5 = build_envelope(from_addr="alice", to_addr="bob", summary="msg 5", body="burst overflow")
+    r5 = client.post("/relay/a2a/send", headers=hdrs, json=env5)
+    assert r5.status_code == 429
+    assert r5.json()["code"] == "rate_limited"

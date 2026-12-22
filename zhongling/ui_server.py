@@ -581,7 +581,8 @@ class StyleRulePatchReq(BaseModel):
 
 
 class StyleSummaryPatchReq(BaseModel):
-    text: str
+    text: str | None = None
+    locked: bool | None = None
 
 
 class StyleFeedbackReq(BaseModel):
@@ -1527,7 +1528,7 @@ async def patch_style_config(body: StyleConfigPatchReq):
 @app.patch("/api/style/summary")
 async def patch_style_summary(body: StyleSummaryPatchReq):
     assert style_mgr is not None
-    return style_mgr.update_summary(body.text)
+    return style_mgr.update_summary(text=body.text, locked=body.locked)
 
 
 @app.post("/api/style/rules")

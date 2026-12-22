@@ -40,6 +40,8 @@ from pydantic import BaseModel, Field
 from . import __version__
 from .a2a_proto import (
     MAX_ENVELOPE_BYTES,
+    detect_bulk_payload_abuse,
+    extract_mail_content,
     format_address,
     normalize_envelope,
     parse_address,
@@ -112,9 +114,11 @@ class _RelayState:
         self.a2a_allowlist: set[tuple[str, str]] = set()
         self.a2a_allow_peer_discovery: bool = True
         self.a2a_max_queued_per_node: int = 100
-        self.a2a_rate_limit_per_min: int = 30
+        self.a2a_rate_limit_per_min: int = 12
+        self.a2a_pair_rate_limit_per_min: int = 4
         self.a2a_relay_host: str = ""
         self.a2a_send_times: dict[str, list[float]] = {}
+        self.a2a_pair_send_times: dict[tuple[str, str], list[float]] = {}
         self._a2a_lock = threading.Lock()
         self.a2a_mailbox: dict[str, list[dict[str, Any]]] = {}
         self.a2a_mailbox_path: Path = BASE_DIR / "data" / "relay_a2a_mailbox.json"
@@ -227,7 +231,8 @@ class _RelayState:
         self.a2a_policy = pol if pol in ("open", "allowlist", "disabled") else "open"
         self.a2a_allow_peer_discovery = bool(a2a_cfg.get("allow_peer_discovery", True))
         self.a2a_max_queued_per_node = max(10, min(int(a2a_cfg.get("max_queued_per_node") or 100), 1000))
-        self.a2a_rate_limit_per_min = max(5, min(int(a2a_cfg.get("rate_limit_per_min") or 30), 600))
+        self.a2a_rate_limit_per_min = max(4, min(int(a2a_cfg.get("rate_limit_per_min") or 12), 120))
+        self.a2a_pair_rate_limit_per_min = max(2, min(int(a2a_cfg.get("pair_rate_limit_per_min") or 4), 30))
         self.a2a_relay_host = (
             os.environ.get("ZHONGLING_RELAY_HOST", "").strip().lower()
             or str(a2a_cfg.get("relay_host") or "").strip().lower()
@@ -295,13 +300,21 @@ class _RelayState:
         except Exception:
             pass
 
-    def check_a2a_rate_limit(self, sender_node: str) -> bool:
+    def check_a2a_rate_limit(self, sender_node: str, recipient_node: str = "") -> bool:
         now = time.time()
         with self._a2a_lock:
             win = [t for t in self.a2a_send_times.get(sender_node, []) if now - t < 60.0]
             if len(win) >= self.a2a_rate_limit_per_min:
                 self.a2a_send_times[sender_node] = win
                 return False
+            if recipient_node:
+                pair = (sender_node, recipient_node)
+                pwin = [t for t in self.a2a_pair_send_times.get(pair, []) if now - t < 60.0]
+                if len(pwin) >= self.a2a_pair_rate_limit_per_min:
+                    self.a2a_pair_send_times[pair] = pwin
+                    return False
+                pwin.append(now)
+                self.a2a_pair_send_times[pair] = pwin
             win.append(now)
             self.a2a_send_times[sender_node] = win
             return True
@@ -709,11 +722,6 @@ async def relay_a2a_send(request: Request):
             {"ok": False, "code": "invalid_envelope", "detail": f"单条消息超过 {MAX_ENVELOPE_BYTES // 1024}KB 上限"},
             status_code=413,
         )
-    if not relay_state.check_a2a_rate_limit(sender_node):
-        return JSONResponse(
-            {"ok": False, "code": "rate_limited", "detail": "发信频率过高，请稍后再试"},
-            status_code=429,
-        )
     try:
         raw_obj = json.loads(raw_bytes.decode("utf-8"))
         if not isinstance(raw_obj, dict):
@@ -774,6 +782,15 @@ async def relay_a2a_send(request: Request):
             {"ok": False, "code": "policy_denied", "detail": f"中继策略不允许「{sender_node}」向「{to_node}」发送消息"},
             status_code=403,
         )
+    if not relay_state.check_a2a_rate_limit(sender_node, to_node):
+        return JSONResponse(
+            {
+                "ok": False,
+                "code": "rate_limited",
+                "detail": f"发信过于频繁（每分钟向同一节点最多 {relay_state.a2a_pair_rate_limit_per_min} 封）。严禁分片连发大段代码/patch/文件，请改用 Git / PR / 链接。",
+            },
+            status_code=429,
+        )
 
     # Stamp canonical verified sender & recipient addresses
     req_host = (
@@ -792,6 +809,19 @@ async def relay_a2a_send(request: Request):
             {"ok": False, "code": "invalid_envelope", "detail": str(exc)},
             status_code=400,
         )
+
+    if envelope.get("kind") not in ("ack", "error"):
+        msum, mbody = extract_mail_content(envelope)
+        abuse_reason = detect_bulk_payload_abuse(msum, mbody)
+        if abuse_reason:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "code": "payload_abuse",
+                    "detail": f"中继拒收（{abuse_reason}）：站内信禁止传输大段 git diff/patch、分片文本或 base64 文件，请改用 Git 分支 / PR / 共享链接并在邮件里只发摘要。",
+                },
+                status_code=400,
+            )
 
     try:
         relay_state.enqueue_a2a_message(to_node, envelope)

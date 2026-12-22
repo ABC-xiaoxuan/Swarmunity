@@ -1467,11 +1467,16 @@ export default function App() {
     }
   };
 
-  const handleSaveStyleSummary = async (text) => {
+  const handleSaveStyleSummary = async (payload) => {
+    const body = typeof payload === "string" ? { text: payload } : (payload || {});
     try {
-      const full = await api("/api/style/summary", { method: "PATCH", body: JSON.stringify({ text }) });
+      const full = await api("/api/style/summary", { method: "PATCH", body: JSON.stringify(body) });
       setStyleData(full);
-      toast("✓ 风格总览已更新");
+      if (body.text !== undefined) {
+        toast(full?.profile?.identity_summary_locked ? "🔒 已保存并锁定总体风格（自动复盘不再覆写）" : "✓ 风格总览已更新");
+      } else {
+        toast(full?.profile?.identity_summary_locked ? "🔒 已锁定总体办事风格" : "🔓 已解锁总体风格（总复盘仅高门槛微调）");
+      }
     } catch (err) {
       toast(`保存失败: ${err.message}`, "warn");
     }

@@ -197,7 +197,7 @@ DEEP_ROLLUP_SCHEMA: dict[str, Any] = {
         },
         "identity_summary": {
             "type": "string",
-            "description": "3-4句跨项目、跨周期、去具体事件名词的稳定总体风格画像（160-240字）。只沉淀在多个项目中反复印证的稳定底层特质（验收哲学、决策杠杆、架构取舍、推进节奏与沟通边界）；严禁写入任何单一项目名、论文会议年份、单次实验数字或偶发故障细节（如不要写具体某次显存fence、某个表大小或某次会议名）",
+            "description": "默认留空字符串 \"\" 保持原总体风格不变！仅当档案尚无总体风格，或跨越>=3个项目且被高Beta后验反复验证出现了全新稳定的底层特质时，才做最小增量补充（3-4句、160-240字）。严禁删掉已沉淀的旧特质，严禁写入近几天单一项目/偶发事件细节。",
         },
         "core_insights": {
             "type": "array",
@@ -247,7 +247,6 @@ DEEP_ROLLUP_SCHEMA: dict[str, Any] = {
     "required": [
         "milestone_title",
         "long_term_chronicle",
-        "identity_summary",
         "core_insights",
         "anti_patterns",
     ],
@@ -297,6 +296,27 @@ def _utc_now_iso() -> str:
 
 def _local_now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def _stratified_sample(items: list[Any], limit: int) -> list[Any]:
+    """Pick up to `limit` evenly spaced items across the full timeline (eliminates tail-only recency bias)."""
+    n = len(items)
+    if limit <= 0 or n == 0:
+        return []
+    if n <= limit:
+        return list(items)
+    if limit == 1:
+        return [items[-1]]
+    step = (n - 1) / (limit - 1)
+    idxs = [int(round(k * step)) for k in range(limit)]
+    seen: set[int] = set()
+    out: list[Any] = []
+    for idx in idxs:
+        clamped = max(0, min(n - 1, idx))
+        if clamped not in seen:
+            seen.add(clamped)
+            out.append(items[clamped])
+    return out
 
 
 def _char_similarity(a: str, b: str) -> float:
@@ -515,6 +535,7 @@ class StyleMemoryManager:
         return {
             "version": 0,
             "identity_summary": "",
+            "identity_summary_locked": False,
             "long_term_chronicle": "",
             "rules": [],
             "archived_rules": [],
@@ -780,6 +801,7 @@ class StyleMemoryManager:
                 "profile": {
                     "version": self._profile.get("version", 0),
                     "identity_summary": self._profile.get("identity_summary", ""),
+                    "identity_summary_locked": bool(self._profile.get("identity_summary_locked", False)),
                     "long_term_chronicle": self._profile.get("long_term_chronicle", ""),
                     "rules": list(self._profile.get("rules") or []),
                     "archived_rules": list(self._profile.get("archived_rules") or []),
@@ -1028,9 +1050,14 @@ class StyleMemoryManager:
             self._save_profile()
         return self.get_snapshot()
 
-    def update_summary(self, text: str) -> dict[str, Any]:
+    def update_summary(self, text: str | None = None, locked: bool | None = None) -> dict[str, Any]:
         with self._lock:
-            self._profile["identity_summary"] = str(text or "").strip()
+            if text is not None:
+                self._profile["identity_summary"] = str(text or "").strip()
+                # Manual user edit auto-locks summary unless caller explicitly sets locked=False
+                self._profile["identity_summary_locked"] = True if locked is None else bool(locked)
+            elif locked is not None:
+                self._profile["identity_summary_locked"] = bool(locked)
             self._save_profile()
         return self.get_snapshot()
 
@@ -2051,7 +2078,7 @@ class StyleMemoryManager:
 
         rev_lines = [
             f"- v{r.get('version')} ({r.get('local')}) {str(r.get('summary') or '')[:110]} | 猜歪：{str(r.get('misses_analysis') or '无')[:80]}"
-            for r in all_revs[-12:]
+            for r in _stratified_sample(all_revs, 12)
         ]
 
         ms_lines = [
@@ -2059,16 +2086,43 @@ class StyleMemoryManager:
             for m in prev_milestones[-4:]
         ]
 
+        with self._lock:
+            summary_locked = bool(self._profile.get("identity_summary_locked", False))
+            has_existing_summary = bool(str(self._profile.get("identity_summary") or "").strip())
+            anchor_rules = sorted(
+                (r for r in (self._profile.get("rules") or []) if r.get("locked") or float(r.get("alpha") or 0) >= 5.0 or int(r.get("evidence_count") or 0) >= 4),
+                key=lambda r: (1 if r.get("locked") else 0, float(r.get("alpha") or 0), int(r.get("evidence_count") or 0)),
+                reverse=True,
+            )[:12]
+        anchor_lines = []
+        for r in anchor_rules:
+            tag = "铁律" if r.get("locked") else f"α={round(float(r.get('alpha') or 1), 1)}/β={round(float(r.get('beta') or 1), 1)}"
+            anchor_lines.append(f"- [{tag}] {r.get('trigger', '')} -> {r.get('pattern', '')}")
+        summary_rule_hint = (
+            "（当前总体风格已被用户手动锁定，请直接输出空字符串 `\"\"`！）"
+            if summary_locked
+            else (
+                "（当前已有稳定总体风格：**默认输出空字符串 `\"\"` 保持不变**！仅当上方高证据量锚点中出现了跨 >=3 个项目的新稳定底层特质时，才允许保留旧核心并做最小增量补充；严禁删除既有核心特质或掺入近几天单一项目/偶发细节！）"
+                if has_existing_summary
+                else "（当前尚未建立总体风格，请基于跨项目高证据量锚点提炼 3-4 句、160-240 字去事件化的稳定画像）"
+            )
+        )
+
+        sampled_misses = _stratified_sample(miss_samples, 14)
+        sampled_hits = _stratified_sample(hit_samples, 10)
+
         prompt = f"""你是 Swarmunity 的长期认知汇总复盘引擎。现在需要跨越所有历史会话、全部预测反馈与历次增量复盘，做一次**高密度金字塔总复盘**，产出阶段里程碑、去事件化的稳定总体风格画像与规则归并升维。
 不要调用任何工具，直接按 JSON Schema 输出。
 
 【总复盘核心原则】
-1. **全局视角、彻底杜绝近因偏见（金鱼记忆）**：不要只盯最后 1-2 个会话，综合下面全部历史项目、历史会话记忆卡、前期里程碑与全量反馈统计。
-2. **顶层 `identity_summary` 必须“跨项目、去具体事件名词”**：
-   - 只提炼跨多个项目、多个周期稳定成立的底层决策哲学、验收标准、高杠杆推进方式与沟通风格（3-4句、约180-240字）。
-   - **严禁**把最近某一次任务/论文/事故的专有名词写进 `identity_summary`（如具体会议年份、某个表大小、某次显存 fence、某次具体故障名等——那些请归入 `project_patterns` 或留在会话记忆卡里）。
+1. **全局视角、彻底杜绝近因偏见（金鱼记忆）**：不要只盯最后 1-2 个会话，综合下面全周期均匀抽样的历史项目、跨会话记忆卡、前期里程碑与全量反馈统计。
+2. **顶层 `identity_summary` 慢速锚定原则**：{summary_rule_hint}
+   - **严禁**把最近某一次任务/论文/事故的专有名词或偶发做法写进 `identity_summary`（如具体会议年份、某个表大小、某次显存 fence、某次打包动作等——那些请归入 `project_patterns` 或留在会话记忆卡里）。
 3. **坚持「有效 > 安全」反保守原则**：重点复盘哪些规则或思维习惯最能帮用户高杠杆推进，哪些保守套路反复导致猜歪。
 4. **规则归并升维 (`merge_rules`) & 优雅归档 (`archive_rule_ids`)**：把高度重叠的细碎非铁律规则归并成凝练的元规则，把过时/保守的非铁律移入归档（绝不碰 `[铁律]`）。
+
+【高证据量核心锚点规则（铁律 + 高 Beta 后验，作为总体风格唯一依据）】
+{chr(10).join(anchor_lines) if anchor_lines else '（暂无高后验锚点）'}
 
 【已有长期里程碑】
 {chr(10).join(ms_lines) if ms_lines else '（首次建立长期里程碑）'}
@@ -2079,13 +2133,13 @@ class StyleMemoryManager:
 【全量预测反馈分项目统计（共 {len(all_fb)} 条，未截断）】
 {chr(10).join(proj_lines[:14]) if proj_lines else '（暂无）'}
 
-【代表性猜歪复盘抽样（跨越全程）】
-{chr(10).join(miss_samples[-14:]) if miss_samples else '（暂无）'}
+【代表性猜歪复盘（全周期均匀分层抽样）】
+{chr(10).join(sampled_misses) if sampled_misses else '（暂无）'}
 
-【代表性高价值命中抽样】
-{chr(10).join(hit_samples[-10:]) if hit_samples else '（暂无）'}
+【代表性高价值命中（全周期均匀分层抽样）】
+{chr(10).join(sampled_hits) if sampled_hits else '（暂无）'}
 
-【历次增量复盘记录】
+【历次增量复盘记录（全周期均匀分层抽样）】
 {chr(10).join(rev_lines) if rev_lines else '（暂无）'}
 
 【跨会话永久决策记忆卡（共 {len(digests)} 个会话）】
@@ -2130,7 +2184,7 @@ class StyleMemoryManager:
 
             if str(res.get("long_term_chronicle") or "").strip():
                 self._profile["long_term_chronicle"] = str(res["long_term_chronicle"]).strip()
-            if str(res.get("identity_summary") or "").strip():
+            if not self._profile.get("identity_summary_locked") and str(res.get("identity_summary") or "").strip():
                 self._profile["identity_summary"] = str(res["identity_summary"]).strip()
             if isinstance(res.get("project_patterns"), list) and res["project_patterns"]:
                 self._profile["project_patterns"] = [

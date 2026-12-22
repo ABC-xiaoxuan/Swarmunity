@@ -23,6 +23,7 @@ from .a2a_proto import (
     DEFAULT_MAX_HOPS,
     SAP_PROTO,
     build_envelope,
+    detect_bulk_payload_abuse,
     extract_audiences,
     extract_mail_content,
     normalize_envelope,
@@ -39,6 +40,8 @@ VALID_CONTACT_MODES = ("manual", "auto_readonly", "blocked")
 LOCAL_HARD_MAX_HOPS = 6
 MAX_STORED_MESSAGES = 500
 THREAD_AUTO_REPLY_COOLDOWN_SEC = 5.0
+OUTBOUND_PEER_BURST_WINDOW_SEC = 60.0
+OUTBOUND_PEER_BURST_MAX = 3
 
 A2A_REPLY_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -122,6 +125,7 @@ class A2AManager:
         self._messages: list[dict[str, Any]] = []
         self._activity_log: list[dict[str, Any]] = []
         self._thread_last_auto: dict[str, float] = {}
+        self._outbound_peer_times: dict[str, list[float]] = {}
         self._replied_msg_ids: set[str] = set()
         self._last_sync_at: str = ""
         self._last_sync_error: str = ""
@@ -532,6 +536,29 @@ class A2AManager:
         if not to_clean:
             raise ValueError("缺少收件人节点 ID")
 
+        # Hard anti-abuse guard: block agents smuggling git diffs/patches/base64 blobs or carpet-bombing chunks
+        if kind not in ("ack", "error"):
+            check_body = (body or for_llm or for_user or "").strip()
+            check_sum = (summary or for_user or "").strip()
+            abuse_reason = detect_bulk_payload_abuse(check_sum, check_body)
+            if abuse_reason:
+                raise ValueError(
+                    f"站内信拒绝发送（{abuse_reason}）：站内信仅用于简短沟通、结论与链接同步，"
+                    "严禁把大段代码、git diff/patch、base64 或文件拆片灌入站内信！请改用 Git 分支 / PR / Gist / 外链，站内信只发摘要和链接。"
+                )
+            peer_bucket = normalize_node_id(to_clean).lower() or to_clean.lower()
+            now_mono = time.monotonic()
+            with self._lock:
+                recent = [t for t in self._outbound_peer_times.get(peer_bucket, []) if now_mono - t < OUTBOUND_PEER_BURST_WINDOW_SEC]
+                if len(recent) >= OUTBOUND_PEER_BURST_MAX:
+                    self._outbound_peer_times[peer_bucket] = recent
+                    raise ValueError(
+                        f"触发防刷屏保护：60 秒内向「{peer_bucket}」最多发送 {OUTBOUND_PEER_BURST_MAX} 封站内信。"
+                        "严禁拆分多封邮件连续灌输大段文本/补丁，请合并要点或改用 Git/外链传递。"
+                    )
+                recent.append(now_mono)
+                self._outbound_peer_times[peer_bucket] = recent
+
         # Auto-compute thread_id / hop when replying to an existing message or continuing an existing thread
         eff_thread = (thread_id or "").strip() or None
         eff_hop = hop
@@ -854,9 +881,10 @@ class A2AManager:
                 "",
                 "【执行要求】",
                 "1. 你以本机助理身份直接写给对方助理，客观简洁说清事由/事实/诉求，**不要假装自己是主人，也不要拆两套文案**；如主人指示涉及查本地进展或文件，先查核准确再发信。",
-                f"2. 在 `{BASE_DIR}` 下执行：`{send_cmd}`",
-                f"3. 若主人要求新开/转派其他托管会话去处理并回信，务必把源码目录 `{BASE_DIR}`（或 `PYTHONPATH={BASE_DIR}`）及上述 `a2a-send` 命令模板一并注入给子会话。",
-                "4. 发完后用简短自然的一两句话向主人汇报即可。",
+                "2. **严禁把大段代码、git diff/patch、base64 或文件正文拆成多封连续站内信发送**；如需传代码/补丁/文件，改用 Git 分支/PR/Gist/网盘链接，在站内信里只发摘要与链接。",
+                f"3. 在 `{BASE_DIR}` 下执行：`{send_cmd}`",
+                f"4. 若主人要求新开/转派其他托管会话去处理并回信，务必把源码目录 `{BASE_DIR}`（或 `PYTHONPATH={BASE_DIR}`）及上述 `a2a-send` 命令模板一并注入给子会话。",
+                "5. 发完后用简短自然的一两句话向主人汇报即可。",
             ]
         )
 

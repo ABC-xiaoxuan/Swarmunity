@@ -243,21 +243,43 @@ export function StyleMirrorModal({
               <div className="card-block">
                 <div className="block-head">
                   <h3>总体办事风格</h3>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    disabled={savingSummary}
-                    onClick={async () => {
-                      setSavingSummary(true);
-                      try {
-                        await onSaveSummary(summaryDraft);
-                      } finally {
-                        setSavingSummary(false);
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <button
+                      type="button"
+                      className={`btn btn-xs ${styleData?.profile?.identity_summary_locked ? "btn-accent" : "btn-ghost"}`}
+                      disabled={savingSummary}
+                      title={
+                        styleData?.profile?.identity_summary_locked
+                          ? "已锁定：自动总复盘不会覆写总体风格（点击解锁）"
+                          : "未锁定：总复盘默认不动，仅高证据量新特质时微调（点击锁定）"
                       }
-                    }}
-                  >
-                    {savingSummary ? "保存中…" : "💾 保存总览"}
-                  </button>
+                      onClick={async () => {
+                        setSavingSummary(true);
+                        try {
+                          await onSaveSummary({ locked: !styleData?.profile?.identity_summary_locked });
+                        } finally {
+                          setSavingSummary(false);
+                        }
+                      }}
+                    >
+                      {styleData?.profile?.identity_summary_locked ? "🔒 已锁定" : "🔓 锁定总览"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost"
+                      disabled={savingSummary}
+                      onClick={async () => {
+                        setSavingSummary(true);
+                        try {
+                          await onSaveSummary({ text: summaryDraft, locked: true });
+                        } finally {
+                          setSavingSummary(false);
+                        }
+                      }}
+                    >
+                      {savingSummary ? "保存中…" : "💾 保存并锁定"}
+                    </button>
+                  </div>
                 </div>
                 <textarea
                   rows={3}
