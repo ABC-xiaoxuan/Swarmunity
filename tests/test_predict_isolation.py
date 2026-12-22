@@ -82,22 +82,45 @@ def test_per_work_id_isolation_and_prefix_cache_reuse(tmp_path: Path) -> None:
     assert prompt_calls[2]["prompt"][0]["text"] == "TURN_A2"
     assert "BOOT_A" not in prompt_calls[2]["prompt"][0]["text"]
 
-    # Profile version bump invalidates old session and rotates cleanly
+    # Profile version bump keeps warm session alive & appends compact profile_delta incrementally (zero cold recreate!)
     mgr.run_isolated_predict_turn(
-        "work-A", "BOOT_A_V6", "TURN_A3", model="gemini-4-neon-low", profile_version=6
+        "work-A",
+        "BOOT_A_V6",
+        "TURN_A3",
+        model="gemini-4-neon-low",
+        profile_version=6,
+        profile_delta="NEW_STYLE_V6",
     )
     close_calls = [p["sessionId"] for m, p in calls if m == "session/close"]
-    assert "pred-sid-1" in close_calls
-    assert mgr._predict_sessions["work-A"]["sid"] == "pred-sid-3"
+    assert "pred-sid-1" not in close_calls
+    assert mgr._predict_sessions["work-A"]["sid"] == "pred-sid-1"
+    assert mgr._predict_sessions["work-A"]["profile_ver"] == 6
+    prompt_calls = [p for m, p in calls if m == "session/prompt"]
+    assert prompt_calls[3]["sessionId"] == "pred-sid-1"
+    assert "NEW_STYLE_V6" in prompt_calls[3]["prompt"][0]["text"]
+    assert "TURN_A3" in prompt_calls[3]["prompt"][0]["text"]
+    assert "BOOT_A_V6" not in prompt_calls[3]["prompt"][0]["text"]
+
+    # Next turn at same v6 sends ONLY TURN_A4 without resending delta
+    mgr.run_isolated_predict_turn(
+        "work-A",
+        "BOOT_A_V6",
+        "TURN_A4",
+        model="gemini-4-neon-low",
+        profile_version=6,
+        profile_delta="NEW_STYLE_V6",
+    )
+    prompt_calls = [p for m, p in calls if m == "session/prompt"]
+    assert prompt_calls[4]["prompt"][0]["text"] == "TURN_A4"
 
 
 def test_predict_lru_eviction_and_internal_marker(tmp_path: Path) -> None:
     mgr, calls = _make_mock_assistant(tmp_path)
-    for i in range(7):
+    for i in range(13):
         mgr.run_isolated_predict_turn(
             f"w-{i}", f"BOOT_{i}", f"TURN_{i}", model="gemini-4-neon-low", profile_version=1
         )
-    assert len(mgr._predict_sessions) == 6
+    assert len(mgr._predict_sessions) == 12
     assert "w-0" not in mgr._predict_sessions
     close_calls = [p["sessionId"] for m, p in calls if m == "session/close"]
     assert "pred-sid-1" in close_calls

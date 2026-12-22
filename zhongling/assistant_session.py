@@ -974,6 +974,7 @@ class AssistantSessionManager:
         *,
         model: str = "gemini-4-neon-low",
         profile_version: int = 0,
+        profile_delta: str = "",
         timeout_sec: int = 55,
     ) -> str:
         """Run a fast, prefix-cached prediction inside a per-work_id isolated ACP session.
@@ -981,8 +982,10 @@ class AssistantSessionManager:
         Each managed session (`work_id`) gets its own dedicated ACP conversation so
         different projects NEVER share or contaminate context, while consecutive turns
         of the same session hit ~90%+ prefix cache on system prompt + style rules.
+        When `profile_version` advances, existing warm sessions are preserved and only
+        receive a compact incremental `profile_delta` instead of cold-recreating.
         """
-        MAX_PREDICT_SESSIONS = 6
+        MAX_PREDICT_SESSIONS = 12
         MAX_PREDICT_TURNS = 12
 
         clean_wid = str(work_id or "").strip() or "_default"
@@ -1001,6 +1004,7 @@ class AssistantSessionManager:
 
             for attempt in range(2):
                 old_sids_to_close: list[str] = []
+                profile_changed = False
                 with self._lock:
                     slot = self._predict_sessions.get(clean_wid)
                     need_new = (
@@ -1008,7 +1012,6 @@ class AssistantSessionManager:
                         or slot is None
                         or not self._is_acp_alive()
                         or slot.get("model") != clean_model
-                        or int(slot.get("profile_ver", -1)) != int(profile_version)
                         or int(slot.get("turns", 0)) >= MAX_PREDICT_TURNS
                     )
                     if need_new and slot is not None:
@@ -1017,6 +1020,7 @@ class AssistantSessionManager:
                         slot = None
                     elif slot is not None:
                         self._predict_sessions.move_to_end(clean_wid)
+                        profile_changed = int(slot.get("profile_ver", -1)) != int(profile_version)
 
                     while len(self._predict_sessions) >= MAX_PREDICT_SESSIONS and slot is None:
                         _, evicted = self._predict_sessions.popitem(last=False)
@@ -1056,7 +1060,16 @@ class AssistantSessionManager:
                 else:
                     sid = str(slot["sid"])
 
-                full_text = f"{bootstrap_prompt}\n\n{turn_prompt}" if is_first_turn else turn_prompt
+                if is_first_turn:
+                    full_text = f"{bootstrap_prompt}\n\n{turn_prompt}"
+                elif profile_changed and str(profile_delta or "").strip():
+                    full_text = (
+                        f"[用户风格档案已增量更新至 v{int(profile_version)}，请以此为准覆盖先前旧规则]\n"
+                        f"{str(profile_delta).strip()}\n\n{turn_prompt}"
+                    )
+                else:
+                    full_text = turn_prompt
+
                 with self._lock:
                     self._predict_buffers[sid] = []
                 try:
@@ -1070,6 +1083,7 @@ class AssistantSessionManager:
                         cur_slot = self._predict_sessions.get(clean_wid)
                         if cur_slot and cur_slot.get("sid") == sid:
                             cur_slot["turns"] = int(cur_slot.get("turns", 0)) + 1
+                            cur_slot["profile_ver"] = int(profile_version)
                     return "".join(chunks).strip()
                 except Exception as exc:
                     with self._lock:

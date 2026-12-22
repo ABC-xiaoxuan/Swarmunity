@@ -1340,6 +1340,7 @@ class StyleMemoryManager:
                         turn_prompt,
                         model=agy_model,
                         profile_version=prof_ver,
+                        profile_delta=static_style_prefix,
                         timeout_sec=55,
                     )
                     parsed_acp = _try_parse_json_str(raw_reply or "")
