@@ -34,7 +34,14 @@ import psutil
 
 from .assistant_codex import AssistantCodexClient
 from .codex_backend import resolve_codex_runtime
-from .config import BASE_DIR, DATA_DIR, ensure_data_dirs, image_ext_for_mime, sniff_image_mime
+from .config import (
+    BASE_DIR,
+    DATA_DIR,
+    ensure_data_dirs,
+    get_neutral_worker_cwd,
+    image_ext_for_mime,
+    sniff_image_mime,
+)
 
 
 ASSISTANT_STATE_FILE = DATA_DIR / "assistant_session.json"
@@ -980,8 +987,7 @@ class AssistantSessionManager:
 
         clean_wid = str(work_id or "").strip() or "_default"
         clean_model = str(model or "").strip() or "gemini-4-neon-low"
-        pred_cwd = DATA_DIR / "_agentic_cwd"
-        pred_cwd.mkdir(parents=True, exist_ok=True)
+        pred_cwd = get_neutral_worker_cwd()
 
         def _close_sid_quiet(sid_to_close: str) -> None:
             if sid_to_close and self._is_acp_alive():

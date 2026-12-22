@@ -29,6 +29,7 @@ from .config import (
     DATA_DIR,
     DEFAULT_AVAILABLE_MODELS,
     DEFAULT_AVAILABLE_MODES,
+    get_neutral_worker_cwd,
     image_ext_for_mime,
     sniff_image_mime,
 )
@@ -1008,6 +1009,7 @@ class SwarmManager:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            cwd=str(get_neutral_worker_cwd()),
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -1455,7 +1457,7 @@ class SwarmManager:
             self.terminate_external_pid(release_pid)
             self._store.log_journal(f"[Swarm] 已关闭外部旧终端 PID {release_pid}，准备接管 {session_id[:8]}")
 
-        run_cwd = cwd.strip() if (cwd and Path(cwd.strip()).is_dir()) else str(Path.cwd())
+        run_cwd = cwd.strip() if (cwd and Path(cwd.strip()).is_dir()) else str(Path.home())
         self.ensure_started()
 
         res: dict[str, Any] = {}
@@ -1506,7 +1508,7 @@ class SwarmManager:
         mode: str = "auto",
     ) -> ManagedRecord:
         """Fork an existing session via ACP `session/fork` without disturbing any running external terminal."""
-        run_cwd = cwd.strip() if (cwd and Path(cwd.strip()).is_dir()) else str(Path.cwd())
+        run_cwd = cwd.strip() if (cwd and Path(cwd.strip()).is_dir()) else str(Path.home())
         self.ensure_started()
 
         res = self._rpc_call(
@@ -1570,7 +1572,7 @@ class SwarmManager:
 
         # Transparently reconnect hibernated worker via session/resume (with session/load fallback)
         self.ensure_started()
-        run_cwd = w.cwd if (w.cwd and Path(w.cwd).is_dir()) else str(Path.cwd())
+        run_cwd = w.cwd if (w.cwd and Path(w.cwd).is_dir()) else str(Path.home())
         try:
             res = self._resume_session_rpc(session_id, run_cwd)
         except Exception:

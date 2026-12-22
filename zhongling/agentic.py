@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import DATA_DIR, DEFAULT_AGENTIC_MODEL, ensure_data_dirs
+from .config import DATA_DIR, DEFAULT_AGENTIC_MODEL, ensure_data_dirs, get_neutral_worker_cwd
 from .models import ChatMessage, DashboardSnapshot, ManagedWorkSnapshot
 from .store import ManagedStore
 from .swarm import INTERNAL_MARKER
@@ -231,8 +231,7 @@ def _run_agy_structured(
     expected_keys: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     agy = _find_agy_exe()
-    scratch_dir = DATA_DIR / "_agentic_cwd"
-    scratch_dir.mkdir(parents=True, exist_ok=True)
+    scratch_dir = get_neutral_worker_cwd()
 
     with tempfile.NamedTemporaryFile(
         mode="w",
@@ -341,8 +340,7 @@ def _run_codex_structured(
     if not codex:
         raise RuntimeError("本机未检测到 agy 或 codex 可执行文件")
     ensure_data_dirs()
-    scratch_dir = DATA_DIR / "agentic_scratch"
-    scratch_dir.mkdir(parents=True, exist_ok=True)
+    scratch_dir = get_neutral_worker_cwd()
 
     strict_schema = _enforce_strict_json_schema(schema)
     with tempfile.NamedTemporaryFile(

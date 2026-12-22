@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import DATA_DIR, image_ext_for_mime, sniff_image_mime
+from .config import DATA_DIR, get_neutral_worker_cwd, image_ext_for_mime, sniff_image_mime
 from .models import ChatMessage, DiscoveredSession, ManagedRecord, SwarmWorkerState
 from .store import ManagedStore
 
@@ -486,6 +486,7 @@ class CodexSwarmBackend:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            cwd=str(get_neutral_worker_cwd()),
             env=env,
             text=True,
             encoding="utf-8",
@@ -1040,7 +1041,7 @@ class CodexSwarmBackend:
         model: str = "",
         auto_approve: bool = True,
     ) -> ManagedRecord:
-        run_cwd = cwd.strip() if cwd.strip() else str(Path.cwd())
+        run_cwd = cwd.strip() if cwd.strip() else str(Path.home())
         if not Path(run_cwd).is_dir():
             raise ValueError(f"工作目录不存在：{run_cwd}")
 
@@ -1104,7 +1105,7 @@ class CodexSwarmBackend:
 
         res = self._rpc_call("thread/resume", params, timeout=30.0)
         th = res.get("thread") or {}
-        run_cwd = str(th.get("cwd") or cwd or Path.cwd())
+        run_cwd = str(th.get("cwd") or cwd or Path.home())
         th_name = str(th.get("name") or "").strip()
         th_preview = str(th.get("preview") or "").strip().replace("\n", " ")
         final_title = title.strip() or th_name or (th_preview[:40] if th_preview else f"Codex {session_id[:8]}")
@@ -1158,7 +1159,7 @@ class CodexSwarmBackend:
         if not new_tid:
             raise RuntimeError("Codex thread/fork 未返回新的 thread.id")
 
-        run_cwd = str(th.get("cwd") or cwd or Path.cwd())
+        run_cwd = str(th.get("cwd") or cwd or Path.home())
         fork_title = f"{title.strip()} (Fork)" if title.strip() else f"Codex Fork {session_id[:8]}"
         rec = self._store.register_managed(
             work_id=new_tid,

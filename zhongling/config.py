@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -71,6 +72,19 @@ DEFAULT_AVAILABLE_MODES: list[dict[str, str]] = [
 def ensure_data_dirs() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def get_neutral_worker_cwd() -> Path:
+    """Return an isolated empty working directory outside BASE_DIR.
+
+    Spawning `agy acp` or `codex app-server` in BASE_DIR causes unrelated
+    managed sessions to inherit Swarmunity's own `AGENTS.md` (via process CWD
+    or upward repo traversal). Using a neutral temp directory guarantees zero
+    cross-repo rule leakage.
+    """
+    neutral = Path(tempfile.gettempdir()) / "swarmunity_worker_cwd"
+    neutral.mkdir(parents=True, exist_ok=True)
+    return neutral
 
 
 IMAGE_MIME_TO_EXT: dict[str, str] = {

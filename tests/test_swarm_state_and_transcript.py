@@ -355,6 +355,40 @@ class SwarmRuntimeRecoveryTests(unittest.TestCase):
                 self.assertIn("a2 recovered", prev2)
                 self.assertNotIn("API error", prev2)
 
+    def test_worker_processes_spawn_with_neutral_cwd_outside_repo(self) -> None:
+        from zhongling import codex_backend
+        from zhongling.config import BASE_DIR, get_neutral_worker_cwd
+
+        neutral = get_neutral_worker_cwd().resolve()
+        base = BASE_DIR.resolve()
+        self.assertTrue(neutral.is_dir())
+        self.assertNotEqual(neutral, base)
+        self.assertNotIn(base, neutral.parents)
+
+        # Verify agy ACP and codex app-server both pass neutral cwd to Popen
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdout = iter([])
+        fake_proc.stderr = iter([])
+
+        store = _DummyStore([])
+        with mock.patch.object(swarm, "AGY_BRAIN_DIR", neutral):
+            agy_mgr = swarm.SwarmManager(store)
+        with (
+            mock.patch.object(swarm, "_find_agy_exe", return_value="agy"),
+            mock.patch.object(swarm.subprocess, "Popen", return_value=fake_proc) as mock_agy_popen,
+        ):
+            agy_mgr._start_process_locked()
+            self.assertEqual(mock_agy_popen.call_args.kwargs.get("cwd"), str(get_neutral_worker_cwd()))
+
+        codex_mgr = codex_backend.CodexSwarmBackend(store)
+        with (
+            mock.patch.object(codex_backend, "resolve_codex_runtime", return_value=("codex", [], {})),
+            mock.patch.object(codex_backend.subprocess, "Popen", return_value=fake_proc) as mock_codex_popen,
+        ):
+            codex_mgr._start_process_locked()
+            self.assertEqual(mock_codex_popen.call_args.kwargs.get("cwd"), str(get_neutral_worker_cwd()))
+
 
 if __name__ == "__main__":
     unittest.main()
