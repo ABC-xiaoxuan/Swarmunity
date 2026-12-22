@@ -6,7 +6,7 @@ import { renderMarkdown } from "../markdown";
 
 const MODE_LABELS = {
   manual: "先审后发（默认）",
-  auto_readonly: "自动只读回复",
+  auto_readonly: "允许自动回复",
   blocked: "拉黑拒收",
 };
 
@@ -463,7 +463,7 @@ export function A2AMailModal({
                 onChange={(e) => handleChangeContactMode(activeThread.contact.contact_key, e.target.value)}
               >
                 <option value="manual">先审后发</option>
-                <option value="auto_readonly">自动只读</option>
+                <option value="auto_readonly">允许自动回复</option>
                 <option value="blocked">拉黑拒收</option>
               </select>
             </label>
@@ -763,7 +763,7 @@ export function A2AMailModal({
           {tab === "contacts" && (
             <div className="a2a-list-stack">
               <div className="a2a-sub-hint">
-                仅收到过对方来信的节点才会成为联系人，默认均为「先审后发」。开启自动回复后可单独写一段放行标准，不满足时静默拦截留草稿。
+                仅收到过对方来信的节点才会成为联系人，默认均为「先审后发」。切为「允许自动回复」后，助理仅在满足下方放行标准时自动代回（绝不改本地文件或执行命令），不满足则静默拦截转你处理。
               </div>
               {contacts.length === 0 ? (
                 <div className="a2a-empty-box">还没有收到过其他节点的来信。</div>
@@ -789,7 +789,7 @@ export function A2AMailModal({
                           onChange={(e) => handleChangeContactMode(ck, e.target.value)}
                         >
                           <option value="manual">先审后发</option>
-                          <option value="auto_readonly">自动只读</option>
+                          <option value="auto_readonly">允许自动回复</option>
                           <option value="blocked">拉黑拒收</option>
                         </select>
                       </div>
