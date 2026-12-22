@@ -476,6 +476,50 @@ export function renderInlineMd(raw) {
   return s;
 }
 
+function extractCodeFences(src, pushBlock) {
+  const lines = src.split("\n");
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const openMatch = lines[i].match(/^([ ]{0,3})(`{3,})([a-zA-Z0-9_+-]*)[ \t]*$/);
+    if (!openMatch) {
+      out.push(lines[i]);
+      i++;
+      continue;
+    }
+    const openIndent = openMatch[1].length;
+    const fenceLen = openMatch[2].length;
+    const lang = openMatch[3] || "";
+    const codeLines = [];
+    let j = i + 1;
+    let closed = false;
+    while (j < lines.length) {
+      const closeMatch = lines[j].match(/^([ ]{0,3})(`{3,})[ \t]*$/);
+      if (closeMatch && closeMatch[1].length <= openIndent && closeMatch[2].length >= fenceLen) {
+        closed = true;
+        break;
+      }
+      codeLines.push(lines[j]);
+      j++;
+    }
+    if (closed) {
+      const tok = pushBlock(
+        `<div class="md-code-wrap"><div class="md-code-bar"><span>${esc(lang || "code")}</span><button type="button" class="btn btn-sm btn-ghost" data-copy-code="1">复制</button></div><pre><code>${esc(codeLines.join("\n"))}</code></pre></div>`
+      );
+      out.push("", tok, "");
+      i = j + 1;
+    } else {
+      // Unclosed fence: render remaining lines as code cleanly rather than hanging
+      const tok = pushBlock(
+        `<div class="md-code-wrap"><div class="md-code-bar"><span>${esc(lang || "code")}</span><button type="button" class="btn btn-sm btn-ghost" data-copy-code="1">复制</button></div><pre><code>${esc(codeLines.join("\n"))}</code></pre></div>`
+      );
+      out.push("", tok, "");
+      i = lines.length;
+    }
+  }
+  return out.join("\n");
+}
+
 export function renderMarkdown(mdText) {
   const src = String(mdText || "").replace(/\r\n/g, "\n").trim();
   if (!src) return "";
@@ -486,13 +530,7 @@ export function renderMarkdown(mdText) {
     blocks.push(htmlStr);
     return `\u0000FENCE${idx}\u0000`;
   };
-  let textWithPlaceholders = src.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
-    const cleanCode = code.replace(/\n$/, "");
-    const tok = pushBlock(
-      `<div class="md-code-wrap"><div class="md-code-bar"><span>${esc(lang || "code")}</span><button type="button" class="btn btn-sm btn-ghost" data-copy-code="1">复制</button></div><pre><code>${esc(cleanCode)}</code></pre></div>`
-    );
-    return `\n${tok}\n`;
-  });
+  let textWithPlaceholders = extractCodeFences(src, pushBlock);
   textWithPlaceholders = extractDisplayMathBlocks(textWithPlaceholders, pushBlock);
 
   const lines = textWithPlaceholders.split("\n");
@@ -500,6 +538,7 @@ export function renderMarkdown(mdText) {
   let i = 0;
 
   while (i < lines.length) {
+    const prevI = i;
     const line = lines[i];
     const trimmed = line.trim();
     if (!trimmed) {
@@ -519,7 +558,7 @@ export function renderMarkdown(mdText) {
       continue;
     }
 
-    const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
     if (hMatch) {
       const level = hMatch[1].length;
       html.push(`<h${level}>${renderInlineMd(hMatch[2].trim())}</h${level}>`);
@@ -693,13 +732,18 @@ export function renderMarkdown(mdText) {
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !lines[i].trim().startsWith("\u0000FENCE") &&
-      !/^(#{1,4}\s+|[-*+]\s+|\d+\.\s+|>\s?|(-{3,}|\*{3,}|_{3,})$)/.test(lines[i].trim())
+      !/^\u0000FENCE\d+\u0000$/.test(lines[i].trim()) &&
+      !/^(#{1,4}\s+\S|[-*+]\s+|\d+\.\s+|>\s?|(-{3,}|\*{3,}|_{3,})$)/.test(lines[i].trim())
     ) {
       paraLines.push(renderInlineMd(lines[i]));
       i++;
     }
+    if (paraLines.length === 0 && i < lines.length) {
+      paraLines.push(renderInlineMd(lines[i]));
+      i++;
+    }
     html.push(`<p>${paraLines.join("<br />")}</p>`);
+    if (i <= prevI) i = prevI + 1;
   }
 
   return html.join("\n");
