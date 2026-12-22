@@ -447,16 +447,18 @@ def load_messages_from_transcript(session_id: str, limit: int = 80) -> list[Chat
 
     messages: list[ChatMessage] = []
     cur_assistant: ChatMessage | None = None
+    cur_text_is_progress: bool = False
     pending_errors: list[ChatMessage] = []
 
     def _flush_pending_errors() -> None:
-        nonlocal cur_assistant
+        nonlocal cur_assistant, cur_text_is_progress
         if not pending_errors:
             return
         # Surface only the final unrecovered error of a genuinely failed turn.
         last_err = pending_errors[-1]
         pending_errors.clear()
         cur_assistant = None
+        cur_text_is_progress = False
         messages.append(last_err)
 
     for idx, obj in parsed_rows:
@@ -469,6 +471,7 @@ def load_messages_from_transcript(session_id: str, limit: int = 80) -> list[Chat
         if stype == "USER_INPUT":
             _flush_pending_errors()
             cur_assistant = None
+            cur_text_is_progress = False
             text = _clean_user_text(raw_content)
             if text:
                 messages.append(
@@ -525,14 +528,32 @@ def load_messages_from_transcript(session_id: str, limit: int = 80) -> list[Chat
                     tools=tcs,
                     created_at=created_at,
                 )
+                cur_text_is_progress = bool(text and tcs)
                 messages.append(cur_assistant)
             else:
                 if tcs:
-                    cur_assistant.tools.extend(tcs)
-                if text:
+                    # Any earlier narration followed by further tool calls is genuine intermediate progress.
                     if cur_assistant.text:
                         cur_assistant.progress_logs.append(cur_assistant.text)
-                    cur_assistant.text = text
+                        cur_assistant.text = ""
+                        cur_text_is_progress = False
+                    cur_assistant.tools.extend(tcs)
+                if text:
+                    if tcs:
+                        cur_assistant.text = text
+                        cur_text_is_progress = True
+                    elif cur_assistant.text:
+                        if cur_text_is_progress:
+                            cur_assistant.progress_logs.append(cur_assistant.text)
+                            cur_assistant.text = text
+                            cur_text_is_progress = False
+                        else:
+                            # Consecutive tool-less replies (e.g. main report + trailing background-task ack):
+                            # append to final report instead of demoting the real report into progress_logs!
+                            cur_assistant.text = f"{cur_assistant.text}\n\n{text}"
+                    else:
+                        cur_assistant.text = text
+                        cur_text_is_progress = False
                 if thinking and not cur_assistant.thinking:
                     cur_assistant.thinking = thinking[:600]
                 if created_at:
