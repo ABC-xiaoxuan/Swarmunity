@@ -916,11 +916,10 @@ def _enrich_agy_messages_with_progress(work_id: str, payload: dict[str, Any]) ->
 
         if m.get("role") != "assistant":
             continue
-        if m.get("progress_logs") or not disk_asst:
+        if not disk_asst or not raw_txt:
             continue
-        if not raw_txt:
-            continue
-        c_raw = _compact(raw_txt)
+        combined_raw = "\n\n".join([*(str(p or "") for p in raw_progs), raw_txt]) if raw_progs else raw_txt
+        c_raw = _compact(combined_raw)
         dm = by_id.get(mid) or by_compact.get(c_raw)
         if dm is None:
             # Fuzzy whitespace-tolerant match for live-streamed turns whose chunks concatenated without \n\n
@@ -929,8 +928,11 @@ def _enrich_agy_messages_with_progress(work_id: str, payload: dict[str, Any]) ->
                     dm = cand
                     break
         if dm is not None:
-            m["progress_logs"] = list(dm.progress_logs)
-            m["text"] = dm.text
+            if len(dm.progress_logs) > len(raw_progs) or not raw_progs:
+                m["progress_logs"] = list(dm.progress_logs)
+                m["text"] = dm.text
+            continue
+        if raw_progs:
             continue
         # Live in-progress turn fallback: strip completed progress_logs prefix from streaming text
         if m.get("streaming") and disk_asst:

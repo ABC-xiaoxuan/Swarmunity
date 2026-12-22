@@ -93,3 +93,20 @@ def test_trailing_wakeup_ack_does_not_demote_final_report_into_progress_logs(tmp
         assert asst3.progress_logs == ["正在上传 OTA，稍等几秒完成后统一汇报。"]
         assert asst3.text.startswith("是真 Bug，已经精准定位修掉")
         assert "稍等几秒" not in asst3.text
+
+        # Also verify 3721 enrichment upgrades a live message that already had partial progress_logs from 3722
+        live_payload = {
+            "memory": {"source_type": "agy"},
+            "messages": [
+                {"id": "u-3", "role": "user", "text": "修 bug 发版"},
+                {
+                    "id": "a-live-3",
+                    "role": "assistant",
+                    "progress_logs": [],
+                    "text": "正在上传 OTA，稍等几秒完成后统一汇报。\n\n" + asst3.text,
+                },
+            ],
+        }
+        enriched = _enrich_agy_messages_with_progress(sid, live_payload)
+        assert enriched["messages"][1]["progress_logs"] == ["正在上传 OTA，稍等几秒完成后统一汇报。"]
+        assert enriched["messages"][1]["text"] == asst3.text
