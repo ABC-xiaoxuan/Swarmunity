@@ -408,15 +408,69 @@ def _cmd_a2a(args: argparse.Namespace) -> None:
                             "direction": m.get("direction"),
                             "kind": (m.get("envelope") or {}).get("kind"),
                             "hop": (m.get("envelope") or {}).get("hop"),
+                            "auto_hops": m.get("auto_hops"),
                             "expect_reply": (m.get("envelope") or {}).get("expect_reply"),
-                            "summary": m.get("summary") or m.get("for_user"),
+                            "summary": m.get("display_summary") or m.get("summary") or m.get("for_user"),
                             "body": m.get("body") or m.get("for_llm") or m.get("for_user"),
+                            "attachments": [
+                                {
+                                    "id": a.get("id"),
+                                    "name": a.get("name"),
+                                    "mime": a.get("mime"),
+                                    "size": a.get("size"),
+                                    "local_path": a.get("local_path"),
+                                }
+                                for a in (m.get("attachments") or [])
+                            ],
                             "local_status": m.get("local_status"),
                         }
                         for m in (t.get("messages") or [])[-6:]
                     ],
                 }
                 for t in (st.get("threads") or [])[: args.limit]
+            ],
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+    if args.cmd == "a2a-thread":
+        from urllib.parse import quote as _quote
+
+        res = _req("GET", f"/api/a2a/threads/{_quote(args.thread_id, safe='')}?limit={args.limit}")
+        out = {
+            "ok": True,
+            "thread_id": res.get("thread_id"),
+            "peer": res.get("peer_address"),
+            "peer_assistant_name": res.get("peer_assistant_name"),
+            "total_messages": res.get("total_messages"),
+            "last_hop": res.get("last_hop"),
+            "last_auto_hops": res.get("last_auto_hops"),
+            "max_hops": res.get("max_hops"),
+            "messages": [
+                {
+                    "id": m.get("id"),
+                    "direction": m.get("direction"),
+                    "received_at": m.get("received_at"),
+                    "kind": (m.get("envelope") or {}).get("kind"),
+                    "hop": (m.get("envelope") or {}).get("hop"),
+                    "auto_hops": m.get("auto_hops"),
+                    "expect_reply": (m.get("envelope") or {}).get("expect_reply"),
+                    "summary": m.get("display_summary") or m.get("summary") or m.get("for_user"),
+                    "summary_tpl": m.get("summary_tpl") or "",
+                    "body": m.get("body") or m.get("for_llm") or m.get("for_user"),
+                    "attachments": [
+                        {
+                            "id": a.get("id"),
+                            "name": a.get("name"),
+                            "mime": a.get("mime"),
+                            "size": a.get("size"),
+                            "local_path": a.get("local_path"),
+                        }
+                        for a in (m.get("attachments") or [])
+                    ],
+                    "local_status": m.get("local_status"),
+                    "owner_note": m.get("owner_note") or "",
+                }
+                for m in (res.get("messages") or [])
             ],
         }
         print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -432,12 +486,15 @@ def _cmd_a2a(args: argparse.Namespace) -> None:
         payload: dict[str, Any] = {
             "to": args.to,
             "summary": args.summary or "",
+            "summary_tpl": args.summary_tpl or "",
             "body": args.body or "",
             "for_user": args.for_user or "",
             "for_llm": args.for_llm or "",
             "kind": args.kind,
             "source": "assistant_ctl",
         }
+        if args.attach:
+            payload["attachments"] = [str(Path(p).expanduser().resolve()) for p in args.attach if str(p or "").strip()]
         if args.thread_id:
             payload["thread_id"] = args.thread_id
         if args.reply_to:
@@ -449,11 +506,15 @@ def _cmd_a2a(args: argparse.Namespace) -> None:
         print(json.dumps(_req("POST", "/api/a2a/send", payload), ensure_ascii=False, indent=2))
         return
     if args.cmd == "a2a-contact-mode":
-        patch: dict[str, Any] = {"reply_mode": args.mode}
+        patch: dict[str, Any] = {}
+        if args.mode:
+            patch["reply_mode"] = args.mode
         if args.allow_rule is not None:
             patch["allow_rule"] = args.allow_rule
         if args.note is not None:
             patch["note"] = args.note
+        if args.alias is not None:
+            patch["alias"] = args.alias
         print(json.dumps(_req("PATCH", f"/api/a2a/contacts/{args.contact}", patch), ensure_ascii=False, indent=2))
         return
     if args.cmd == "a2a-draft":
@@ -619,27 +680,35 @@ def main() -> None:
     ai.add_argument("--limit", type=int, default=15)
     ai.set_defaults(func=_cmd_a2a)
 
+    ath = sub.add_parser("a2a-thread")
+    ath.add_argument("thread_id")
+    ath.add_argument("--limit", type=int, default=100)
+    ath.set_defaults(func=_cmd_a2a)
+
     sub.add_parser("a2a-contacts").set_defaults(func=_cmd_a2a)
     sub.add_parser("a2a-peers").set_defaults(func=_cmd_a2a)
 
     asend = sub.add_parser("a2a-send")
     asend.add_argument("--to", required=True)
     asend.add_argument("--summary", default="")
+    asend.add_argument("--summary-tpl", dest="summary_tpl", default="")
     asend.add_argument("--body", default="")
     asend.add_argument("--for-user", dest="for_user", default="")
     asend.add_argument("--for-llm", dest="for_llm", default="")
     asend.add_argument("--kind", default="request", choices=["request", "reply", "notify"])
     asend.add_argument("--thread-id", dest="thread_id", default="")
     asend.add_argument("--reply-to", dest="reply_to", default="")
+    asend.add_argument("--attach", action="append", default=[], help="Local file path to attach (repeatable, <= 8MB each)")
     asend.add_argument("--expect-reply", dest="expect_reply", action="store_true")
     asend.add_argument("--no-expect-reply", dest="no_expect_reply", action="store_true")
     asend.set_defaults(func=_cmd_a2a)
 
     acm = sub.add_parser("a2a-contact-mode")
     acm.add_argument("contact")
-    acm.add_argument("mode", choices=["manual", "auto_readonly", "blocked"])
+    acm.add_argument("mode", nargs="?", choices=["manual", "auto_readonly", "blocked"], default=None)
     acm.add_argument("--allow-rule", dest="allow_rule", default=None)
     acm.add_argument("--note", default=None)
+    acm.add_argument("--alias", default=None)
     acm.set_defaults(func=_cmd_a2a)
 
     ad = sub.add_parser("a2a-draft")

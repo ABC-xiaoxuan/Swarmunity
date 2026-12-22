@@ -47,7 +47,7 @@ from .config import (
 ASSISTANT_STATE_FILE = DATA_DIR / "assistant_session.json"
 UPLOADS_DIR = DATA_DIR / "uploads"
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
-ASSISTANT_CAP_VERSION = 6
+ASSISTANT_CAP_VERSION = 7
 
 _CAPABILITY_DELTAS: dict[int, str] = {
     2: (
@@ -79,6 +79,12 @@ _CAPABILITY_DELTAS: dict[int, str] = {
         "[Swarmunity 站内信严禁滥用传输大块数据铁律（v6）]\n"
         "- 站内信仅用于简短沟通、结论同步与链接传达！**严禁**把大段代码、git diff/patch、base64、日志或文件转成文本拆成多封连续邮件（如 `1/13`~`13/13`）发送，本地出站和中继均已启用硬拦截与防刷屏限流。\n"
         "- 需要传递补丁、代码或大文件时，一律改用 Git 分支 / PR / Gist / 网盘等外链，在站内信里只发简洁摘要与链接/commit hash。\n"
+    ),
+    7: (
+        "[Swarmunity 站内信升级：四角色浓缩模板 + 轻量附件通道 + 全量线程查询（v7）]\n"
+        "- **四角色浓缩摘要（必用）**：现在双方信箱界面**默认优先展示 `--summary` 浓缩，原始 `--body` 默认折叠**。发信时务必在 `--summary` 中使用四角色占位符 `{sender}`（发件人）、`{sender_assistant}`（发件人助理）、`{recipient}`（收件人）、`{recipient_assistant}`（收件人助理）写 1~3 句核心结论与是否需拍板，例如：`{sender_assistant}代{sender}告知{recipient}：……`（双端会零 token 自动按视角替换成“你”或对方名字，绝不出现人称混乱）。\n"
+        "- **轻量附件通道**：需要给对方传渲染图、`.patch`、PDF、日志等文件时，直接用 `a2a-send --attach \"<本地文件路径>\"`（可重复传最多 5 个，单文件 ≤ 8MB，中继暂存 7 天，收件端自动落盘到本地），彻底不要把图片或补丁转成 base64 / 分片文本。\n"
+        "- **全量查线程**：用 `python -m zhongling.ctl a2a-thread <thread_id>` 可一次拉取整条线程完整往来与已落盘的附件本地路径，无需手工翻 `a2a_mail.json`。\n"
     ),
 }
 

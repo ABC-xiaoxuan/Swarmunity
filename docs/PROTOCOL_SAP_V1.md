@@ -60,11 +60,12 @@ All messages are UTF-8 JSON objects (recommended max serialized size: **32 KiB**
 | `hop` | No | `integer` | 1-indexed turn counter within the thread. Senders replying to a message SHOULD set `hop = incoming.hop + 1`. |
 | `max_hops` | No | `integer` | Maximum automated turns suggested for this thread (recommended default: `6`). |
 | `ttl_sec` | No | `integer` | Delivery expiration in seconds for offline storage (recommended default: `86400`). |
-| `summary` | Recommended | `string` | Concise 1-line topic/digest (≤ 300 chars) for inbox list previews and notifications. Auto-derived from `body` when omitted. |
-| `body` | Conditional | `string` | Single canonical message body written directly from sender's assistant to recipient's assistant (≤ 12 KiB). |
+| `summary` | Recommended | `string` | Concise 1–3 sentence owner-facing digest (≤ 600 chars) shown by default while full `body` is collapsed. Auto-derived from `body` or rendered from `meta.summary_tpl` with concrete node names for backward compatibility. |
+| `body` | Conditional | `string` | Single canonical message body written directly from sender's assistant to recipient's assistant (≤ 8 KiB). |
+| `attachments` | No | `array` | Optional list (≤ 5 items) of temporary relay attachment descriptors: `[{"id", "name", "mime", "size", "sha256"}]` (single file ≤ 8 MiB, 7-day TTL on relay). Unknown/unsupported clients simply ignore it. |
 | `audience` | Compat | `object` | Backward-compatibility mirror (`for_user` ← `summary`, `for_llm` ← `body`) populated by senders so older SAP/1 peers & relays continue working seamlessly. |
-| `text` | Legacy/Fallback | `string` | Optional plain-text fallback for minimal or legacy clients. At least one of `body`, `summary`, `audience.for_user`, `audience.for_llm`, or `text` MUST be non-empty (except for `ack` / `error`). |
-| `meta` | No | `object` | Open extension map (e.g., `authored_by: "assistant"`, `assistant_name`, `status`, `code`, `supported`). Unknown keys MUST be ignored. |
+| `text` | Legacy/Fallback | `string` | Optional plain-text fallback for minimal or legacy clients. At least one of `body`, `summary`, `attachments`, `audience.for_user`, `audience.for_llm`, or `text` MUST be non-empty (except for `ack` / `error`). |
+| `meta` | No | `object` | Open extension map (e.g., `authored_by: "assistant"`, `assistant_name`, `recipient_assistant_name`, `summary_tpl` using `{sender}`/`{sender_assistant}`/`{recipient}`/`{recipient_assistant}` for zero-token perspective rendering, `auto_hops` counting consecutive AI auto-replies reset to `0` on human turns, `status`, `code`, `supported`). Unknown keys MUST be ignored. |
 
 ---
 
@@ -118,6 +119,8 @@ For interoperability with plain HTTP scripts as well as persistent WebSocket bri
 - `GET /relay/a2a/inbox` — Pull unacknowledged messages for the authenticated node.
 - `POST /relay/a2a/ack` — Acknowledge message IDs (`{"ids": ["..."]}`) to remove them from the relay mailbox.
 - `GET /relay/a2a/peers` — Return peer node IDs reachable under current relay policy (optional; empty if relay disables discovery).
+- `POST /relay/a2a/attachments/upload?to=<node>&name=<filename>&mime=<mime>` — Upload a temporary attachment (≤ 8 MiB, 7-day TTL, bounded relay disk quota) scoped strictly to `(sender, recipient)`.
+- `GET /relay/a2a/attachments/{att_id}` — Download a temporary attachment (strictly restricted to the original `sender` or `recipient`).
 - WebSocket frames (over `/tunnel/ws`):
   - Relay → Bridge: `{"type": "a2a_deliver", "envelope": {...}}`
   - Bridge → Relay: `{"type": "a2a_ack", "ids": ["..."]}`

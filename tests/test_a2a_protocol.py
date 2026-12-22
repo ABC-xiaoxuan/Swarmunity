@@ -329,6 +329,163 @@ def test_agentic_unwrap_payload_not_hijacked_by_outer_status_envelope():
     assert _unwrap_payload(direct, expected_keys=("policy_passed", "for_user")) == direct
 
 
+def test_four_role_summary_template_perspective_and_compat(tmp_path: Path):
+    # Sender builds envelope with 4-role placeholders inside summary
+    env = build_envelope(
+        from_addr="swfly@pupla.fun",
+        to_addr="zassist@pupla.fun",
+        summary="{sender_assistant}代{sender}转告{recipient}：晚安，往后还有更多美好夜晚。",
+        body="小白你好，我是钟灵，我这边主人让我转告你们老板一句晚安。",
+        meta={"assistant_name": "钟灵", "recipient_assistant_name": "小白"},
+    )
+    # Wire summary MUST be plain text (zero raw braces leaked to older nodes)
+    assert "{" not in env["summary"]
+    assert "钟灵代swfly转告zassist" in env["summary"]
+    assert env["meta"]["summary_tpl"].startswith("{sender_assistant}代{sender}")
+
+    # Receiver perspective ("zassist" with assistant "小白")
+    class FakeBrand:
+        def __init__(self, name: str):
+            self._name = name
+
+        def get_config(self):
+            return {"name": self._name}
+
+    recv_mgr = a2a.A2AManager(
+        store_path=tmp_path / "recv.json",
+        brand_mgr=FakeBrand("小白"),
+        relay_cfg_fn=lambda: {"relay_url": "", "node_id": "zassist", "secret": ""},
+        enable_bg_sync=False,
+    )
+    recv_mgr.handle_inbound(env)
+    st_recv = recv_mgr.get_state()
+    recv_msg = st_recv["threads"][0]["messages"][0]
+    assert recv_msg["display_summary"] == "钟灵代swfly转告你：晚安，往后还有更多美好夜晚。"
+    assert st_recv["contacts"][0]["assistant_name"] == "钟灵"
+
+    # Setting a local-only contact alias immediately naturalizes perspective rendering
+    recv_mgr.set_contact("swfly", alias="某人")
+    st_aliased = recv_mgr.get_state()
+    assert st_aliased["threads"][0]["peer_alias"] == "某人"
+    assert st_aliased["threads"][0]["messages"][0]["display_summary"] == "钟灵代某人转告你：晚安，往后还有更多美好夜晚。"
+
+    # Sender perspective ("swfly" with assistant "钟灵")
+    send_mgr = a2a.A2AManager(
+        store_path=tmp_path / "send.json",
+        brand_mgr=FakeBrand("钟灵"),
+        relay_cfg_fn=lambda: {"relay_url": "", "node_id": "swfly", "secret": ""},
+        enable_bg_sync=False,
+    )
+    rendered_out, _ = send_mgr._render_message_summary(
+        {"direction": "out", "contact_key": "zassist", "envelope": env, "summary": env["summary"]},
+        peer_assistant_hint="小白",
+    )
+    assert rendered_out == "钟灵代你转告zassist：晚安，往后还有更多美好夜晚。"
+
+
+def test_auto_hops_decoupled_from_human_hop_and_get_thread(tmp_path: Path):
+    mgr = a2a.A2AManager(
+        store_path=tmp_path / "a2a.json",
+        relay_cfg_fn=lambda: {"relay_url": "", "node_id": "bob", "secret": ""},
+        enable_bg_sync=False,
+    )
+    # First inbound creates contact
+    env1 = build_envelope(from_addr="alice@relay.test", to_addr="bob@relay.test", thread_id="thr_long", hop=1, body="hi")
+    mgr.handle_inbound(env1)
+    mgr.set_contact("alice", reply_mode="auto_readonly")
+
+    # Even at hop=9 (long human chat!), meta.auto_hops=0 means human just spoke -> auto-reply IS allowed
+    env_human = build_envelope(
+        from_addr="alice@relay.test",
+        to_addr="bob@relay.test",
+        thread_id="thr_long",
+        hop=9,
+        max_hops=6,
+        body="manual follow up",
+        meta={"auto_hops": 0},
+    )
+    res_human = mgr.handle_inbound(env_human)
+    assert res_human["auto_reply_triggered"] is True
+
+    # Consecutive auto-reply at auto_hops=6 MUST still be blocked
+    env_auto_cap = build_envelope(
+        from_addr="alice@relay.test",
+        to_addr="bob@relay.test",
+        thread_id="thr_long",
+        hop=10,
+        max_hops=6,
+        body="auto loop",
+        meta={"auto_hops": 6},
+    )
+    res_cap = mgr.handle_inbound(env_auto_cap)
+    assert res_cap["auto_reply_triggered"] is False
+
+    # get_thread returns full thread messages
+    full = mgr.get_thread("thr_long", limit=50)
+    assert full["total_messages"] == 3
+    assert len(full["messages"]) == 3
+    assert full["last_auto_hops"] == 6
+
+
+def test_relay_a2a_attachments_acl_upload_download_and_stage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    cfg_file = tmp_path / "relay_server.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "nodes": [
+                    {"node_id": "alice", "access_password": "pw1", "tunnel_secret": "sec-alice"},
+                    {"node_id": "bob", "access_password": "pw2", "tunnel_secret": "sec-bob"},
+                    {"node_id": "charlie", "access_password": "pw3", "tunnel_secret": "sec-charlie"},
+                ],
+                "a2a": {"policy": "open", "relay_host": "relay.test"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ZHONGLING_RELAY_SERVER_CONFIG", str(cfg_file))
+    relay.relay_state._load_config()
+
+    client = TestClient(relay.app)
+    patch_bytes = b"diff --git a/foo.py b/foo.py\n+print('hello')\n"
+
+    # Alice uploads an attachment for Bob
+    r_up = client.post(
+        "/relay/a2a/attachments/upload?to=bob&name=fix.patch&mime=text/plain",
+        headers={"X-Swarmunity-Node": "alice", "X-Swarmunity-Secret": "sec-alice"},
+        content=patch_bytes,
+    )
+    assert r_up.status_code == 200
+    att = r_up.json()["attachment"]
+    assert att["name"] == "fix.patch"
+    assert att["size"] == len(patch_bytes)
+    assert len(att["sha256"]) == 64
+
+    # Bob (recipient) can download it
+    r_bob = client.get(
+        f"/relay/a2a/attachments/{att['id']}",
+        headers={"X-Swarmunity-Node": "bob", "X-Swarmunity-Secret": "sec-bob"},
+    )
+    assert r_bob.status_code == 200
+    assert r_bob.content == patch_bytes
+
+    # Charlie (unrelated third party) is strictly rejected with 403!
+    r_charlie = client.get(
+        f"/relay/a2a/attachments/{att['id']}",
+        headers={"X-Swarmunity-Node": "charlie", "X-Swarmunity-Secret": "sec-charlie"},
+    )
+    assert r_charlie.status_code == 403
+
+    # Local stage_attachment works and preserves filename
+    mgr = a2a.A2AManager(
+        store_path=tmp_path / "local_a2a.json",
+        relay_cfg_fn=lambda: {"relay_url": "", "node_id": "alice", "secret": ""},
+        enable_bg_sync=False,
+    )
+    staged = mgr.stage_attachment(patch_bytes, "../evil/fix.patch", "text/plain")
+    assert staged["name"] == "fix.patch"
+    assert Path(staged["path"]).read_bytes() == patch_bytes
+
+
 def test_unified_summary_body_and_compose_instruction(tmp_path: Path):
     # 1. Unified summary + body envelope mirrors audience for legacy SAP/1 peers & marks assistant authorship
     env = build_envelope(

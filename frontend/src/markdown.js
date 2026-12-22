@@ -1,5 +1,6 @@
 /* Guaranteed O(N) Markdown + KaTeX math renderer (zero catastrophic backtracking / ReDoS). */
 import katex from "katex";
+import { appUrl } from "./api.js";
 
 const KATEX_OPTS_INLINE = { displayMode: false, throwOnError: false, strict: "ignore", trust: false };
 const KATEX_OPTS_DISPLAY = { displayMode: true, throwOnError: false, strict: "ignore", trust: false };
@@ -250,6 +251,30 @@ export function esc(str) {
 }
 
 const POSIX_LOCAL_PATH_RE = /^\/(?:Users|home|Volumes|opt|srv|workspace|workspaces|projects|tmp|var|mnt|data|etc)\//i;
+const BLOCKED_LOCAL_PROXY_PORTS = new Set([3721, 3722]);
+
+function isRemoteBrowserOrigin() {
+  if (typeof window === "undefined" || !window.location) return false;
+  const host = String(window.location.hostname || "").toLowerCase();
+  return Boolean(host) && host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]";
+}
+
+function maybeRewriteLoopbackHttpUrl(url) {
+  if (!isRemoteBrowserOrigin() || !/^http:\/\//i.test(url)) return null;
+  try {
+    const parsed = new URL(url);
+    const host = String(parsed.hostname || "").toLowerCase();
+    if (host !== "127.0.0.1" && host !== "localhost" && host !== "0.0.0.0") return null;
+    const port = Number(parsed.port || 0);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535 || BLOCKED_LOCAL_PROXY_PORTS.has(port)) {
+      return null;
+    }
+    const pathname = parsed.pathname && parsed.pathname.startsWith("/") ? parsed.pathname : `/${parsed.pathname || ""}`;
+    return appUrl(`/api/local-proxy/${port}${pathname}${parsed.search || ""}${parsed.hash || ""}`);
+  } catch (_) {
+    return null;
+  }
+}
 
 function buildLinkHtml(rawUrl, renderedLabel, forceLocal = false, extraClass = "") {
   const url = String(rawUrl || "").trim();
@@ -257,6 +282,10 @@ function buildLinkHtml(rawUrl, renderedLabel, forceLocal = false, extraClass = "
   const cls = ["md-local-link", extraClass].filter(Boolean).join(" ");
   if (isLocal) {
     return `<a href="#" class="${cls}" data-local-url="${esc(url)}" title="点击打开（Shift+点击定位目录）：${esc(url)}">${renderedLabel}</a>`;
+  }
+  const proxiedLoopback = maybeRewriteLoopbackHttpUrl(url);
+  if (proxiedLoopback) {
+    return `<a href="${esc(proxiedLoopback)}" target="_blank" rel="noopener noreferrer" title="通过 Swarmunity 隧道远程打开本机服务：${esc(url)}">${renderedLabel}</a>`;
   }
   const safeUrl = /^(https?:|mailto:|\/)/i.test(url) ? url : "#";
   return `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`;

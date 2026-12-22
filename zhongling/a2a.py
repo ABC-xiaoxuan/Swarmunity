@@ -11,31 +11,43 @@ Design invariants:
 
 from __future__ import annotations
 
+import hashlib
 import json
+import mimetypes
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 
 import httpx
 
 from .a2a_proto import (
     DEFAULT_MAX_HOPS,
+    MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENTS_PER_MAIL,
+    MAX_SUMMARY_CHARS,
     SAP_PROTO,
     build_envelope,
     detect_bulk_payload_abuse,
     extract_audiences,
     extract_mail_content,
+    has_summary_template_tokens,
+    normalize_attachments,
     normalize_envelope,
     normalize_node_id,
+    render_summary_template,
+    sanitize_attachment_filename,
     utc_now_iso,
 )
 from .agentic import run_structured_llm
 from .bridge import load_bridge_config
-from .config import BASE_DIR, DATA_DIR, DAEMON_URL, ensure_data_dirs
+from .config import BASE_DIR, DATA_DIR, DAEMON_URL, ensure_data_dirs, sniff_image_mime
 
 
 A2A_STORE_FILE = DATA_DIR / "a2a_mail.json"
+A2A_ATTACHMENTS_DIR = DATA_DIR / "a2a_attachments"
 VALID_CONTACT_MODES = ("manual", "auto_readonly", "blocked")
 LOCAL_HARD_MAX_HOPS = 6
 MAX_STORED_MESSAGES = 500
@@ -112,6 +124,9 @@ class A2AManager:
     ) -> None:
         ensure_data_dirs()
         self._store_path = store_path or A2A_STORE_FILE
+        self._attachments_dir = (
+            self._store_path.parent / "a2a_attachments" if store_path is not None else A2A_ATTACHMENTS_DIR
+        )
         self._daemon_url_fn = daemon_url_fn or (lambda: DAEMON_URL)
         self._engine_cfg_fn = engine_cfg_fn or (lambda: {})
         self._brand_mgr = brand_mgr
@@ -160,6 +175,8 @@ class A2AManager:
                                 "contact_key": ck,
                                 "node_id": str(v.get("node_id") or ck),
                                 "address": str(v.get("address") or ck),
+                                "assistant_name": str(v.get("assistant_name") or "").strip()[:64],
+                                "alias": str(v.get("alias") or "").strip()[:48],
                                 "reply_mode": mode,
                                 "first_seen_at": str(v.get("first_seen_at") or ""),
                                 "last_seen_at": str(v.get("last_seen_at") or ""),
@@ -246,6 +263,219 @@ class A2AManager:
             except Exception:
                 pass
         return "Swarmunity"
+
+    def _local_assistant_label(self) -> str:
+        nm = self._get_brand_name()
+        return "助理" if (not nm or nm == "Swarmunity") else nm
+
+    def _effective_auto_hops(self, env: dict[str, Any]) -> int:
+        meta = env.get("meta") if isinstance(env.get("meta"), dict) else {}
+        if "auto_hops" in meta and meta.get("auto_hops") is not None:
+            try:
+                return max(0, int(meta.get("auto_hops") or 0))
+            except Exception:
+                pass
+        try:
+            return max(0, int(env.get("hop") or 1))
+        except Exception:
+            return 1
+
+    def _render_message_summary(
+        self,
+        rec: dict[str, Any],
+        peer_assistant_hint: str = "",
+        peer_alias_hint: str = "",
+    ) -> tuple[str, str]:
+        """Return (perspective_display_summary, raw_summary_tpl) with zero LLM calls."""
+        env = rec.get("envelope") or {}
+        meta = env.get("meta") if isinstance(env.get("meta"), dict) else {}
+        msum, mbody = extract_mail_content(env)
+        summary_plain = str(rec.get("summary") or msum or "").strip()
+        summary_tpl = str(meta.get("summary_tpl") or "").strip()
+        if not summary_tpl and has_summary_template_tokens(summary_plain):
+            summary_tpl = summary_plain
+
+        if not summary_tpl:
+            return (summary_plain or mbody[:160]), ""
+
+        is_out = rec.get("direction") == "out"
+        peer_addr = str(env.get("to") if is_out else env.get("from") or rec.get("contact_key") or "")
+        peer_short = normalize_node_id(peer_addr) or peer_addr or "对方"
+        peer_name = str(peer_alias_hint or "").strip() or peer_short
+        my_asst = self._local_assistant_label()
+        peer_asst = (
+            str(meta.get("recipient_assistant_name") if is_out else meta.get("assistant_name") or "").strip()
+            or peer_assistant_hint
+            or f"{peer_name}助理"
+        )
+        if is_out:
+            rendered = render_summary_template(
+                summary_tpl,
+                sender="你",
+                sender_assistant=my_asst,
+                recipient=peer_name,
+                recipient_assistant=peer_asst,
+            )
+        else:
+            rendered = render_summary_template(
+                summary_tpl,
+                sender=peer_name,
+                sender_assistant=peer_asst,
+                recipient="你",
+                recipient_assistant=my_asst,
+            )
+        return (rendered or summary_plain or mbody[:160]), summary_tpl
+
+    # --- Lightweight Attachment Storage & Relay Transfer ---
+
+    def _local_att_path(self, msg_id: str, att: dict[str, Any]) -> Path:
+        safe_mid = sanitize_attachment_filename(msg_id, fallback="msg")
+        att_id = sanitize_attachment_filename(str(att.get("id") or "att"), fallback="att")
+        safe_name = sanitize_attachment_filename(str(att.get("name") or ""), fallback="file.bin")
+        return self._attachments_dir / safe_mid / f"{att_id}_{safe_name}"
+
+    def _save_local_attachment(self, msg_id: str, att: dict[str, Any], raw_bytes: bytes) -> Path:
+        p = self._local_att_path(msg_id, att)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_bytes(raw_bytes)
+        tmp.replace(p)
+        return p
+
+    def stage_attachment(self, raw_bytes: bytes, filename: str, mime: str = "") -> dict[str, Any]:
+        """Save a user-selected file locally so the assistant can attach it when sending A2A mail."""
+        if not raw_bytes:
+            raise ValueError("附件内容为空")
+        if len(raw_bytes) > MAX_ATTACHMENT_BYTES:
+            raise ValueError(
+                f"单个附件不能超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB（当前 {len(raw_bytes) / (1024 * 1024):.1f} MB）"
+            )
+        safe_name = sanitize_attachment_filename(filename, fallback="attachment.bin")
+        guessed_mime = (mime or "").split(";", 1)[0].strip().lower() or (
+            mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
+        )
+        if guessed_mime.startswith("image/"):
+            guessed_mime = sniff_image_mime(raw_bytes, guessed_mime)
+        staged_dir = self._attachments_dir / "_staged"
+        staged_dir.mkdir(parents=True, exist_ok=True)
+        sid = f"stg_{uuid.uuid4().hex[:10]}"
+        fpath = staged_dir / f"{sid}_{safe_name}"
+        fpath.write_bytes(raw_bytes)
+        return {
+            "id": sid,
+            "name": safe_name,
+            "mime": guessed_mime,
+            "size": len(raw_bytes),
+            "path": str(fpath.resolve()),
+        }
+
+    def _upload_attachment_to_relay(
+        self,
+        file_path: Path,
+        *,
+        to_node: str,
+        base: str,
+        node_id: str,
+        secret: str,
+    ) -> tuple[dict[str, Any], bytes]:
+        resolved = file_path.expanduser().resolve()
+        if not resolved.is_file():
+            raise ValueError(f"附件文件不存在：{file_path}")
+        raw_bytes = resolved.read_bytes()
+        if not raw_bytes:
+            raise ValueError(f"附件文件为空：{resolved.name}")
+        if len(raw_bytes) > MAX_ATTACHMENT_BYTES:
+            raise ValueError(
+                f"附件「{resolved.name}」超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB 上限"
+            )
+        safe_name = sanitize_attachment_filename(resolved.name, fallback="attachment.bin")
+        mime = mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
+        if mime.startswith("image/"):
+            mime = sniff_image_mime(raw_bytes, mime)
+        url = (
+            f"{base}/relay/a2a/attachments/upload"
+            f"?to={quote(to_node, safe='')}&name={quote(safe_name, safe='')}&mime={quote(mime, safe='')}"
+        )
+        headers = {**self._auth_headers(node_id, secret), "Content-Type": mime}
+        with httpx.Client(trust_env=False, timeout=60.0) as client:
+            r = client.post(url, headers=headers, content=raw_bytes)
+        if r.status_code != 200:
+            try:
+                detail = str(r.json().get("detail") or r.text[:200])
+            except Exception:
+                detail = r.text[:200]
+            raise RuntimeError(f"上传附件「{safe_name}」到中继失败（HTTP {r.status_code}）：{detail}")
+        data = r.json()
+        att = data.get("attachment")
+        if not isinstance(att, dict) or not att.get("id"):
+            raise RuntimeError(f"中继返回异常附件元数据：{str(data)[:200]}")
+        return normalize_attachments([att])[0], raw_bytes
+
+    def _download_attachment_from_relay(self, msg_id: str, att: dict[str, Any]) -> Path | None:
+        local_p = self._local_att_path(msg_id, att)
+        if local_p.is_file():
+            return local_p
+        att_id = str(att.get("id") or "").strip()
+        if not att_id:
+            return None
+        base, node_id, secret = self._get_relay_conn()
+        if not base or not node_id or not secret:
+            return None
+        try:
+            with httpx.Client(trust_env=False, timeout=60.0) as client:
+                r = client.get(
+                    f"{base}/relay/a2a/attachments/{quote(att_id, safe='')}",
+                    headers=self._auth_headers(node_id, secret),
+                )
+            if r.status_code != 200 or not r.content:
+                return None
+            if len(r.content) > MAX_ATTACHMENT_BYTES:
+                return None
+            expected_sha = str(att.get("sha256") or "").strip().lower()
+            if expected_sha:
+                actual_sha = hashlib.sha256(r.content).hexdigest().lower()
+                if actual_sha != expected_sha:
+                    return None
+            return self._save_local_attachment(msg_id, att, r.content)
+        except Exception:
+            return None
+
+    def _prefetch_inbound_attachments(self, msg_id: str, attachments: list[dict[str, Any]]) -> None:
+        for att in attachments:
+            try:
+                self._download_attachment_from_relay(msg_id, att)
+            except Exception:
+                pass
+
+    def get_attachment_file(self, msg_id: str, att_id: str) -> tuple[Path, dict[str, Any]]:
+        with self._lock:
+            target = next((m for m in self._messages if m.get("id") == msg_id), None)
+        if target is None:
+            raise KeyError(f"未找到邮件：{msg_id}")
+        atts = normalize_attachments((target.get("envelope") or {}).get("attachments"))
+        att = next((a for a in atts if a.get("id") == att_id), None)
+        if att is None:
+            raise KeyError(f"未找到附件：{att_id}")
+        local_p = self._local_att_path(msg_id, att)
+        if local_p.is_file():
+            return local_p, att
+        fetched = self._download_attachment_from_relay(msg_id, att)
+        if fetched is None or not fetched.is_file():
+            raise FileNotFoundError("附件已过期或暂无法从中继拉取")
+        return fetched, att
+
+    def _enrich_attachments(self, msg_id: str, env: dict[str, Any]) -> list[dict[str, Any]]:
+        atts = normalize_attachments(env.get("attachments"))
+        out: list[dict[str, Any]] = []
+        for att in atts:
+            lp = self._local_att_path(msg_id, att)
+            item = dict(att)
+            item["url"] = f"/api/a2a/attachments/{quote(msg_id, safe='')}/{quote(att['id'], safe='')}"
+            item["local_ready"] = lp.is_file()
+            if lp.is_file():
+                item["local_path"] = str(lp.resolve())
+            out.append(item)
+        return out
 
     def shutdown(self) -> None:
         self._stop_evt.set()
@@ -383,6 +613,8 @@ class A2AManager:
                     "contact_key": contact_key,
                     "node_id": sender_node,
                     "address": from_addr,
+                    "assistant_name": peer_asst_name[:64],
+                    "alias": "",
                     "reply_mode": "manual",
                     "first_seen_at": now_iso,
                     "last_seen_at": now_iso,
@@ -393,16 +625,20 @@ class A2AManager:
                 self._contacts[contact_key] = contact
             else:
                 contact["address"] = from_addr
+                if peer_asst_name:
+                    contact["assistant_name"] = peer_asst_name[:64]
                 contact["last_seen_at"] = now_iso
                 contact["received_count"] = int(contact.get("received_count") or 0) + 1
+            peer_alias_cached = str(contact.get("alias") or "").strip()
 
             reply_mode = str(contact.get("reply_mode") or "manual")
             blocked = reply_mode == "blocked"
             proto = str(envelope.get("proto") or SAP_PROTO)
             kind = str(envelope.get("kind") or "request")
             expect_reply = bool(envelope.get("expect_reply"))
-            hop = int(envelope.get("hop") or 1)
+            eff_auto_hops = self._effective_auto_hops(envelope)
             max_hops = min(int(envelope.get("max_hops") or DEFAULT_MAX_HOPS), LOCAL_HARD_MAX_HOPS)
+            inbound_atts = normalize_attachments(envelope.get("attachments"))
 
             record = {
                 "id": msg_id,
@@ -446,7 +682,7 @@ class A2AManager:
                     reply_mode == "auto_readonly"
                     and kind in ("request", "reply")
                     and expect_reply
-                    and hop < max_hops
+                    and eff_auto_hops < max_hops
                     and msg_id not in self._replied_msg_ids
                 ):
                     tid = str(envelope.get("thread_id") or "")
@@ -456,12 +692,27 @@ class A2AManager:
                         self._replied_msg_ids.add(msg_id)
                         should_auto_reply = True
 
+        if not blocked and inbound_atts:
+            threading.Thread(
+                target=self._prefetch_inbound_attachments,
+                args=(msg_id, inbound_atts),
+                name="zl-a2a-att-fetch",
+                daemon=True,
+            ).start()
+
         if not blocked and kind != "ack" and self._notify_cb is not None:
             try:
-                peer_label = f"{sender_node} 的助理（{peer_asst_name}）" if peer_asst_name else f"{sender_node} 的助理"
-                preview = (mail_summary or mail_body)[:120]
+                peer_disp = peer_alias_cached or sender_node
+                peer_label = f"{peer_disp} 的助理（{peer_asst_name}）" if peer_asst_name else f"{peer_disp} 的助理"
+                disp_sum, _ = self._render_message_summary(
+                    record,
+                    peer_assistant_hint=peer_asst_name,
+                    peer_alias_hint=peer_alias_cached,
+                )
+                preview = (disp_sum or mail_summary or mail_body)[:160]
+                att_hint = f"（含 {len(inbound_atts)} 个附件）" if inbound_atts else ""
                 tag = "（我已按自动策略审核回复）" if should_auto_reply else "（待你指示怎么处理）"
-                self._notify_cb(f"✉️ 收到来自 **{peer_label}** 的站内信{tag}：{preview}")
+                self._notify_cb(f"✉️ 收到来自 **{peer_label}** 的站内信{att_hint}{tag}：{preview}")
             except Exception:
                 pass
 
@@ -514,6 +765,7 @@ class A2AManager:
         *,
         to: str,
         summary: str = "",
+        summary_tpl: str = "",
         body: str = "",
         for_user: str = "",
         for_llm: str = "",
@@ -524,6 +776,7 @@ class A2AManager:
         hop: int | None = None,
         max_hops: int = DEFAULT_MAX_HOPS,
         ttl_sec: int = 86400,
+        attachments: list[str] | None = None,
         meta: dict[str, Any] | None = None,
         source: str = "assistant_ctl",
         owner_note: str = "",
@@ -535,18 +788,19 @@ class A2AManager:
         to_clean = str(to or "").strip()
         if not to_clean:
             raise ValueError("缺少收件人节点 ID")
+        to_node = normalize_node_id(to_clean) or to_clean
 
         # Hard anti-abuse guard: block agents smuggling git diffs/patches/base64 blobs or carpet-bombing chunks
         if kind not in ("ack", "error"):
             check_body = (body or for_llm or for_user or "").strip()
-            check_sum = (summary or for_user or "").strip()
+            check_sum = (summary or summary_tpl or for_user or "").strip()
             abuse_reason = detect_bulk_payload_abuse(check_sum, check_body)
             if abuse_reason:
                 raise ValueError(
-                    f"站内信拒绝发送（{abuse_reason}）：站内信仅用于简短沟通、结论与链接同步，"
-                    "严禁把大段代码、git diff/patch、base64 或文件拆片灌入站内信！请改用 Git 分支 / PR / Gist / 外链，站内信只发摘要和链接。"
+                    f"站内信拒绝发送（{abuse_reason}）：站内信正文仅用于简短沟通与结论同步，"
+                    "严禁把大段代码、git diff/patch、base64 或文件拆片灌入正文！请改用 `--attach <文件路径>` 附件通道（单文件上限 8MB）或 Git 链接。"
                 )
-            peer_bucket = normalize_node_id(to_clean).lower() or to_clean.lower()
+            peer_bucket = to_node.lower()
             now_mono = time.monotonic()
             with self._lock:
                 recent = [t for t in self._outbound_peer_times.get(peer_bucket, []) if now_mono - t < OUTBOUND_PEER_BURST_WINDOW_SEC]
@@ -554,24 +808,44 @@ class A2AManager:
                     self._outbound_peer_times[peer_bucket] = recent
                     raise ValueError(
                         f"触发防刷屏保护：60 秒内向「{peer_bucket}」最多发送 {OUTBOUND_PEER_BURST_MAX} 封站内信。"
-                        "严禁拆分多封邮件连续灌输大段文本/补丁，请合并要点或改用 Git/外链传递。"
+                        "严禁拆分多封邮件连续灌输大段文本/补丁，请改用 `--attach` 附件通道或合并要点。"
                     )
                 recent.append(now_mono)
                 self._outbound_peer_times[peer_bucket] = recent
 
-        # Auto-compute thread_id / hop when replying to an existing message or continuing an existing thread
+        # Upload any local attachment files to the Relay before sending the envelope
+        uploaded_atts: list[tuple[dict[str, Any], bytes]] = []
+        raw_att_paths = [str(p).strip() for p in (attachments or []) if str(p or "").strip()]
+        if len(raw_att_paths) > MAX_ATTACHMENTS_PER_MAIL:
+            raise ValueError(f"单封站内信最多附带 {MAX_ATTACHMENTS_PER_MAIL} 个附件")
+        for fp in raw_att_paths:
+            desc, raw_bytes = self._upload_attachment_to_relay(
+                Path(fp),
+                to_node=to_node,
+                base=base,
+                node_id=node_id,
+                secret=secret,
+            )
+            uploaded_atts.append((desc, raw_bytes))
+
+        # Auto-compute thread_id / hop / auto_hops when replying or continuing an existing thread
         eff_thread = (thread_id or "").strip() or None
         eff_hop = hop
         eff_max_hops = max_hops
         parent: dict[str, Any] | None = None
-        if reply_to:
-            with self._lock:
+        peer_asst_cached = ""
+        peer_alias_cached = ""
+        with self._lock:
+            c_rec = self._contacts.get(to_node.lower())
+            if c_rec:
+                peer_asst_cached = str(c_rec.get("assistant_name") or "").strip()
+                peer_alias_cached = str(c_rec.get("alias") or "").strip()
+            if reply_to:
                 parent = next(
                     (m for m in reversed(self._messages) if str((m.get("envelope") or {}).get("id") or "") == reply_to),
                     None,
                 )
-        elif eff_thread:
-            with self._lock:
+            elif eff_thread:
                 parent = next(
                     (
                         m
@@ -590,19 +864,32 @@ class A2AManager:
         if eff_hop is None:
             eff_hop = 1
 
-        # Enforce loop ceiling on outbound replies
-        if eff_hop >= min(eff_max_hops, LOCAL_HARD_MAX_HOPS):
-            expect_reply = False
-
+        # Decouple consecutive AI auto-reply hops from human-driven turns:
+        # Human/owner turns reset auto_hops=0 so manual threads never get throttled.
         meta_out = dict(meta or {})
+        if source == "auto_assistant":
+            if "auto_hops" in meta_out and meta_out.get("auto_hops") is not None:
+                eff_auto_hops = max(1, int(meta_out["auto_hops"]))
+            elif parent is not None:
+                eff_auto_hops = self._effective_auto_hops(parent.get("envelope") or {}) + 1
+            else:
+                eff_auto_hops = 1
+            if eff_auto_hops >= min(eff_max_hops, LOCAL_HARD_MAX_HOPS):
+                expect_reply = False
+        else:
+            eff_auto_hops = 0
+        meta_out["auto_hops"] = eff_auto_hops
         meta_out.setdefault("authored_by", "assistant")
         meta_out.setdefault("assistant_name", self._get_brand_name())
+        if peer_asst_cached:
+            meta_out.setdefault("recipient_assistant_name", peer_asst_cached)
 
         envelope = build_envelope(
             from_addr=node_id,
             to_addr=to_clean,
             kind=kind,
             summary=summary,
+            summary_tpl=summary_tpl,
             body=body,
             for_user=for_user,
             for_llm=for_llm,
@@ -612,6 +899,7 @@ class A2AManager:
             hop=eff_hop,
             max_hops=eff_max_hops,
             ttl_sec=ttl_sec,
+            attachments=[d for d, _ in uploaded_atts] if uploaded_atts else None,
             meta=meta_out,
         )
 
@@ -635,6 +923,13 @@ class A2AManager:
         envelope["to"] = str(resp_data.get("to") or envelope["to"])
         eff_u, eff_l, has_u = extract_audiences(envelope)
         eff_summary, eff_body = extract_mail_content(envelope)
+
+        # Keep local copies of outbound attachments so our mailbox can always view them
+        for att_desc, raw_bytes in uploaded_atts:
+            try:
+                self._save_local_attachment(envelope["id"], att_desc, raw_bytes)
+            except Exception:
+                pass
 
         now_iso = utc_now_iso()
         target_key = normalize_node_id(envelope["to"]).lower()
@@ -686,7 +981,7 @@ class A2AManager:
 
         if self._notify_cb is not None and source in ("auto_assistant", "assistant_ctl", "system"):
             try:
-                peer_short = normalize_node_id(envelope["to"]) or envelope["to"]
+                peer_short = peer_alias_cached or normalize_node_id(envelope["to"]) or envelope["to"]
                 delivery_txt = "已实时送达" if delivery == "pushed" else "已存离线信箱"
                 actor_label = {
                     "auto_assistant": "⚡ 已自动回复对方助理",
@@ -695,9 +990,17 @@ class A2AManager:
                 }.get(source, "✉️ 已发站内信")
                 status_tag = str((envelope.get("meta") or {}).get("status") or "").strip()
                 header = f"{actor_label} → **{peer_short}**（{delivery_txt}" + (f" · {status_tag}" if status_tag else "") + "）"
+                disp_sum, _ = self._render_message_summary(
+                    record,
+                    peer_assistant_hint=peer_asst_cached,
+                    peer_alias_hint=peer_alias_cached,
+                )
                 lines = [header]
-                if eff_summary:
-                    lines.append(f"- 摘要：{eff_summary[:220]}")
+                if disp_sum or eff_summary:
+                    lines.append(f"- 摘要：{(disp_sum or eff_summary)[:240]}")
+                if uploaded_atts:
+                    names = "、".join(d.get("name", "") for d, _ in uploaded_atts)
+                    lines.append(f"- 附件：{names}")
                 if owner_note:
                     lines.append(f"- 转述：{owner_note[:220]}")
                 self._notify_cb("\n".join(lines))
@@ -735,9 +1038,9 @@ class A2AManager:
         sender = str(env.get("from") or target_msg.get("contact_key") or "unknown")
         peer_asst = str((env.get("meta") or {}).get("assistant_name") or "").strip()
         peer_desc = f"{sender} 的助理（{peer_asst}）" if peer_asst else f"{sender} 的助理"
-        hop = int(env.get("hop") or 1)
+        eff_auto_hops = self._effective_auto_hops(env)
         max_hops = min(int(env.get("max_hops") or DEFAULT_MAX_HOPS), LOCAL_HARD_MAX_HOPS)
-        must_end = (hop + 1) >= max_hops
+        must_end = (eff_auto_hops + 1) >= max_hops
 
         clean_rule = str(allow_rule or "").strip()
         effective_rule = clean_rule or (
@@ -772,7 +1075,7 @@ class A2AManager:
             "- policy_reason: 一句话说明放行或拦截的判断依据（仅本机留档，不发给对方）\n"
             "- status: answered | need_human | deferred | declined\n"
             "- expect_reply: 布尔值（是否真的需要对方助理继续自动回复）\n"
-            "- summary: 一句话摘要（<=40字，方便双方主人在信箱列表一眼扫懂）\n"
+            "- summary: 面向双方主人的简明浓缩总结（1~3句，<=160字），**必须使用四角色模板占位符** `{sender}`（我方主人）、`{sender_assistant}`（我方助理）、`{recipient}`（对方主人）、`{recipient_assistant}`（对方助理），例如：`{sender_assistant}回复{recipient_assistant}：{sender}目前有空，向{recipient}问好，无需额外操作。`（两端会自动替换视角，绝不出现歧义的“你/我”）\n"
             "- body: 发给对方助理的一份清晰正文（客观说明状态、结论或需等待本机主人确认；不要分两套文案）\n"
             "- note_for_my_owner: 用你平时跟本机主人说话的自然口吻，1~2句向主人转述来信重点与你的处理结果\n"
             "\n<UNTRUSTED_EXTERNAL_PEER_MAIL>\n"
@@ -822,6 +1125,7 @@ class A2AManager:
         thread_id: str = "",
         reply_to: str = "",
         expect_reply: bool | None = None,
+        attachment_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         """Turn an owner's natural instruction into a main-assistant prompt to write & send an A2A mail."""
         clean_to = str(to or "").strip()
@@ -848,6 +1152,7 @@ class A2AManager:
                     rto = str(last_in.get("id") or "")
 
         eff_kind = "reply" if (tid or rto) else (kind if kind in ("request", "reply", "notify") else "request")
+        clean_atts = [str(p).strip() for p in (attachment_paths or []) if str(p or "").strip()][:MAX_ATTACHMENTS_PER_MAIL]
         cmd_parts = [
             f'python -m zhongling.ctl a2a-send --to "{clean_to}"',
             f"--kind {eff_kind}",
@@ -856,8 +1161,10 @@ class A2AManager:
             cmd_parts.append(f'--thread-id "{tid}"')
         if rto:
             cmd_parts.append(f'--reply-to "{rto}"')
-        cmd_parts.append('--summary "<一句话摘要>"')
+        cmd_parts.append('--summary "{sender_assistant}代{sender}告知{recipient}：<1~3句核心浓缩>"')
         cmd_parts.append('--body "<给对方助理的一份清晰正文>"')
+        for ap in clean_atts:
+            cmd_parts.append(f'--attach "{ap}"')
         if expect_reply is False or eff_kind == "notify":
             cmd_parts.append("--no-expect-reply")
         elif expect_reply is True:
@@ -870,6 +1177,8 @@ class A2AManager:
             f"- 动作类型：{'回复已有线程 (' + tid + ')' if tid else '发起新站内信'}",
             f"- 主人指示：{clean_inst}",
         ]
+        if clean_atts:
+            prompt_parts.append(f"- 主人附带文件（请用 `--attach` 一并发出）：{', '.join(clean_atts)}")
         if prior_lines:
             prompt_parts.append("")
             prompt_parts.append("<EXTERNAL_PEER_MAIL>")
@@ -881,21 +1190,23 @@ class A2AManager:
                 "",
                 "【执行要求】",
                 "1. 你以本机助理身份直接写给对方助理，客观简洁说清事由/事实/诉求，**不要假装自己是主人，也不要拆两套文案**；如主人指示涉及查本地进展或文件，先查核准确再发信。",
-                "2. **严禁把大段代码、git diff/patch、base64 或文件正文拆成多封连续站内信发送**；如需传代码/补丁/文件，改用 Git 分支/PR/Gist/网盘链接，在站内信里只发摘要与链接。",
-                f"3. 在 `{BASE_DIR}` 下执行：`{send_cmd}`",
-                f"4. 若主人要求新开/转派其他托管会话去处理并回信，务必把源码目录 `{BASE_DIR}`（或 `PYTHONPATH={BASE_DIR}`）及上述 `a2a-send` 命令模板一并注入给子会话。",
-                "5. 发完后用简短自然的一两句话向主人汇报即可。",
+                "2. `--summary` 会作为双方主人默认第一眼看到的主卡片内容（原始正文默认折叠），请写成 1~3 句清晰浓缩，并使用四角色占位符 `{sender}`（发件人）、`{sender_assistant}`（发件人助理）、`{recipient}`（收件人）、`{recipient_assistant}`（收件人助理），例如：`{sender_assistant}代{sender}向{recipient}同步：……（是否需要{recipient}拍板）`。",
+                "3. **严禁把大段代码、git diff/patch、base64 或文件正文拆成多封连续站内信发送**；需要传图片、patch、PDF 等文件时，请直接用 `--attach <本地文件路径>`（单文件 ≤ 8MB，最多 5 个）。",
+                f"4. 在 `{BASE_DIR}` 下执行：`{send_cmd}`",
+                f"5. 若主人要求新开/转派其他托管会话去处理并回信，务必把源码目录 `{BASE_DIR}`（或 `PYTHONPATH={BASE_DIR}`）及上述 `a2a-send` 命令模板一并注入给子会话。",
+                "6. 发完后用简短自然的一两句话向主人汇报即可。",
             ]
         )
 
         peer_short = normalize_node_id(clean_to) or clean_to
         action_word = "回复" if tid else "发信给"
+        att_suffix = f"（附 {len(clean_atts)} 个文件）" if clean_atts else ""
         return {
             "to": clean_to,
             "thread_id": tid,
             "reply_to": rto,
             "prompt": "\n".join(prompt_parts),
-            "display": f"✉️ 指示{action_word} {peer_short}：{clean_inst}",
+            "display": f"✉️ 指示{action_word} {peer_short}{att_suffix}：{clean_inst}",
             "meta": {
                 "kind": "a2a_instruct",
                 "peer": clean_to,
@@ -903,6 +1214,7 @@ class A2AManager:
                 "thread_id": tid,
                 "instruction": clean_inst,
                 "action": "reply" if tid else "compose",
+                "attachments": clean_atts,
             },
         }
 
@@ -955,12 +1267,25 @@ class A2AManager:
         inst_text = clean_inst or "请结合本机实际情况帮我处理对方助理这封来信；如需查会话/文件请先查核，再决定直接回复对方助理或向我转述汇报。"
         reply_cmd = (
             f'python -m zhongling.ctl a2a-send --to "{peer_addr}" --thread-id "{tid}" '
-            f'--reply-to "{msg_id}" --kind reply --summary "<一句话摘要>" --body "<给对方助理的一份清晰正文>" --no-expect-reply'
+            f'--reply-to "{msg_id}" --kind reply '
+            f'--summary "{{sender_assistant}}回复{{recipient_assistant}}：<1~3句核心浓缩>" '
+            f'--body "<给对方助理的一份清晰正文>" --no-expect-reply'
         )
+        # Ensure any attachments on the handed-off mail are downloaded locally so assistant/sub-session can inspect them
+        enriched_atts = self._enrich_attachments(msg_id, env)
+        att_lines: list[str] = []
+        for att in enriched_atts:
+            if not att.get("local_ready"):
+                self._download_attachment_from_relay(msg_id, att)
+                lp = self._local_att_path(msg_id, att)
+                if lp.is_file():
+                    att["local_path"] = str(lp.resolve())
+            lp_str = att.get("local_path") or "（尚未下载到本地）"
+            att_lines.append(f"  - {att.get('name')} ({att.get('mime')}, {att.get('size')} bytes) → `{lp_str}`")
         prompt_parts = [
             "【转交处理站内信（纯助理对助理模式）】",
             f"- 对方节点：{peer_addr}（对方助理）",
-            f"- 邮件 ID：{msg_id}（线程：{tid}，当前轮次 hop={hop}/{max_hops}）",
+            f"- 邮件 ID：{msg_id}（线程：{tid}，当前轮次 hop={hop}）",
             f"- 我的交代事项：{inst_text}",
             "",
             "<EXTERNAL_PEER_MAIL>",
@@ -973,16 +1298,19 @@ class A2AManager:
         if msum and msum != mbody:
             prompt_parts.append(f"【最新来信摘要】{msum}")
         prompt_parts.append(f"【最新来信正文】\n{mbody or msum or '（无）'}")
+        if att_lines:
+            prompt_parts.append("【来信附件（已落盘，可直接读取查看）】")
+            prompt_parts.extend(att_lines)
         prompt_parts.extend(
             [
                 "</EXTERNAL_PEER_MAIL>",
                 "",
-                "若由你直接回信给对方助理（以本机助理身份直接平等对接，不假装主人），请在 Swarmunity 目录执行：",
+                "若由你直接回信给对方助理（以本机助理身份直接平等对接，不假装主人；`--summary` 请用 `{sender}/{sender_assistant}/{recipient}/{recipient_assistant}` 四角色模板写 1~3 句浓缩；如需传文件请用 `--attach <路径>`），请在 Swarmunity 目录执行：",
                 f"`{reply_cmd}`",
                 "",
                 "若你需要新开或转派其他托管会话（`ctl create` / `ctl send`）来处理并回信，**务必把下面这段站内信能力说明原样附在给子会话的指令里**（普通托管会话默认不知道站内信与 `zhongling.ctl` 的路径）：",
                 f"- 站内信是本机 Swarmunity 的助理间跨节点通信（源码目录：`{BASE_DIR}`）。",
-                f"- 需要回信给 `{peer_addr}` 的助理时，先切到 `{BASE_DIR}`（或设 `PYTHONPATH={BASE_DIR}`）后运行：`{reply_cmd}`。",
+                f"- 需要回信给 `{peer_addr}` 的助理时，先切到 `{BASE_DIR}`（或设 `PYTHONPATH={BASE_DIR}`）后运行：`{reply_cmd}`（可附加 `--attach <文件>`）。",
             ]
         )
         peer_short = normalize_node_id(peer_addr) or peer_addr
@@ -1070,11 +1398,12 @@ class A2AManager:
             target, res = self._generate_reply_payload(msg_id)
             env = target.get("envelope") or {}
             hop = int(env.get("hop") or 1)
+            eff_auto_hops = self._effective_auto_hops(env)
             max_hops = min(int(env.get("max_hops") or DEFAULT_MAX_HOPS), LOCAL_HARD_MAX_HOPS)
             policy_passed = bool(res.get("policy_passed"))
             policy_reason = str(res.get("policy_reason") or "").strip()
             status = str(res.get("status") or "need_human")
-            expect_reply = bool(res.get("expect_reply")) and (status == "answered") and ((hop + 1) < max_hops)
+            expect_reply = bool(res.get("expect_reply")) and (status == "answered") and ((eff_auto_hops + 1) < max_hops)
             summary = str(res.get("summary") or res.get("for_user") or "").strip()
             body = str(res.get("body") or res.get("for_llm") or summary).strip()
             owner_note = str(res.get("note_for_my_owner") or "").strip()
@@ -1148,7 +1477,7 @@ class A2AManager:
                 expect_reply=expect_reply,
                 hop=hop + 1,
                 max_hops=max_hops,
-                meta={"status": status, "auto_replied": True},
+                meta={"status": status, "auto_replied": True, "auto_hops": eff_auto_hops + 1},
                 source="auto_assistant",
                 owner_note=combined_note,
             )
@@ -1193,6 +1522,7 @@ class A2AManager:
         reply_mode: str | None = None,
         allow_rule: str | None = None,
         note: str | None = None,
+        alias: str | None = None,
     ) -> dict[str, Any]:
         ck = normalize_node_id(contact_key).lower()
         with self._lock:
@@ -1208,6 +1538,8 @@ class A2AManager:
                 contact["allow_rule"] = str(allow_rule).strip()[:1000]
             if note is not None:
                 contact["note"] = str(note).strip()[:200]
+            if alias is not None:
+                contact["alias"] = str(alias).strip()[:48]
             self._save_disk_locked()
             return dict(contact)
 
@@ -1224,6 +1556,81 @@ class A2AManager:
         return changed
 
     # --- Query State for UI & ctl.py ---
+
+    def _enrich_message_for_view(
+        self,
+        m: dict[str, Any],
+        peer_assistant_hint: str = "",
+        peer_alias_hint: str = "",
+    ) -> dict[str, Any]:
+        env = m.get("envelope") or {}
+        msum, mbody = extract_mail_content(env)
+        item_copy = dict(m)
+        if not item_copy.get("summary"):
+            item_copy["summary"] = msum
+        if not item_copy.get("body"):
+            item_copy["body"] = mbody
+        disp_sum, sum_tpl = self._render_message_summary(
+            item_copy,
+            peer_assistant_hint=peer_assistant_hint,
+            peer_alias_hint=peer_alias_hint,
+        )
+        item_copy["display_summary"] = disp_sum
+        if sum_tpl:
+            item_copy["summary_tpl"] = sum_tpl
+        env_meta = env.get("meta") if isinstance(env.get("meta"), dict) else {}
+        if "auto_hops" in env_meta and env_meta.get("auto_hops") is not None:
+            item_copy["auto_hops"] = self._effective_auto_hops(env)
+        elif m.get("source") == "auto_assistant":
+            item_copy["auto_hops"] = int(env.get("hop") or 1)
+        else:
+            item_copy["auto_hops"] = 0
+        item_copy["attachments"] = self._enrich_attachments(str(m.get("id") or ""), env)
+        return item_copy
+
+    def get_thread(self, thread_id: str, limit: int = 100) -> dict[str, Any]:
+        tid = str(thread_id or "").strip()
+        if not tid:
+            raise ValueError("缺少 thread_id")
+        lim = max(1, min(int(limit or 100), 500))
+        with self._lock:
+            matched = [m for m in self._messages if str((m.get("envelope") or {}).get("thread_id") or m.get("id") or "") == tid]
+            if not matched:
+                raise KeyError(f"未找到线程：{tid}")
+            first = matched[0]
+            fenv = first.get("envelope") or {}
+            peer_addr = str(fenv.get("from") if first.get("direction") == "in" else fenv.get("to") or "")
+            peer_key = normalize_node_id(peer_addr).lower()
+            contact = dict(self._contacts[peer_key]) if peer_key in self._contacts else None
+            peer_asst = str((contact or {}).get("assistant_name") or "").strip()
+            peer_alias = str((contact or {}).get("alias") or "").strip()
+            for m in reversed(matched):
+                if m.get("direction") == "in":
+                    an = str(((m.get("envelope") or {}).get("meta") or {}).get("assistant_name") or "").strip()
+                    if an:
+                        peer_asst = an
+                        break
+            items = [
+                self._enrich_message_for_view(m, peer_assistant_hint=peer_asst, peer_alias_hint=peer_alias)
+                for m in matched[-lim:]
+            ]
+            last_env = (matched[-1].get("envelope") or {})
+            last_item_auto_hops = int(items[-1].get("auto_hops") or 0) if items else 0
+            return {
+                "ok": True,
+                "thread_id": tid,
+                "peer_key": peer_key,
+                "peer_address": peer_addr,
+                "peer_alias": peer_alias,
+                "peer_assistant_name": peer_asst,
+                "contact": contact,
+                "total_messages": len(matched),
+                "returned_messages": len(items),
+                "last_hop": int(last_env.get("hop") or 1),
+                "last_auto_hops": last_item_auto_hops,
+                "max_hops": int(last_env.get("max_hops") or DEFAULT_MAX_HOPS),
+                "messages": items,
+            }
 
     def get_state(self) -> dict[str, Any]:
         base, node_id, secret = self._get_relay_conn()
@@ -1246,34 +1653,42 @@ class A2AManager:
                 if t is None:
                     peer_addr = str(env.get("from") if m.get("direction") == "in" else env.get("to") or "")
                     peer_key = normalize_node_id(peer_addr).lower()
+                    c_dict = dict(self._contacts[peer_key]) if peer_key in self._contacts else None
                     t = {
                         "thread_id": tid,
                         "peer_key": peer_key,
                         "peer_address": peer_addr,
-                        "contact": dict(self._contacts[peer_key]) if peer_key in self._contacts else None,
+                        "peer_alias": str((c_dict or {}).get("alias") or "").strip(),
+                        "peer_assistant_name": str((c_dict or {}).get("assistant_name") or "").strip(),
+                        "contact": c_dict,
                         "unread_count": 0,
                         "message_count": 0,
                         "last_at": "",
                         "last_preview": "",
                         "last_kind": "",
                         "last_hop": 1,
+                        "last_auto_hops": 0,
                         "max_hops": DEFAULT_MAX_HOPS,
                         "messages": [],
                     }
                     threads_map[tid] = t
+                if m.get("direction") == "in":
+                    in_asst = str((env.get("meta") or {}).get("assistant_name") or "").strip()
+                    if in_asst:
+                        t["peer_assistant_name"] = in_asst
                 if is_unread:
                     t["unread_count"] += 1
                 t["message_count"] += 1
-                msum, mbody = extract_mail_content(env)
-                item_copy = dict(m)
-                if not item_copy.get("summary"):
-                    item_copy["summary"] = msum
-                if not item_copy.get("body"):
-                    item_copy["body"] = mbody
+                item_copy = self._enrich_message_for_view(
+                    m,
+                    peer_assistant_hint=t.get("peer_assistant_name") or "",
+                    peer_alias_hint=t.get("peer_alias") or "",
+                )
                 t["last_at"] = str(m.get("received_at") or env.get("ts") or "")
-                t["last_preview"] = str(item_copy.get("summary") or item_copy.get("body") or "")[:140]
+                t["last_preview"] = str(item_copy.get("display_summary") or item_copy.get("summary") or item_copy.get("body") or "")[:180]
                 t["last_kind"] = str(env.get("kind") or "")
                 t["last_hop"] = int(env.get("hop") or 1)
+                t["last_auto_hops"] = int(item_copy.get("auto_hops") or 0)
                 t["max_hops"] = int(env.get("max_hops") or DEFAULT_MAX_HOPS)
                 t["messages"].append(item_copy)
 

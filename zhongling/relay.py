@@ -39,12 +39,15 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .a2a_proto import (
+    ATTACHMENT_TTL_SEC,
+    MAX_ATTACHMENT_BYTES,
     MAX_ENVELOPE_BYTES,
     detect_bulk_payload_abuse,
     extract_mail_content,
     format_address,
     normalize_envelope,
     parse_address,
+    sanitize_attachment_filename,
 )
 from .config import BASE_DIR, WEB_DIR
 
@@ -122,6 +125,10 @@ class _RelayState:
         self._a2a_lock = threading.Lock()
         self.a2a_mailbox: dict[str, list[dict[str, Any]]] = {}
         self.a2a_mailbox_path: Path = BASE_DIR / "data" / "relay_a2a_mailbox.json"
+        self.a2a_attachments_dir: Path = BASE_DIR / "data" / "relay_a2a_attachments"
+        self.a2a_attachments_index: dict[str, dict[str, Any]] = {}
+        self.a2a_attachments_max_total_bytes: int = 256 * 1024 * 1024
+        self.a2a_upload_times: dict[str, list[float]] = {}
         self._load_config()
 
     def get_cached_dist(self, node_id: str, subpath: str) -> tuple[str, bytes] | None:
@@ -263,9 +270,12 @@ class _RelayState:
                             self.a2a_allowlist.add((a, b))
         if self.config_path is not None:
             self.a2a_mailbox_path = self.config_path.parent / "relay_a2a_mailbox.json"
+            self.a2a_attachments_dir = self.config_path.parent / "relay_a2a_attachments"
         else:
             self.a2a_mailbox_path = BASE_DIR / "data" / "relay_a2a_mailbox.json"
+            self.a2a_attachments_dir = BASE_DIR / "data" / "relay_a2a_attachments"
         self._load_a2a_mailbox()
+        self._load_a2a_attachments()
 
     def _load_a2a_mailbox(self) -> None:
         with self._a2a_lock:
@@ -380,6 +390,140 @@ class _RelayState:
                     self.a2a_mailbox.pop(node_id, None)
                 self._save_a2a_mailbox_locked()
             return removed
+
+    def _attachments_index_path(self) -> Path:
+        return self.a2a_attachments_dir / "index.json"
+
+    def _load_a2a_attachments(self) -> None:
+        with self._a2a_lock:
+            self.a2a_attachments_index.clear()
+            idx_path = self._attachments_index_path()
+            if not idx_path.is_file():
+                return
+            try:
+                raw = json.loads(idx_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for aid, entry in raw.items():
+                        if isinstance(entry, dict) and entry.get("id"):
+                            self.a2a_attachments_index[str(aid)] = entry
+            except Exception:
+                self.a2a_attachments_index.clear()
+            self._prune_a2a_attachments_locked()
+
+    def _save_a2a_attachments_locked(self) -> None:
+        try:
+            self.a2a_attachments_dir.mkdir(parents=True, exist_ok=True)
+            idx_path = self._attachments_index_path()
+            tmp = idx_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.a2a_attachments_index, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(idx_path)
+        except Exception:
+            pass
+
+    def _prune_a2a_attachments_locked(self, reserve_bytes: int = 0) -> None:
+        now = time.time()
+        changed = False
+        for aid in list(self.a2a_attachments_index.keys()):
+            entry = self.a2a_attachments_index[aid]
+            blob = self.a2a_attachments_dir / f"{aid}.bin"
+            if float(entry.get("expires_at") or 0) <= now or not blob.is_file():
+                self.a2a_attachments_index.pop(aid, None)
+                try:
+                    if blob.is_file():
+                        blob.unlink()
+                except Exception:
+                    pass
+                changed = True
+
+        total = sum(int(e.get("size") or 0) for e in self.a2a_attachments_index.values())
+        if total + reserve_bytes > self.a2a_attachments_max_total_bytes:
+            oldest = sorted(
+                self.a2a_attachments_index.items(),
+                key=lambda kv: float(kv[1].get("created_at") or 0),
+            )
+            for aid, entry in oldest:
+                if total + reserve_bytes <= self.a2a_attachments_max_total_bytes:
+                    break
+                self.a2a_attachments_index.pop(aid, None)
+                total -= int(entry.get("size") or 0)
+                blob = self.a2a_attachments_dir / f"{aid}.bin"
+                try:
+                    if blob.is_file():
+                        blob.unlink()
+                except Exception:
+                    pass
+                changed = True
+        if changed:
+            self._save_a2a_attachments_locked()
+
+    def check_a2a_upload_rate_limit(self, sender_node: str) -> bool:
+        now = time.time()
+        with self._a2a_lock:
+            win = [t for t in self.a2a_upload_times.get(sender_node, []) if now - t < 60.0]
+            if len(win) >= 15:
+                self.a2a_upload_times[sender_node] = win
+                return False
+            win.append(now)
+            self.a2a_upload_times[sender_node] = win
+            return True
+
+    def store_a2a_attachment(
+        self,
+        *,
+        sender_node: str,
+        recipient_node: str,
+        filename: str,
+        mime: str,
+        raw_bytes: bytes,
+    ) -> dict[str, Any]:
+        att_id = f"att_{uuid.uuid4().hex[:16]}"
+        safe_name = sanitize_attachment_filename(filename, fallback=f"{att_id}.bin")
+        clean_mime = (mime or "application/octet-stream").split(";", 1)[0].strip().lower()[:128]
+        if "/" not in clean_mime:
+            clean_mime = "application/octet-stream"
+        sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        now = time.time()
+        with self._a2a_lock:
+            self._prune_a2a_attachments_locked(reserve_bytes=len(raw_bytes))
+            self.a2a_attachments_dir.mkdir(parents=True, exist_ok=True)
+            blob = self.a2a_attachments_dir / f"{att_id}.bin"
+            tmp = blob.with_suffix(".tmp")
+            tmp.write_bytes(raw_bytes)
+            tmp.replace(blob)
+            entry = {
+                "id": att_id,
+                "sender": sender_node,
+                "recipient": recipient_node,
+                "name": safe_name,
+                "mime": clean_mime,
+                "size": len(raw_bytes),
+                "sha256": sha256,
+                "created_at": now,
+                "expires_at": now + ATTACHMENT_TTL_SEC,
+            }
+            self.a2a_attachments_index[att_id] = entry
+            self._save_a2a_attachments_locked()
+            return {
+                "id": att_id,
+                "name": safe_name,
+                "mime": clean_mime,
+                "size": len(raw_bytes),
+                "sha256": sha256,
+            }
+
+    def get_a2a_attachment(self, att_id: str, requester_node: str) -> tuple[Path, dict[str, Any]]:
+        clean_id = str(att_id or "").strip()
+        with self._a2a_lock:
+            self._prune_a2a_attachments_locked()
+            entry = self.a2a_attachments_index.get(clean_id)
+            if entry is None:
+                raise FileNotFoundError("附件不存在或已过期")
+            if requester_node not in (entry.get("sender"), entry.get("recipient")):
+                raise PermissionError("无权访问该附件")
+            blob = self.a2a_attachments_dir / f"{clean_id}.bin"
+            if not blob.is_file():
+                raise FileNotFoundError("附件文件已清理")
+            return blob, dict(entry)
 
     def list_a2a_peers(self, node_id: str) -> list[dict[str, Any]]:
         if not self.a2a_allow_peer_discovery or self.a2a_policy == "disabled":
@@ -883,6 +1027,62 @@ async def relay_a2a_peers(request: Request):
         "policy": relay_state.a2a_policy,
         "peers": relay_state.list_a2a_peers(nid),
     }
+
+
+@app.post("/relay/a2a/attachments/upload")
+async def relay_a2a_attachment_upload(request: Request):
+    sender_node = _require_a2a_node(request)
+    raw_to = str(request.query_params.get("to") or "").strip()
+    to_node, to_host = parse_address(raw_to)
+    if not to_node or to_node not in relay_state.nodes:
+        raise HTTPException(status_code=404, detail=f"未找到目标节点「{to_node or raw_to}」")
+    if to_host and relay_state.a2a_relay_host and to_host != relay_state.a2a_relay_host:
+        raise HTTPException(status_code=400, detail=f"当前中继不支持跨站上传附件到「{to_host}」")
+    if to_node == sender_node:
+        raise HTTPException(status_code=400, detail="不能给自己上传外联附件")
+    if not relay_state.check_a2a_allowed(sender_node, to_node):
+        raise HTTPException(status_code=403, detail=f"中继策略不允许「{sender_node}」向「{to_node}」发送附件")
+    if not relay_state.check_a2a_upload_rate_limit(sender_node):
+        raise HTTPException(status_code=429, detail="附件上传过于频繁，请稍后再试")
+
+    raw_bytes = await request.body()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="附件内容为空")
+    if len(raw_bytes) > MAX_ATTACHMENT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"单个附件不能超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB",
+        )
+    filename = str(request.query_params.get("name") or "attachment.bin")
+    mime = str(request.query_params.get("mime") or request.headers.get("content-type") or "application/octet-stream")
+    desc = relay_state.store_a2a_attachment(
+        sender_node=sender_node,
+        recipient_node=to_node,
+        filename=filename,
+        mime=mime,
+        raw_bytes=raw_bytes,
+    )
+    return {"ok": True, "attachment": desc}
+
+
+@app.get("/relay/a2a/attachments/{att_id}")
+async def relay_a2a_attachment_download(att_id: str, request: Request):
+    nid = _require_a2a_node(request)
+    try:
+        blob, entry = relay_state.get_a2a_attachment(att_id, nid)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return FileResponse(
+        str(blob),
+        media_type=str(entry.get("mime") or "application/octet-stream"),
+        filename=str(entry.get("name") or f"{att_id}.bin"),
+        headers={
+            "Cache-Control": "private, max-age=3600",
+            "X-Attachment-Sha256": str(entry.get("sha256") or ""),
+        },
+    )
 
 
 @app.get("/relay/health")

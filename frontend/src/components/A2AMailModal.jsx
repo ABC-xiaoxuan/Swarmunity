@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { api, fmtRelative, getBrandAssets } from "../api";
+import { api, appUrl, fmtRelative, getBrandAssets } from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useIsMobile } from "../hooks/useMediaQuery";
 import { renderMarkdown } from "../markdown";
@@ -49,21 +49,46 @@ const ACTOR_LABELS = {
   system: "⚙️ 协议系统",
 };
 
+const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+const MAX_ATTACHMENTS_PER_MAIL = 5;
+
 function shortPeerName(addr) {
   const s = String(addr || "").trim();
   return s.split("@")[0] || s || "外部节点";
+}
+
+function fmtBytes(n) {
+  const num = Number(n || 0);
+  if (num < 1024) return `${num} B`;
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+  return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function isImageMime(mime) {
+  return /^image\/(png|jpeg|jpg|webp|gif)$/i.test(String(mime || ""));
 }
 
 function getUnifiedBody(m) {
   return String(m?.body || m?.for_llm || m?.for_user || m?.summary || "").trim();
 }
 
-function getDistinctSummary(m, body) {
-  const s = String(m?.summary || "").trim();
-  if (!s || !body) return "";
-  if (s === body) return "";
-  if (body.length <= s.length + 12 && body.startsWith(s.replace(/…$/, ""))) return "";
-  return s;
+function getPrimarySummary(m, body) {
+  const disp = String(m?.display_summary || m?.summary || "").trim();
+  if (disp) return disp;
+  if (!body) return "（空内容）";
+  const flat = body.replace(/\s+/g, " ").trim();
+  return flat.length > 180 ? `${flat.slice(0, 179)}…` : flat;
+}
+
+function hasExpandableRawBody(summary, body) {
+  const b = String(body || "").trim();
+  if (!b) return false;
+  const s = String(summary || "").trim();
+  if (!s) return false;
+  if (b === s) return false;
+  const sNorm = s.replace(/…$/, "").trim();
+  if (b.length <= sNorm.length + 16 && b.startsWith(sNorm)) return false;
+  return true;
 }
 
 /** Block .md-local-link clicks inside external peer mail so peer machine paths never call /api/fs/open. */
@@ -102,15 +127,23 @@ export function A2AMailModal({
   const [newKind, setNewKind] = useState("request");
   const [newInstruction, setNewInstruction] = useState("");
   const [newExpectReply, setNewExpectReply] = useState(true);
+  const [newAttachments, setNewAttachments] = useState([]);
+  const [uploadingAtt, setUploadingAtt] = useState(false);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
+  const composeFileRef = useRef(null);
 
   // Instruction-driven thread reply state
   const [replyInstruction, setReplyInstruction] = useState("");
   const [replyExpectReply, setReplyExpectReply] = useState(false);
   const [replyTargetMsgId, setReplyTargetMsgId] = useState("");
+  const [replyAttachments, setReplyAttachments] = useState([]);
   const replyInputRef = useRef(null);
+  const replyFileRef = useRef(null);
   const msgScrollRef = useRef(null);
+
+  // Per-message expanded raw body state (raw assistant body is collapsed by default)
+  const [expandedBodyIds, setExpandedBodyIds] = useState({});
 
   // Per-message handoff state
   const [handoffMsgId, setHandoffMsgId] = useState("");
@@ -120,11 +153,22 @@ export function A2AMailModal({
 
   const [updatingContact, setUpdatingContact] = useState("");
   const [ruleDrafts, setRuleDrafts] = useState({});
+  const [aliasDrafts, setAliasDrafts] = useState({});
+  const [editingHeaderAlias, setEditingHeaderAlias] = useState(false);
+  const [headerAliasDraft, setHeaderAliasDraft] = useState("");
   const backdropHandlers = useBackdropClose(onClose);
 
   const threads = a2aState?.threads || [];
   const contacts = a2aState?.contacts || [];
   const activityLog = a2aState?.activity_log || [];
+
+  const contactAliasMap = useMemo(() => {
+    const map = new Map();
+    for (const c of contacts) {
+      if (c?.contact_key && c?.alias) map.set(String(c.contact_key).toLowerCase(), String(c.alias).trim());
+    }
+    return map;
+  }, [contacts]);
 
   const peerOnlineMap = useMemo(() => {
     const map = new Map();
@@ -138,7 +182,7 @@ export function A2AMailModal({
     const q = searchQuery.trim().toLowerCase();
     if (!q) return threads;
     return threads.filter((t) => {
-      const hay = `${t.peer_key || ""} ${t.peer_address || ""} ${t.last_preview || ""}`.toLowerCase();
+      const hay = `${t.peer_alias || ""} ${t.peer_key || ""} ${t.peer_address || ""} ${t.last_preview || ""}`.toLowerCase();
       return hay.includes(q);
     });
   }, [threads, searchQuery]);
@@ -166,8 +210,12 @@ export function A2AMailModal({
     const lastIn = [...(activeThread.messages || [])].reverse().find((m) => m.direction === "in");
     setReplyTargetMsgId(lastIn?.id || "");
     setReplyInstruction("");
+    setReplyAttachments([]);
     setReplyExpectReply(Boolean(lastIn?.draft?.expect_reply));
     setHandoffMsgId("");
+    setExpandedBodyIds({});
+    setEditingHeaderAlias(false);
+    setHeaderAliasDraft(String(activeThread.peer_alias || ""));
     if (replyInputRef.current) {
       replyInputRef.current.style.height = "auto";
     }
@@ -217,6 +265,90 @@ export function A2AMailModal({
     }
   };
 
+  const stageSelectedFiles = async (fileList, currentList, setList) => {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    if (currentList.length + files.length > MAX_ATTACHMENTS_PER_MAIL) {
+      toast?.(`单封邮件最多附带 ${MAX_ATTACHMENTS_PER_MAIL} 个文件`, "warn");
+      return;
+    }
+    setUploadingAtt(true);
+    try {
+      const added = [];
+      for (const f of files) {
+        if (f.size > MAX_ATTACHMENT_BYTES) {
+          toast?.(`「${f.name}」超过 8MB 上限，已跳过`, "warn");
+          continue;
+        }
+        const res = await fetch(
+          appUrl(`/api/a2a/attachments/stage?name=${encodeURIComponent(f.name || "attachment.bin")}`),
+          {
+            method: "POST",
+            headers: { "Content-Type": f.type || "application/octet-stream" },
+            body: f,
+          }
+        );
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(errData.detail || `上传失败 (${res.status})`);
+        }
+        const data = await res.json();
+        if (data?.attachment) added.push(data.attachment);
+      }
+      if (added.length) {
+        setList((prev) => [...prev, ...added].slice(0, MAX_ATTACHMENTS_PER_MAIL));
+        toast?.(`📎 已添加 ${added.length} 个附件`);
+      }
+    } catch (err) {
+      toast?.(`添加附件失败：${err.message}`, "error");
+    } finally {
+      setUploadingAtt(false);
+    }
+  };
+
+  const toggleRawBody = (msgId) => {
+    setExpandedBodyIds((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
+  };
+
+  const renderAttachmentStrip = (attachments) => {
+    if (!Array.isArray(attachments) || attachments.length === 0) return null;
+    return (
+      <div className="a2a-att-strip">
+        {attachments.map((att) => {
+          const url = appUrl(att.url || "");
+          if (isImageMime(att.mime)) {
+            return (
+              <a
+                key={att.id}
+                href={url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="a2a-att-img-card"
+                title={`${att.name} (${fmtBytes(att.size)}) — 点击查看大图`}
+              >
+                <img src={url} alt={att.name} loading="lazy" />
+                <span className="a2a-att-img-cap">{att.name}</span>
+              </a>
+            );
+          }
+          return (
+            <a
+              key={att.id}
+              href={`${url}?download=1`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="a2a-att-file-chip"
+              title={`下载 ${att.name} (${fmtBytes(att.size)})`}
+            >
+              <span>📎 {att.name}</span>
+              <span className="a2a-att-size">{fmtBytes(att.size)}</span>
+            </a>
+          );
+        })}
+      </div>
+    );
+  };
+
   const handleInstructCompose = async (e) => {
     e?.preventDefault?.();
     if (sendingRef.current) return;
@@ -238,9 +370,11 @@ export function A2AMailModal({
           kind: newKind,
           instruction: newInstruction.trim(),
           expect_reply: newKind === "notify" ? false : newExpectReply,
+          attachments: newAttachments.map((a) => a.path).filter(Boolean),
         }),
       });
       setNewInstruction("");
+      setNewAttachments([]);
       toast?.(`✨ 已交代${assistantLabel}发信，正在打开对话…`);
       onHandoffToAssistant?.(res.chat);
     } catch (err) {
@@ -270,9 +404,11 @@ export function A2AMailModal({
           reply_to: replyTargetMsgId || undefined,
           instruction: replyInstruction.trim(),
           expect_reply: replyExpectReply,
+          attachments: replyAttachments.map((a) => a.path).filter(Boolean),
         }),
       });
       setReplyInstruction("");
+      setReplyAttachments([]);
       if (replyInputRef.current) replyInputRef.current.style.height = "auto";
       toast?.(`✨ 已交代${assistantLabel}回复，正在打开对话…`);
       onHandoffToAssistant?.(res.chat);
@@ -336,6 +472,24 @@ export function A2AMailModal({
       toast?.(`🛡️ 已保存 ${contactKey} 的自动放行标准`);
     } catch (err) {
       toast?.(`保存放行标准失败：${err.message}`, "error");
+    } finally {
+      setUpdatingContact("");
+    }
+  };
+
+  const handleSaveAlias = async (contactKey, aliasText) => {
+    setUpdatingContact(contactKey);
+    const clean = String(aliasText || "").trim();
+    try {
+      await api(`/api/a2a/contacts/${encodeURIComponent(contactKey)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ alias: clean }),
+      });
+      setEditingHeaderAlias(false);
+      await onRefreshA2A?.();
+      toast?.(clean ? `🏷️ 已将 ${contactKey} 备注为「${clean}」` : `已清除 ${contactKey} 的本地别名`);
+    } catch (err) {
+      toast?.(`保存别名失败：${err.message}`, "error");
     } finally {
       setUpdatingContact("");
     }
@@ -406,7 +560,9 @@ export function A2AMailModal({
                         title={online ? "对方在线" : "对方离线"}
                       />
                     )}
-                    <span className="a2a-thread-peer-name">{t.peer_key}</span>
+                    <span className="a2a-thread-peer-name" title={t.peer_address || t.peer_key}>
+                      {t.peer_alias || t.peer_key}
+                    </span>
                     <span>· {t.message_count} 条</span>
                   </span>
                   <span className="a2a-thread-right">
@@ -429,6 +585,7 @@ export function A2AMailModal({
   const renderThreadDetail = () => {
     if (!activeThread) return null;
     const peerShort = shortPeerName(activeThread.peer_address || activeThread.peer_key);
+    const peerName = String(activeThread.peer_alias || "").trim() || peerShort;
     const peerOnline = peerOnlineMap.get(String(activeThread.peer_key || "").toLowerCase());
     return (
       <div className="a2a-detail-pane">
@@ -449,10 +606,75 @@ export function A2AMailModal({
                 title={peerOnline ? "对方在线" : "对方离线"}
               />
             )}
-            <strong className="a2a-detail-peer">{activeThread.peer_address || activeThread.peer_key}</strong>
-            <span className="a2a-hop-pill" title="当前对话轮次 / 上限">
-              {activeThread.last_hop}/{activeThread.max_hops}
+            {editingHeaderAlias && activeThread.contact ? (
+              <form
+                className="a2a-alias-inline-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleSaveAlias(activeThread.contact.contact_key, headerAliasDraft);
+                }}
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  maxLength={48}
+                  className="a2a-alias-inline-input"
+                  value={headerAliasDraft}
+                  onChange={(e) => setHeaderAliasDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.stopPropagation();
+                      setEditingHeaderAlias(false);
+                    }
+                  }}
+                  placeholder={`给 ${peerShort} 起个别名（留空恢复）`}
+                />
+                <button
+                  type="submit"
+                  className="btn btn-xs btn-primary"
+                  disabled={updatingContact === activeThread.contact.contact_key}
+                >
+                  保存
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={() => setEditingHeaderAlias(false)}
+                >
+                  取消
+                </button>
+              </form>
+            ) : (
+              <>
+                <strong className="a2a-detail-peer" title={activeThread.peer_address || activeThread.peer_key}>
+                  {activeThread.peer_alias ? activeThread.peer_alias : activeThread.peer_address || activeThread.peer_key}
+                </strong>
+                {activeThread.peer_alias && (
+                  <span className="a2a-sub-hint mono">{peerShort}</span>
+                )}
+                {activeThread.contact && (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost a2a-alias-edit-btn"
+                    title="设置本地别名（仅本机展示，不发给对方）"
+                    onClick={() => {
+                      setHeaderAliasDraft(String(activeThread.peer_alias || ""));
+                      setEditingHeaderAlias(true);
+                    }}
+                  >
+                    ✎
+                  </button>
+                )}
+              </>
+            )}
+            <span className="a2a-hop-pill" title="该线程消息总数">
+              共 {activeThread.message_count || (activeThread.messages || []).length} 条
             </span>
+            {activeThread.last_auto_hops > 0 && (
+              <span className="a2a-hop-pill" title="连续自动回复轮次 / 防循环上限（真人介入自动清零）">
+                ⚡ 自动 {activeThread.last_auto_hops}/{activeThread.max_hops}
+              </span>
+            )}
           </div>
           {activeThread.contact ? (
             <label className="a2a-policy-inline">
@@ -476,17 +698,21 @@ export function A2AMailModal({
           {(activeThread.messages || []).map((m) => {
             const env = m.envelope || {};
             const isOut = m.direction === "out";
-            const peerAsst = String(env.meta?.assistant_name || "").trim();
-            const senderShort = shortPeerName(env.from || m.contact_key);
+            const peerAsst = String(
+              (isOut ? env.meta?.recipient_assistant_name : env.meta?.assistant_name) ||
+                activeThread.peer_assistant_name ||
+                ""
+            ).trim();
+            const peerDisplay = peerAsst ? `${peerAsst}（${peerName}）` : `${peerName}助理`;
             const senderLabel = isOut
               ? m.source === "auto_assistant"
-                ? `⚡ ${assistantLabel} · 自动`
-                : `✨ ${assistantLabel}`
-              : peerAsst
-              ? `${senderShort} · ${peerAsst}`
-              : `${senderShort} 助理`;
+                ? `⚡ ${assistantLabel} 自动 → ${peerDisplay}`
+                : `✨ ${assistantLabel} → ${peerDisplay}`
+              : `📩 ${peerDisplay} → ${assistantLabel}`;
             const bodyText = getUnifiedBody(m);
-            const summaryText = getDistinctSummary(m, bodyText);
+            const summaryText = getPrimarySummary(m, bodyText);
+            const canExpandRaw = hasExpandableRawBody(summaryText, bodyText);
+            const isRawExpanded = Boolean(expandedBodyIds[m.id]);
             const showKindChip = env.kind && env.kind !== "reply" && env.kind !== "request";
             const statusLabel = env.meta?.status ? STATUS_BADGE_LABELS[env.meta.status] : "";
 
@@ -508,11 +734,29 @@ export function A2AMailModal({
                   <span className="a2a-msg-time">{m.received_at ? fmtRelative(m.received_at) : ""}</span>
                 </div>
 
-                {summaryText && <div className="a2a-msg-summary">{summaryText}</div>}
-                <div
-                  className="a2a-msg-body md-body"
-                  dangerouslySetInnerHTML={{ __html: renderMarkdown(bodyText || "（空正文）") }}
-                />
+                <div className="a2a-msg-brief">{summaryText}</div>
+
+                {renderAttachmentStrip(m.attachments)}
+
+                {canExpandRaw && (
+                  <div className="a2a-raw-wrap">
+                    <button
+                      type="button"
+                      className="a2a-raw-toggle"
+                      onClick={() => toggleRawBody(m.id)}
+                    >
+                      {isRawExpanded
+                        ? "▾ 收起助理原始正文"
+                        : `▸ 展开助理原始正文（${bodyText.length} 字）`}
+                    </button>
+                    {isRawExpanded && (
+                      <div
+                        className="a2a-msg-body a2a-raw-body md-body"
+                        dangerouslySetInnerHTML={{ __html: renderMarkdown(bodyText) }}
+                      />
+                    )}
+                  </div>
+                )}
 
                 {m.owner_note && <div className="a2a-owner-note">💡 {m.owner_note}</div>}
 
@@ -579,7 +823,34 @@ export function A2AMailModal({
         </div>
 
         <form onSubmit={handleInstructReply} className="a2a-reply-form">
+          {replyAttachments.length > 0 && (
+            <div className="a2a-staged-row">
+              {replyAttachments.map((a) => (
+                <span key={a.id} className="a2a-staged-chip">
+                  <span>📎 {a.name} ({fmtBytes(a.size)})</span>
+                  <button
+                    type="button"
+                    className="a2a-staged-rm"
+                    onClick={() => setReplyAttachments((prev) => prev.filter((x) => x.id !== a.id))}
+                    aria-label="移除附件"
+                  >
+                    ✕
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
           <div className="a2a-reply-bar">
+            <input
+              ref={replyFileRef}
+              type="file"
+              multiple
+              style={{ display: "none" }}
+              onChange={(e) => {
+                stageSelectedFiles(e.target.files, replyAttachments, setReplyAttachments);
+                e.target.value = "";
+              }}
+            />
             <textarea
               ref={replyInputRef}
               rows={1}
@@ -595,9 +866,18 @@ export function A2AMailModal({
                   handleInstructReply(e);
                 }
               }}
-              placeholder={`指示${assistantLabel}如何回复 ${peerShort} 助理…（Ctrl+Enter 发送）`}
+              placeholder={`指示${assistantLabel}如何回复 ${peerName} 助理…（Ctrl+Enter 发送）`}
             />
             <div className="a2a-reply-bar-acts">
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                disabled={uploadingAtt || !a2aState?.configured}
+                onClick={() => replyFileRef.current?.click()}
+                title="附带文件（图片/patch/PDF，单文件 ≤ 8MB）"
+              >
+                {uploadingAtt ? "…" : "📎"}
+              </button>
               <button
                 type="button"
                 className={`a2a-expect-pill ${replyExpectReply ? "is-on" : ""}`}
@@ -610,7 +890,7 @@ export function A2AMailModal({
               <button
                 type="submit"
                 className="btn btn-sm btn-primary"
-                disabled={sending || !a2aState?.configured}
+                disabled={sending || uploadingAtt || !a2aState?.configured}
               >
                 {sending ? "转交中…" : `✨ 让${assistantLabel}回复`}
               </button>
@@ -709,17 +989,21 @@ export function A2AMailModal({
                   <div className="a2a-sub-hint" style={{ marginTop: 6 }}>正在查询同中继节点…</div>
                 ) : peers.length > 0 ? (
                   <div className="a2a-peer-chips">
-                    {peers.map((p) => (
-                      <button
-                        key={p.node_id}
-                        type="button"
-                        className={`btn btn-xs ${newTo === p.node_id ? "btn-primary" : "btn-ghost"}`}
-                        onClick={() => setNewTo(p.node_id)}
-                      >
-                        <span className={`a2a-online-dot ${p.online ? "is-online" : ""}`} />
-                        {p.node_id}
-                      </button>
-                    ))}
+                    {peers.map((p) => {
+                      const palias = contactAliasMap.get(String(p.node_id || "").toLowerCase());
+                      return (
+                        <button
+                          key={p.node_id}
+                          type="button"
+                          className={`btn btn-xs ${newTo === p.node_id ? "btn-primary" : "btn-ghost"}`}
+                          onClick={() => setNewTo(p.node_id)}
+                          title={p.address || p.node_id}
+                        >
+                          <span className={`a2a-online-dot ${p.online ? "is-online" : ""}`} />
+                          {palias ? `${palias} (${p.node_id})` : p.node_id}
+                        </button>
+                      );
+                    })}
                   </div>
                 ) : null}
               </div>
@@ -740,20 +1024,62 @@ export function A2AMailModal({
                 />
               </div>
 
+              <div>
+                <input
+                  ref={composeFileRef}
+                  type="file"
+                  multiple
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    stageSelectedFiles(e.target.files, newAttachments, setNewAttachments);
+                    e.target.value = "";
+                  }}
+                />
+                {newAttachments.length > 0 && (
+                  <div className="a2a-staged-row" style={{ marginBottom: 8 }}>
+                    {newAttachments.map((a) => (
+                      <span key={a.id} className="a2a-staged-chip">
+                        <span>📎 {a.name} ({fmtBytes(a.size)})</span>
+                        <button
+                          type="button"
+                          className="a2a-staged-rm"
+                          onClick={() => setNewAttachments((prev) => prev.filter((x) => x.id !== a.id))}
+                          aria-label="移除附件"
+                        >
+                          ✕
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <div className="a2a-reply-foot">
-                {newKind !== "notify" ? (
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <button
                     type="button"
-                    className={`a2a-expect-pill ${newExpectReply ? "is-on" : ""}`}
-                    aria-pressed={newExpectReply}
-                    onClick={() => setNewExpectReply((v) => !v)}
+                    className="btn btn-xs btn-ghost"
+                    disabled={uploadingAtt || !a2aState?.configured}
+                    onClick={() => composeFileRef.current?.click()}
                   >
-                    {newExpectReply ? "● 期待对方助理回复" : "○ 期待对方助理回复"}
+                    {uploadingAtt ? "上传中…" : "📎 附带文件"}
                   </button>
-                ) : (
-                  <span />
-                )}
-                <button type="submit" className="btn btn-sm btn-primary" disabled={sending || !a2aState?.configured}>
+                  {newKind !== "notify" && (
+                    <button
+                      type="button"
+                      className={`a2a-expect-pill ${newExpectReply ? "is-on" : ""}`}
+                      aria-pressed={newExpectReply}
+                      onClick={() => setNewExpectReply((v) => !v)}
+                    >
+                      {newExpectReply ? "● 期待对方助理回复" : "○ 期待对方助理回复"}
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="submit"
+                  className="btn btn-sm btn-primary"
+                  disabled={sending || uploadingAtt || !a2aState?.configured}
+                >
                   {sending ? "转交中…" : `✨ 交给${assistantLabel}发信`}
                 </button>
               </div>
@@ -774,12 +1100,25 @@ export function A2AMailModal({
                     ? ruleDrafts[ck]
                     : c.allow_rule || "";
                   const dirty = currentRule.trim() !== String(c.allow_rule || "").trim();
+                  const currentAlias = Object.prototype.hasOwnProperty.call(aliasDrafts, ck)
+                    ? aliasDrafts[ck]
+                    : c.alias || "";
+                  const aliasDirty = currentAlias.trim() !== String(c.alias || "").trim();
                   return (
                     <div key={ck} className="a2a-contact-card">
                       <div className="a2a-contact-head">
                         <div style={{ minWidth: 0 }}>
-                          <div className="a2a-contact-name">{c.address || c.node_id}</div>
+                          <div className="a2a-contact-name">
+                            {c.alias ? (
+                              <>
+                                {c.alias} <span className="a2a-sub-hint mono">({c.address || c.node_id})</span>
+                              </>
+                            ) : (
+                              c.address || c.node_id
+                            )}
+                          </div>
                           <div className="a2a-sub-hint">
+                            {c.assistant_name ? `助理：${c.assistant_name} · ` : ""}
                             收信 {c.received_count || 1} 封 · {c.last_seen_at ? fmtRelative(c.last_seen_at) : "—"}
                           </div>
                         </div>
@@ -792,6 +1131,31 @@ export function A2AMailModal({
                           <option value="auto_readonly">允许自动回复</option>
                           <option value="blocked">拉黑拒收</option>
                         </select>
+                      </div>
+
+                      <div className="a2a-alias-row">
+                        <span className="a2a-sub-hint" style={{ flexShrink: 0 }}>🏷️ 本地别名</span>
+                        <input
+                          type="text"
+                          maxLength={48}
+                          value={currentAlias}
+                          onChange={(e) => setAliasDrafts((prev) => ({ ...prev, [ck]: e.target.value }))}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && aliasDirty) {
+                              e.preventDefault();
+                              handleSaveAlias(ck, currentAlias);
+                            }
+                          }}
+                          placeholder={`仅本机显示的称呼（如：伟轩），留空显示 ${c.node_id}`}
+                        />
+                        <button
+                          type="button"
+                          className={`btn btn-xs ${aliasDirty ? "btn-primary" : "btn-ghost"}`}
+                          disabled={updatingContact === ck || !aliasDirty}
+                          onClick={() => handleSaveAlias(ck, currentAlias)}
+                        >
+                          {aliasDirty ? "保存" : "✓"}
+                        </button>
                       </div>
 
                       {c.reply_mode !== "blocked" && (
@@ -844,7 +1208,9 @@ export function A2AMailModal({
                 activityLog.map((item) => {
                   const meta = ACTIVITY_META[item.action] || { label: item.action, color: "var(--text)" };
                   const bodyText = getUnifiedBody(item);
-                  const summaryText = getDistinctSummary(item, bodyText);
+                  const summaryText = getPrimarySummary(item, bodyText);
+                  const canExpand = hasExpandableRawBody(summaryText, bodyText);
+                  const expanded = Boolean(expandedBodyIds[item.id]);
                   return (
                     <div key={item.id} className="a2a-msg-card is-activity">
                       <div className="a2a-msg-meta">
@@ -855,12 +1221,19 @@ export function A2AMailModal({
                         </div>
                         <span className="a2a-msg-time">{item.ts ? fmtRelative(item.ts) : ""}</span>
                       </div>
-                      {summaryText && <div className="a2a-msg-summary">{summaryText}</div>}
-                      {bodyText && (
-                        <div
-                          className="a2a-msg-body md-body"
-                          dangerouslySetInnerHTML={{ __html: renderMarkdown(bodyText) }}
-                        />
+                      <div className="a2a-msg-brief">{summaryText}</div>
+                      {canExpand && (
+                        <div className="a2a-raw-wrap">
+                          <button type="button" className="a2a-raw-toggle" onClick={() => toggleRawBody(item.id)}>
+                            {expanded ? "▾ 收起助理原始正文" : `▸ 展开助理原始正文（${bodyText.length} 字）`}
+                          </button>
+                          {expanded && (
+                            <div
+                              className="a2a-msg-body a2a-raw-body md-body"
+                              dangerouslySetInnerHTML={{ __html: renderMarkdown(bodyText) }}
+                            />
+                          )}
+                        </div>
                       )}
                       {item.note && <div className="a2a-owner-note">{item.note}</div>}
                       {item.thread_id && (

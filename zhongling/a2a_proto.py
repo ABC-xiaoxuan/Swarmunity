@@ -16,15 +16,25 @@ from typing import Any
 SAP_PROTO = "sap/1"
 SAP_KINDS = ("request", "reply", "notify", "ack", "error")
 MAX_ENVELOPE_BYTES = 32 * 1024
-MAX_SUMMARY_CHARS = 300
+MAX_SUMMARY_CHARS = 600
 MAX_BODY_CHARS = 8000
 MAX_FOR_USER_CHARS = 4000
 MAX_FOR_LLM_CHARS = 8000
+MAX_ATTACHMENTS_PER_MAIL = 5
+MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
+ATTACHMENT_TTL_SEC = 7 * 86400
 DEFAULT_MAX_HOPS = 6
 HARD_MAX_HOPS = 12
 DEFAULT_TTL_SEC = 86400
 MIN_TTL_SEC = 60
 MAX_TTL_SEC = 7 * 86400
+
+_SUMMARY_TPL_RE = re.compile(
+    r"\{\{?\s*(sender|sender_assistant|recipient|recipient_assistant|from_owner|from_assistant|to_owner|to_assistant)\s*\}?\}",
+    re.IGNORECASE,
+)
+_ATT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+_ATT_SHA_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
 
 
 def utc_now_iso() -> str:
@@ -55,11 +65,98 @@ def format_address(node_id: str, relay_host: str = "") -> str:
     return f"{nid}@{host}" if host else nid
 
 
-def _auto_summary(text: str, limit: int = 120) -> str:
+def _auto_summary(text: str, limit: int = 160) -> str:
     flat = " ".join(str(text or "").replace("\r", " ").replace("\n", " ").split()).strip()
     if len(flat) <= limit:
         return flat
     return flat[: limit - 1].rstrip() + "…"
+
+
+def has_summary_template_tokens(text: str) -> bool:
+    return bool(_SUMMARY_TPL_RE.search(str(text or "")))
+
+
+def render_summary_template(
+    template: str,
+    *,
+    sender: str,
+    sender_assistant: str,
+    recipient: str,
+    recipient_assistant: str,
+) -> str:
+    """Render a 4-role A2A summary template deterministically with zero LLM cost."""
+    tpl = str(template or "").strip()
+    if not tpl:
+        return ""
+    mapping = {
+        "sender": sender or "发件人",
+        "from_owner": sender or "发件人",
+        "sender_assistant": sender_assistant or "发件方助理",
+        "from_assistant": sender_assistant or "发件方助理",
+        "recipient": recipient or "收件人",
+        "to_owner": recipient or "收件人",
+        "recipient_assistant": recipient_assistant or "收件方助理",
+        "to_assistant": recipient_assistant or "收件方助理",
+    }
+
+    def _repl(m: re.Match[str]) -> str:
+        key = m.group(1).lower()
+        return mapping.get(key, m.group(0))
+
+    return _SUMMARY_TPL_RE.sub(_repl, tpl).strip()[:MAX_SUMMARY_CHARS]
+
+
+def sanitize_attachment_filename(name: str, fallback: str = "attachment.bin") -> str:
+    raw = str(name or "").replace("\\", "/").split("/")[-1].strip()
+    cleaned = "".join(ch if ch not in '<>:"/\\|?*\x00' and ord(ch) >= 32 else "_" for ch in raw).strip(". ")
+    if not cleaned:
+        cleaned = fallback
+    if len(cleaned) > 120:
+        stem, dot, ext = cleaned.rpartition(".")
+        if dot and len(ext) <= 16:
+            cleaned = f"{stem[: 119 - len(ext)]}.{ext}"
+        else:
+            cleaned = cleaned[:120]
+    return cleaned
+
+
+def normalize_attachments(raw: Any) -> list[dict[str, Any]]:
+    """Validate and normalize optional SAP/1 top-level `attachments` descriptors."""
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if len(out) >= MAX_ATTACHMENTS_PER_MAIL:
+            break
+        if not isinstance(item, dict):
+            continue
+        att_id = str(item.get("id") or "").strip()
+        if not att_id or not _ATT_ID_RE.match(att_id) or att_id in seen:
+            continue
+        seen.add(att_id)
+        name = sanitize_attachment_filename(str(item.get("name") or ""), fallback=f"{att_id}.bin")
+        mime = str(item.get("mime") or "application/octet-stream").split(";", 1)[0].strip().lower()[:128]
+        if "/" not in mime:
+            mime = "application/octet-stream"
+        try:
+            size = int(item.get("size") or 0)
+        except Exception:
+            size = 0
+        size = max(0, min(size, MAX_ATTACHMENT_BYTES))
+        sha256 = str(item.get("sha256") or "").strip().lower()
+        if sha256 and not _ATT_SHA_RE.match(sha256):
+            sha256 = ""
+        entry: dict[str, Any] = {
+            "id": att_id,
+            "name": name,
+            "mime": mime,
+            "size": size,
+        }
+        if sha256:
+            entry["sha256"] = sha256
+        out.append(entry)
+    return out
 
 
 def extract_mail_content(envelope: dict[str, Any]) -> tuple[str, str]:
@@ -186,12 +283,30 @@ def normalize_envelope(
     raw_summary = str(raw.get("summary") or "").strip()[:MAX_SUMMARY_CHARS]
     raw_body = str(raw.get("body") or "").strip()[:MAX_BODY_CHARS]
     legacy_text = str(raw.get("text") or "").strip()[:MAX_BODY_CHARS]
+    attachments = normalize_attachments(raw.get("attachments"))
 
     if require_content and kind in ("request", "reply", "notify"):
-        if not raw_body and not raw_summary and not aud_user and not aud_llm and not legacy_text:
+        if not raw_body and not raw_summary and not aud_user and not aud_llm and not legacy_text and not attachments:
             raise ValueError("消息内容不能为空（需提供 body/summary 或 legacy audience/text）")
 
     meta = dict(raw.get("meta")) if isinstance(raw.get("meta"), dict) else {}
+    raw_tpl = str(meta.get("summary_tpl") or "").strip()[:MAX_SUMMARY_CHARS]
+    if not raw_tpl and has_summary_template_tokens(raw_summary):
+        raw_tpl = raw_summary
+    if raw_tpl:
+        meta["summary_tpl"] = raw_tpl
+        if not raw_summary or has_summary_template_tokens(raw_summary):
+            s_node = normalize_node_id(from_addr) or from_addr or "发件方"
+            r_node = normalize_node_id(to_addr) or to_addr or "收件方"
+            s_asst = str(meta.get("assistant_name") or "").strip() or f"{s_node}助理"
+            r_asst = str(meta.get("recipient_assistant_name") or "").strip() or f"{r_node}助理"
+            raw_summary = render_summary_template(
+                raw_tpl,
+                sender=s_node,
+                sender_assistant=s_asst,
+                recipient=r_node,
+                recipient_assistant=r_asst,
+            )
 
     # Preserve unknown top-level fields for forward compatibility (Postel's Law)
     out = dict(raw)
@@ -207,6 +322,10 @@ def normalize_envelope(
     out["hop"] = hop
     out["max_hops"] = max_hops
     out["ttl_sec"] = ttl_sec
+    if attachments:
+        out["attachments"] = attachments
+    elif "attachments" in out:
+        out.pop("attachments", None)
 
     if raw_body:
         out["body"] = raw_body
@@ -309,6 +428,7 @@ def build_envelope(
     kind: str = "request",
     body: str = "",
     summary: str = "",
+    summary_tpl: str = "",
     for_user: str = "",
     for_llm: str = "",
     thread_id: str | None = None,
@@ -317,10 +437,12 @@ def build_envelope(
     hop: int = 1,
     max_hops: int = DEFAULT_MAX_HOPS,
     ttl_sec: int = DEFAULT_TTL_SEC,
+    attachments: list[dict[str, Any]] | None = None,
     meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     clean_body = (body or "").strip()
     clean_summary = (summary or "").strip()
+    clean_tpl = (summary_tpl or "").strip()
     clean_fu = (for_user or "").strip()
     clean_fl = (for_llm or "").strip()
     if not clean_body:
@@ -328,11 +450,30 @@ def build_envelope(
             clean_body = f"{clean_fu}\n\n{clean_fl}" if clean_fu not in clean_fl else clean_fl
         else:
             clean_body = clean_fl or clean_fu
-    if not clean_summary and (clean_fu or clean_body):
-        clean_summary = _auto_summary(clean_fu or clean_body)
 
     meta_out = dict(meta or {})
     meta_out.setdefault("authored_by", "assistant")
+    if not clean_tpl and has_summary_template_tokens(clean_summary):
+        clean_tpl = clean_summary
+    if clean_tpl:
+        meta_out["summary_tpl"] = clean_tpl[:MAX_SUMMARY_CHARS]
+        if not clean_summary or has_summary_template_tokens(clean_summary):
+            s_node = normalize_node_id(from_addr) or from_addr.strip() or "发件方"
+            r_node = normalize_node_id(to_addr) or to_addr.strip() or "收件方"
+            s_asst = str(meta_out.get("assistant_name") or "").strip() or f"{s_node}助理"
+            r_asst = str(meta_out.get("recipient_assistant_name") or "").strip() or f"{r_node}助理"
+            clean_summary = render_summary_template(
+                clean_tpl,
+                sender=s_node,
+                sender_assistant=s_asst,
+                recipient=r_node,
+                recipient_assistant=r_asst,
+            )
+
+    if not clean_summary and (clean_fu or clean_body):
+        clean_summary = _auto_summary(clean_fu or clean_body)
+
+    norm_atts = normalize_attachments(attachments)
 
     raw: dict[str, Any] = {
         "proto": SAP_PROTO,
@@ -358,6 +499,8 @@ def build_envelope(
         },
         "meta": meta_out,
     }
+    if norm_atts:
+        raw["attachments"] = norm_atts
     if expect_reply is not None:
         raw["expect_reply"] = bool(expect_reply)
     return normalize_envelope(raw, require_content=(kind not in ("ack", "error")))

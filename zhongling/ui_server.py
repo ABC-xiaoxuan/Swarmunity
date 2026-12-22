@@ -29,7 +29,7 @@ import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 import uvicorn
@@ -156,7 +156,8 @@ class LocalOpenReq(BaseModel):
 
 class A2ASendReq(BaseModel):
     to: str = Field(min_length=1, max_length=192)
-    summary: str = Field(default="", max_length=300)
+    summary: str = Field(default="", max_length=600)
+    summary_tpl: str = Field(default="", max_length=600)
     body: str = Field(default="", max_length=8000)
     for_user: str = Field(default="", max_length=4000)
     for_llm: str = Field(default="", max_length=8000)
@@ -165,6 +166,7 @@ class A2ASendReq(BaseModel):
     reply_to: str | None = None
     expect_reply: bool | None = None
     max_hops: int = 6
+    attachments: list[str] = Field(default_factory=list)
     source: str = Field(default="assistant_ctl")
 
 
@@ -175,6 +177,7 @@ class A2AInstructReq(BaseModel):
     thread_id: str | None = None
     reply_to: str | None = None
     expect_reply: bool | None = None
+    attachments: list[str] = Field(default_factory=list)
 
 
 class A2ADraftReq(BaseModel):
@@ -191,6 +194,7 @@ class A2AContactPatchReq(BaseModel):
     reply_mode: str | None = None
     allow_rule: str | None = None
     note: str | None = None
+    alias: str | None = None
 
 
 _EXEC_SUFFIXES = {".bat", ".cmd", ".exe", ".msi", ".ps1", ".vbs", ".com", ".scr", ".reg"}
@@ -1885,6 +1889,7 @@ async def api_a2a_send(body: A2ASendReq):
             a2a_mgr.send_message,
             to=body.to,
             summary=body.summary,
+            summary_tpl=body.summary_tpl,
             body=body.body,
             for_user=body.for_user,
             for_llm=body.for_llm,
@@ -1893,6 +1898,7 @@ async def api_a2a_send(body: A2ASendReq):
             reply_to=body.reply_to,
             expect_reply=body.expect_reply,
             max_hops=body.max_hops,
+            attachments=body.attachments,
             source=body.source if body.source in ("user", "assistant_ctl") else "assistant_ctl",
         )
     except ValueError as exc:
@@ -1914,6 +1920,7 @@ async def api_a2a_instruct(body: A2AInstructReq):
             thread_id=body.thread_id or "",
             reply_to=body.reply_to or "",
             expect_reply=body.expect_reply,
+            attachment_paths=body.attachments,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1988,8 +1995,20 @@ async def api_a2a_patch_contact(contact_key: str, body: A2AContactPatchReq):
             reply_mode=body.reply_mode,
             allow_rule=body.allow_rule,
             note=body.note,
+            alias=body.alias,
         )
         return {"ok": True, "contact": c}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/a2a/threads/{thread_id}")
+async def api_a2a_thread(thread_id: str, limit: int = 100):
+    assert a2a_mgr is not None
+    try:
+        return await asyncio.to_thread(a2a_mgr.get_thread, thread_id, limit)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -2001,6 +2020,45 @@ async def api_a2a_mark_read(thread_id: str):
     assert a2a_mgr is not None
     changed = await asyncio.to_thread(a2a_mgr.mark_thread_read, thread_id)
     return {"ok": True, "changed": changed}
+
+
+@app.post("/api/a2a/attachments/stage")
+async def api_a2a_stage_attachment(request: Request, name: str = "attachment.bin"):
+    assert a2a_mgr is not None
+    raw_bytes = await request.body()
+    mime = str(request.headers.get("content-type") or "application/octet-stream")
+    try:
+        staged = await asyncio.to_thread(a2a_mgr.stage_attachment, raw_bytes, name, mime)
+        return {"ok": True, "attachment": staged}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/a2a/attachments/{msg_id}/{att_id}")
+async def api_a2a_get_attachment(msg_id: str, att_id: str, download: int = 0):
+    assert a2a_mgr is not None
+    from urllib.parse import quote as _url_quote
+
+    try:
+        fpath, att = await asyncio.to_thread(a2a_mgr.get_attachment_file, msg_id, att_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=410, detail=str(exc)) from exc
+    mime = str(att.get("mime") or "application/octet-stream").lower()
+    fname = str(att.get("name") or fpath.name)
+    safe_inline = mime in ("image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf", "text/plain")
+    disp = "inline" if (safe_inline and not download) else "attachment"
+    encoded_name = _url_quote(fname, safe="")
+    return FileResponse(
+        str(fpath),
+        media_type=mime if safe_inline else "application/octet-stream",
+        headers={
+            "Content-Disposition": f"{disp}; filename*=UTF-8''{encoded_name}",
+            "Cache-Control": "private, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 # --- OTA Self-Update Endpoints (active only when updater module is installed) ---
@@ -2026,6 +2084,262 @@ async def api_update_apply(body: UpdateApplyReq | None = None):
         raise HTTPException(status_code=404, detail="Not Found")
     force = bool(body.force) if body else False
     return await asyncio.to_thread(node_updater.apply_update, force)
+
+
+# --- Safe Loopback HTTP Proxy (expose local session dev/review servers via tunnel) ---
+
+LOCAL_PROXY_MAX_BYTES = 24 * 1024 * 1024
+LOCAL_PROXY_MAX_RANGE_BYTES = 2 * 1024 * 1024
+LOCAL_PROXY_PORT_MIN = 1024
+LOCAL_PROXY_PORT_MAX = 65535
+_LOCAL_PROXY_RANGE_RE = re.compile(r"^\s*bytes=(\d+)-(\d*)\s*$", re.IGNORECASE)
+_LOCAL_PROXY_HTML_SPLIT_RE = re.compile(
+    r"(<script\b[^>]*>[\s\S]*?</script>|<style\b[^>]*>[\s\S]*?</style>)",
+    re.IGNORECASE,
+)
+_LOCAL_PROXY_ATTR_RE = re.compile(
+    r"""(\b(?:href|src|action|poster)\s*=\s*)(["'])/(?!/)""",
+    re.IGNORECASE,
+)
+_LOCAL_PROXY_CSS_URL_RE = re.compile(
+    r"""(url\(\s*["']?)/(?!/)""",
+    re.IGNORECASE,
+)
+_LOCAL_PROXY_HEAD_OPEN_RE = re.compile(r"<head\b[^>]*>", re.IGNORECASE)
+_LOCAL_PROXY_SHIM_SCRIPT = (
+    "<script data-swarmunity-local-proxy=\"1\">"
+    "(function(){"
+    "var m=location.pathname.match(/^(.*\\/api\\/local-proxy\\/\\d+)(?:\\/|$)/);"
+    "if(!m)return;var P=m[1];"
+    "if(location.pathname===P&&window.history&&history.replaceState){"
+    "try{history.replaceState(null,'',P+'/'+location.search+location.hash);}catch(e){}}"
+    "function rw(u){"
+    "if(typeof u!=='string')return u;"
+    "if(u==='/')return P+'/';"
+    "if(u.charAt(0)==='/'&&u.charAt(1)!=='/'&&u!==P&&u.indexOf(P+'/')!==0)return P+u;"
+    "return u;}"
+    "var of=window.fetch;"
+    "if(of){window.fetch=function(input,init){"
+    "if(typeof input==='string')return of.call(this,rw(input),init);"
+    "if(input&&typeof input==='object'&&typeof input.url==='string'){"
+    "try{var u=new URL(input.url,location.href);"
+    "if(u.origin===location.origin){var np=rw(u.pathname);"
+    "if(np!==u.pathname){u.pathname=np;return of.call(this,new Request(u.toString(),input),init);}}"
+    "}catch(e){}}"
+    "return of.call(this,input,init);};}"
+    "if(window.XMLHttpRequest){var oo=XMLHttpRequest.prototype.open;"
+    "XMLHttpRequest.prototype.open=function(){var a=Array.prototype.slice.call(arguments);"
+    "a[1]=rw(a[1]);return oo.apply(this,a);};}"
+    "if(window.EventSource){var OE=window.EventSource;"
+    "window.EventSource=function(u,c){return new OE(rw(u),c);};"
+    "window.EventSource.prototype=OE.prototype;}"
+    "function pp(C,k){if(!C||!C.prototype)return;"
+    "var d=Object.getOwnPropertyDescriptor(C.prototype,k);if(!d||!d.set)return;"
+    "Object.defineProperty(C.prototype,k,{configurable:true,enumerable:d.enumerable,"
+    "get:d.get,set:function(v){return d.set.call(this,rw(v));}});}"
+    "pp(window.HTMLMediaElement,'src');pp(window.HTMLSourceElement,'src');"
+    "pp(window.HTMLImageElement,'src');pp(window.HTMLScriptElement,'src');"
+    "pp(window.HTMLIFrameElement,'src');pp(window.HTMLLinkElement,'href');"
+    "pp(window.HTMLAnchorElement,'href');"
+    "var osa=Element.prototype.setAttribute;"
+    "Element.prototype.setAttribute=function(n,v){"
+    "var k=String(n||'').toLowerCase();"
+    "if(k==='src'||k==='href'||k==='action'||k==='poster')return osa.call(this,n,rw(v));"
+    "return osa.call(this,n,v);};"
+    "if(window.history){['pushState','replaceState'].forEach(function(fn){"
+    "var o=history[fn];if(!o)return;"
+    "history[fn]=function(s,t,u){if(typeof u==='string')u=rw(u);return o.call(this,s,t,u);};});}"
+    "})();</script>"
+)
+
+
+def _get_blocked_local_proxy_ports(request_port: int | None = None) -> set[int]:
+    blocked = {DEFAULT_PORT, 3721, 3722}
+    try:
+        dp = urlparse(_get_daemon_url()).port
+        if dp:
+            blocked.add(int(dp))
+    except Exception:
+        pass
+    if request_port:
+        blocked.add(int(request_port))
+    return blocked
+
+
+def _clamp_local_proxy_range(range_header: str) -> str:
+    m = _LOCAL_PROXY_RANGE_RE.match(range_header or "")
+    if not m:
+        return range_header
+    start = int(m.group(1))
+    end_s = m.group(2)
+    max_end = start + LOCAL_PROXY_MAX_RANGE_BYTES - 1
+    if not end_s:
+        return f"bytes={start}-{max_end}"
+    end = int(end_s)
+    if end >= start and end > max_end:
+        return f"bytes={start}-{max_end}"
+    return range_header
+
+
+def _compute_local_proxy_rel_root(port: int, subpath: str, has_trailing_slash_prefix: bool) -> str:
+    if not has_trailing_slash_prefix:
+        return f"./{port}/"
+    clean = (subpath or "").lstrip("/")
+    depth = clean.count("/")
+    return "./" if depth == 0 else ("../" * depth)
+
+
+def _rewrite_local_proxy_html(html_text: str, port: int, subpath: str, has_trailing_slash_prefix: bool = True) -> str:
+    rel_root = _compute_local_proxy_rel_root(port, subpath, has_trailing_slash_prefix)
+    parts = _LOCAL_PROXY_HTML_SPLIT_RE.split(html_text)
+    out: list[str] = []
+    for idx, chunk in enumerate(parts):
+        if not chunk:
+            continue
+        if idx % 2 == 1:
+            if chunk.lower().startswith("<script"):
+                gt = chunk.find(">")
+                if gt != -1:
+                    open_tag = _LOCAL_PROXY_ATTR_RE.sub(rf"\1\2{rel_root}", chunk[: gt + 1])
+                    out.append(open_tag + chunk[gt + 1 :])
+                else:
+                    out.append(chunk)
+            else:
+                out.append(_LOCAL_PROXY_CSS_URL_RE.sub(rf"\1{rel_root}", chunk))
+        else:
+            out.append(_LOCAL_PROXY_ATTR_RE.sub(rf"\1\2{rel_root}", chunk))
+    rewritten = "".join(out)
+    m_head = _LOCAL_PROXY_HEAD_OPEN_RE.search(rewritten)
+    if m_head:
+        pos = m_head.end()
+        return rewritten[:pos] + _LOCAL_PROXY_SHIM_SCRIPT + rewritten[pos:]
+    return _LOCAL_PROXY_SHIM_SCRIPT + rewritten
+
+
+def _rewrite_local_proxy_css(css_text: str, port: int, subpath: str, has_trailing_slash_prefix: bool = True) -> str:
+    rel_root = _compute_local_proxy_rel_root(port, subpath, has_trailing_slash_prefix)
+    return _LOCAL_PROXY_CSS_URL_RE.sub(rf"\1{rel_root}", css_text)
+
+
+@app.api_route("/api/local-proxy/{port}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"])
+@app.api_route("/api/local-proxy/{port}/{subpath:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"])
+async def proxy_local_port(request: Request, port: int, subpath: str = ""):
+    req_port = request.url.port if request.url.hostname in ("127.0.0.1", "localhost", "::1") else None
+    blocked_ports = _get_blocked_local_proxy_ports(req_port)
+    if port < LOCAL_PROXY_PORT_MIN or port > LOCAL_PROXY_PORT_MAX or port in blocked_ports:
+        raise HTTPException(
+            status_code=403,
+            detail=f"禁止代理端口 {port}（仅允许代理本机 127.0.0.1 的 {LOCAL_PROXY_PORT_MIN}-{LOCAL_PROXY_PORT_MAX} 非系统端口）",
+        )
+
+    clean_sub = (subpath or "").lstrip("/")
+    if any(ch in clean_sub for ch in ("\r", "\n")):
+        raise HTTPException(status_code=400, detail="非法路径")
+    has_slash_prefix = request.url.path != f"/api/local-proxy/{port}"
+
+    target_url = f"http://127.0.0.1:{port}/{clean_sub}"
+    if request.url.query:
+        target_url = f"{target_url}?{request.url.query}"
+
+    fwd_headers: dict[str, str] = {}
+    for hname in ("content-type", "accept", "if-range", "if-none-match", "if-modified-since"):
+        hval = request.headers.get(hname)
+        if hval:
+            fwd_headers[hname] = hval
+    if "range" in request.headers:
+        fwd_headers["range"] = _clamp_local_proxy_range(request.headers["range"])
+
+    body = await request.body() if request.method not in ("GET", "HEAD") else b""
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(30.0, read=60.0),
+            trust_env=False,
+            follow_redirects=False,
+        ) as client:
+            cur_url = target_url
+            cur_method = request.method
+            cur_body = body if body else None
+
+            for _hop in range(6):
+                async with client.stream(
+                    method=cur_method,
+                    url=cur_url,
+                    headers=fwd_headers,
+                    content=cur_body,
+                ) as upstream:
+                    if upstream.status_code in (301, 302, 303, 307, 308) and upstream.headers.get("location"):
+                        next_url = urljoin(cur_url, upstream.headers["location"])
+                        parsed_next = urlparse(next_url)
+                        if (
+                            parsed_next.scheme != "http"
+                            or parsed_next.hostname not in ("127.0.0.1", "localhost")
+                            or (parsed_next.port or 80) != port
+                        ):
+                            raise HTTPException(status_code=403, detail="本地服务重定向到非同端口目标，已拦截")
+                        cur_url = next_url
+                        if upstream.status_code in (301, 302, 303) and cur_method not in ("GET", "HEAD"):
+                            cur_method = "GET"
+                            cur_body = None
+                            fwd_headers.pop("content-type", None)
+                        continue
+
+                    status_code = upstream.status_code
+                    up_headers = dict(upstream.headers)
+                    chunks: list[bytes] = []
+                    total = 0
+                    if request.method != "HEAD":
+                        async for chunk in upstream.aiter_bytes():
+                            total += len(chunk)
+                            if total > LOCAL_PROXY_MAX_BYTES:
+                                raise HTTPException(
+                                    status_code=413,
+                                    detail=f"本地服务单次响应超过 {LOCAL_PROXY_MAX_BYTES // (1024 * 1024)} MB 上限",
+                                )
+                            chunks.append(chunk)
+                    raw_content = b"".join(chunks)
+                    break
+            else:
+                raise HTTPException(status_code=508, detail="本地服务重定向次数过多")
+    except HTTPException:
+        raise
+    except httpx.ConnectError:
+        raise HTTPException(
+            status_code=502,
+            detail=f"本机端口 127.0.0.1:{port} 无法连接（对应本地服务可能已关闭）",
+        )
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail=f"本机端口 127.0.0.1:{port} 响应超时")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"代理本机端口 {port} 失败：{exc}") from exc
+
+    ct = up_headers.get("content-type", "")
+    ct_lower = ct.lower()
+    if request.method != "HEAD" and raw_content:
+        if "text/html" in ct_lower:
+            try:
+                html_text = raw_content.decode("utf-8", errors="replace")
+                raw_content = _rewrite_local_proxy_html(html_text, port, clean_sub, has_slash_prefix).encode("utf-8")
+                ct = "text/html; charset=utf-8"
+            except Exception:
+                pass
+        elif "text/css" in ct_lower:
+            try:
+                css_text = raw_content.decode("utf-8", errors="replace")
+                raw_content = _rewrite_local_proxy_css(css_text, port, clean_sub, has_slash_prefix).encode("utf-8")
+                ct = "text/css; charset=utf-8"
+            except Exception:
+                pass
+
+    resp_headers: dict[str, str] = {}
+    if ct:
+        resp_headers["content-type"] = ct
+    for hname in ("content-disposition", "accept-ranges", "content-range", "cache-control", "etag", "last-modified"):
+        if hname in up_headers:
+            resp_headers[hname] = up_headers[hname]
+    if request.method == "HEAD" and "content-length" in up_headers:
+        resp_headers["content-length"] = up_headers["content-length"]
+    return Response(content=b"" if request.method == "HEAD" else raw_content, status_code=status_code, headers=resp_headers)
 
 
 # --- Transparent Proxy for all remaining /api/* and /daemon/* routes ---
