@@ -111,9 +111,9 @@ export function getEngineModes(snap, engine) {
     return snap?.codex_modes?.length
       ? snap.codex_modes
       : [
-          { id: "auto", name: "全自动无沙箱 (Full Auto)" },
-          { id: "workspace-write", name: "工作区写入 (Workspace)" },
-          { id: "read-only", name: "只读模式 (Read Only)" },
+          { id: "auto", name: "自动执行" },
+          { id: "workspace-write", name: "仅改工作区" },
+          { id: "read-only", name: "只读模式" },
         ];
   }
   return snap?.available_modes?.length

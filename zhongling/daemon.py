@@ -56,7 +56,7 @@ def _parse_iso_ts(ts_str: str | None) -> float:
 
 
 class NewManagedReq(BaseModel):
-    cwd: str = Field(min_length=1)
+    cwd: str = ""
     engine: str = "agy"
     title: str = ""
     project: str = ""

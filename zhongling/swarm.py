@@ -1400,7 +1400,7 @@ class SwarmManager:
 
     def create_new_managed(
         self,
-        cwd: str,
+        cwd: str = "",
         title: str = "",
         project: str = "",
         model: str | None = None,
@@ -1408,9 +1408,9 @@ class SwarmManager:
         prompt: str | None = None,
         auto_approve: bool = True,
     ) -> ManagedRecord:
-        run_cwd = cwd.strip()
-        if not run_cwd or not Path(run_cwd).is_dir():
-            raise ValueError(f"工作目录不存在：{run_cwd or '(空)'}")
+        run_cwd = cwd.strip() if cwd.strip() else str(Path.home())
+        if not Path(run_cwd).is_dir():
+            raise ValueError(f"工作目录不存在：{run_cwd}")
 
         self.ensure_started()
         res = self._rpc_call("session/new", {"cwd": run_cwd, "mcpServers": []}, timeout=25.0)

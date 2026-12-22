@@ -852,7 +852,7 @@ export function MobileApp({
                             onForkManaged?.(selectedItem);
                           }}
                         >
-                          {forkingWorkId === selectedItem.work_id ? "🔀 正在分叉…" : "🔀 Fork 分叉新会话"}
+                          {forkingWorkId === selectedItem.work_id ? "🔀 正在分支…" : "🔀 分支新聊 (Fork)"}
                         </button>
                       )}
                       {selectedItem.source_type === "manual" && (
@@ -1266,9 +1266,9 @@ export function MobileApp({
           <div className="m-empty-box">
             <img src={brand.avatar} alt={brand.name} className="empty-avatar" />
             <h3>{brand.name}已就位</h3>
-            <p className="muted-sm">还没有托管会话，点下方「新建」拉起或接入吧。</p>
+            <p className="muted-sm">还没有进行中的对话，点下方「新建」开始吧。</p>
             <button type="button" className="btn btn-primary" onClick={() => onOpenNewModal("fresh")}>
-              🚀 新建 / 接入会话
+              ✨ 新建对话
             </button>
           </div>
         ) : filteredItems.length === 0 ? (

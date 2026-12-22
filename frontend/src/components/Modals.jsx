@@ -23,6 +23,7 @@ export function NewSessionModal({
   const [model, setModel] = useState("");
   const [mode, setMode] = useState("auto");
   const [prompt, setPrompt] = useState("");
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const cwdInputRef = useRef(null);
   const newBackdrop = useBackdropClose(onClose);
@@ -51,16 +52,23 @@ export function NewSessionModal({
     setConfirmDelSid(null);
     setConfirmForceSid(null);
     setPreviewData(null);
+    setShowBrowser(false);
+    // Silently preload home dir & recent folders so cwd is optional (never blocks non-technical users)
+    api("/api/fs/dirs")
+      .then((d) => setDirData((prev) => (prev.current ? prev : d)))
+      .catch(() => {});
     if (prefill) {
       setTitle(prefill.title || "");
       setProject(prefill.project || "");
       setPrompt(prefill.prompt || "");
       if (prefill.cwd) setCwd(prefill.cwd);
       if (prefill.engine) setEngine(prefill.engine);
+      setShowAdvanced(Boolean(prefill.engine && prefill.engine !== "agy"));
     } else {
       setTitle("");
       setProject("");
       setPrompt("");
+      setShowAdvanced(false);
     }
     if (initialTab === "adopt") {
       loadDiscovered();
@@ -100,20 +108,29 @@ export function NewSessionModal({
   }
 
   async function handleCreateFresh(e) {
-    e.preventDefault();
-    if (!cwd.trim()) return;
+    e?.preventDefault?.();
+    if (submitting) return;
     setSubmitting(true);
     try {
+      let effectiveCwd = cwd.trim() || dirData.home || "";
+      if (!effectiveCwd) {
+        const fsInfo = await api("/api/fs/dirs").catch(() => ({}));
+        effectiveCwd = fsInfo?.home || fsInfo?.current || "";
+      }
+      const cleanPrompt = prompt.trim();
+      const autoTitle =
+        title.trim() ||
+        (cleanPrompt ? cleanPrompt.split(/\r?\n/)[0].trim().slice(0, 24) : "");
       const rec = await api("/api/managed/new", {
         method: "POST",
         body: JSON.stringify({
           engine,
-          cwd: cwd.trim(),
-          title: title.trim(),
+          cwd: effectiveCwd,
+          title: autoTitle,
           project: project.trim(),
           model: model || null,
           mode,
-          prompt: prompt.trim() || null,
+          prompt: cleanPrompt || null,
           auto_approve: true,
         }),
       });
@@ -122,7 +139,7 @@ export function NewSessionModal({
       setPrompt("");
       onClose();
       await onCreated(rec.work_id);
-      toast(engine === "codex" ? "⚡ Codex 全自动会话已就绪" : "🐝 agy 会话已创建并热连接");
+      toast(engine === "codex" ? "⚡ Codex 新对话已就绪" : "🐝 新对话已创建");
     } catch (err) {
       toast(`创建失败: ${err.message}`, "warn");
     } finally {
@@ -231,63 +248,54 @@ export function NewSessionModal({
     <div className="modal-backdrop" {...newBackdrop}>
       <div className="modal modal-wide">
         <div className="modal-head">
-          <h3>{prefill?.convertManualItem ? "🚀 将手动卡转为 Agent 会话" : "+ 新建 / 接入托管会话"}</h3>
+          <h3>{prefill?.convertManualItem ? "🚀 转为 AI 对话" : "+ 新建对话"}</h3>
           <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
             ✕
           </button>
         </div>
         {prefill?.convertManualItem && (
           <div className="convert-banner">
-            正在把手动卡 <strong>「{prefill.convertManualItem.title}」</strong> 转为活跃 Agent 会话——选好引擎和目录即可，原卡片的前情记忆与草稿会自动继承并替换原手动卡。
+            正在把手动任务 <strong>「{prefill.convertManualItem.title}」</strong> 转为 AI 对话——直接点下方创建即可，原备忘和草稿会自动带入。
           </div>
         )}
         <div className="modal-tabs">
           <button type="button" className={`mtab ${tab === "fresh" ? "active" : ""}`} onClick={() => setTab("fresh")}>
-            🚀 新建全新会话
+            ✨ 新建对话
           </button>
           <button type="button" className={`mtab ${tab === "adopt" ? "active" : ""}`} onClick={() => setTab("adopt")}>
-            📂 从已有 session 继续
+            📂 继续历史对话
           </button>
         </div>
 
         {tab === "fresh" ? (
           <form className="modal-body" onSubmit={handleCreateFresh}>
-            <label className="field-label">Agent 引擎</label>
-            <div className="engine-switch-row">
-              <button
-                type="button"
-                className={`engine-opt ${engine === "agy" ? "active" : ""}`}
-                onClick={() => {
-                  setEngine("agy");
-                  setModel("");
-                  setMode("auto");
-                }}
-              >
-                🐝 agy (Antigravity)
-              </button>
-              <button
-                type="button"
-                className={`engine-opt ${engine === "codex" ? "active" : ""}`}
-                onClick={() => {
-                  setEngine("codex");
-                  setModel("");
-                  setMode("auto");
-                }}
-              >
-                ⚡ Codex (全自动无头)
-              </button>
-            </div>
+            <label className="field-label">想聊什么 / 任务说明</label>
+            <textarea
+              rows={3}
+              autoFocus
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  handleCreateFresh(e);
+                }
+              }}
+              placeholder="输入你想问的问题或交代的事情（也可以先留空创建空白对话，Ctrl+Enter 快捷创建）…"
+            />
 
-            <label className="field-label">工作目录路径（必填）</label>
+            <label className="field-label">对话标题（可选）</label>
+            <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="留空将自动命名" />
+
+            <label className="field-label">关联本地文件夹（可选，一般聊天不用填）</label>
             <div className="path-input-row">
               <div style={{ position: "relative", flex: 1, display: "flex", alignItems: "center" }}>
                 <input
                   ref={cwdInputRef}
                   type="text"
-                  required
                   value={cwd}
                   onChange={(e) => setCwd(e.target.value)}
-                  placeholder={dirData?.recent?.[0] ? `例如：${dirData.recent[0]}` : "输入项目目录路径，或点右侧「浏览」选择"}
+                  placeholder="不填则使用默认主目录（仅需读写本地文件/代码时再选）"
                   style={{ width: "100%", paddingRight: cwd ? 28 : undefined }}
                 />
                 {cwd && (
@@ -325,9 +333,25 @@ export function NewSessionModal({
                   if (next) loadDir(cwd);
                 }}
               >
-                📁 浏览
+                📁 选择文件夹
               </button>
             </div>
+
+            {!showBrowser && (dirData.recent || []).length > 0 && (
+              <div className="dir-recent-bar" style={{ marginTop: 6 }}>
+                {dirData.recent.slice(0, 4).map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    className={`dir-chip ${cwd === p ? "is-selected" : ""}`}
+                    onClick={() => setCwd((cur) => (cur === p ? "" : p))}
+                    title={p}
+                  >
+                    📁 {p.split(/[\\/]/).filter(Boolean).pop() || p}
+                  </button>
+                ))}
+              </div>
+            )}
 
             {showBrowser && (
               <div className="dir-browser">
@@ -413,50 +437,82 @@ export function NewSessionModal({
               </div>
             )}
 
-            <div className="two-col">
-              <div>
-                <label className="field-label">标题（可选）</label>
-                <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="留空自动命名" />
-              </div>
-              <div>
-                <label className="field-label">项目归类（可选）</label>
-                <input type="text" value={project} onChange={(e) => setProject(e.target.value)} placeholder="默认取目录名" />
-              </div>
-            </div>
+            <button
+              type="button"
+              className="new-adv-toggle"
+              onClick={() => setShowAdvanced((v) => !v)}
+            >
+              <span>{showAdvanced ? "▾ 收起更多设置" : "▸ 更多设置"}</span>
+              <span className="muted-sm">
+                {engine === "codex" ? "Codex" : "agy"} · {model || "默认模型"} · {(modes.find((m) => m.id === mode)?.name || mode)}
+              </span>
+            </button>
 
-            <div className="two-col">
-              <div>
-                <label className="field-label">模型</label>
-                <select value={model} onChange={(e) => setModel(e.target.value)}>
-                  <option value="">默认（跟随 {engine === "codex" ? "Codex" : "agy"} 设置）</option>
-                  {models.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="field-label">执行模式</label>
-                <select value={mode} onChange={(e) => setMode(e.target.value)}>
-                  {modes.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
+            {showAdvanced && (
+              <div className="new-adv-panel">
+                <label className="field-label">AI 引擎</label>
+                <div className="engine-switch-row">
+                  <button
+                    type="button"
+                    className={`engine-opt ${engine === "agy" ? "active" : ""}`}
+                    onClick={() => {
+                      setEngine("agy");
+                      setModel("");
+                      setMode("auto");
+                    }}
+                  >
+                    🐝 agy
+                  </button>
+                  <button
+                    type="button"
+                    className={`engine-opt ${engine === "codex" ? "active" : ""}`}
+                    onClick={() => {
+                      setEngine("codex");
+                      setModel("");
+                      setMode("auto");
+                    }}
+                  >
+                    ⚡ Codex
+                  </button>
+                </div>
 
-            <label className="field-label">首条消息（可选，留空先创建空白对话）</label>
-            <textarea rows={3} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="可选：输入第一句话…" />
+                <div className="two-col">
+                  <div>
+                    <label className="field-label">模型</label>
+                    <select value={model} onChange={(e) => setModel(e.target.value)}>
+                      <option value="">默认（跟随 {engine === "codex" ? "Codex" : "agy"} 设置）</option>
+                      {models.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="field-label">执行权限</label>
+                    <select value={mode} onChange={(e) => setMode(e.target.value)}>
+                      {modes.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="field-label">分组标签（可选）</label>
+                  <input type="text" value={project} onChange={(e) => setProject(e.target.value)} placeholder="默认按文件夹归类" />
+                </div>
+              </div>
+            )}
 
             <div className="modal-actions">
               <button type="button" className="btn btn-ghost" onClick={onClose}>
                 取消
               </button>
               <button type="submit" className="btn btn-primary" disabled={submitting}>
-                {submitting ? "启动中…" : prefill?.convertManualItem ? "🚀 转换并打开" : "🚀 创建并打开"}
+                {submitting ? "启动中…" : prefill?.convertManualItem ? "🚀 转换并打开" : "✨ 开始对话"}
               </button>
             </div>
           </form>
@@ -481,9 +537,9 @@ export function NewSessionModal({
 
             <div className="discover-list">
               {loadingDisc ? (
-                <div className="muted-sm">正在扫描本机历史 session…</div>
+                <div className="muted-sm">正在扫描本机历史对话…</div>
               ) : filteredDisc.length === 0 ? (
-                <div className="muted-sm">没有匹配的历史 session。</div>
+                <div className="muted-sm">没有匹配的历史对话。</div>
               ) : (
                 filteredDisc.map((s) => {
                   const sEng = s.engine || "agy";

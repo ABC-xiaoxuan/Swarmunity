@@ -27,17 +27,17 @@ function mascotSpeechFromCounts(counts, agentAttnCount, undercover = false) {
   const run = Number(counts?.running || 0);
   const ideas = Number(counts?.ideas_pending || 0);
   if (undercover) {
-    if (total === 0) return "工作区暂无托管会话，点击右上角「+ 新建」启动首个任务线程。";
-    if (attn > 0) return `待处理：${attn} 个会话等待输入，可点击「等你输入」筛选查看。`;
-    if (run > 0) return `后台有 ${run} 个 Agent 进程执行中，完成后将自动通知。`;
-    if (ideas > 0) return `各线程状态正常，草稿箱中有 ${ideas} 条待办记录。`;
-    return "所有托管线程运行正常，点击此处可打开系统助理。";
+    if (total === 0) return "工作区暂无对话，点击右上角「+ 新建」开始第一个任务。";
+    if (attn > 0) return `待处理：${attn} 个对话等待回复，可点击「等你输入」筛选查看。`;
+    if (run > 0) return `后台有 ${run} 个任务执行中，完成后将自动通知。`;
+    if (ideas > 0) return `各任务状态正常，草稿箱中有 ${ideas} 条待办记录。`;
+    return "所有任务运行正常，点击此处可打开系统助理。";
   }
-  if (total === 0) return "👋 这里还空着呢，点右上角「+ 新建会话」拉起第一个线程吧～";
-  if (attn > 0) return `🔔 有 ${attn} 个会话等你回复，琥珀高亮卡片就是哦，点「等你输入」可一键筛选～`;
-  if (run > 0) return `⚡ ${run} 个 Agent 正在干活，我帮你盯着，跑完叫你。`;
+  if (total === 0) return "👋 这里还空着呢，点右上角「+ 新建」开始第一个对话吧～";
+  if (attn > 0) return `🔔 有 ${attn} 个对话等你回复，琥珀高亮卡片就是哦，点「等你输入」可一键筛选～`;
+  if (run > 0) return `⚡ ${run} 个任务正在后台跑着，我帮你盯着，跑完叫你。`;
   if (ideas > 0) return `💡 当前都挺稳，还有 ${ideas} 条未发想法存在草稿箱里。`;
-  return "☕ 当前所有线程都稳着呢，有新想法点我聊聊～";
+  return "☕ 当前所有对话都稳着呢，有新想法点我聊聊～";
 }
 
 function WorkCard({ it, onOpen, onWake, onConvertManualToAgent }) {
@@ -72,7 +72,7 @@ function WorkCard({ it, onOpen, onWake, onConvertManualToAgent }) {
         )}
         <span className="tag-chip">{it.project}</span>
         {it.connected && !hibernated ? (
-          <span className="tag-chip swarm">热连接</span>
+          <span className="tag-chip swarm">在线</span>
         ) : hibernated ? (
           <span className="tag-chip offline">💤 已休眠</span>
         ) : null}
@@ -762,16 +762,16 @@ export function DesktopApp({
               <img src={brand.avatar} alt={brand.name} className="empty-avatar" />
               <h1>{brand.name}已就位</h1>
               <p>
-                这里只显示当前托管的 agy / Codex 会话，不打扰你外面的其他窗口。
+                这里汇总了你的全部 AI 对话与后台任务，不打扰电脑上的其他窗口。
                 <br />
-                现在一片空白，直接拉起一个全新会话，或者从已有历史 session 接入吧。
+                现在还是空的，直接开始一个新对话，或者接着之前的历史对话聊吧。
               </p>
               <div className="empty-hero-actions">
                 <button type="button" className="btn btn-primary btn-lg" onClick={() => onOpenNewModal("fresh")}>
-                  🚀 新建全新会话（agy / Codex）
+                  ✨ 新建对话
                 </button>
                 <button type="button" className="btn btn-accent btn-lg" onClick={() => onOpenNewModal("adopt")}>
-                  📂 从已有 session 继续
+                  📂 继续历史对话
                 </button>
               </div>
             </section>
@@ -913,7 +913,7 @@ export function DesktopApp({
                   {STATE_LABELS[isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state] || selectedItem.state}
                 </span>
                 {selectedItem.connected && !isHibernatedItem(selectedItem) ? (
-                  <span className="tag-chip swarm">常驻热连接</span>
+                  <span className="tag-chip swarm">在线</span>
                 ) : isHibernatedItem(selectedItem) ? (
                   <span className="tag-chip offline">
                     {selectedItem.source_type === "manual" ? "💤 已休眠（点恢复回活跃区）" : "💤 已休眠（发消息或唤醒自动回活跃区）"}
@@ -974,9 +974,9 @@ export function DesktopApp({
                   className="btn btn-sm btn-ghost"
                   disabled={Boolean(forkingWorkId)}
                   onClick={() => onForkManaged?.(selectedItem)}
-                  title="保留完整对话上下文，分叉出一个独立并行会话（不干扰当前会话）"
+                  title="保留完整对话上下文，分支出一个独立并行对话（Fork，不干扰当前对话）"
                 >
-                  {forkingWorkId === selectedItem.work_id ? "🔀 分叉中…" : "🔀 Fork"}
+                  {forkingWorkId === selectedItem.work_id ? "🔀 分支中…" : "🔀 分支新聊"}
                 </button>
               )}
               {selectedItem.source_type === "manual" && (
@@ -1033,7 +1033,7 @@ export function DesktopApp({
 
           <div className="drawer-tabs">
             <button type="button" className={`dtab ${drawerTab === "session" ? "active" : ""}`} onClick={() => setDrawerTab("session")}>
-              💬 对话 Session
+              💬 对话
             </button>
             <button type="button" className={`dtab ${drawerTab === "memory" ? "active" : ""}`} onClick={() => setDrawerTab("memory")}>
               🧠 记忆 & 草稿箱
