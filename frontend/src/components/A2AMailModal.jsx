@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api, fmtRelative, getBrandAssets } from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useIsMobile } from "../hooks/useMediaQuery";
+import { renderMarkdown } from "../markdown";
 
 const MODE_LABELS = {
   manual: "先审后发（默认）",
@@ -15,6 +16,12 @@ const KIND_LABELS = {
   notify: "通知",
   ack: "回执",
   error: "错误",
+};
+
+const STATUS_BADGE_LABELS = {
+  need_human: "需主人确认",
+  deferred: "延后处理",
+  declined: "已婉拒",
 };
 
 const ACTIVITY_META = {
@@ -55,9 +62,17 @@ function getDistinctSummary(m, body) {
   const s = String(m?.summary || "").trim();
   if (!s || !body) return "";
   if (s === body) return "";
-  // Skip redundant prefix summary when body literally starts with the exact summary text
   if (body.length <= s.length + 12 && body.startsWith(s.replace(/…$/, ""))) return "";
   return s;
+}
+
+/** Block .md-local-link clicks inside external peer mail so peer machine paths never call /api/fs/open. */
+function handleExternalMailClick(e) {
+  const link = e.target?.closest?.("a.md-local-link");
+  if (link) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
 }
 
 export function A2AMailModal({
@@ -77,6 +92,7 @@ export function A2AMailModal({
   const [tab, setTab] = useState("inbox"); // "inbox" | "compose" | "contacts" | "activity"
   const [selectedThreadId, setSelectedThreadId] = useState("");
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
   const [peers, setPeers] = useState([]);
   const [peersLoading, setPeersLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -93,6 +109,8 @@ export function A2AMailModal({
   const [replyInstruction, setReplyInstruction] = useState("");
   const [replyExpectReply, setReplyExpectReply] = useState(false);
   const [replyTargetMsgId, setReplyTargetMsgId] = useState("");
+  const replyInputRef = useRef(null);
+  const msgScrollRef = useRef(null);
 
   // Per-message handoff state
   const [handoffMsgId, setHandoffMsgId] = useState("");
@@ -108,14 +126,32 @@ export function A2AMailModal({
   const contacts = a2aState?.contacts || [];
   const activityLog = a2aState?.activity_log || [];
 
+  const peerOnlineMap = useMemo(() => {
+    const map = new Map();
+    for (const p of peers) {
+      if (p?.node_id) map.set(String(p.node_id).toLowerCase(), Boolean(p.online));
+    }
+    return map;
+  }, [peers]);
+
+  const filteredThreads = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return threads;
+    return threads.filter((t) => {
+      const hay = `${t.peer_key || ""} ${t.peer_address || ""} ${t.last_preview || ""}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [threads, searchQuery]);
+
   const activeThread = useMemo(() => {
     if (!threads.length) return null;
-    return threads.find((t) => t.thread_id === selectedThreadId) || threads[0];
-  }, [threads, selectedThreadId]);
+    return threads.find((t) => t.thread_id === selectedThreadId) || filteredThreads[0] || threads[0];
+  }, [threads, filteredThreads, selectedThreadId]);
 
   useEffect(() => {
     if (!open) return;
     setMobileDetailOpen(false);
+    setSearchQuery("");
     onRefreshA2A?.();
     setPeersLoading(true);
     api("/api/a2a/peers")
@@ -131,7 +167,23 @@ export function A2AMailModal({
     setReplyTargetMsgId(lastIn?.id || "");
     setReplyInstruction("");
     setReplyExpectReply(Boolean(lastIn?.draft?.expect_reply));
+    setHandoffMsgId("");
+    if (replyInputRef.current) {
+      replyInputRef.current.style.height = "auto";
+    }
   }, [open, activeThread?.thread_id]);
+
+  // Auto-scroll message list to latest message when thread opens or grows
+  const activeMsgCount = activeThread?.messages?.length || 0;
+  useEffect(() => {
+    if (!open || tab !== "inbox" || !activeThread) return;
+    if (isCompact && !mobileDetailOpen) return;
+    const el = msgScrollRef.current;
+    if (!el) return;
+    requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+  }, [open, tab, activeThread?.thread_id, activeMsgCount, isCompact, mobileDetailOpen]);
 
   // Only mark thread read when user is actually viewing that thread in the inbox
   const viewingActiveThread = open && tab === "inbox" && Boolean(activeThread) && (!isCompact || mobileDetailOpen);
@@ -143,6 +195,12 @@ export function A2AMailModal({
   }, [viewingActiveThread, activeThread?.thread_id, activeThread?.unread_count]);
 
   if (!open) return null;
+
+  const resizeReplyInput = (el) => {
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 112)}px`;
+  };
 
   const handleSync = async () => {
     setSyncing(true);
@@ -215,6 +273,7 @@ export function A2AMailModal({
         }),
       });
       setReplyInstruction("");
+      if (replyInputRef.current) replyInputRef.current.style.height = "auto";
       toast?.(`✨ 已交代${assistantLabel}回复，正在打开对话…`);
       onHandoffToAssistant?.(res.chat);
     } catch (err) {
@@ -288,39 +347,89 @@ export function A2AMailModal({
     if (isCompact) setMobileDetailOpen(true);
   };
 
+  const renderTabs = (extraClass = "") => (
+    <div className={`a2a-tabs ${extraClass}`} role="tablist">
+      <button
+        type="button"
+        className={`a2a-tab ${tab === "inbox" ? "active" : ""}`}
+        onClick={() => {
+          setTab("inbox");
+          if (isCompact) setMobileDetailOpen(false);
+        }}
+      >
+        信箱{a2aState?.unread_count > 0 ? <span className="a2a-tab-badge">{a2aState.unread_count}</span> : null}
+      </button>
+      <button type="button" className={`a2a-tab ${tab === "contacts" ? "active" : ""}`} onClick={() => setTab("contacts")}>
+        联系人 ({contacts.length})
+      </button>
+      <button type="button" className={`a2a-tab ${tab === "activity" ? "active" : ""}`} onClick={() => setTab("activity")}>
+        记录 ({activityLog.length})
+      </button>
+    </div>
+  );
+
   const renderThreadList = () => (
-    <div className="a2a-thread-list">
-      {threads.map((t) => {
-        const active = !isCompact && activeThread?.thread_id === t.thread_id;
-        return (
-          <button
-            key={t.thread_id}
-            type="button"
-            className={`a2a-thread-item ${active ? "is-active" : ""} ${t.unread_count > 0 ? "has-unread" : ""}`}
-            onClick={() => openThread(t.thread_id)}
-          >
-            <div className="a2a-thread-top">
-              <span className="a2a-thread-peer">{t.peer_key}</span>
-              <span className="a2a-thread-time">{t.last_at ? fmtRelative(t.last_at) : ""}</span>
-            </div>
-            <div className="a2a-thread-preview">{t.last_preview || "（无摘要）"}</div>
-            <div className="a2a-thread-meta">
-              <span>{KIND_LABELS[t.last_kind] || t.last_kind} · {t.message_count} 条</span>
-              {t.unread_count > 0 ? (
-                <span className="a2a-unread-pill">{t.unread_count} 新</span>
-              ) : isCompact ? (
-                <span className="a2a-chev">›</span>
-              ) : null}
-            </div>
-          </button>
-        );
-      })}
+    <div className="a2a-thread-col">
+      {threads.length >= 6 && (
+        <div className="a2a-search-wrap">
+          <input
+            type="search"
+            className="a2a-search-input"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="筛选主题或节点…"
+          />
+        </div>
+      )}
+      <div className="a2a-thread-list">
+        {filteredThreads.length === 0 ? (
+          <div className="a2a-sub-hint" style={{ padding: "18px 8px", textAlign: "center" }}>
+            没有匹配的站内信
+          </div>
+        ) : (
+          filteredThreads.map((t) => {
+            const active = !isCompact && activeThread?.thread_id === t.thread_id;
+            const online = peerOnlineMap.get(String(t.peer_key || "").toLowerCase());
+            return (
+              <button
+                key={t.thread_id}
+                type="button"
+                className={`a2a-thread-item ${active ? "is-active" : ""} ${t.unread_count > 0 ? "has-unread" : ""}`}
+                onClick={() => openThread(t.thread_id)}
+              >
+                <div className="a2a-thread-title">{t.last_preview || "（无摘要）"}</div>
+                <div className="a2a-thread-meta">
+                  <span className="a2a-thread-peer-sub">
+                    {online !== undefined && (
+                      <span
+                        className={`a2a-online-dot ${online ? "is-online" : ""}`}
+                        title={online ? "对方在线" : "对方离线"}
+                      />
+                    )}
+                    <span className="a2a-thread-peer-name">{t.peer_key}</span>
+                    <span>· {t.message_count} 条</span>
+                  </span>
+                  <span className="a2a-thread-right">
+                    {t.last_at ? <span className="a2a-thread-time">{fmtRelative(t.last_at)}</span> : null}
+                    {t.unread_count > 0 ? (
+                      <span className="a2a-unread-pill">{t.unread_count}</span>
+                    ) : isCompact ? (
+                      <span className="a2a-chev">›</span>
+                    ) : null}
+                  </span>
+                </div>
+              </button>
+            );
+          })
+        )}
+      </div>
     </div>
   );
 
   const renderThreadDetail = () => {
     if (!activeThread) return null;
     const peerShort = shortPeerName(activeThread.peer_address || activeThread.peer_key);
+    const peerOnline = peerOnlineMap.get(String(activeThread.peer_key || "").toLowerCase());
     return (
       <div className="a2a-detail-pane">
         <div className="a2a-detail-head">
@@ -334,8 +443,14 @@ export function A2AMailModal({
                 ← 返回
               </button>
             )}
+            {peerOnline !== undefined && (
+              <span
+                className={`a2a-online-dot ${peerOnline ? "is-online" : ""}`}
+                title={peerOnline ? "对方在线" : "对方离线"}
+              />
+            )}
             <strong className="a2a-detail-peer">{activeThread.peer_address || activeThread.peer_key}</strong>
-            <span className="a2a-hop-pill">
+            <span className="a2a-hop-pill" title="当前对话轮次 / 上限">
               {activeThread.last_hop}/{activeThread.max_hops}
             </span>
           </div>
@@ -353,11 +468,11 @@ export function A2AMailModal({
               </select>
             </label>
           ) : (
-            <span className="a2a-sub-hint">收到对方回信后可配置自动回复</span>
+            <span className="a2a-sub-hint">收到回信后可配自动回复</span>
           )}
         </div>
 
-        <div className="a2a-msg-scroll">
+        <div className="a2a-msg-scroll" ref={msgScrollRef} onClick={handleExternalMailClick}>
           {(activeThread.messages || []).map((m) => {
             const env = m.envelope || {};
             const isOut = m.direction === "out";
@@ -365,21 +480,23 @@ export function A2AMailModal({
             const senderShort = shortPeerName(env.from || m.contact_key);
             const senderLabel = isOut
               ? m.source === "auto_assistant"
-                ? `⚡ ${assistantLabel}（自动回复）`
+                ? `⚡ ${assistantLabel} · 自动`
                 : `✨ ${assistantLabel}`
               : peerAsst
               ? `${senderShort} · ${peerAsst}`
               : `${senderShort} 助理`;
             const bodyText = getUnifiedBody(m);
             const summaryText = getDistinctSummary(m, bodyText);
+            const showKindChip = env.kind && env.kind !== "reply" && env.kind !== "request";
+            const statusLabel = env.meta?.status ? STATUS_BADGE_LABELS[env.meta.status] : "";
 
             return (
               <div key={m.id} className={`a2a-msg-card ${isOut ? "is-out" : "is-in"}`}>
                 <div className="a2a-msg-meta">
                   <div className="a2a-msg-badges">
                     <strong>{senderLabel}</strong>
-                    <span className="tag-chip">{KIND_LABELS[env.kind] || env.kind}</span>
-                    {env.meta?.status && <span className="tag-chip">{env.meta.status}</span>}
+                    {showKindChip && <span className="tag-chip">{KIND_LABELS[env.kind] || env.kind}</span>}
+                    {statusLabel && <span className="tag-chip">{statusLabel}</span>}
                     {m.local_status === "policy_held" && (
                       <span className="tag-chip" style={{ color: "var(--coral)" }}>🛡️ 放行拦截</span>
                     )}
@@ -392,7 +509,10 @@ export function A2AMailModal({
                 </div>
 
                 {summaryText && <div className="a2a-msg-summary">{summaryText}</div>}
-                <div className="a2a-msg-body">{bodyText || "（空正文）"}</div>
+                <div
+                  className="a2a-msg-body md-body"
+                  dangerouslySetInnerHTML={{ __html: renderMarkdown(bodyText || "（空正文）") }}
+                />
 
                 {m.owner_note && <div className="a2a-owner-note">💡 {m.owner_note}</div>}
 
@@ -400,7 +520,7 @@ export function A2AMailModal({
                   <div className="a2a-msg-actions">
                     <button
                       type="button"
-                      className="btn btn-xs btn-accent"
+                      className="btn btn-xs btn-ghost a2a-handoff-trigger"
                       onClick={() => {
                         if (handoffMsgId === m.id) {
                           setHandoffMsgId("");
@@ -459,48 +579,63 @@ export function A2AMailModal({
         </div>
 
         <form onSubmit={handleInstructReply} className="a2a-reply-form">
-          <textarea
-            rows={2}
-            value={replyInstruction}
-            onChange={(e) => setReplyInstruction(e.target.value)}
-            onKeyDown={(e) => {
-              if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-                e.preventDefault();
-                handleInstructReply(e);
-              }
-            }}
-            placeholder={`指示${assistantLabel}如何回复 ${peerShort} 助理（如：告诉对方已修完并推上 main，让他们拉新复测）…`}
-          />
-          <div className="a2a-reply-foot">
-            <label className="a2a-check-label">
-              <input
-                type="checkbox"
-                checked={replyExpectReply}
-                onChange={(e) => setReplyExpectReply(e.target.checked)}
-              />
-              <span>期待对方助理继续回复</span>
-            </label>
-            <button type="submit" className="btn btn-sm btn-primary" disabled={sending || !a2aState?.configured}>
-              {sending ? "转交中…" : `✨ 让${assistantLabel}回复`}
-            </button>
+          <div className="a2a-reply-bar">
+            <textarea
+              ref={replyInputRef}
+              rows={1}
+              className="a2a-reply-input"
+              value={replyInstruction}
+              onChange={(e) => {
+                setReplyInstruction(e.target.value);
+                resizeReplyInput(e.target);
+              }}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  handleInstructReply(e);
+                }
+              }}
+              placeholder={`指示${assistantLabel}如何回复 ${peerShort} 助理…（Ctrl+Enter 发送）`}
+            />
+            <div className="a2a-reply-bar-acts">
+              <button
+                type="button"
+                className={`a2a-expect-pill ${replyExpectReply ? "is-on" : ""}`}
+                aria-pressed={replyExpectReply}
+                onClick={() => setReplyExpectReply((v) => !v)}
+                title="切换是否期待对方助理继续回复"
+              >
+                {replyExpectReply ? "● 等回复" : "○ 等回复"}
+              </button>
+              <button
+                type="submit"
+                className="btn btn-sm btn-primary"
+                disabled={sending || !a2aState?.configured}
+              >
+                {sending ? "转交中…" : `✨ 让${assistantLabel}回复`}
+              </button>
+            </div>
           </div>
         </form>
       </div>
     );
   };
 
+  const isInboxSplit = tab === "inbox" && threads.length > 0;
+
   return (
-    <div className="modal-backdrop" {...backdropHandlers}>
+    <div className="modal-backdrop a2a-backdrop" {...backdropHandlers}>
       <div className="modal modal-lg a2a-modal">
         <div className="modal-head a2a-head">
           <div className="a2a-head-left">
-            <h3>✉️ 助理站内信</h3>
+            <h3>✉️ 站内信</h3>
             {a2aState?.self_node ? (
               <span className="tag-chip mono a2a-self-pill">{a2aState.self_node}</span>
             ) : (
               <span className="tag-chip">未配置中继</span>
             )}
           </div>
+          {!isCompact && renderTabs("is-inline")}
           <div className="a2a-head-right">
             <button
               type="button"
@@ -511,35 +646,22 @@ export function A2AMailModal({
             >
               {syncing ? "…" : "🔄 同步"}
             </button>
+            <button
+              type="button"
+              className={`btn btn-xs ${tab === "compose" ? "btn-accent" : "btn-primary"}`}
+              onClick={() => setTab((cur) => (cur === "compose" ? "inbox" : "compose"))}
+            >
+              {tab === "compose" ? "← 回信箱" : "✨ 新邮件"}
+            </button>
             <button type="button" className="btn btn-xs btn-icon" onClick={onClose} aria-label="关闭">
               ✕
             </button>
           </div>
         </div>
 
-        <div className="a2a-tabs" role="tablist">
-          <button
-            type="button"
-            className={`a2a-tab ${tab === "inbox" ? "active" : ""}`}
-            onClick={() => {
-              setTab("inbox");
-              if (isCompact) setMobileDetailOpen(false);
-            }}
-          >
-            信箱{a2aState?.unread_count > 0 ? ` (${a2aState.unread_count})` : ""}
-          </button>
-          <button type="button" className={`a2a-tab ${tab === "compose" ? "active" : ""}`} onClick={() => setTab("compose")}>
-            ✨ 指示发信
-          </button>
-          <button type="button" className={`a2a-tab ${tab === "contacts" ? "active" : ""}`} onClick={() => setTab("contacts")}>
-            联系人 ({contacts.length})
-          </button>
-          <button type="button" className={`a2a-tab ${tab === "activity" ? "active" : ""}`} onClick={() => setTab("activity")}>
-            记录 ({activityLog.length})
-          </button>
-        </div>
+        {isCompact && renderTabs("is-mobile")}
 
-        <div className="modal-body a2a-body">
+        <div className={`modal-body a2a-body ${isInboxSplit ? "is-split" : ""}`}>
           {!a2aState?.configured && (
             <div className="a2a-warn-banner">
               当前节点尚未配置 <code>relay.json</code>，配置公网中继后即可与其他节点助理互通。
@@ -594,7 +716,8 @@ export function A2AMailModal({
                         className={`btn btn-xs ${newTo === p.node_id ? "btn-primary" : "btn-ghost"}`}
                         onClick={() => setNewTo(p.node_id)}
                       >
-                        {p.online ? "🟢" : "⚪"} {p.node_id}
+                        <span className={`a2a-online-dot ${p.online ? "is-online" : ""}`} />
+                        {p.node_id}
                       </button>
                     ))}
                   </div>
@@ -604,7 +727,7 @@ export function A2AMailModal({
               <div>
                 <label className="field-label">给{assistantLabel}的发信指示</label>
                 <textarea
-                  rows={4}
+                  rows={5}
                   value={newInstruction}
                   onChange={(e) => setNewInstruction(e.target.value)}
                   onKeyDown={(e) => {
@@ -619,14 +742,14 @@ export function A2AMailModal({
 
               <div className="a2a-reply-foot">
                 {newKind !== "notify" ? (
-                  <label className="a2a-check-label">
-                    <input
-                      type="checkbox"
-                      checked={newExpectReply}
-                      onChange={(e) => setNewExpectReply(e.target.checked)}
-                    />
-                    <span>期待对方助理回复</span>
-                  </label>
+                  <button
+                    type="button"
+                    className={`a2a-expect-pill ${newExpectReply ? "is-on" : ""}`}
+                    aria-pressed={newExpectReply}
+                    onClick={() => setNewExpectReply((v) => !v)}
+                  >
+                    {newExpectReply ? "● 期待对方助理回复" : "○ 期待对方助理回复"}
+                  </button>
                 ) : (
                   <span />
                 )}
@@ -714,7 +837,7 @@ export function A2AMailModal({
           )}
 
           {tab === "activity" && (
-            <div className="a2a-list-stack">
+            <div className="a2a-list-stack" onClick={handleExternalMailClick}>
               {activityLog.length === 0 ? (
                 <div className="a2a-empty-box">暂无处理记录。</div>
               ) : (
@@ -723,7 +846,7 @@ export function A2AMailModal({
                   const bodyText = getUnifiedBody(item);
                   const summaryText = getDistinctSummary(item, bodyText);
                   return (
-                    <div key={item.id} className="a2a-msg-card is-in">
+                    <div key={item.id} className="a2a-msg-card is-activity">
                       <div className="a2a-msg-meta">
                         <div className="a2a-msg-badges">
                           <strong style={{ color: meta.color }}>{meta.label}</strong>
@@ -733,7 +856,12 @@ export function A2AMailModal({
                         <span className="a2a-msg-time">{item.ts ? fmtRelative(item.ts) : ""}</span>
                       </div>
                       {summaryText && <div className="a2a-msg-summary">{summaryText}</div>}
-                      {bodyText && <div className="a2a-msg-body">{bodyText}</div>}
+                      {bodyText && (
+                        <div
+                          className="a2a-msg-body md-body"
+                          dangerouslySetInnerHTML={{ __html: renderMarkdown(bodyText) }}
+                        />
+                      )}
                       {item.note && <div className="a2a-owner-note">{item.note}</div>}
                       {item.thread_id && (
                         <div className="a2a-msg-actions">
