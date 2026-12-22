@@ -63,7 +63,9 @@ function WorkCard({ it, onOpen, onWake, onConvertManualToAgent }) {
         </span>
       </div>
       <div className="card-meta-tags">
-        {it.source_type === "codex" ? (
+        {it.source_type === "opencode" ? (
+          <span className="tag-chip engine-opencode">🧩 OpenCode</span>
+        ) : it.source_type === "codex" ? (
           <span className="tag-chip engine-codex">⚡ Codex</span>
         ) : it.source_type === "agy" ? (
           <span className="tag-chip engine-agy">🐝 agy</span>
@@ -502,7 +504,7 @@ export function DesktopApp({
     setTimeout(() => promptInputRef.current?.focus(), 40);
   };
 
-  const eng = selectedItem?.source_type === "codex" ? "codex" : "agy";
+  const eng = selectedItem?.source_type || "agy";
   const drawerModels = getEngineModels(snapshot, eng);
   const drawerModes = getEngineModes(snapshot, eng);
   const allIdeas = selectedItem?.memory?.ideas || [];
@@ -871,6 +873,8 @@ export function DesktopApp({
                 <span className="tvhead-crt-eng">
                   {selectedItem.source_type === "codex"
                     ? "CODEX"
+                    : selectedItem.source_type === "opencode"
+                    ? "OPENCODE"
                     : selectedItem.source_type === "agy"
                     ? "AGY"
                     : "MANUAL"}
@@ -902,7 +906,9 @@ export function DesktopApp({
           <div className="drawer-header">
             <div className="drawer-title-col">
               <div className="drawer-badges">
-                {selectedItem.source_type === "codex" ? (
+                {selectedItem.source_type === "opencode" ? (
+                  <span className="tag-chip engine-opencode">🧩 OpenCode</span>
+                ) : selectedItem.source_type === "codex" ? (
                   <span className="tag-chip engine-codex">⚡ Codex</span>
                 ) : selectedItem.source_type === "agy" ? (
                   <span className="tag-chip engine-agy">🐝 agy</span>

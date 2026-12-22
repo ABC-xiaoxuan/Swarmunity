@@ -151,6 +151,34 @@ def _find_agy_exe() -> str:
     return "agy"
 
 
+def _find_opencode_exe() -> str | None:
+    for candidate in ("opencode.exe", "opencode", "opencode.cmd", "opencode.bat"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    if os.name == "nt":
+        local_app_data = Path(os.environ.get("LOCALAPPDATA", ""))
+        app_data = Path(os.environ.get("APPDATA", ""))
+        user_home = Path.home()
+        for candidate in (
+            user_home / ".opencode" / "bin" / "opencode.exe",
+            user_home / ".bun" / "bin" / "opencode.exe",
+            local_app_data / "Programs" / "opencode" / "opencode.exe",
+            app_data / "npm" / "opencode.cmd",
+        ):
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def _build_opencode_acp_command(exe: str, windows: bool | None = None) -> list[str]:
+    use_windows = os.name == "nt" if windows is None else windows
+    if use_windows and exe.lower().endswith((".cmd", ".bat")):
+        comspec = os.environ.get("COMSPEC", "cmd.exe")
+        return [comspec, "/d", "/s", "/c", f'"{exe}" acp']
+    return [exe, "acp"]
+
+
 def _clean_user_text(raw: str) -> str:
     if not raw:
         return ""
@@ -780,6 +808,7 @@ def discover_existing_sessions(
 class _WorkerRuntime:
     def __init__(self, session_id: str, cwd: str, rec: ManagedRecord) -> None:
         self.session_id = session_id
+        self.engine = rec.source_type if rec.source_type in ("agy", "opencode") else "agy"
         self.cwd = cwd
         self.connected = False
         self.status: str = "hibernated"  # idle | running | waiting_permission | error | hibernated
@@ -810,6 +839,7 @@ class _WorkerRuntime:
     def to_state(self) -> SwarmWorkerState:
         return SwarmWorkerState(
             session_id=self.session_id,
+            engine=self.engine,  # type: ignore[arg-type]
             cwd=self.cwd,
             connected=self.connected,
             status=self.status,  # type: ignore[arg-type]
@@ -840,7 +870,9 @@ class SwarmManager:
         store: ManagedStore,
         on_update: Callable[[], None] | None = None,
         on_alert: Callable[[str, str, str, str], None] | None = None,
+        engine: str = "agy",
     ) -> None:
+        self.engine = "opencode" if engine == "opencode" else "agy"
         self._store = store
         self._on_update = on_update
         self._on_alert = on_alert
@@ -853,14 +885,21 @@ class SwarmManager:
         self._pending_perm_rpc: dict[str, int] = {}
         self._workers: dict[str, _WorkerRuntime] = {}
         self._initialized = False
-        self._available_models: list[dict[str, str]] = list(DEFAULT_AVAILABLE_MODELS)
-        self._available_modes: list[dict[str, str]] = list(DEFAULT_AVAILABLE_MODES)
+        if self.engine == "opencode":
+            self._available_models: list[dict[str, str]] = []
+            self._available_modes: list[dict[str, str]] = [
+                {"id": "build", "name": "Build"},
+                {"id": "plan", "name": "Plan"},
+            ]
+        else:
+            self._available_models = list(DEFAULT_AVAILABLE_MODELS)
+            self._available_modes = list(DEFAULT_AVAILABLE_MODES)
         self._last_stderr: list[str] = []
         self._last_notify_ts = 0.0
 
         # Pre-populate persisted managed sessions in hibernated state (instant startup, 0 processes spawned!)
         for rec in self._store.list_managed():
-            if rec.source_type == "agy":
+            if rec.source_type == self.engine:
                 self._workers[rec.work_id] = _WorkerRuntime(rec.work_id, rec.cwd, rec)
 
     def is_alive(self) -> bool:
@@ -894,7 +933,8 @@ class SwarmManager:
             return False
         try:
             proc = psutil.Process(pid)
-            if (proc.name() or "").lower() not in ("agy.exe", "agy"):
+            allowed_names = ("opencode.exe", "opencode") if self.engine == "opencode" else ("agy.exe", "agy")
+            if (proc.name() or "").lower() not in allowed_names:
                 return False
             proc.terminate()
             try:
@@ -996,14 +1036,20 @@ class SwarmManager:
 
     def _start_process_locked(self) -> None:
         self._cleanup_process_locked()
-        agy = _find_agy_exe()
-        cmd = [
-            agy,
-            "acp",
-            "--stdio",
-            "--process-per-session",
-            "--dangerously-skip-permissions",
-        ]
+        if self.engine == "opencode":
+            exe = _find_opencode_exe()
+            if not exe:
+                raise RuntimeError("本机未检测到 OpenCode CLI，请确认 opencode 已加入 PATH")
+            cmd = _build_opencode_acp_command(exe)
+        else:
+            agy = _find_agy_exe()
+            cmd = [
+                agy,
+                "acp",
+                "--stdio",
+                "--process-per-session",
+                "--dangerously-skip-permissions",
+            ]
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -1232,6 +1278,47 @@ class SwarmManager:
         return True
 
     def _capture_session_meta(self, w: _WorkerRuntime, res: dict[str, Any]) -> None:
+        if self.engine == "opencode":
+            config_options = res.get("configOptions") or []
+            if isinstance(config_options, list):
+                for config in config_options:
+                    if not isinstance(config, dict):
+                        continue
+                    config_id = str(config.get("id") or "")
+                    options = config.get("options") or []
+                    parsed: list[dict[str, str]] = []
+                    for option in options:
+                        if not isinstance(option, dict):
+                            continue
+                        value = str(option.get("value") or "")
+                        if value:
+                            parsed.append({"id": value, "name": str(option.get("name") or value)})
+                    if config_id == "model" and parsed:
+                        w.available_models = parsed
+                        self._available_models = parsed
+                        current = config.get("currentValue")
+                        if current:
+                            w.model = str(current)
+                            w._applied_model = str(current)
+                    elif config_id in ("mode", "agent") and parsed:
+                        w.available_modes = parsed
+                        self._available_modes = parsed
+                        current = config.get("currentValue")
+                        if current:
+                            w.mode = str(current)
+                            w._applied_mode = str(current)
+            modes = res.get("modes") or {}
+            if isinstance(modes, dict) and modes.get("availableModes"):
+                w.available_modes = [
+                    {"id": str(m.get("id") or ""), "name": str(m.get("name") or m.get("id") or "")}
+                    for m in modes["availableModes"]
+                    if isinstance(m, dict) and m.get("id")
+                ]
+                self._available_modes = list(w.available_modes)
+                if modes.get("currentModeId"):
+                    w._applied_mode = str(modes["currentModeId"])
+            return
+
         models = (res.get("models") or {}).get("availableModels") or []
         if models:
             parsed_models = [
@@ -1378,6 +1465,40 @@ class SwarmManager:
         self._notify(force=should_force)
 
     def _apply_mode_model_if_needed(self, w: _WorkerRuntime, mode: str | None, model: str | None) -> None:
+        if self.engine == "opencode":
+            opencode_mode = mode
+            available_mode_ids = {entry["id"] for entry in w.available_modes}
+            if opencode_mode == "auto":
+                opencode_mode = "build"
+            elif opencode_mode in ("read-only", "plan") and "plan" in available_mode_ids:
+                opencode_mode = "plan"
+            for config_id, value, applied_attr in (
+                ("mode", opencode_mode, "_applied_mode"),
+                ("model", model, "_applied_model"),
+            ):
+                if not value or value == getattr(w, applied_attr):
+                    continue
+                if config_id == "mode" and available_mode_ids and value not in available_mode_ids:
+                    continue
+                try:
+                    if config_id == "mode":
+                        self._rpc_call(
+                            "session/set_mode",
+                            {"sessionId": w.session_id, "modeId": value},
+                            timeout=5.0,
+                        )
+                    else:
+                        self._rpc_call(
+                            "session/set_config_option",
+                            {"sessionId": w.session_id, "configId": config_id, "value": value},
+                            timeout=5.0,
+                        )
+                    setattr(w, applied_attr, value)
+                    setattr(w, "mode" if config_id == "mode" else "model", value)
+                except Exception:
+                    pass
+            return
+
         valid_modes = {m["id"] for m in w.available_modes}
         valid_models = {m["id"] for m in w.available_models}
 
@@ -1409,6 +1530,8 @@ class SwarmManager:
         auto_approve: bool = True,
     ) -> ManagedRecord:
         run_cwd = cwd.strip() if cwd.strip() else str(Path.home())
+        if self.engine == "opencode" and run_cwd and Path(run_cwd).is_dir():
+            run_cwd = str(Path(run_cwd).resolve())
         if not Path(run_cwd).is_dir():
             raise ValueError(f"工作目录不存在：{run_cwd}")
 
@@ -1426,6 +1549,7 @@ class SwarmManager:
             model=model,
             mode=mode,
             auto_approve=auto_approve,
+            source_type=self.engine,
         )
         w = _WorkerRuntime(sid, run_cwd, rec)
         w.connected = True
@@ -1458,6 +1582,8 @@ class SwarmManager:
             self._store.log_journal(f"[Swarm] 已关闭外部旧终端 PID {release_pid}，准备接管 {session_id[:8]}")
 
         run_cwd = cwd.strip() if (cwd and Path(cwd.strip()).is_dir()) else str(Path.home())
+        if self.engine == "opencode":
+            run_cwd = str(Path(run_cwd).resolve())
         self.ensure_started()
 
         res: dict[str, Any] = {}
@@ -1484,6 +1610,7 @@ class SwarmManager:
             project=project,
             mode=mode,
             auto_approve=auto_approve,
+            source_type=self.engine,
         )
         w = _WorkerRuntime(session_id, run_cwd, rec)
         w.connected = True
@@ -1509,6 +1636,8 @@ class SwarmManager:
     ) -> ManagedRecord:
         """Fork an existing session via ACP `session/fork` without disturbing any running external terminal."""
         run_cwd = cwd.strip() if (cwd and Path(cwd.strip()).is_dir()) else str(Path.home())
+        if self.engine == "opencode":
+            run_cwd = str(Path(run_cwd).resolve())
         self.ensure_started()
 
         res = self._rpc_call(
@@ -1528,11 +1657,18 @@ class SwarmManager:
             project=project,
             mode=mode,
             auto_approve=auto_approve,
+            source_type=self.engine,
         )
         w = _WorkerRuntime(new_sid, run_cwd, rec)
         if not w.messages:
-            # Show parent conversation history cleanly if fork transcript isn't flushed yet
-            w.messages = load_messages_from_transcript(session_id)
+            if self.engine == "opencode":
+                with self._lock:
+                    parent_w = self._workers.get(session_id)
+                    if parent_w and parent_w.messages:
+                        w.messages = [m.model_copy(deep=True) for m in parent_w.messages]
+            else:
+                # Show parent conversation history cleanly if fork transcript isn't flushed yet
+                w.messages = load_messages_from_transcript(session_id)
         w.connected = True
         w.status = "idle"
         w.status_detail = f"已从 {session_id[:8]} 分叉独立会话，不干扰原终端"
@@ -1999,3 +2135,144 @@ class SwarmManager:
         self._store.log_journal(f"永久删除会话 {sid[:8]}")
         self._notify(force=True)
         return {"deleted": True, "session_id": sid, "cli_cleaned": cli_ok}
+
+
+class OpenCodeSwarmBackend(SwarmManager):
+    """ACP-backed OpenCode sessions, reusing the shared worker and streaming lifecycle."""
+
+    def __init__(
+        self,
+        store: ManagedStore,
+        on_update: Callable[[], None] | None = None,
+        on_alert: Callable[[str, str, str, str], None] | None = None,
+    ) -> None:
+        super().__init__(store, on_update=on_update, on_alert=on_alert, engine="opencode")
+
+    def _resume_session_rpc(self, session_id: str, run_cwd: str) -> dict[str, Any]:
+        result = super()._resume_session_rpc(session_id, run_cwd)
+        # OpenCode replays persisted ACP messages during session/load as update events.
+        with self._lock:
+            worker = self._workers.get(session_id)
+            if worker and worker.streaming_message:
+                worker.streaming_message.streaming = False
+                if worker.streaming_message.text or worker.streaming_message.tools:
+                    worker.messages.append(worker.streaming_message)
+                worker.streaming_message = None
+        return result
+
+    def preview_session(self, session_id: str, limit: int = 30) -> dict[str, Any]:
+        rec = self._store.get(session_id)
+        temporary_worker = False
+        if rec is not None and rec.source_type != "opencode":
+            raise FileNotFoundError(f"OpenCode session not found: {session_id}")
+        if rec is None:
+            self.ensure_started()
+            result = self._rpc_call("session/list", {}, timeout=20.0)
+            details = next(
+                (
+                    item
+                    for item in result.get("sessions") or []
+                    if isinstance(item, dict)
+                    and str(item.get("sessionId") or item.get("id") or "") == session_id
+                ),
+                None,
+            )
+            if details is None:
+                raise FileNotFoundError(f"OpenCode session not found: {session_id}")
+            cwd = str(details.get("cwd") or details.get("directory") or Path.home())
+            cwd = str(Path(cwd).resolve())
+            rec = ManagedRecord(
+                work_id=session_id,
+                source_type="opencode",
+                title=str(details.get("title") or session_id[:8]),
+                cwd=cwd,
+                project=Path(cwd).name,
+            )
+            with self._lock:
+                worker = _WorkerRuntime(session_id, cwd, rec)
+                worker.connected = True
+                self._workers[session_id] = worker
+                temporary_worker = True
+            try:
+                self._rpc_call(
+                    "session/load",
+                    {"sessionId": session_id, "cwd": cwd, "mcpServers": []},
+                    timeout=30.0,
+                )
+            finally:
+                with self._lock:
+                    worker = self._workers.pop(session_id, None)
+                    if worker and worker.streaming_message:
+                        worker.streaming_message.streaming = False
+                        if worker.streaming_message.text or worker.streaming_message.tools:
+                            worker.messages.append(worker.streaming_message)
+                        worker.streaming_message = None
+                messages = list(worker.messages) if worker else []
+        else:
+            messages = self.get_messages(session_id)
+        tail = messages[-max(1, int(limit or 30)):]
+        preview_data = {
+            "session_id": session_id,
+            "engine": "opencode",
+            "title": rec.title,
+            "project": rec.project,
+            "cwd": rec.cwd,
+            "messages": [message.model_dump() for message in tail],
+            "message_count": len(messages),
+            "preview": next((m.text[:240] for m in reversed(messages) if m.text), ""),
+        }
+        if temporary_worker:
+            preview_data["already_managed"] = False
+        return preview_data
+
+    def discover_sessions(
+        self,
+        managed_ids: set[str] | None = None,
+        limit: int = 60,
+        hidden_ids: set[str] | None = None,
+    ) -> list[DiscoveredSession]:
+        managed = managed_ids or set()
+        hidden = hidden_ids or set()
+        try:
+            self.ensure_started()
+            result = self._rpc_call("session/list", {}, timeout=20.0)
+        except Exception:
+            return []
+
+        found: list[DiscoveredSession] = []
+        for raw in result.get("sessions") or []:
+            if not isinstance(raw, dict):
+                continue
+            sid = str(raw.get("sessionId") or raw.get("id") or "").strip()
+            if not sid or sid in hidden:
+                continue
+            cwd = str(raw.get("cwd") or raw.get("directory") or "")
+            updated = raw.get("updatedAt") or raw.get("updated_at") or ""
+            if isinstance(updated, (int, float)):
+                updated = _ts_to_iso(float(updated) / 1000 if updated > 1e12 else float(updated))
+            found.append(
+                DiscoveredSession(
+                    session_id=sid,
+                    engine="opencode",
+                    title=str(raw.get("title") or sid[:8]),
+                    project=Path(cwd).name if cwd else "",
+                    cwd=cwd,
+                    updated_at=str(updated),
+                    is_subagent=bool(raw.get("parentID") or raw.get("parentId")),
+                    already_managed=sid in managed,
+                )
+            )
+            if len(found) >= max(1, int(limit)):
+                break
+        return found
+
+    def delete_session_permanently(self, session_id: str) -> dict[str, Any]:
+        sid = session_id.strip()
+        if not sid or "/" in sid or "\\" in sid or ".." in sid:
+            raise ValueError("invalid session_id")
+        self.remove_worker(sid)
+        self.ensure_started()
+        result = self._rpc_call("session/delete", {"sessionId": sid}, timeout=20.0)
+        removed = self._store.remove_managed(sid)
+        self._notify(force=True)
+        return {"deleted": True, "session_id": sid, "managed_removed": removed, "result": result}

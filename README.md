@@ -47,6 +47,9 @@ python run.py
 ```
 Open `http://127.0.0.1:3721`.
 
+### Agent Engines
+Swarmunity can manage `agy`, Codex, and OpenCode sessions. To use OpenCode, install and authenticate the OpenCode CLI on the node, ensure `opencode` is available on `PATH`, then select **OpenCode (ACP)** when creating a managed session. Swarmunity starts OpenCode through its `opencode acp` command and keeps the agent's provider credentials in OpenCode's own configuration.
+
 ### 3. Connect to a Public Relay (Optional)
 Copy `relay.example.json` to `relay.json`, fill in your `relay_url`, `node_id`, and `tunnel_secret`, then restart `run.py`. See [deploy/DEPLOY_RELAY.md](deploy/DEPLOY_RELAY.md) if you want to self-host the relay server.
 

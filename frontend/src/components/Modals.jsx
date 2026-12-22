@@ -70,16 +70,13 @@ export function NewSessionModal({
       setPrompt("");
       setShowAdvanced(false);
     }
-    if (initialTab === "adopt") {
-      loadDiscovered();
-    }
   }, [open, initialTab, prefill]);
 
   useEffect(() => {
-    if (open && tab === "adopt" && discovered.length === 0 && !loadingDisc) {
-      loadDiscovered();
+    if (open && tab === "adopt") {
+      loadDiscovered(discEngine);
     }
-  }, [open, tab]);
+  }, [open, tab, discEngine]);
 
   if (!open) return null;
 
@@ -95,13 +92,13 @@ export function NewSessionModal({
     }
   }
 
-  async function loadDiscovered() {
+  async function loadDiscovered(targetEngine = discEngine) {
     setLoadingDisc(true);
     try {
-      const data = await api("/api/discover/sessions?limit=60&engine=all");
+      const data = await api(`/api/discover/sessions?limit=60&engine=${encodeURIComponent(targetEngine)}`);
       setDiscovered(data.sessions || []);
     } catch (err) {
-      toast(`扫描历史 session 失败: ${err.message}`, "warn");
+      toast(`扫描历史对话失败: ${err.message}`, "warn");
     } finally {
       setLoadingDisc(false);
     }
@@ -139,7 +136,13 @@ export function NewSessionModal({
       setPrompt("");
       onClose();
       await onCreated(rec.work_id);
-      toast(engine === "codex" ? "⚡ Codex 新对话已就绪" : "🐝 新对话已创建");
+      toast(
+        engine === "codex"
+          ? "⚡ Codex 新对话已就绪"
+          : engine === "opencode"
+          ? "🧩 OpenCode 新对话已就绪"
+          : "🐝 新对话已创建"
+      );
     } catch (err) {
       toast(`创建失败: ${err.message}`, "warn");
     } finally {
@@ -444,7 +447,7 @@ export function NewSessionModal({
             >
               <span>{showAdvanced ? "▾ 收起更多设置" : "▸ 更多设置"}</span>
               <span className="muted-sm">
-                {engine === "codex" ? "Codex" : "agy"} · {model || "默认模型"} · {(modes.find((m) => m.id === mode)?.name || mode)}
+                {engine === "codex" ? "Codex" : engine === "opencode" ? "OpenCode" : "agy"} · {model || "默认模型"} · {(modes.find((m) => m.id === mode)?.name || mode)}
               </span>
             </button>
 
@@ -474,13 +477,24 @@ export function NewSessionModal({
                   >
                     ⚡ Codex
                   </button>
+                  <button
+                    type="button"
+                    className={`engine-opt ${engine === "opencode" ? "active" : ""}`}
+                    onClick={() => {
+                      setEngine("opencode");
+                      setModel("");
+                      setMode("build");
+                    }}
+                  >
+                    🧩 OpenCode
+                  </button>
                 </div>
 
                 <div className="two-col">
                   <div>
                     <label className="field-label">模型</label>
                     <select value={model} onChange={(e) => setModel(e.target.value)}>
-                      <option value="">默认（跟随 {engine === "codex" ? "Codex" : "agy"} 设置）</option>
+                      <option value="">默认（跟随 {engine === "codex" ? "Codex" : engine === "opencode" ? "OpenCode" : "agy"} 设置）</option>
                       {models.map((m) => (
                         <option key={m.id} value={m.id}>
                           {m.name}
@@ -525,12 +539,13 @@ export function NewSessionModal({
                 onChange={(e) => setDiscQuery(e.target.value)}
                 placeholder="搜索本机 agy / Codex 历史…"
               />
-              <select value={discEngine} onChange={(e) => setDiscEngine(e.target.value)} style={{ width: "auto", minWidth: 100 }}>
+              <select value={discEngine} onChange={(e) => setDiscEngine(e.target.value)} style={{ width: "auto", minWidth: 108 }}>
                 <option value="all">全部引擎</option>
                 <option value="agy">🐝 agy</option>
                 <option value="codex">⚡ Codex</option>
+                <option value="opencode">🧩 OpenCode</option>
               </select>
-              <button type="button" className="btn btn-sm btn-ghost" onClick={loadDiscovered}>
+              <button type="button" className="btn btn-sm btn-ghost" onClick={() => loadDiscovered(discEngine)}>
                 ↻
               </button>
             </div>
@@ -548,8 +563,8 @@ export function NewSessionModal({
                     <div key={s.session_id} className="discover-row">
                       <div className="discover-info">
                         <div className="discover-title">
-                          <span className={`tag-chip ${sEng === "codex" ? "engine-codex" : "engine-agy"}`}>
-                            {sEng === "codex" ? "⚡ Codex" : "🐝 agy"}
+                          <span className={`tag-chip ${sEng === "codex" ? "engine-codex" : sEng === "opencode" ? "engine-opencode" : "engine-agy"}`}>
+                            {sEng === "codex" ? "⚡ Codex" : sEng === "opencode" ? "🧩 OpenCode" : "🐝 agy"}
                           </span>
                           {s.is_subagent ? <span className="tag-chip">🤖 子Agent</span> : null}
                           <span>{s.title}</span>
@@ -649,8 +664,8 @@ export function NewSessionModal({
               ) : (
                 <>
                   <div className="card-meta-tags">
-                    <span className={`tag-chip ${previewData.engine === "codex" ? "engine-codex" : "engine-agy"}`}>
-                      {previewData.engine === "codex" ? "⚡ Codex" : "🐝 agy"}
+                    <span className={`tag-chip ${previewData.engine === "codex" ? "engine-codex" : previewData.engine === "opencode" ? "engine-opencode" : "engine-agy"}`}>
+                      {previewData.engine === "codex" ? "⚡ Codex" : previewData.engine === "opencode" ? "🧩 OpenCode" : "🐝 agy"}
                     </span>
                     {previewData.is_subagent ? <span className="tag-chip">🤖 子Agent</span> : null}
                     <span className="tag-chip">{previewData.project || "未归类"}</span>

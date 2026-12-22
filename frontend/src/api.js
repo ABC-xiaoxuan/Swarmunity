@@ -89,7 +89,7 @@ export async function api(url, options = {}) {
 }
 
 export function isAgentSource(it) {
-  return Boolean(it && (it.source_type === "agy" || it.source_type === "codex"));
+  return Boolean(it && (it.source_type === "agy" || it.source_type === "codex" || it.source_type === "opencode"));
 }
 
 /** Unified "放一放 / 已休眠" predicate: merges hibernated + paused/archived/done into one concept. */
@@ -103,10 +103,15 @@ export function isHibernatedItem(it) {
 
 export function getEngineModels(snap, engine) {
   if (!snap) return [];
-  return engine === "codex" ? (snap.codex_models || []) : (snap.available_models || []);
+  if (engine === "codex") return snap.codex_models || [];
+  if (engine === "opencode") return snap.opencode_models || [];
+  return snap.available_models || [];
 }
 
 export function getEngineModes(snap, engine) {
+  if (engine === "opencode") {
+    return snap?.opencode_modes?.length ? snap.opencode_modes : [{ id: "build", name: "Build" }, { id: "plan", name: "Plan" }];
+  }
   if (engine === "codex") {
     return snap?.codex_modes?.length
       ? snap.codex_modes

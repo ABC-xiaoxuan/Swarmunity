@@ -180,6 +180,7 @@ export default function App() {
       const parts = [];
       if (snap.acp_alive) parts.push(`agy(${snap.acp_pid})`);
       if (snap.codex_alive) parts.push(`Codex(${snap.codex_pid})`);
+      if (snap.opencode_alive) parts.push(`OpenCode(${snap.opencode_pid})`);
       setSyncText(
         parts.length
           ? `Swarm [${parts.join(" + ")}] · ${new Date(snap.generated_at).toLocaleTimeString()}`
@@ -980,7 +981,7 @@ export default function App() {
         method: "POST",
         body: JSON.stringify({
           session_id: item.work_id,
-          engine: item.source_type === "codex" ? "codex" : "agy",
+          engine: item.source_type || "agy",
           cwd: item.cwd || "",
           title: item.title || "",
           project: item.project || "",
@@ -1001,7 +1002,7 @@ export default function App() {
 
   const handleDeletePermanent = async (item) => {
     try {
-      const eng = item.source_type === "codex" ? "codex" : "agy";
+      const eng = item.source_type || "agy";
       await api(`/api/sessions/${encodeURIComponent(item.work_id)}?engine=${encodeURIComponent(eng)}`, { method: "DELETE" });
       setSelectedWorkId(null);
       setSessionDetail(null);

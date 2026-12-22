@@ -44,7 +44,7 @@ class ManagedRecord(BaseModel):
     """Persisted metadata & memory for a session explicitly managed by Zhongling."""
 
     work_id: str
-    source_type: Literal["agy", "codex", "manual"] = "agy"
+    source_type: Literal["agy", "codex", "opencode", "manual"] = "agy"
     title: str = ""
     project: str = ""
     cwd: str = ""
@@ -68,7 +68,7 @@ class ManagedRecord(BaseModel):
 
 class SwarmWorkerState(BaseModel):
     session_id: str
-    engine: Literal["agy", "codex"] = "agy"
+    engine: Literal["agy", "codex", "opencode"] = "agy"
     cwd: str
     connected: bool = False
     status: Literal["idle", "running", "waiting_permission", "error", "hibernated"] = "hibernated"
@@ -93,7 +93,7 @@ class SwarmWorkerState(BaseModel):
 
 class ManagedWorkSnapshot(BaseModel):
     work_id: str
-    source_type: Literal["agy", "codex", "manual"] = "agy"
+    source_type: Literal["agy", "codex", "opencode", "manual"] = "agy"
     title: str
     project: str
     cwd: str = ""
@@ -119,10 +119,14 @@ class DashboardSnapshot(BaseModel):
     acp_pid: int | None = None
     codex_alive: bool = False
     codex_pid: int | None = None
+    opencode_alive: bool = False
+    opencode_pid: int | None = None
     available_models: list[dict[str, str]] = Field(default_factory=list)
     available_modes: list[dict[str, str]] = Field(default_factory=list)
     codex_models: list[dict[str, str]] = Field(default_factory=list)
     codex_modes: list[dict[str, str]] = Field(default_factory=list)
+    opencode_models: list[dict[str, str]] = Field(default_factory=list)
+    opencode_modes: list[dict[str, str]] = Field(default_factory=list)
     counts: dict[str, int]
     items: list[ManagedWorkSnapshot]
     projects: list[str]
@@ -131,7 +135,7 @@ class DashboardSnapshot(BaseModel):
 
 class DiscoveredSession(BaseModel):
     session_id: str
-    engine: Literal["agy", "codex"] = "agy"
+    engine: Literal["agy", "codex", "opencode"] = "agy"
     title: str
     project: str
     cwd: str = ""

@@ -1,0 +1,154 @@
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from zhongling.models import ManagedRecord
+from zhongling.swarm import OpenCodeSwarmBackend, SwarmManager, _build_opencode_acp_command
+
+
+class OpenCodeACPTests(unittest.TestCase):
+    def test_opencode_is_a_supported_managed_engine(self) -> None:
+        rec = ManagedRecord(work_id="opencode-session", source_type="opencode", cwd=".")
+        self.assertEqual(rec.source_type, "opencode")
+
+    def test_captures_models_and_modes_from_acp_config_options(self) -> None:
+        manager = object.__new__(SwarmManager)
+        manager.engine = "opencode"
+        manager._available_models = []
+        manager._available_modes = []
+        worker = SimpleNamespace(
+            available_models=[],
+            available_modes=[],
+            model=None,
+            mode="auto",
+            _applied_model=None,
+            _applied_mode=None,
+        )
+
+        manager._capture_session_meta(
+            worker,
+            {
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "currentValue": "openai/gpt-5",
+                        "options": [{"value": "openai/gpt-5", "name": "GPT-5"}],
+                    },
+                ],
+                "modes": {
+                    "currentModeId": "build",
+                    "availableModes": [{"id": "build", "name": "Build"}, {"id": "plan", "name": "Plan"}],
+                },
+            },
+        )
+
+        self.assertEqual(worker.available_models, [{"id": "openai/gpt-5", "name": "GPT-5"}])
+        self.assertEqual(worker.model, "openai/gpt-5")
+        self.assertEqual(worker.available_modes[0]["id"], "build")
+        self.assertEqual(worker._applied_mode, "build")
+
+    def test_model_and_mode_are_selected_through_acp_config_options(self) -> None:
+        manager = object.__new__(SwarmManager)
+        manager.engine = "opencode"
+        manager._rpc_call = Mock(return_value={})
+        worker = SimpleNamespace(
+            session_id="opencode-session",
+            _applied_mode=None,
+            _applied_model=None,
+            available_modes=[{"id": "build"}, {"id": "plan"}],
+            mode="auto",
+            model=None,
+        )
+
+        manager._apply_mode_model_if_needed(worker, "plan", "openai/gpt-5")
+
+        self.assertEqual(
+            [call.args[0] for call in manager._rpc_call.call_args_list],
+            ["session/set_mode", "session/set_config_option"],
+        )
+        self.assertEqual(worker.mode, "plan")
+        self.assertEqual(worker.model, "openai/gpt-5")
+
+    def test_windows_npm_shim_runs_through_cmd(self) -> None:
+        self.assertEqual(
+            _build_opencode_acp_command(r"C:\Users\demo\AppData\Roaming\npm\opencode.cmd", windows=True),
+            [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", r'"C:\Users\demo\AppData\Roaming\npm\opencode.cmd" acp'],
+        )
+
+    def test_new_session_is_saved_as_opencode(self) -> None:
+        class FakeStore:
+            record = None
+
+            def list_managed(self):
+                return []
+
+            def register_managed(self, **kwargs):
+                self.record = ManagedRecord(**kwargs)
+                return self.record
+
+            def get(self, _work_id):
+                return self.record
+
+            def log_journal(self, _message):
+                return None
+
+        store = FakeStore()
+        backend = OpenCodeSwarmBackend(store)
+        backend.ensure_started = Mock()
+        backend._rpc_call = Mock(return_value={"sessionId": "oc-1"})
+        backend._notify = Mock()
+
+        rec = backend.create_new_managed(".", title="OpenCode task")
+
+        self.assertEqual(rec.source_type, "opencode")
+        self.assertEqual(rec.work_id, "oc-1")
+        self.assertIn("session/new", [call.args[0] for call in backend._rpc_call.call_args_list])
+        backend.shutdown()
+
+    def test_discovers_unmanaged_opencode_sessions_from_acp_list(self) -> None:
+        backend = object.__new__(OpenCodeSwarmBackend)
+        backend.ensure_started = Mock()
+        backend._rpc_call = Mock(
+            return_value={
+                "sessions": [
+                    {"sessionId": "oc-old", "cwd": r"D:\work\demo", "title": "Old task", "updatedAt": 1700000000}
+                ]
+            }
+        )
+
+        sessions = backend.discover_sessions(set(), 10, set())
+
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0].engine, "opencode")
+        self.assertFalse(sessions[0].already_managed)
+        self.assertEqual(sessions[0].cwd, r"D:\work\demo")
+
+    def test_opencode_initial_catalog_does_not_leak_agy_models_and_uses_neutral_cwd(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from zhongling import swarm
+        from zhongling.config import get_neutral_worker_cwd
+
+        class EmptyStore:
+            def list_managed(self):
+                return []
+
+        backend = OpenCodeSwarmBackend(EmptyStore())
+        models, modes = backend.get_catalog()
+        self.assertEqual(models, [])
+        self.assertEqual([m["id"] for m in modes], ["build", "plan"])
+
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdout = iter([])
+        fake_proc.stderr = iter([])
+        with (
+            patch.object(swarm, "_find_opencode_exe", return_value="opencode"),
+            patch.object(swarm.subprocess, "Popen", return_value=fake_proc) as mock_popen,
+        ):
+            backend._start_process_locked()
+            self.assertEqual(mock_popen.call_args.kwargs.get("cwd"), str(get_neutral_worker_cwd()))
+
+
+if __name__ == "__main__":
+    unittest.main()

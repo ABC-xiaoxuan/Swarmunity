@@ -36,7 +36,7 @@ from .codex_backend import CodexSwarmBackend
 from .config import DAEMON_HOST, DAEMON_PORT, DATA_DIR, ensure_data_dirs, image_ext_for_mime, sniff_image_mime
 from .models import DashboardSnapshot, ManagedWorkSnapshot, WorkState
 from .store import ManagedStore
-from .swarm import SwarmManager, discover_existing_sessions, preview_agy_session
+from .swarm import OpenCodeSwarmBackend, SwarmManager, discover_existing_sessions, preview_agy_session
 
 
 def _utc_now_iso() -> str:
@@ -182,10 +182,23 @@ class DaemonRuntime:
             on_update=self.schedule_broadcast,
             on_alert=self._push_alert,
         )
+        self.opencode = OpenCodeSwarmBackend(
+            self.store,
+            on_update=self.schedule_broadcast,
+            on_alert=self._push_alert,
+        )
 
     def is_codex(self, work_id: str) -> bool:
         rec = self.store.get(work_id)
         return bool(rec and rec.source_type == "codex")
+
+    def backend_for(self, work_id: str):
+        rec = self.store.get(work_id)
+        if rec and rec.source_type == "codex":
+            return self.codex
+        if rec and rec.source_type == "opencode":
+            return self.opencode
+        return self.swarm
 
     def _push_alert(self, work_id: str, title: str, state: str, reason: str) -> None:
         self.recent_alerts.append(
@@ -228,7 +241,7 @@ class DaemonRuntime:
                 )
                 continue
 
-            backend = self.codex if rec.source_type == "codex" else self.swarm
+            backend = self.backend_for(rec.work_id)
             w = backend.get_worker_state(rec.work_id)
             last_u, last_a, msg_count = backend.get_last_previews(rec.work_id)
             updated_at = max(
@@ -317,10 +330,14 @@ class DaemonRuntime:
             acp_pid=self.swarm.get_acp_pid(),
             codex_alive=self.codex.is_alive(),
             codex_pid=self.codex.get_pid(),
+            opencode_alive=self.opencode.is_alive(),
+            opencode_pid=self.opencode.get_acp_pid(),
             available_models=models_cat,
             available_modes=modes_cat,
             codex_models=codex_models,
             codex_modes=codex_modes,
+            opencode_models=self.opencode.get_catalog()[0],
+            opencode_modes=self.opencode.get_catalog()[1],
             counts=counts,
             items=items,
             projects=projects,
@@ -357,6 +374,7 @@ class DaemonRuntime:
     async def stop(self) -> None:
         await asyncio.to_thread(self.swarm.shutdown)
         await asyncio.to_thread(self.codex.shutdown)
+        await asyncio.to_thread(self.opencode.shutdown)
 
 
 daemon_runtime = DaemonRuntime()
@@ -385,6 +403,8 @@ async def daemon_health():
         "acp_pid": daemon_runtime.swarm.get_acp_pid(),
         "codex_alive": daemon_runtime.codex.is_alive(),
         "codex_pid": daemon_runtime.codex.get_pid(),
+        "opencode_alive": daemon_runtime.opencode.is_alive(),
+        "opencode_pid": daemon_runtime.opencode.get_acp_pid(),
         "managed_count": len(daemon_runtime.store.list_managed()),
     }
 
@@ -505,6 +525,11 @@ async def discover_sessions(limit: int = 60, engine: str = "all"):
             daemon_runtime.codex.discover_sessions, managed_ids, limit, hidden_ids
         )
         combined.extend(codex_items)
+    if eng == "opencode" or (eng == "all" and daemon_runtime.opencode.is_alive()):
+        opencode_items = await asyncio.to_thread(
+            daemon_runtime.opencode.discover_sessions, managed_ids, limit, hidden_ids
+        )
+        combined.extend(opencode_items)
     combined.sort(key=lambda s: _parse_iso_ts(s.updated_at), reverse=True)
     return {"sessions": [s.model_dump() for s in combined[: limit * 2 if eng == "all" else limit]]}
 
@@ -521,6 +546,17 @@ async def create_managed_new(body: NewManagedReq):
                 body.prompt or "",
                 body.mode,
                 body.model or "",
+                body.auto_approve,
+            )
+        elif body.engine == "opencode":
+            rec = await asyncio.to_thread(
+                daemon_runtime.opencode.create_new_managed,
+                body.cwd,
+                body.title,
+                body.project,
+                body.model,
+                body.mode,
+                body.prompt,
                 body.auto_approve,
             )
         else:
@@ -548,6 +584,16 @@ async def adopt_managed_existing(body: AdoptManagedReq):
         if body.engine == "codex":
             rec = await asyncio.to_thread(
                 daemon_runtime.codex.adopt_existing_managed,
+                body.session_id,
+                body.cwd,
+                body.title,
+                body.project,
+                body.auto_approve,
+                body.mode,
+            )
+        elif body.engine == "opencode":
+            rec = await asyncio.to_thread(
+                daemon_runtime.opencode.adopt_existing_managed,
                 body.session_id,
                 body.cwd,
                 body.title,
@@ -585,6 +631,16 @@ async def fork_managed_existing(body: ForkManagedReq):
                 body.auto_approve,
                 body.mode,
             )
+        elif body.engine == "opencode":
+            rec = await asyncio.to_thread(
+                daemon_runtime.opencode.fork_existing_managed,
+                body.session_id,
+                body.cwd,
+                body.title,
+                body.project,
+                body.auto_approve,
+                body.mode,
+            )
         else:
             rec = await asyncio.to_thread(
                 daemon_runtime.swarm.fork_existing_managed,
@@ -603,10 +659,7 @@ async def fork_managed_existing(body: ForkManagedReq):
 
 @app.delete("/api/managed/{work_id}")
 async def remove_managed(work_id: str):
-    if daemon_runtime.is_codex(work_id):
-        ok = await asyncio.to_thread(daemon_runtime.codex.remove_worker, work_id)
-    else:
-        ok = await asyncio.to_thread(daemon_runtime.swarm.remove_worker, work_id)
+    ok = await asyncio.to_thread(daemon_runtime.backend_for(work_id).remove_worker, work_id)
     if not ok:
         ok = daemon_runtime.store.remove_managed(work_id)
     if not ok:
@@ -623,7 +676,7 @@ async def preview_any_session(session_id: str, engine: str = "", limit: int = 30
         raise HTTPException(status_code=400, detail="无效的 session_id")
     eng = (engine or "").strip().lower()
     rec = daemon_runtime.store.get(sid)
-    if not eng and rec is not None and rec.source_type in ("agy", "codex"):
+    if not eng and rec is not None and rec.source_type in ("agy", "codex", "opencode"):
         eng = rec.source_type
 
     async def _try_agy() -> dict[str, Any]:
@@ -632,16 +685,27 @@ async def preview_any_session(session_id: str, engine: str = "", limit: int = 30
     async def _try_codex() -> dict[str, Any]:
         return await asyncio.to_thread(daemon_runtime.codex.preview_session, sid, limit)
 
+    async def _try_opencode() -> dict[str, Any]:
+        return await asyncio.to_thread(daemon_runtime.opencode.preview_session, sid, limit)
+
     try:
         if eng == "codex":
             data = await _try_codex()
         elif eng == "agy":
             data = await _try_agy()
+        elif eng == "opencode":
+            data = await _try_opencode()
         else:
             try:
                 data = await _try_agy()
             except FileNotFoundError:
-                data = await _try_codex()
+                try:
+                    data = await _try_codex()
+                except FileNotFoundError:
+                    if daemon_runtime.opencode.is_alive():
+                        data = await _try_opencode()
+                    else:
+                        raise
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
@@ -656,13 +720,17 @@ async def preview_any_session(session_id: str, engine: str = "", limit: int = 30
 @app.delete("/api/sessions/{session_id}")
 async def delete_session_permanently(session_id: str, engine: str = ""):
     eng = (engine or "").strip().lower()
-    if not eng and daemon_runtime.is_codex(session_id):
-        eng = "codex"
+    if not eng:
+        rec = daemon_runtime.store.get(session_id)
+        eng = rec.source_type if rec and rec.source_type in ("codex", "opencode") else "agy"
     try:
         if eng == "codex":
-            res = await asyncio.to_thread(daemon_runtime.codex.delete_session_permanently, session_id)
+            backend = daemon_runtime.codex
+        elif eng == "opencode":
+            backend = daemon_runtime.opencode
         else:
-            res = await asyncio.to_thread(daemon_runtime.swarm.delete_session_permanently, session_id)
+            backend = daemon_runtime.swarm
+        res = await asyncio.to_thread(backend.delete_session_permanently, session_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -676,12 +744,9 @@ async def get_managed_messages(work_id: str, limit: int = 0):
     rec = daemon_runtime.store.get(work_id)
     if rec is None:
         raise HTTPException(status_code=404, detail="未找到该托管项")
-    if rec.source_type == "codex":
-        msgs = await asyncio.to_thread(daemon_runtime.codex.get_messages, work_id)
-        w = daemon_runtime.codex.get_worker_state(work_id)
-    else:
-        msgs = daemon_runtime.swarm.get_messages(work_id)
-        w = daemon_runtime.swarm.get_worker_state(work_id)
+    backend = daemon_runtime.backend_for(work_id)
+    msgs = await asyncio.to_thread(backend.get_messages, work_id)
+    w = backend.get_worker_state(work_id)
 
     first_u = next((m.text for m in msgs if m.role == "user" and m.text), "")
     last_u = next((m.text for m in reversed(msgs) if m.role == "user" and m.text), "")
@@ -746,7 +811,7 @@ async def get_uploaded_image(filename: str):
 async def send_managed_prompt(work_id: str, body: SendPromptReq):
     try:
         img_dicts = [i.model_dump() for i in body.images]
-        backend = daemon_runtime.codex if daemon_runtime.is_codex(work_id) else daemon_runtime.swarm
+        backend = daemon_runtime.backend_for(work_id)
         st = await asyncio.to_thread(
             backend.send_prompt,
             work_id,
@@ -776,7 +841,7 @@ async def wake_managed(work_id: str):
         daemon_runtime.broadcast_now()
         return {"woken": True, "work_id": work_id}
     try:
-        backend = daemon_runtime.codex if daemon_runtime.is_codex(work_id) else daemon_runtime.swarm
+        backend = daemon_runtime.backend_for(work_id)
         st = await asyncio.to_thread(backend.wake_worker, work_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -790,10 +855,8 @@ async def wake_managed(work_id: str):
 
 @app.post("/api/managed/{work_id}/cancel")
 async def cancel_managed(work_id: str):
-    if daemon_runtime.is_codex(work_id):
-        ok = await asyncio.to_thread(daemon_runtime.codex.interrupt, work_id)
-    else:
-        ok = await asyncio.to_thread(daemon_runtime.swarm.cancel_worker, work_id)
+    backend = daemon_runtime.backend_for(work_id)
+    ok = await asyncio.to_thread(backend.interrupt if backend is daemon_runtime.codex else backend.cancel_worker, work_id)
     if not ok:
         raise HTTPException(status_code=404, detail="当前没有运行中的轮次")
     daemon_runtime.broadcast_now()
@@ -806,7 +869,7 @@ async def hibernate_managed(work_id: str):
     if rec is None:
         raise HTTPException(status_code=404, detail="未找到该托管项")
     if rec.source_type != "manual":
-        backend = daemon_runtime.codex if daemon_runtime.is_codex(work_id) else daemon_runtime.swarm
+        backend = daemon_runtime.backend_for(work_id)
         await asyncio.to_thread(backend.hibernate_worker, work_id)
     daemon_runtime.store.patch_record(work_id, {"user_stage": "paused"})
     daemon_runtime.broadcast_now()
@@ -815,7 +878,7 @@ async def hibernate_managed(work_id: str):
 
 @app.post("/api/managed/{work_id}/permission")
 async def resolve_managed_permission(work_id: str, body: PermissionResolveReq):
-    backend = daemon_runtime.codex if daemon_runtime.is_codex(work_id) else daemon_runtime.swarm
+    backend = daemon_runtime.backend_for(work_id)
     ok = backend.resolve_permission(work_id, body.perm_id, body.option_id)
     if not ok:
         raise HTTPException(status_code=404, detail="权限请求已过期")
@@ -829,7 +892,7 @@ async def patch_memory(work_id: str, body: MemoryPatchReq):
     rec = daemon_runtime.store.patch_record(work_id, patch)
     if rec is None:
         raise HTTPException(status_code=404, detail="未找到该托管项")
-    for live_backend in (daemon_runtime.swarm, daemon_runtime.codex):
+    for live_backend in (daemon_runtime.swarm, daemon_runtime.codex, daemon_runtime.opencode):
         with live_backend._lock:
             w = live_backend._workers.get(work_id)
             if w is not None:
@@ -842,7 +905,7 @@ async def patch_memory(work_id: str, body: MemoryPatchReq):
                 if body.mode is not None:
                     w.mode = body.mode
     if body.user_stage in ("paused", "archived", "done") and rec.source_type != "manual":
-        backend = daemon_runtime.codex if daemon_runtime.is_codex(work_id) else daemon_runtime.swarm
+        backend = daemon_runtime.backend_for(work_id)
         with backend._lock:
             w = backend._workers.get(work_id)
             should_hibernate = bool(w and w.status != "running" and (w.connected or w.status != "hibernated"))

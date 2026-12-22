@@ -6468,3 +6468,14 @@ select:focus {
   line-height: 1.5;
   word-break: break-word;
 }
+
+.tag-chip.engine-opencode {
+  border-color: rgba(131, 91, 221, 0.35);
+  color: #c6b3ff;
+  background: rgba(131, 91, 221, 0.12);
+}
+
+.m-eng-tag.opencode {
+  color: #c6b3ff;
+  background: rgba(131, 91, 221, 0.12);
+}
