@@ -147,6 +147,7 @@ class HandoffTests(unittest.TestCase):
 
             new_patch = next(p for m, u, p in calls if m == "PATCH" and u == "/api/managed/new-work-9999/memory")
             self.assertEqual(new_patch["recap_one_line"], "已接棒：跟 Codex 商量防滑方案")
+            self.assertTrue(bool(new_patch.get("last_distilled_at")))
 
             # Verify unconsumed ideas migrated as 'draft' (not 'ready', and 'sent' skipped)
             migrated_ideas = [p for m, u, p in calls if m == "POST" and u == "/api/managed/new-work-9999/ideas"]

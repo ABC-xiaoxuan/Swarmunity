@@ -1415,8 +1415,13 @@ class StyleMemoryManager:
 
             now_iso = _utc_now_iso()
             # Piggyback auto-recap back onto the session card (NEVER overwrites a manually authored user memo!)
-            is_manual_memo = bool(str(mem.get("recap_one_line") or "").strip()) and not bool(
-                str(mem.get("last_distilled_at") or "").strip()
+            # Note: Handoff starter placeholders ("接棒自..."/"已接棒...") are system-generated and must stay auto-updatable.
+            existing_recap = str(mem.get("recap_one_line") or "").strip()
+            is_auto_handoff_recap = existing_recap.startswith(("接棒自", "已接棒"))
+            is_manual_memo = (
+                bool(existing_recap)
+                and not is_auto_handoff_recap
+                and not bool(str(mem.get("last_distilled_at") or "").strip())
             )
             if recap_one and not is_manual_memo:
                 try:

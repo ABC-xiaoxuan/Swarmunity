@@ -441,6 +441,7 @@ class HandoffManager:
                             "priority": priority,
                             "auto_queue_ideas": auto_queue_ideas,
                             "recap_one_line": recap_line,
+                            "last_distilled_at": _utc_now_iso(),
                             "current_status_note": f"🔁 接棒自「{old_title}」({wid[:8]}) · 交接文档：{target_path}",
                         },
                         timeout=15.0,
