@@ -1344,7 +1344,7 @@ export function MobileApp({
                         onOpenHandoff?.(it);
                       }}
                     >
-                      🔁 {handoffHint.short} · 建议交接开新
+                      🔁 对话较长（{handoffHint.short}）· 可交接开新
                     </button>
                   ) : null}
                 </div>

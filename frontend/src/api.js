@@ -140,23 +140,20 @@ export function sortStableItems(items) {
   });
 }
 
+export const HANDOFF_SUGGEST_MIN_MESSAGES = 120;
+
 export function getHandoffSuggestion(it) {
   if (!it || it.source_type === "manual" || isHibernatedItem(it)) return null;
   if (/[（(]旧[·・]交接[^）)]*[）)]\s*$/.test(String(it.title || ""))) return null;
-  const used = Number(it.worker?.used_tokens || 0);
-  const ctx = Number(it.worker?.context_size || 0);
-  const ratio = ctx > 0 ? used / ctx : 0;
+  // Token window compaction is handled natively by agy/Codex/OpenCode.
+  // Swarmunity handoff specifically targets ultra-long multi-compaction conversations (~60+ turns).
   const msgCount = Number(it.message_count || 0);
-  if (ratio >= 0.72) {
-    const pct = Math.min(99, Math.round(ratio * 100));
-    return { reason: `上下文已用 ${pct}%`, short: `上下文 ${pct}%` };
-  }
-  if (used >= 180000) {
-    const k = Math.round(used / 1000);
-    return { reason: `上下文已达 ${k}k`, short: `${k}k 上下文` };
-  }
-  if (msgCount >= 60) {
-    return { reason: `已累计 ${msgCount} 条消息`, short: `${msgCount} 条消息` };
+  if (msgCount >= HANDOFF_SUGGEST_MIN_MESSAGES) {
+    return {
+      reason: `对话已超长（${msgCount} 条消息）`,
+      short: `${msgCount} 条消息`,
+      bucket: `${it.work_id}:${Math.floor(msgCount / 60)}`,
+    };
   }
   return null;
 }

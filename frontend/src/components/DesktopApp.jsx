@@ -109,14 +109,14 @@ function WorkCard({ it, onOpen, onWake, onConvertManualToAgent, onOpenHandoff, h
           className="card-handoff-hint"
           role="button"
           tabIndex={0}
-          title="上下文较长容易注意力下降，点击发起标准交接开新（不会自动触发）"
+          title="对话轮次已很长，容易在多轮压缩后丢失早期细节，点击可按标准流程交接开新（不会自动触发）"
           onClick={(e) => {
             e.stopPropagation();
             onOpenHandoff?.(it);
           }}
         >
-          <span>🔁 {handoffHint.reason}，建议交接开新</span>
-          <span className="card-handoff-cta">去交接 →</span>
+          <span>🔁 {handoffHint.reason}</span>
+          <span className="card-handoff-cta">交接开新 →</span>
         </div>
       ) : null}
       <div className="card-footer">
