@@ -130,6 +130,7 @@ class WatcherCreateReq(BaseModel):
 class ChatConfigPatchReq(BaseModel):
     engine: str | None = None
     codex_model: str | None = None
+    opencode_model: str | None = None
 
 
 class BrandPatchReq(BaseModel):
@@ -1244,7 +1245,11 @@ async def ui_get_chat_config():
 async def ui_patch_chat_config(body: ChatConfigPatchReq):
     assert assistant_mgr is not None
     try:
-        return assistant_mgr.set_engine_config(engine=body.engine, codex_model=body.codex_model)
+        return assistant_mgr.set_engine_config(
+            engine=body.engine,
+            codex_model=body.codex_model,
+            opencode_model=body.opencode_model,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

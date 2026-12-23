@@ -89,8 +89,12 @@ export default function App() {
     engine: "auto",
     effective_engine: "agy",
     codex_model: "",
-    available_engines: { agy: true, codex: true },
+    opencode_model: "",
+    available_engines: { agy: true, codex: true, opencode: false },
   });
+  const [opencodeModels, setOpencodeModels] = useState([]);
+  const [opencodeModelsLoading, setOpencodeModelsLoading] = useState(false);
+  const opencodeModelsProbedRef = useRef(false);
   const prevDrainActiveRef = useRef(false);
   const [resultViewer, setResultViewer] = useState({ open: false, path: "", comparePath: "", extraPaths: [] });
   const [radar, setRadar] = useState(null);
@@ -754,6 +758,49 @@ export default function App() {
     } catch (_) {}
   }, []);
 
+  const formatAssistantEngineLabel = useCallback((eng) => {
+    if (eng === "codex") return "⚡ Codex";
+    if (eng === "opencode") return "🧩 OpenCode";
+    return "🐝 agy";
+  }, []);
+
+  const refreshOpenCodeModels = useCallback(
+    async (forceRefresh = false) => {
+      setOpencodeModelsLoading(true);
+      try {
+        const data = await api(`/api/opencode/models?refresh=${forceRefresh ? "1" : "0"}`);
+        const list = Array.isArray(data?.models) ? data.models : [];
+        if (list.length > 0) {
+          setOpencodeModels(list);
+        } else if (forceRefresh) {
+          toast("未探测到 OpenCode 模型，请确认本机已安装并配置 opencode", "warn");
+        }
+      } catch (err) {
+        if (forceRefresh) toast(`刷新 OpenCode 模型失败: ${err.message}`, "warn");
+      } finally {
+        setOpencodeModelsLoading(false);
+      }
+    },
+    [toast]
+  );
+
+  const mergedOpenCodeModels =
+    opencodeModels.length > 0 ? opencodeModels : snapshot?.opencode_models || [];
+
+  useEffect(() => {
+    const needOpenCode =
+      assistantEngineCfg?.effective_engine === "opencode" ||
+      assistantEngineCfg?.engine === "opencode";
+    if (!needOpenCode || mergedOpenCodeModels.length > 0 || opencodeModelsProbedRef.current) return;
+    opencodeModelsProbedRef.current = true;
+    refreshOpenCodeModels(false);
+  }, [
+    assistantEngineCfg?.effective_engine,
+    assistantEngineCfg?.engine,
+    mergedOpenCodeModels.length,
+    refreshOpenCodeModels,
+  ]);
+
   const handleChangeAssistantEngine = useCallback(
     async (patch) => {
       try {
@@ -762,12 +809,20 @@ export default function App() {
           body: JSON.stringify(patch),
         });
         setAssistantEngineCfg(res);
-        toast(`✓ 助理引擎已切换为 ${res.effective_engine === "codex" ? "⚡ Codex" : "🐝 agy"}`);
+        if (patch && Object.prototype.hasOwnProperty.call(patch, "engine")) {
+          toast(`✓ 助理引擎已切换为 ${formatAssistantEngineLabel(res.effective_engine)}`);
+        } else if (patch && Object.prototype.hasOwnProperty.call(patch, "opencode_model")) {
+          toast(`✓ OpenCode 助理模型已更新${res.opencode_model ? `：${res.opencode_model}` : "（跟随默认）"}`);
+        } else if (patch && Object.prototype.hasOwnProperty.call(patch, "codex_model")) {
+          toast(`✓ Codex 助理模型已更新${res.codex_model ? `：${res.codex_model}` : "（跟随默认）"}`);
+        } else {
+          toast(`✓ 助理引擎已切换为 ${formatAssistantEngineLabel(res.effective_engine)}`);
+        }
       } catch (err) {
         toast(`切换助理引擎失败: ${err.message}`, "warn");
       }
     },
-    [toast]
+    [toast, formatAssistantEngineLabel]
   );
 
   // Sync brand identity & assistant engine config on boot
@@ -1930,6 +1985,9 @@ export default function App() {
     brandConfig,
     assistantEngineCfg,
     onChangeAssistantEngine: handleChangeAssistantEngine,
+    opencodeModels: mergedOpenCodeModels,
+    opencodeModelsLoading,
+    onRefreshOpenCodeModels: refreshOpenCodeModels,
     predictionsState,
     onRefreshPrediction: handleRefreshPrediction,
     onStyleFeedback: handleStyleFeedback,
@@ -1980,8 +2038,9 @@ export default function App() {
     onOpenChatTab: loadChatHistory,
     onCloseChat: () => setChatOpen(false),
     onOpenVoiceCall: () => {
-      if (assistantEngineCfg?.effective_engine === "codex") {
-        toast("当前助理使用 Codex 引擎，暂不支持语音通话", "info");
+      const eff = assistantEngineCfg?.effective_engine || "agy";
+      if (eff === "codex" || eff === "opencode") {
+        toast(`当前助理使用 ${eff === "codex" ? "Codex" : "OpenCode"} 引擎，暂不支持语音通话`, "info");
         return;
       }
       loadChatHistory();
@@ -2129,6 +2188,9 @@ export default function App() {
         onChangeAgenticModel={handleChangeAgenticModel}
         assistantEngineCfg={assistantEngineCfg}
         onChangeAssistantEngine={handleChangeAssistantEngine}
+        opencodeModels={mergedOpenCodeModels}
+        opencodeModelsLoading={opencodeModelsLoading}
+        onRefreshOpenCodeModels={refreshOpenCodeModels}
         healthInfo={healthInfo}
         appVersion={appVersion}
         theme={theme}
