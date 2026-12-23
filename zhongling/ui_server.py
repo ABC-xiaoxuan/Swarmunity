@@ -62,6 +62,7 @@ from .media_viewer import (
 )
 from .models import ChatMessage, DashboardSnapshot, ManagedRecord, ManagedWorkSnapshot
 from .persona import PersonaManager
+from .plugins import PluginBackendASGI, PluginManager
 from .radar import RadarManager
 from .style_memory import StyleMemoryManager
 from .swarm import load_messages_from_transcript, load_opencode_models_cache, probe_opencode_models_cli
@@ -85,6 +86,10 @@ class HandoffStartReq(BaseModel):
     next_focus: str = ""
     new_title: str = ""
     hibernate_old: bool = True
+
+
+class PluginToggleReq(BaseModel):
+    enabled: bool = True
 
 
 class ChatReq(BaseModel):
@@ -632,6 +637,7 @@ watcher_mgr: WatcherManager | None = None
 brand_mgr: BrandManager | None = None
 a2a_mgr: A2AManager | None = None
 handoff_mgr: HandoffManager | None = None
+plugin_mgr: PluginManager | None = None
 node_updater: Any = None
 
 
@@ -713,9 +719,10 @@ def _get_daemon_url() -> str:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global http_client, radar_mgr, style_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, brand_mgr, a2a_mgr, handoff_mgr, node_updater
+    global http_client, radar_mgr, style_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, brand_mgr, a2a_mgr, handoff_mgr, plugin_mgr, node_updater
     http_client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0), trust_env=False)
     handoff_mgr = HandoffManager(_get_daemon_url)
+    plugin_mgr = PluginManager(daemon_url_getter=_get_daemon_url)
     radar_mgr = RadarManager()
     persona_mgr = PersonaManager()
     brand_mgr = BrandManager()
@@ -885,6 +892,95 @@ async def api_custom_web_file(rel_path: str):
         media_type=media_type,
         headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
     )
+
+
+def _get_plugin_mgr() -> PluginManager:
+    global plugin_mgr
+    if plugin_mgr is None:
+        plugin_mgr = PluginManager(daemon_url_getter=_get_daemon_url)
+    return plugin_mgr
+
+
+@app.get("/api/plugins")
+async def api_list_plugins():
+    mgr = _get_plugin_mgr()
+    return {
+        "ok": True,
+        "dir": str(mgr.plugins_dir),
+        "plugins": mgr.list_plugins(),
+    }
+
+
+@app.post("/api/plugins/reload")
+async def api_reload_plugins():
+    mgr = _get_plugin_mgr()
+    items = await asyncio.to_thread(mgr.reload)
+    return {"ok": True, "dir": str(mgr.plugins_dir), "plugins": items}
+
+
+@app.post("/api/plugins/import")
+async def api_import_plugin(request: Request):
+    mgr = _get_plugin_mgr()
+    raw = await request.body()
+    try:
+        rec = await asyncio.to_thread(mgr.import_zip, raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "plugin": rec, "plugins": mgr.list_plugins()}
+
+
+@app.post("/api/plugins/{plugin_id}/toggle")
+async def api_toggle_plugin(plugin_id: str, body: PluginToggleReq):
+    mgr = _get_plugin_mgr()
+    try:
+        rec = await asyncio.to_thread(mgr.set_enabled, plugin_id, body.enabled)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "plugin": rec, "plugins": mgr.list_plugins()}
+
+
+@app.delete("/api/plugins/{plugin_id}")
+async def api_delete_plugin(plugin_id: str):
+    mgr = _get_plugin_mgr()
+    try:
+        res = await asyncio.to_thread(mgr.uninstall, plugin_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {**res, "plugins": mgr.list_plugins()}
+
+
+@app.get("/api/plugins/{plugin_id}/export")
+async def api_export_plugin(plugin_id: str):
+    mgr = _get_plugin_mgr()
+    try:
+        zip_bytes, filename = await asyncio.to_thread(mgr.export_zip, plugin_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.get("/api/plugins/files/{plugin_id}/{file_path:path}")
+async def api_plugin_static_file(plugin_id: str, file_path: str):
+    mgr = _get_plugin_mgr()
+    resolved = mgr.resolve_static_file(plugin_id, file_path)
+    if resolved is None:
+        raise HTTPException(status_code=404, detail="插件资源不存在")
+    target, media_type = resolved
+    return FileResponse(
+        str(target),
+        media_type=media_type,
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+    )
+
+
+app.mount("/api/plugin-api", PluginBackendASGI(lambda: _get_plugin_mgr()))
 
 
 @app.get("/api/health")

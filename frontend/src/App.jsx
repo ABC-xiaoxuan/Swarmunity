@@ -20,11 +20,23 @@ import { StyleMirrorModal } from "./components/StyleMirrorModal";
 import { UsageModal } from "./components/UsageModal";
 import { VoiceCallOverlay } from "./components/VoiceCallOverlay";
 import { CUSTOM_UI_SDK, CustomUiErrorBanner, CustomUiErrorBoundary, useCustomUi } from "./customUi";
+import { PluginErrorBoundary, resolvePluginToolbarItems, usePlugins } from "./plugins";
 import { useIsMobile } from "./hooks/useMediaQuery";
 
 export default function App() {
   const isMobile = useIsMobile(768);
   const { mod: customUiMod, loadError: customUiLoadErr, safeMode: customUiSafeMode } = useCustomUi();
+  const {
+    safeMode: pluginsSafeMode,
+    plugins: installedPlugins,
+    pluginsDir,
+    loadedPlugins,
+    loadedMap: loadedPluginMap,
+    runtimeErrors: pluginRuntimeErrors,
+    loading: pluginsLoading,
+    refreshPlugins,
+    reportPluginError,
+  } = usePlugins();
   const [customUiRenderErr, setCustomUiRenderErr] = useState("");
   const [customUiErrDismissed, setCustomUiErrDismissed] = useState(false);
   const [snapshot, setSnapshot] = useState(null);
@@ -1946,6 +1958,7 @@ export default function App() {
     connected,
     remoteMode,
     appVersion,
+    pluginToolbarItems: [],
     syncText,
     soundEnabled,
     theme,
@@ -2057,6 +2070,10 @@ export default function App() {
     toast,
   };
 
+  sharedProps.pluginToolbarItems = pluginsSafeMode
+    ? []
+    : resolvePluginToolbarItems(loadedPlugins, sharedProps);
+
   const defaultShell = isMobile ? <MobileApp {...sharedProps} /> : <DesktopApp {...sharedProps} />;
   const CustomShell = !customUiSafeMode
     ? isMobile
@@ -2105,6 +2122,23 @@ export default function App() {
           <CustomOverlay {...sharedProps} sdk={CUSTOM_UI_SDK} />
         </CustomUiErrorBoundary>
       )}
+
+      {!pluginsSafeMode &&
+        loadedPlugins.map((entry) => {
+          const OverlayComp = typeof entry?.mod?.Overlay === "function" ? entry.mod.Overlay : null;
+          if (!OverlayComp) return null;
+          return (
+            <PluginErrorBoundary
+              key={`plg-overlay-${entry.meta.id}`}
+              pluginId={entry.meta.id}
+              resetKey={entry.versionKey}
+              fallback={null}
+              onError={reportPluginError}
+            >
+              <OverlayComp {...sharedProps} sdk={entry.sdk} plugin={entry.meta} />
+            </PluginErrorBoundary>
+          );
+        })}
 
       <HandoffModal
         open={Boolean(handoffModalItem)}
@@ -2210,6 +2244,17 @@ export default function App() {
         onCancelDrain={handleCancelDrain}
         remoteMode={remoteMode}
         undercover={undercover}
+        pluginsState={{
+          plugins: installedPlugins,
+          pluginsDir,
+          loadedMap: loadedPluginMap,
+          runtimeErrors: pluginRuntimeErrors,
+          loading: pluginsLoading,
+          safeMode: pluginsSafeMode,
+          refreshPlugins,
+          reportPluginError,
+          sharedProps,
+        }}
         onPackApplied={(res) => {
           if (res?.brand) {
             setActiveBrandConfig(res.brand);

@@ -13,6 +13,7 @@ import {
   sortStableItems,
 } from "../api";
 import { renderInlineMd, renderMarkdown } from "../markdown";
+import { PluginToolbarSlot } from "../plugins";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { AssistantAttachmentsPreview, AssistantChatTimeline, WatchersStrip } from "./AssistantChatBody";
 import { MessageList } from "./MessageList";
@@ -54,6 +55,7 @@ export function MobileApp({
   opencodeModels = [],
   opencodeModelsLoading = false,
   onRefreshOpenCodeModels,
+  pluginToolbarItems = [],
   predictionsState,
   onRefreshPrediction,
   onStyleFeedback,
@@ -1256,6 +1258,7 @@ export function MobileApp({
           >
             {formatUsagePillText(usageData, true)}
           </button>
+          <PluginToolbarSlot items={pluginToolbarItems} compact={true} />
           <button
             type="button"
             className={`m-icon-btn ${undercover ? "is-undercover" : ""}`}

@@ -14,6 +14,7 @@ import {
   sortStableItems,
 } from "../api";
 import { renderInlineMd, renderMarkdown } from "../markdown";
+import { PluginToolbarSlot } from "../plugins";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { AssistantAttachmentsPreview, AssistantChatTimeline, WatchersStrip } from "./AssistantChatBody";
 import { MessageList } from "./MessageList";
@@ -192,6 +193,7 @@ export function DesktopApp({
   opencodeModels = [],
   opencodeModelsLoading = false,
   onRefreshOpenCodeModels,
+  pluginToolbarItems = [],
   predictionsState,
   onRefreshPrediction,
   onStyleFeedback,
@@ -591,6 +593,7 @@ export function DesktopApp({
           >
             {formatUsagePillText(usageData, false)}
           </button>
+          <PluginToolbarSlot items={pluginToolbarItems} compact={false} />
 
           <span className="topbar-sep" aria-hidden="true" />
 

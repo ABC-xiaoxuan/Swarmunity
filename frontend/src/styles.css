@@ -6991,6 +6991,116 @@ select:focus {
   background: rgba(131, 91, 221, 0.12);
 }
 
+/* =========================================================================
+   Lightweight Plugin Slots & Settings Plugin Manager
+   ========================================================================= */
+
+.plugin-toolbar-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.plugin-toolbar-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 170px;
+  max-width: 260px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 5px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 160;
+}
+.plugin-toolbar-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.plugin-toolbar-item:hover {
+  background: var(--bg-subtle);
+}
+
+.plugin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.plugin-card {
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.plugin-card.is-on {
+  border-color: var(--border-strong);
+}
+.plugin-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.plugin-card-meta {
+  flex: 1;
+  min-width: 180px;
+}
+.plugin-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.plugin-ver {
+  font-size: 11px;
+  font-family: "Cascadia Code", Consolas, monospace;
+  color: var(--text-muted);
+}
+.plugin-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+.plugin-tag.ok {
+  color: var(--jade);
+  border-color: var(--jade-border);
+  background: var(--jade-bg);
+}
+.plugin-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.plugin-settings-slot {
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
 .brand-ver-pill {
   appearance: none;
   border: 1px solid var(--border);

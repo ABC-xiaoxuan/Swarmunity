@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+from fastapi.testclient import TestClient
+
+from zhongling import ui_server
+from zhongling.plugins import PluginManager
+
+
+def _make_plugin_zip(files: dict[str, str | bytes]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, content in files.items():
+            raw = content.encode("utf-8") if isinstance(content, str) else content
+            zf.writestr(name, raw)
+    return buf.getvalue()
+
+
+class PluginManagerTests(unittest.TestCase):
+    def test_import_export_toggle_static_and_uninstall(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / "plugins"
+            ddir = Path(tmp) / "data"
+            mgr = PluginManager(plugins_dir=pdir, data_dir=ddir)
+            self.assertEqual(mgr.list_plugins(), [])
+
+            # Nested wrapper folder inside zip (common when zipping a folder)
+            zbytes = _make_plugin_zip(
+                {
+                    "token-receipt/plugin.json": json.dumps(
+                        {
+                            "id": "token-receipt",
+                            "name": "Token 小票",
+                            "version": "1.2.0",
+                            "author": "daiweixuan",
+                            "description": "小票展示",
+                            "frontend": {"entry": "frontend/entry.js", "style": "frontend/style.css"},
+                            "backend": {"entry": "backend.py"},
+                        },
+                        ensure_ascii=False,
+                    ),
+                    "token-receipt/frontend/entry.js": "export const toolbarItems = [];\n",
+                    "token-receipt/frontend/style.css": ".receipt { color: red; }\n",
+                    "token-receipt/backend.py": (
+                        "def register(router, ctx):\n"
+                        "    @router.get('/ping')\n"
+                        "    async def ping():\n"
+                        "        return {'pong': ctx['plugin_id']}\n"
+                    ),
+                }
+            )
+
+            rec = mgr.import_zip(zbytes)
+            self.assertEqual(rec["id"], "token-receipt")
+            self.assertEqual(rec["name"], "Token 小票")
+            self.assertTrue(rec["enabled"])
+            self.assertTrue(rec["has_frontend"])
+            self.assertTrue(rec["has_style"])
+            self.assertTrue(rec["has_backend"])
+            self.assertTrue(rec["backend_loaded"])
+            self.assertEqual(rec["backend_error"], "")
+            self.assertIn("/api/plugins/files/token-receipt/frontend/entry.js?v=", rec["entry_url"])
+
+            # Static file resolution allows JS/CSS and blocks backend .py & traversal
+            js_res = mgr.resolve_static_file("token-receipt", "frontend/entry.js")
+            self.assertIsNotNone(js_res)
+            self.assertIn("javascript", js_res[1])
+            self.assertIsNone(mgr.resolve_static_file("token-receipt", "backend.py"))
+            self.assertIsNone(mgr.resolve_static_file("token-receipt", "../_state.json"))
+
+            # Toggle disable persists across reload and unloads backend app
+            rec_off = mgr.set_enabled("token-receipt", False)
+            self.assertFalse(rec_off["enabled"])
+            self.assertFalse(rec_off["backend_loaded"])
+            self.assertIsNone(mgr.get_backend_app("token-receipt"))
+
+            mgr2 = PluginManager(plugins_dir=pdir, data_dir=ddir)
+            listed = mgr2.list_plugins()
+            self.assertEqual(len(listed), 1)
+            self.assertFalse(listed[0]["enabled"])
+            self.assertIsNone(mgr2.get_backend_app("token-receipt"))
+
+            # Export zip round-trip
+            exported_bytes, fname = mgr2.export_zip("token-receipt")
+            self.assertEqual(fname, "token-receipt-1.2.0.swarmplugin.zip")
+            with zipfile.ZipFile(io.BytesIO(exported_bytes), "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("plugin.json", names)
+                self.assertIn("frontend/entry.js", names)
+                self.assertIn("backend.py", names)
+
+            # Uninstall cleans directory and state
+            mgr2.uninstall("token-receipt")
+            self.assertEqual(mgr2.list_plugins(), [])
+            self.assertFalse((pdir / "token-receipt").exists())
+
+    def test_zip_slip_and_bad_manifest_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = PluginManager(plugins_dir=Path(tmp) / "plugins", data_dir=Path(tmp) / "data")
+
+            bad_slip = _make_plugin_zip(
+                {
+                    "plugin.json": json.dumps({"id": "evil"}),
+                    "../escape.txt": "nope",
+                }
+            )
+            with self.assertRaises(ValueError):
+                mgr.import_zip(bad_slip)
+
+            bad_id = _make_plugin_zip({"plugin.json": json.dumps({"id": "Bad ID!!"})})
+            with self.assertRaises(ValueError):
+                mgr.import_zip(bad_id)
+
+            no_manifest = _make_plugin_zip({"entry.js": "export default 1;"})
+            with self.assertRaises(ValueError):
+                mgr.import_zip(no_manifest)
+
+    def test_broken_backend_is_isolated_and_never_crashes_manager(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = PluginManager(plugins_dir=Path(tmp) / "plugins", data_dir=Path(tmp) / "data")
+            zbytes = _make_plugin_zip(
+                {
+                    "plugin.json": json.dumps({"id": "broken-be", "name": "Broken", "backend": "backend.py"}),
+                    "backend.py": "raise RuntimeError('boom on import')\n",
+                }
+            )
+            rec = mgr.import_zip(zbytes)
+            self.assertTrue(rec["has_backend"])
+            self.assertFalse(rec["backend_loaded"])
+            self.assertIn("boom on import", rec["backend_error"])
+            self.assertIsNone(mgr.get_backend_app("broken-be"))
+
+    def test_ui_server_plugin_routes_and_live_backend_dispatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = PluginManager(plugins_dir=Path(tmp) / "plugins", data_dir=Path(tmp) / "data")
+            zbytes = _make_plugin_zip(
+                {
+                    "plugin.json": json.dumps(
+                        {
+                            "id": "demo-receipt",
+                            "name": "Demo Receipt",
+                            "version": "0.1.0",
+                            "frontend": {"entry": "entry.js"},
+                            "backend": "backend.py",
+                        }
+                    ),
+                    "entry.js": "export const toolbarItems = [];\n",
+                    "backend.py": (
+                        "def register(router, ctx):\n"
+                        "    @router.get('/hello')\n"
+                        "    async def hello(who: str = 'world'):\n"
+                        "        return {'msg': f'hi {who}', 'id': ctx['plugin_id']}\n"
+                    ),
+                }
+            )
+
+            with mock.patch.object(ui_server, "plugin_mgr", mgr):
+                client = TestClient(ui_server.app, raise_server_exceptions=False)
+
+                r_list0 = client.get("/api/plugins")
+                self.assertEqual(r_list0.status_code, 200)
+                self.assertEqual(r_list0.json()["plugins"], [])
+
+                r_imp = client.post(
+                    "/api/plugins/import",
+                    content=zbytes,
+                    headers={"Content-Type": "application/zip"},
+                )
+                self.assertEqual(r_imp.status_code, 200)
+                self.assertTrue(r_imp.json()["plugin"]["backend_loaded"])
+
+                # Static JS served with no-store; backend.py blocked (404)
+                r_js = client.get("/api/plugins/files/demo-receipt/entry.js")
+                self.assertEqual(r_js.status_code, 200)
+                self.assertIn("toolbarItems", r_js.text)
+                self.assertEqual(client.get("/api/plugins/files/demo-receipt/backend.py").status_code, 404)
+
+                # Live ASGI backend route works immediately without restart
+                r_be = client.get("/api/plugin-api/demo-receipt/hello?who=swarm")
+                self.assertEqual(r_be.status_code, 200)
+                self.assertEqual(r_be.json(), {"msg": "hi swarm", "id": "demo-receipt"})
+
+                # Disabling immediately disables backend dispatch (404)
+                r_off = client.post("/api/plugins/demo-receipt/toggle", json={"enabled": False})
+                self.assertEqual(r_off.status_code, 200)
+                self.assertFalse(r_off.json()["plugin"]["enabled"])
+                self.assertEqual(client.get("/api/plugin-api/demo-receipt/hello").status_code, 404)
+
+                # Re-enable brings backend back live
+                r_on = client.post("/api/plugins/demo-receipt/toggle", json={"enabled": True})
+                self.assertEqual(r_on.status_code, 200)
+                self.assertEqual(client.get("/api/plugin-api/demo-receipt/hello").status_code, 200)
+
+                # Export endpoint returns valid zip
+                r_exp = client.get("/api/plugins/demo-receipt/export")
+                self.assertEqual(r_exp.status_code, 200)
+                self.assertIn(".swarmplugin.zip", r_exp.headers.get("content-disposition", ""))
+
+                # Delete uninstalls cleanly
+                r_del = client.delete("/api/plugins/demo-receipt")
+                self.assertEqual(r_del.status_code, 200)
+                self.assertEqual(r_del.json()["plugins"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

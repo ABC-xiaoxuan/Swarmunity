@@ -8,6 +8,7 @@ AGENTS.local.md
 *.local.json
 *.local.md
 *.swarmpack.zip
+*.swarmplugin.zip
 
 # Exported distribution archives
 dist_packages/

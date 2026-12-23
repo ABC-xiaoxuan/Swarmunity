@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api, appUrl, fmtRelative, getBrandAssets, getEngineModels, getEngineModes } from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
+import { PluginErrorBoundary } from "../plugins";
 import { SingleMessage } from "./MessageList";
 
 export function NewSessionModal({
@@ -870,6 +871,7 @@ export function SettingsModal({
   onCancelDrain,
   remoteMode,
   undercover = false,
+  pluginsState,
   onPackApplied,
 }) {
   const [otaInfo, setOtaInfo] = useState(null);
@@ -878,6 +880,9 @@ export function SettingsModal({
   const [packBusy, setPackBusy] = useState(false);
   const [packMsg, setPackMsg] = useState({ ok: false, text: "" });
   const packInputRef = useRef(null);
+  const [pluginBusy, setPluginBusy] = useState(false);
+  const [pluginMsg, setPluginMsg] = useState({ ok: false, text: "" });
+  const pluginInputRef = useRef(null);
   const [pwOpen, setPwOpen] = useState(false);
   const [curPw, setCurPw] = useState("");
   const [newPw, setNewPw] = useState("");
@@ -891,6 +896,7 @@ export function SettingsModal({
     let alive = true;
     setOtaMsg("");
     setPackMsg({ ok: false, text: "" });
+    setPluginMsg({ ok: false, text: "" });
     setPwOpen(false);
     setCurPw("");
     setNewPw("");
@@ -901,12 +907,88 @@ export function SettingsModal({
         if (alive) setOtaInfo(res);
       })
       .catch(() => {});
+    pluginsState?.refreshPlugins?.();
     return () => {
       alive = false;
     };
   }, [open]);
 
   if (!open) return null;
+
+  const handleImportPlugin = async (e) => {
+    const file = e.target.files?.[0];
+    if (pluginInputRef.current) pluginInputRef.current.value = "";
+    if (!file) return;
+    setPluginBusy(true);
+    setPluginMsg({ ok: false, text: "" });
+    try {
+      const buf = await file.arrayBuffer();
+      const res = await fetch(appUrl("/api/plugins/import"), {
+        method: "POST",
+        headers: { "Content-Type": "application/zip" },
+        body: buf,
+        credentials: "same-origin",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.detail || `导入失败 (${res.status})`);
+      await pluginsState?.refreshPlugins?.(data?.plugins);
+      const name = data?.plugin?.name || data?.plugin?.id || file.name;
+      setPluginMsg({ ok: true, text: `已安装并加载插件「${name}」` });
+    } catch (err) {
+      setPluginMsg({ ok: false, text: err.message || "导入插件失败" });
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+
+  const handleReloadPlugins = async () => {
+    setPluginBusy(true);
+    setPluginMsg({ ok: false, text: "" });
+    try {
+      const res = await api("/api/plugins/reload", { method: "POST" });
+      await pluginsState?.refreshPlugins?.(res?.plugins, res?.dir);
+      setPluginMsg({ ok: true, text: `已重新扫描插件目录（共 ${res?.plugins?.length || 0} 个）` });
+    } catch (err) {
+      setPluginMsg({ ok: false, text: err.message || "扫描失败" });
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+
+  const handleTogglePlugin = async (plg) => {
+    setPluginBusy(true);
+    setPluginMsg({ ok: false, text: "" });
+    try {
+      const next = !plg.enabled;
+      const res = await api(`/api/plugins/${encodeURIComponent(plg.id)}/toggle`, {
+        method: "POST",
+        body: JSON.stringify({ enabled: next }),
+      });
+      await pluginsState?.refreshPlugins?.(res?.plugins);
+      setPluginMsg({ ok: true, text: `${next ? "已启用" : "已停用"}「${plg.name || plg.id}」` });
+    } catch (err) {
+      setPluginMsg({ ok: false, text: err.message || "切换插件状态失败" });
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+
+  const handleUninstallPlugin = async (plg) => {
+    if (!window.confirm(`确定卸载插件「${plg.name || plg.id}」吗？\n（仅删除 data/plugins/${plg.id}，不影响核心代码与数据）`)) {
+      return;
+    }
+    setPluginBusy(true);
+    setPluginMsg({ ok: false, text: "" });
+    try {
+      const res = await api(`/api/plugins/${encodeURIComponent(plg.id)}`, { method: "DELETE" });
+      await pluginsState?.refreshPlugins?.(res?.plugins);
+      setPluginMsg({ ok: true, text: `已卸载「${plg.name || plg.id}」` });
+    } catch (err) {
+      setPluginMsg({ ok: false, text: err.message || "卸载失败" });
+    } finally {
+      setPluginBusy(false);
+    }
+  };
 
   const handleCheckUpdate = async () => {
     setOtaBusy(true);
@@ -1248,6 +1330,148 @@ export function SettingsModal({
               >
                 {packMsg.ok ? "✓ " : "⚠ "}
                 {packMsg.text}
+              </div>
+            )}
+          </div>
+
+          <div className="card-block subtle" style={{ marginTop: 4 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ flex: 1, minWidth: 180 }}>
+                <strong>🧩 社区插件（.swarmplugin.zip）</strong>
+                <div className="muted-sm" style={{ marginTop: 2 }}>
+                  按需安装趣味扩展与小工具，存放于私有 <code>data/plugins/</code>，OTA 升级不覆盖、不污染主内核
+                  {pluginsState?.safeMode ? " · 当前处于 ?safe=1 安全模式（已临时停用前端插件）" : ""}
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
+                <input
+                  ref={pluginInputRef}
+                  type="file"
+                  accept=".zip,.swarmplugin.zip"
+                  style={{ display: "none" }}
+                  onChange={handleImportPlugin}
+                />
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  disabled={pluginBusy}
+                  onClick={handleReloadPlugins}
+                  title="重新扫描 data/plugins/ 目录"
+                >
+                  ↻ 扫描
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-primary"
+                  disabled={pluginBusy}
+                  onClick={() => pluginInputRef.current?.click()}
+                >
+                  {pluginBusy ? "处理中…" : "📦 导入插件"}
+                </button>
+              </div>
+            </div>
+
+            {Array.isArray(pluginsState?.plugins) && pluginsState.plugins.length > 0 ? (
+              <div className="plugin-list">
+                {pluginsState.plugins.map((plg) => {
+                  const loadedEntry = pluginsState?.loadedMap?.[plg.id];
+                  const SettingsComp =
+                    plg.enabled && typeof loadedEntry?.mod?.SettingsPanel === "function"
+                      ? loadedEntry.mod.SettingsPanel
+                      : null;
+                  const errTxt =
+                    plg.manifest_error ||
+                    plg.backend_error ||
+                    pluginsState?.runtimeErrors?.[plg.id] ||
+                    "";
+                  return (
+                    <div key={plg.id} className={`plugin-card ${plg.enabled ? "is-on" : ""}`}>
+                      <div className="plugin-card-head">
+                        <div className="plugin-card-meta">
+                          <div className="plugin-card-title">
+                            <strong>{plg.name || plg.id}</strong>
+                            <span className="plugin-ver">v{plg.version}</span>
+                            {plg.author && <span className="muted-sm">by {plg.author}</span>}
+                            {plg.has_backend && (
+                              <span className={`plugin-tag ${plg.backend_loaded ? "ok" : ""}`}>
+                                API{plg.backend_loaded ? " ✓" : ""}
+                              </span>
+                            )}
+                          </div>
+                          {plg.description && (
+                            <div className="muted-sm" style={{ marginTop: 2 }}>
+                              {plg.description}
+                            </div>
+                          )}
+                          {errTxt && (
+                            <div className="muted-sm" style={{ marginTop: 3, color: "var(--red, #f87171)" }}>
+                              ⚠ {errTxt}
+                            </div>
+                          )}
+                        </div>
+                        <div className="plugin-card-actions">
+                          <button
+                            type="button"
+                            className={`a2a-expect-pill ${plg.enabled ? "is-on" : ""}`}
+                            disabled={pluginBusy || Boolean(plg.manifest_error)}
+                            onClick={() => handleTogglePlugin(plg)}
+                          >
+                            {plg.enabled ? "已启用" : "已停用"}
+                          </button>
+                          <a
+                            href={appUrl(`/api/plugins/${encodeURIComponent(plg.id)}/export`)}
+                            className="btn btn-xs btn-ghost"
+                            style={{ textDecoration: "none" }}
+                            title="导出为 .swarmplugin.zip 分享"
+                          >
+                            导出
+                          </a>
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-ghost"
+                            disabled={pluginBusy}
+                            onClick={() => handleUninstallPlugin(plg)}
+                          >
+                            卸载
+                          </button>
+                        </div>
+                      </div>
+                      {SettingsComp && (
+                        <div className="plugin-settings-slot">
+                          <PluginErrorBoundary
+                            pluginId={plg.id}
+                            resetKey={loadedEntry.versionKey}
+                            fallback={null}
+                            onError={pluginsState.reportPluginError}
+                          >
+                            <SettingsComp
+                              {...(pluginsState.sharedProps || {})}
+                              sdk={loadedEntry.sdk}
+                              plugin={plg}
+                            />
+                          </PluginErrorBoundary>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="muted-sm" style={{ marginTop: 8 }}>
+                暂未安装插件。朋友打包好的 <code>.swarmplugin.zip</code> 可直接点右上角导入，开发规范见 <code>docs/PLUGIN_GUIDE.md</code>。
+              </div>
+            )}
+
+            {pluginMsg.text && (
+              <div
+                className="muted-sm"
+                style={{
+                  marginTop: 6,
+                  color: pluginMsg.ok ? "var(--green, #4ade80)" : "var(--red, #f87171)",
+                }}
+              >
+                {pluginMsg.ok ? "✓ " : "⚠ "}
+                {pluginMsg.text}
               </div>
             )}
           </div>
