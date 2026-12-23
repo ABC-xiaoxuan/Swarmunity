@@ -13,40 +13,45 @@ class OpenCodeACPTests(unittest.TestCase):
         self.assertEqual(rec.source_type, "opencode")
 
     def test_captures_models_and_modes_from_acp_config_options(self) -> None:
-        manager = object.__new__(SwarmManager)
-        manager.engine = "opencode"
-        manager._available_models = []
-        manager._available_modes = []
-        worker = SimpleNamespace(
-            available_models=[],
-            available_modes=[],
-            model=None,
-            mode="auto",
-            _applied_model=None,
-            _applied_mode=None,
-        )
+        import tempfile
+        from pathlib import Path
 
-        manager._capture_session_meta(
-            worker,
-            {
-                "configOptions": [
-                    {
-                        "id": "model",
-                        "currentValue": "openai/gpt-5",
-                        "options": [{"value": "openai/gpt-5", "name": "GPT-5"}],
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = object.__new__(SwarmManager)
+            manager.engine = "opencode"
+            manager._available_models = []
+            manager._available_modes = []
+            manager._models_cache_path = Path(tmp) / "opencode_models_cache.json"
+            worker = SimpleNamespace(
+                available_models=[],
+                available_modes=[],
+                model=None,
+                mode="auto",
+                _applied_model=None,
+                _applied_mode=None,
+            )
+
+            manager._capture_session_meta(
+                worker,
+                {
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "currentValue": "openai/gpt-5",
+                            "options": [{"value": "openai/gpt-5", "name": "GPT-5"}],
+                        },
+                    ],
+                    "modes": {
+                        "currentModeId": "build",
+                        "availableModes": [{"id": "build", "name": "Build"}, {"id": "plan", "name": "Plan"}],
                     },
-                ],
-                "modes": {
-                    "currentModeId": "build",
-                    "availableModes": [{"id": "build", "name": "Build"}, {"id": "plan", "name": "Plan"}],
                 },
-            },
-        )
+            )
 
-        self.assertEqual(worker.available_models, [{"id": "openai/gpt-5", "name": "GPT-5"}])
-        self.assertEqual(worker.model, "openai/gpt-5")
-        self.assertEqual(worker.available_modes[0]["id"], "build")
-        self.assertEqual(worker._applied_mode, "build")
+            self.assertEqual(worker.available_models, [{"id": "openai/gpt-5", "name": "GPT-5"}])
+            self.assertEqual(worker.model, "openai/gpt-5")
+            self.assertEqual(worker.available_modes[0]["id"], "build")
+            self.assertEqual(worker._applied_mode, "build")
 
     def test_model_and_mode_are_selected_through_acp_config_options(self) -> None:
         manager = object.__new__(SwarmManager)
