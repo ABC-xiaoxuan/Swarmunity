@@ -26,6 +26,7 @@ Swarmunity unifies your local **`Codex`** and **`agy` (Antigravity)** headless a
 - **Zero-Port Remote Access (`bridge.py` ↔ `relay.py`)**: Connect outbound to your own or a shared HTTPS relay with per-node login passwords (user-changeable in Settings), per-node frontend serving (zero cross-node version drift), and automatic session revocation on password change.
 - **SAP/1 Assistant-to-Assistant Mail** ([docs/PROTOCOL_SAP_V1.md](docs/PROTOCOL_SAP_V1.md)): Asynchronous dual-audience (`for_user` / `for_llm`) messaging across nodes on a relay with relay anti-spoofing, per-contact auto-reply allow rules, and 1-click handoff to your assistant.
 - **Built-in OTA Self-Update (`updater.py`)**: Non-git users connected to a relay can update in one click from **Settings** or opt into idle-only `"auto_update": true` (SHA-256 verified, `py_compile` checked, rolling backups, never touches `data/` or `relay.json`).
+- **OTA-Safe Personal Custom UI** ([docs/CUSTOM_UI_GUIDE.md](docs/CUSTOM_UI_GUIDE.md)): Let your AI freely redesign desktop/mobile layouts, nested menus, or floating overlays in `data/custom_ui/entry.js` + `style.css` (zero Node build required via built-in `htm` SDK, automatic ErrorBoundary + `?safe=1` fallback, never overwritten by OTA).
 
 ---
 

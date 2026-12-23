@@ -18,10 +18,14 @@ import { ResultViewerModal } from "./components/ResultViewerModal";
 import { StyleMirrorModal } from "./components/StyleMirrorModal";
 import { UsageModal } from "./components/UsageModal";
 import { VoiceCallOverlay } from "./components/VoiceCallOverlay";
+import { CUSTOM_UI_SDK, CustomUiErrorBanner, CustomUiErrorBoundary, useCustomUi } from "./customUi";
 import { useIsMobile } from "./hooks/useMediaQuery";
 
 export default function App() {
   const isMobile = useIsMobile(768);
+  const { mod: customUiMod, loadError: customUiLoadErr, safeMode: customUiSafeMode } = useCustomUi();
+  const [customUiRenderErr, setCustomUiRenderErr] = useState("");
+  const [customUiErrDismissed, setCustomUiErrDismissed] = useState(false);
   const [snapshot, setSnapshot] = useState(null);
   const [connected, setConnected] = useState(false);
   const [remoteMode, setRemoteMode] = useState(false);
@@ -1883,9 +1887,54 @@ export default function App() {
     toast,
   };
 
+  const defaultShell = isMobile ? <MobileApp {...sharedProps} /> : <DesktopApp {...sharedProps} />;
+  const CustomShell = !customUiSafeMode
+    ? isMobile
+      ? typeof customUiMod?.MobileShell === "function"
+        ? customUiMod.MobileShell
+        : null
+      : typeof customUiMod?.DesktopShell === "function"
+      ? customUiMod.DesktopShell
+      : null
+    : null;
+  const CustomOverlay = !customUiSafeMode && typeof customUiMod?.Overlay === "function" ? customUiMod.Overlay : null;
+  const activeCustomUiErr = customUiErrDismissed ? "" : customUiRenderErr || customUiLoadErr;
+
   return (
     <>
-      {isMobile ? <MobileApp {...sharedProps} /> : <DesktopApp {...sharedProps} />}
+      <CustomUiErrorBanner
+        error={activeCustomUiErr}
+        onDismiss={() => setCustomUiErrDismissed(true)}
+        onCopy={handleCopyText}
+      />
+
+      {CustomShell ? (
+        <CustomUiErrorBoundary
+          resetKey={isMobile ? "m" : "d"}
+          fallback={defaultShell}
+          onError={(msg) => {
+            setCustomUiRenderErr(msg);
+            setCustomUiErrDismissed(false);
+          }}
+        >
+          <CustomShell {...sharedProps} sdk={CUSTOM_UI_SDK} />
+        </CustomUiErrorBoundary>
+      ) : (
+        defaultShell
+      )}
+
+      {CustomOverlay && (
+        <CustomUiErrorBoundary
+          resetKey="overlay"
+          fallback={null}
+          onError={(msg) => {
+            setCustomUiRenderErr(msg);
+            setCustomUiErrDismissed(false);
+          }}
+        >
+          <CustomOverlay {...sharedProps} sdk={CUSTOM_UI_SDK} />
+        </CustomUiErrorBoundary>
+      )}
 
       <NewSessionModal
         open={newModal.open}

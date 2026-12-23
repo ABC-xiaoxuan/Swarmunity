@@ -45,7 +45,7 @@ from .assistant_session import AssistantSessionManager, is_assistant_internal_te
 from .brand import BrandManager
 from .bridge import load_bridge_config
 from .character_pack import export_character_pack, import_character_pack
-from .config import BASE_DIR, DAEMON_URL, DEFAULT_AGENTIC_MODEL, DEFAULT_HOST, DEFAULT_PORT, WEB_DIR
+from .config import BASE_DIR, DAEMON_URL, DATA_DIR, DEFAULT_AGENTIC_MODEL, DEFAULT_HOST, DEFAULT_PORT, WEB_DIR
 from .drain import DaemonDrainManager
 from .media_viewer import (
     RangeNotSatisfiableError,
@@ -789,16 +789,92 @@ async def _no_cache_frontend(request: Request, call_next):
     return resp
 
 
+CUSTOM_UI_DIR = DATA_DIR / "custom_ui"
+CUSTOM_WEB_DIR = DATA_DIR / "custom_web"
+
+
+def _resolve_scoped_asset(base_dir: Path, rel_path: str) -> Path:
+    clean = unquote(rel_path or "").lstrip("/\\")
+    if not clean or ".." in Path(clean).parts:
+        raise HTTPException(status_code=400, detail="非法相对路径")
+    root = base_dir.resolve()
+    target = (root / clean).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="禁止越界访问目录外文件") from exc
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="资源不存在")
+    return target
+
+
 if WEB_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
 
 
 @app.get("/")
-async def index():
+async def index(request: Request):
+    # Optional full-site takeover via data/custom_web/index.html (bypass anytime with ?safe=1)
+    if request.query_params.get("safe") != "1":
+        custom_index = CUSTOM_WEB_DIR / "index.html"
+        if custom_index.is_file():
+            return FileResponse(str(custom_index), headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
     index_file = WEB_DIR / "index.html"
     if not index_file.exists():
         raise HTTPException(status_code=404, detail="Web UI not found")
     return FileResponse(str(index_file))
+
+
+@app.get("/api/custom-ui/manifest")
+async def api_custom_ui_manifest():
+    entry_file = CUSTOM_UI_DIR / "entry.js"
+    style_file = CUSTOM_UI_DIR / "style.css"
+    has_entry = entry_file.is_file()
+    has_style = style_file.is_file()
+    entry_v = entry_file.stat().st_mtime_ns if has_entry else 0
+    style_v = style_file.stat().st_mtime_ns if has_style else 0
+    return {
+        "enabled": bool(has_entry or has_style),
+        "has_entry": has_entry,
+        "has_style": has_style,
+        "entry_url": f"/api/custom-ui/files/entry.js?v={entry_v}" if has_entry else "",
+        "style_url": f"/api/custom-ui/files/style.css?v={style_v}" if has_style else "",
+        "dir": str(CUSTOM_UI_DIR),
+    }
+
+
+@app.get("/api/custom-ui/files/{rel_path:path}")
+async def api_custom_ui_file(rel_path: str):
+    target = _resolve_scoped_asset(CUSTOM_UI_DIR, rel_path)
+    suf = target.suffix.lower()
+    if suf in (".js", ".mjs"):
+        media_type = "application/javascript; charset=utf-8"
+    elif suf == ".css":
+        media_type = "text/css; charset=utf-8"
+    else:
+        media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+    return FileResponse(
+        str(target),
+        media_type=media_type,
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+    )
+
+
+@app.get("/api/custom-web/{rel_path:path}")
+async def api_custom_web_file(rel_path: str):
+    target = _resolve_scoped_asset(CUSTOM_WEB_DIR, rel_path)
+    suf = target.suffix.lower()
+    if suf in (".js", ".mjs"):
+        media_type = "application/javascript; charset=utf-8"
+    elif suf == ".css":
+        media_type = "text/css; charset=utf-8"
+    else:
+        media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+    return FileResponse(
+        str(target),
+        media_type=media_type,
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+    )
 
 
 @app.get("/api/health")
