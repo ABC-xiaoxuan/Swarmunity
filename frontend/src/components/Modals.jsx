@@ -33,6 +33,11 @@ export function NewSessionModal({
   const [showBrowser, setShowBrowser] = useState(false);
   const [dirData, setDirData] = useState({ current: "", parent: "", entries: [], recent: [] });
 
+  // On-demand OpenCode model catalog (avoids chicken-and-egg before first ACP session)
+  const [probedOcModels, setProbedOcModels] = useState([]);
+  const [loadingOcModels, setLoadingOcModels] = useState(false);
+  const ocProbedOnceRef = useRef(false);
+
   // Adopt / Discover list
   const [discovered, setDiscovered] = useState([]);
   const [loadingDisc, setLoadingDisc] = useState(false);
@@ -53,6 +58,9 @@ export function NewSessionModal({
     setConfirmForceSid(null);
     setPreviewData(null);
     setShowBrowser(false);
+    setProbedOcModels([]);
+    setLoadingOcModels(false);
+    ocProbedOnceRef.current = false;
     // Silently preload home dir & recent folders so cwd is optional (never blocks non-technical users)
     api("/api/fs/dirs")
       .then((d) => setDirData((prev) => (prev.current ? prev : d)))
@@ -78,10 +86,41 @@ export function NewSessionModal({
     }
   }, [open, tab, discEngine]);
 
-  if (!open) return null;
-
-  const models = getEngineModels(snapshot, engine);
+  const snapshotModels = getEngineModels(snapshot, engine);
+  const models =
+    engine === "opencode"
+      ? probedOcModels.length > 0
+        ? probedOcModels
+        : snapshotModels
+      : snapshotModels;
   const modes = getEngineModes(snapshot, engine);
+
+  async function fetchOpenCodeModels(forceRefresh = false) {
+    if (loadingOcModels) return;
+    setLoadingOcModels(true);
+    try {
+      const data = await api(`/api/opencode/models?refresh=${forceRefresh ? "1" : "0"}`);
+      const list = Array.isArray(data?.models) ? data.models : [];
+      if (list.length > 0) {
+        setProbedOcModels(list);
+      } else if (forceRefresh) {
+        toast("未探测到 OpenCode 模型，请确认本机已安装并配置 opencode", "warn");
+      }
+    } catch (err) {
+      if (forceRefresh) toast(`刷新 OpenCode 模型失败: ${err.message}`, "warn");
+    } finally {
+      setLoadingOcModels(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!open || engine !== "opencode") return;
+    if (snapshotModels.length > 0 || probedOcModels.length > 0 || ocProbedOnceRef.current) return;
+    ocProbedOnceRef.current = true;
+    fetchOpenCodeModels(false);
+  }, [open, engine, snapshotModels.length, probedOcModels.length]);
+
+  if (!open) return null;
 
   async function loadDir(path = "") {
     try {
@@ -496,9 +535,27 @@ export function NewSessionModal({
 
                 <div className="two-col">
                   <div>
-                    <label className="field-label">模型</label>
-                    <select value={model} onChange={(e) => setModel(e.target.value)}>
-                      <option value="">默认（跟随 {engine === "codex" ? "Codex" : engine === "opencode" ? "OpenCode" : "agy"} 设置）</option>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                      <label className="field-label" style={{ marginBottom: 0 }}>模型</label>
+                      {engine === "opencode" && (
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-ghost"
+                          style={{ padding: "1px 6px", fontSize: 11 }}
+                          disabled={loadingOcModels}
+                          onClick={() => fetchOpenCodeModels(true)}
+                          title="从本机 OpenCode CLI 重新探测可用模型列表"
+                        >
+                          {loadingOcModels ? "探测中…" : "↻ 刷新"}
+                        </button>
+                      )}
+                    </div>
+                    <select value={model} onChange={(e) => setModel(e.target.value)} style={{ marginTop: 4 }}>
+                      <option value="">
+                        {engine === "opencode" && loadingOcModels && models.length === 0
+                          ? "正在探测 OpenCode 模型…"
+                          : `默认（跟随 ${engine === "codex" ? "Codex" : engine === "opencode" ? "OpenCode" : "agy"} 设置）`}
+                      </option>
                       {models.map((m) => (
                         <option key={m.id} value={m.id}>
                           {m.name}

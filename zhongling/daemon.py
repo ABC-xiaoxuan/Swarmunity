@@ -372,6 +372,8 @@ class DaemonRuntime:
 
     async def start(self) -> None:
         self.loop = asyncio.get_running_loop()
+        # Non-blockingly warm/refresh OpenCode model catalog from CLI if installed
+        self.opencode.refresh_models_async()
 
     async def stop(self) -> None:
         self.shutting_down = True
@@ -528,6 +530,20 @@ def _list_dirs_payload(path: str, recent: list[str], is_windows: bool | None = N
 async def list_dirs(path: str = ""):
     recent = daemon_runtime.store.get_recent_cwds()
     return await asyncio.to_thread(_list_dirs_payload, path, recent)
+
+
+@app.get("/api/opencode/models")
+async def get_opencode_models(refresh: bool = False):
+    models, modes = daemon_runtime.opencode.get_catalog()
+    if refresh or not models:
+        models = await asyncio.to_thread(daemon_runtime.opencode.refresh_models, force=refresh)
+        _, modes = daemon_runtime.opencode.get_catalog()
+    return {
+        "ok": True,
+        "models": models,
+        "modes": modes,
+        "alive": daemon_runtime.opencode.is_alive(),
+    }
 
 
 @app.get("/api/discover/sessions")

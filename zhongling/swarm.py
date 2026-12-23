@@ -156,10 +156,10 @@ def _find_opencode_exe() -> str | None:
         found = shutil.which(candidate)
         if found:
             return found
+    user_home = Path.home()
     if os.name == "nt":
         local_app_data = Path(os.environ.get("LOCALAPPDATA", ""))
         app_data = Path(os.environ.get("APPDATA", ""))
-        user_home = Path.home()
         for candidate in (
             user_home / ".opencode" / "bin" / "opencode.exe",
             user_home / ".bun" / "bin" / "opencode.exe",
@@ -168,15 +168,173 @@ def _find_opencode_exe() -> str | None:
         ):
             if candidate.is_file():
                 return str(candidate)
+    else:
+        for candidate in (
+            user_home / ".opencode" / "bin" / "opencode",
+            user_home / ".bun" / "bin" / "opencode",
+            user_home / ".local" / "bin" / "opencode",
+            user_home / ".npm-global" / "bin" / "opencode",
+            Path("/opt/homebrew/bin/opencode"),
+            Path("/usr/local/bin/opencode"),
+        ):
+            if candidate.is_file():
+                return str(candidate)
     return None
 
 
-def _build_opencode_acp_command(exe: str, windows: bool | None = None) -> list[str]:
+def _build_opencode_cli_command(exe: str, *args: str, windows: bool | None = None) -> list[str]:
     use_windows = os.name == "nt" if windows is None else windows
     if use_windows and exe.lower().endswith((".cmd", ".bat")):
         comspec = os.environ.get("COMSPEC", "cmd.exe")
-        return [comspec, "/d", "/s", "/c", f'"{exe}" acp']
-    return [exe, "acp"]
+        tail = " ".join(args)
+        cmdline = f'"{exe}" {tail}'.strip() if tail else f'"{exe}"'
+        return [comspec, "/d", "/s", "/c", cmdline]
+    return [exe, *args]
+
+
+def _build_opencode_acp_command(exe: str, windows: bool | None = None) -> list[str]:
+    return _build_opencode_cli_command(exe, "acp", windows=windows)
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_OPENCODE_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._:@/+=-]+$")
+
+
+def _opencode_models_cache_path(cache_path: Path | None = None) -> Path:
+    return cache_path if cache_path is not None else (DATA_DIR / "opencode_models_cache.json")
+
+
+def parse_opencode_models_output(raw: str) -> list[dict[str, str]]:
+    """Parse stdout from `opencode models` into [{id, name}, ...] catalog entries."""
+    if not raw:
+        return []
+    seen: set[str] = set()
+    models: list[dict[str, str]] = []
+    for line in raw.splitlines():
+        cleaned = _ANSI_ESCAPE_RE.sub("", line).strip()
+        if not cleaned or cleaned.startswith("#"):
+            continue
+        low = cleaned.lower()
+        if low.startswith(("http://", "https://", "error", "warn", "info", "[")):
+            continue
+        parts = cleaned.split()
+        if not parts:
+            continue
+        mid = parts[0].strip()
+        if mid.startswith("/") or mid.endswith("/") or "//" in mid:
+            continue
+        if not _OPENCODE_MODEL_ID_RE.match(mid):
+            continue
+        if mid in seen:
+            continue
+        seen.add(mid)
+        models.append({"id": mid, "name": mid})
+    return models
+
+
+def load_opencode_models_cache(cache_path: Path | None = None) -> list[dict[str, str]]:
+    """Load persisted OpenCode model catalog from disk (returns [] on missing/corrupt file)."""
+    path = _opencode_models_cache_path(cache_path)
+    try:
+        if not path.is_file():
+            return []
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    raw_models = payload.get("models") if isinstance(payload, dict) else payload
+    if not isinstance(raw_models, list):
+        return []
+    seen: set[str] = set()
+    out: list[dict[str, str]] = []
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        name = str(item.get("name") or mid).strip() or mid
+        out.append({"id": mid, "name": name})
+    return out
+
+
+def save_opencode_models_cache(models: list[dict[str, str]], cache_path: Path | None = None) -> None:
+    """Atomically persist OpenCode model catalog to disk."""
+    if not models:
+        return
+    clean: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in models:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        clean.append({"id": mid, "name": str(item.get("name") or mid).strip() or mid})
+    if not clean:
+        return
+    path = _opencode_models_cache_path(cache_path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"updated_at": _utc_now_iso(), "models": clean}
+        tmp = path.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def probe_opencode_models_cli(
+    timeout: float = 8.0,
+    *,
+    cache_path: Path | None = None,
+    write_cache: bool = True,
+    existing_models: list[dict[str, str]] | None = None,
+) -> list[dict[str, str]]:
+    """Run `opencode models` with short timeout & no console window; silently returns [] on failure."""
+    exe = _find_opencode_exe()
+    if not exe:
+        return []
+    cmd = _build_opencode_cli_command(exe, "models")
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "cwd": str(get_neutral_worker_cwd()),
+        "timeout": max(1.0, float(timeout or 8.0)),
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.run(cmd, **kwargs)
+    except Exception:
+        return []
+    if proc.returncode != 0:
+        return []
+    parsed = parse_opencode_models_output(proc.stdout or "")
+    if not parsed:
+        return []
+    # Preserve friendlier ACP display names when available for matching model IDs
+    known_names: dict[str, str] = {}
+    for item in (existing_models or load_opencode_models_cache(cache_path)):
+        if isinstance(item, dict):
+            mid = str(item.get("id") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if mid and name and name != mid:
+                known_names[mid] = name
+    if known_names:
+        for item in parsed:
+            friendly = known_names.get(item["id"])
+            if friendly:
+                item["name"] = friendly
+    if write_cache:
+        save_opencode_models_cache(parsed, cache_path=cache_path)
+    return parsed
 
 
 def _clean_user_text(raw: str) -> str:
@@ -1321,6 +1479,10 @@ class SwarmManager:
                     if config_id == "model" and parsed:
                         w.available_models = parsed
                         self._available_models = parsed
+                        save_opencode_models_cache(
+                            parsed,
+                            cache_path=getattr(self, "_models_cache_path", None),
+                        )
                         current = config.get("currentValue")
                         if current:
                             w.model = str(current)
@@ -2170,8 +2332,60 @@ class OpenCodeSwarmBackend(SwarmManager):
         store: ManagedStore,
         on_update: Callable[[], None] | None = None,
         on_alert: Callable[[str, str, str, str], None] | None = None,
+        *,
+        cache_path: Path | None = None,
     ) -> None:
         super().__init__(store, on_update=on_update, on_alert=on_alert, engine="opencode")
+        self._models_cache_path = cache_path
+        self._model_probe_lock = threading.Lock()
+        self._last_model_probe_ts = 0.0
+        self._model_probing = False
+        cached = load_opencode_models_cache(self._models_cache_path)
+        if cached:
+            self._available_models = cached
+
+    def refresh_models(self, *, force: bool = False, timeout: float = 8.0) -> list[dict[str, str]]:
+        """Probe `opencode models` via CLI (non-fatal) and refresh in-memory catalog + disk cache."""
+        with self._model_probe_lock:
+            now = time.time()
+            with self._lock:
+                existing = list(self._available_models)
+            cooldown = 20.0 if existing else 5.0
+            if not force and self._last_model_probe_ts > 0 and (now - self._last_model_probe_ts) < cooldown:
+                return existing
+            self._last_model_probe_ts = now
+            probed = probe_opencode_models_cli(
+                timeout=timeout,
+                cache_path=self._models_cache_path,
+                write_cache=True,
+                existing_models=existing,
+            )
+            if probed:
+                changed = probed != existing
+                with self._lock:
+                    self._available_models = probed
+                if changed:
+                    self._notify(force=True)
+                return list(probed)
+            return existing
+
+    def refresh_models_async(self, *, force: bool = False, timeout: float = 8.0) -> None:
+        """Kick off a non-blocking background probe to warm/refresh OpenCode models."""
+        with self._lock:
+            if self._model_probing:
+                return
+            self._model_probing = True
+
+        def _bg() -> None:
+            try:
+                self.refresh_models(force=force, timeout=timeout)
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    self._model_probing = False
+
+        threading.Thread(target=_bg, name="opencode-model-probe", daemon=True).start()
 
     def _resume_session_rpc(self, session_id: str, run_cwd: str) -> dict[str, Any]:
         result = super()._resume_session_rpc(session_id, run_cwd)

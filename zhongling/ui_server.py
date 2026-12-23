@@ -63,7 +63,7 @@ from .models import ChatMessage, DashboardSnapshot, ManagedRecord, ManagedWorkSn
 from .persona import PersonaManager
 from .radar import RadarManager
 from .style_memory import StyleMemoryManager
-from .swarm import load_messages_from_transcript
+from .swarm import load_messages_from_transcript, load_opencode_models_cache, probe_opencode_models_cli
 try:
     from .updater import NodeUpdater, OTA_FULL_RESTART_CODE
 except ImportError:  # Standalone node deployment kits omit OTA updater cleanly
@@ -1104,6 +1104,58 @@ async def ui_get_managed_messages(work_id: str, limit: int = 0):
 
 
 # --- Agentic Routes (live in UI Server so prompt/agentic edits hot-reload freely!) ---
+
+
+_opencode_ui_probe_lock = threading.Lock()
+_opencode_ui_last_probe_ts = 0.0
+
+
+def _ui_fallback_opencode_models(refresh: bool = False) -> list[dict[str, str]]:
+    global _opencode_ui_last_probe_ts
+    if not refresh:
+        cached = load_opencode_models_cache()
+        if cached:
+            return cached
+    with _opencode_ui_probe_lock:
+        if not refresh:
+            cached = load_opencode_models_cache()
+            if cached:
+                return cached
+            now = time.time()
+            if _opencode_ui_last_probe_ts > 0 and (now - _opencode_ui_last_probe_ts) < 5.0:
+                return []
+        _opencode_ui_last_probe_ts = time.time()
+        probed = probe_opencode_models_cli(timeout=8.0, write_cache=True)
+        if probed:
+            return probed
+        return load_opencode_models_cache()
+
+
+@app.get("/api/opencode/models")
+async def ui_get_opencode_models(refresh: bool = False):
+    """Fetch OpenCode model catalog via 3722 daemon, with local cache/CLI fallback for pre-restart 3722."""
+    assert http_client is not None
+    base = _get_daemon_url()
+    try:
+        r = await http_client.get(
+            f"{base}/api/opencode/models",
+            params={"refresh": "1" if refresh else "0"},
+            timeout=12.0,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    models = await asyncio.to_thread(_ui_fallback_opencode_models, refresh)
+    return {
+        "ok": True,
+        "models": models,
+        "modes": [{"id": "build", "name": "Build"}, {"id": "plan", "name": "Plan"}],
+        "alive": False,
+        "source": "ui_fallback",
+    }
 
 
 @app.get("/api/discover/sessions")

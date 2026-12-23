@@ -125,6 +125,8 @@ class OpenCodeACPTests(unittest.TestCase):
         self.assertEqual(sessions[0].cwd, r"D:\work\demo")
 
     def test_opencode_initial_catalog_does_not_leak_agy_models_and_uses_neutral_cwd(self) -> None:
+        import tempfile
+        from pathlib import Path
         from unittest.mock import MagicMock, patch
         from zhongling import swarm
         from zhongling.config import get_neutral_worker_cwd
@@ -133,21 +135,182 @@ class OpenCodeACPTests(unittest.TestCase):
             def list_managed(self):
                 return []
 
-        backend = OpenCodeSwarmBackend(EmptyStore())
-        models, modes = backend.get_catalog()
-        self.assertEqual(models, [])
-        self.assertEqual([m["id"] for m in modes], ["build", "plan"])
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / "opencode_models_cache.json"
+            backend = OpenCodeSwarmBackend(EmptyStore(), cache_path=cache_file)
+            models, modes = backend.get_catalog()
+            self.assertEqual(models, [])
+            self.assertEqual([m["id"] for m in modes], ["build", "plan"])
 
-        fake_proc = MagicMock()
-        fake_proc.poll.return_value = None
-        fake_proc.stdout = iter([])
-        fake_proc.stderr = iter([])
-        with (
-            patch.object(swarm, "_find_opencode_exe", return_value="opencode"),
-            patch.object(swarm.subprocess, "Popen", return_value=fake_proc) as mock_popen,
-        ):
-            backend._start_process_locked()
-            self.assertEqual(mock_popen.call_args.kwargs.get("cwd"), str(get_neutral_worker_cwd()))
+            fake_proc = MagicMock()
+            fake_proc.poll.return_value = None
+            fake_proc.stdout = iter([])
+            fake_proc.stderr = iter([])
+            with (
+                patch.object(swarm, "_find_opencode_exe", return_value="opencode"),
+                patch.object(swarm.subprocess, "Popen", return_value=fake_proc) as mock_popen,
+            ):
+                backend._start_process_locked()
+                self.assertEqual(mock_popen.call_args.kwargs.get("cwd"), str(get_neutral_worker_cwd()))
+
+    def test_parse_opencode_models_output_handles_ansi_noise_and_dedup(self) -> None:
+        from zhongling.swarm import parse_opencode_models_output
+
+        raw = "\n".join(
+            [
+                "",
+                "# comment line",
+                "[INFO] loading providers...",
+                "https://example.com/docs",
+                "\x1b[32mdogapi/claude-opus-4-6\x1b[0m",
+                "opencode/big-pickle",
+                "dogapi/claude-opus-4-6",
+                "google/gemini-2.5-pro",
+                "/abs/path/ignored",
+                "plain-text-without-slash",
+            ]
+        )
+        parsed = parse_opencode_models_output(raw)
+        self.assertEqual(
+            parsed,
+            [
+                {"id": "dogapi/claude-opus-4-6", "name": "dogapi/claude-opus-4-6"},
+                {"id": "opencode/big-pickle", "name": "opencode/big-pickle"},
+                {"id": "google/gemini-2.5-pro", "name": "google/gemini-2.5-pro"},
+            ],
+        )
+
+    def test_opencode_models_cache_roundtrip_and_startup_load(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from zhongling.swarm import load_opencode_models_cache, save_opencode_models_cache
+
+        class EmptyStore:
+            def list_managed(self):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / "opencode_models_cache.json"
+            sample = [
+                {"id": "dogapi/claude-opus-4-6", "name": "Claude Opus 4.6"},
+                {"id": "opencode/big-pickle", "name": "Big Pickle"},
+            ]
+            save_opencode_models_cache(sample, cache_path=cache_file)
+            self.assertEqual(load_opencode_models_cache(cache_path=cache_file), sample)
+
+            backend = OpenCodeSwarmBackend(EmptyStore(), cache_path=cache_file)
+            models, _ = backend.get_catalog()
+            self.assertEqual(models, sample)
+
+    def test_opencode_probe_cli_missing_exe_degrades_gracefully(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from zhongling import swarm
+
+        class EmptyStore:
+            def list_managed(self):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / "opencode_models_cache.json"
+            with patch.object(swarm, "_find_opencode_exe", return_value=None):
+                self.assertEqual(swarm.probe_opencode_models_cli(cache_path=cache_file), [])
+                backend = OpenCodeSwarmBackend(EmptyStore(), cache_path=cache_file)
+                self.assertEqual(backend.refresh_models(force=True), [])
+                self.assertFalse(cache_file.exists())
+
+    def test_opencode_probe_cli_refreshes_catalog_and_preserves_friendly_names(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from zhongling import swarm
+        from zhongling.config import get_neutral_worker_cwd
+
+        class EmptyStore:
+            def list_managed(self):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / "opencode_models_cache.json"
+            swarm.save_opencode_models_cache(
+                [
+                    {"id": "openai/gpt-5", "name": "GPT-5"},
+                    {"id": "legacy/removed", "name": "Removed"},
+                ],
+                cache_path=cache_file,
+            )
+            on_update = Mock()
+            backend = OpenCodeSwarmBackend(EmptyStore(), on_update=on_update, cache_path=cache_file)
+
+            fake_res = subprocess.CompletedProcess(
+                args=["opencode", "models"],
+                returncode=0,
+                stdout="openai/gpt-5\nopencode/big-pickle\n",
+                stderr="",
+            )
+            with (
+                patch.object(swarm, "_find_opencode_exe", return_value="opencode"),
+                patch.object(swarm.subprocess, "run", return_value=fake_res) as mock_run,
+            ):
+                models = backend.refresh_models(force=True)
+
+            self.assertEqual(
+                models,
+                [
+                    {"id": "openai/gpt-5", "name": "GPT-5"},
+                    {"id": "opencode/big-pickle", "name": "opencode/big-pickle"},
+                ],
+            )
+            self.assertEqual(backend.get_catalog()[0], models)
+            self.assertEqual(swarm.load_opencode_models_cache(cache_path=cache_file), models)
+            self.assertEqual(mock_run.call_args.kwargs.get("cwd"), str(get_neutral_worker_cwd()))
+            if os.name == "nt":
+                self.assertEqual(
+                    mock_run.call_args.kwargs.get("creationflags"),
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            on_update.assert_called()
+
+    def test_acp_capture_session_meta_persists_models_cache(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from zhongling.swarm import load_opencode_models_cache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / "opencode_models_cache.json"
+            manager = object.__new__(SwarmManager)
+            manager.engine = "opencode"
+            manager._available_models = []
+            manager._available_modes = []
+            manager._models_cache_path = cache_file
+            worker = SimpleNamespace(
+                available_models=[],
+                available_modes=[],
+                model=None,
+                mode="build",
+                _applied_model=None,
+                _applied_mode=None,
+            )
+
+            manager._capture_session_meta(
+                worker,
+                {
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "currentValue": "dogapi/claude-opus-4-6",
+                            "options": [{"value": "dogapi/claude-opus-4-6", "name": "Claude Opus 4.6"}],
+                        }
+                    ]
+                },
+            )
+
+            self.assertEqual(
+                load_opencode_models_cache(cache_path=cache_file),
+                [{"id": "dogapi/claude-opus-4-6", "name": "Claude Opus 4.6"}],
+            )
 
 
 if __name__ == "__main__":
