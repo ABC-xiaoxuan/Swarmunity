@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, appUrl } from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
+import { renderMarkdown } from "../markdown";
 
 const TM_MODES = [
   { id: "aces", label: "ACES" },
@@ -152,11 +153,21 @@ export function ResultViewerModal({
   const [galleryPickMode, setGalleryPickMode] = useState(false);
   const [galleryPicked, setGalleryPicked] = useState([]);
 
-  // Text content preview
+  // Text & Markdown reader preview
   const [textContent, setTextContent] = useState("");
+  const [mdRawMode, setMdRawMode] = useState(false);
+  const [mdReaderTheme, setMdReaderTheme] = useState(() => {
+    try {
+      const saved = window.localStorage?.getItem("zl_md_reader_theme");
+      if (saved === "dark" || saved === "light") return saved;
+    } catch (_) {}
+    return "light";
+  });
+  const [navHistory, setNavHistory] = useState([]);
   const videoRef = useRef(null);
   const loadSeqRef = useRef(0);
   const stageElRef = useRef(null);
+  const mdScrollRef = useRef(null);
 
   const handleClose = useCallback(() => {
     const hadVideo = Boolean(videoRef.current);
@@ -201,6 +212,8 @@ export function ResultViewerModal({
     setPan({ x: 0, y: 0 });
     setGalleryPickMode(false);
     setGalleryPicked([]);
+    setMdRawMode(false);
+    setNavHistory([]);
     if (viewer.comparePath && viewer.comparePath !== p) {
       setCompareMode(true);
       setCompareSub("swipe");
@@ -227,6 +240,8 @@ export function ResultViewerModal({
     setLoading(true);
     setErrMsg("");
     setTextContent("");
+    setMdRawMode(false);
+    if (mdScrollRef.current) mdScrollRef.current.scrollTop = 0;
     try {
       const data = await api(`/api/media/inspect?path=${encodeURIComponent(targetPath)}`);
       if (seq !== loadSeqRef.current) return;
@@ -327,11 +342,74 @@ export function ResultViewerModal({
     return () => el.removeEventListener("wheel", onNativeWheel);
   }, [viewer?.open, info?.kind, compareMode, compareSub]);
 
-  if (!viewer?.open) return null;
-
   const kind = info?.kind || "";
   const isImageLike = kind === "hdr" || kind === "image";
   const isHdr = kind === "hdr" || /\.(exr|hdr|pfm)$/i.test(pathA || curPath);
+  const isMarkdown = kind === "text" && /\.(md|markdown|mdx)$/i.test(info?.name || info?.path || curPath);
+  const isMdReaderView = isMarkdown && !mdRawMode;
+
+  const renderedMdHtml = useMemo(() => {
+    if (!viewer?.open || !isMdReaderView || !textContent) return "";
+    return renderMarkdown(textContent);
+  }, [viewer?.open, isMdReaderView, textContent]);
+
+  const toggleMdReaderTheme = useCallback(() => {
+    setMdReaderTheme((prev) => {
+      const next = prev === "light" ? "dark" : "light";
+      try {
+        window.localStorage?.setItem("zl_md_reader_theme", next);
+      } catch (_) {}
+      return next;
+    });
+  }, []);
+
+  const handleMdArticleClick = useCallback(
+    (e) => {
+      const copyBtn = e.target?.closest?.(".md-copy-btn");
+      if (copyBtn) {
+        e.preventDefault();
+        const codeEl = copyBtn.closest(".md-code-wrap")?.querySelector("pre code");
+        const txt = codeEl?.textContent || "";
+        if (txt) {
+          onCopyText?.(txt);
+          const orig = copyBtn.textContent;
+          copyBtn.textContent = "✓ 已复制";
+          setTimeout(() => {
+            copyBtn.textContent = orig || "复制";
+          }, 1400);
+        }
+        return;
+      }
+      const localLink = e.target?.closest?.("a.md-local-link, a[href^='file:']");
+      if (localLink) {
+        e.preventDefault();
+        const target =
+          localLink.getAttribute("data-local-path") ||
+          localLink.getAttribute("href") ||
+          "";
+        if (target) {
+          const cur = info?.path || curPath;
+          if (cur) setNavHistory((prev) => [...prev.slice(-19), cur]);
+          setCompareMode(false);
+          setCurPath(target);
+        }
+      }
+    },
+    [info?.path, curPath, onCopyText]
+  );
+
+  const handleNavBack = useCallback(() => {
+    setNavHistory((prev) => {
+      if (prev.length === 0) return prev;
+      const target = prev[prev.length - 1];
+      setCompareMode(false);
+      setCurPath(target);
+      return prev.slice(0, -1);
+    });
+  }, []);
+
+  if (!viewer?.open) return null;
+
   const maxDim = pixelMode ? 0 : 1600;
   const imgFmt = pixelMode ? "png" : "webp";
   const effTm = isHdr || showLdrControls || tm !== "aces" ? tm : "none";
@@ -476,17 +554,31 @@ export function ResultViewerModal({
   const shortName = (p) => String(p || "").split(/[\\/]/).pop() || p;
 
   return (
-    <div className="rv-overlay" {...rvBackdrop}>
-      <div className="rv-shell">
+    <div className={`rv-overlay ${isMarkdown ? "is-reader" : ""}`} {...rvBackdrop}>
+      <div
+        className={`rv-shell ${isMarkdown ? `is-reader is-reader-${mdReaderTheme}` : ""}`}
+        data-theme={isMarkdown ? mdReaderTheme : undefined}
+      >
         {/* Top Bar */}
         <header className="rv-header">
           <div className="rv-title-wrap">
             <div className="rv-title-row">
+              {navHistory.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={handleNavBack}
+                  title="返回上一篇文档"
+                >
+                  ← 返回
+                </button>
+              )}
               {kind === "hdr" && <span className="rv-badge hdr">EXR/HDR</span>}
               {kind === "image" && <span className="rv-badge img">IMG</span>}
               {kind === "html" && <span className="rv-badge html">HTML</span>}
               {kind === "video" && <span className="rv-badge video">VIDEO</span>}
               {kind === "dir" && <span className="rv-badge dir">📁 目录</span>}
+              {isMarkdown && <span className="rv-badge md">MD</span>}
               <span className="rv-title" title={info?.path || curPath}>
                 {compareMode ? "A / B 对比" : info?.name || shortName(curPath)}
               </span>
@@ -498,6 +590,10 @@ export function ResultViewerModal({
                   {stats && kind === "hdr" ? ` · p50 ${fmtNum(stats.p50)} · p95 ${fmtNum(stats.p95)} · max ${fmtNum(stats.max)}` : ""}
                   {hasNanOrInf ? ` · ⚠ NaN:${stats.nan_count} Inf:${stats.inf_count}` : ""}
                 </span>
+              ) : isMarkdown && info?.size ? (
+                <span>
+                  {fmtBytes(info.size)} · <span className="mono">{info?.path || curPath}</span>
+                </span>
               ) : (
                 <span className="mono">{info?.path || curPath}</span>
               )}
@@ -505,6 +601,26 @@ export function ResultViewerModal({
           </div>
 
           <div className="rv-head-actions">
+            {isMarkdown && (
+              <>
+                <button
+                  type="button"
+                  className={`btn btn-xs ${mdRawMode ? "btn-primary" : "btn-ghost"}`}
+                  onClick={() => setMdRawMode((v) => !v)}
+                  title={mdRawMode ? "切换回渲染阅读视图" : "查看 Markdown 源码"}
+                >
+                  {mdRawMode ? "📖 阅读" : "源码"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={toggleMdReaderTheme}
+                  title={mdReaderTheme === "light" ? "切换暗色阅读背景" : "切换柔和纸白阅读背景"}
+                >
+                  {mdReaderTheme === "light" ? "🌙 暗色" : "☀️ 纸白"}
+                </button>
+              </>
+            )}
             {isImageLike && !compareMode && imageSiblings.length >= 2 && (
               <button type="button" className="btn btn-xs btn-accent" onClick={enterCompare}>
                 ⇄ 对比
@@ -903,8 +1019,20 @@ export function ResultViewerModal({
             </div>
           ) : kind === "pdf" ? (
             <iframe src={mediaRawUrl(info.path)} title={info.name} className="rv-iframe" />
+          ) : isMdReaderView ? (
+            <div ref={mdScrollRef} className="rv-md-scroll">
+              {textContent ? (
+                <article
+                  className="rv-md-article md-body"
+                  onClick={handleMdArticleClick}
+                  dangerouslySetInnerHTML={{ __html: renderedMdHtml }}
+                />
+              ) : (
+                <div className="rv-center-msg">（空文档）</div>
+              )}
+            </div>
           ) : kind === "text" ? (
-            <pre className="rv-text-view">{textContent || "（空文件）"}</pre>
+            <pre className={`rv-text-view ${isMarkdown ? "is-md-raw" : ""}`}>{textContent || "（空文件）"}</pre>
           ) : (
             <div className="rv-center-msg">
               <div>暂不支持在手机端直接预览该文件类型（{info?.name || curPath}）</div>
