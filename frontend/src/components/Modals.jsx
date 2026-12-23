@@ -423,18 +423,22 @@ export function NewSessionModal({
                       当前目录下无子文件夹，可直接点右上角「✓ 选定」使用此路径。
                     </div>
                   ) : (
-                    (dirData.entries || []).map((p) => (
-                      <div
-                        key={p}
-                        className="dir-entry"
-                        onClick={() => {
-                          setCwd(p);
-                          loadDir(p);
-                        }}
-                      >
-                        📁 {p}
-                      </div>
-                    ))
+                    (dirData.entries || []).map((p) => {
+                      const label = p.split(/[\\/]/).filter(Boolean).pop() || p;
+                      return (
+                        <div
+                          key={p}
+                          className="dir-entry"
+                          title={p}
+                          onClick={() => {
+                            setCwd(p);
+                            loadDir(p);
+                          }}
+                        >
+                          📁 {label}
+                        </div>
+                      );
+                    })
                   )}
                 </div>
               </div>
