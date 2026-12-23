@@ -71,6 +71,7 @@ except ImportError:  # Standalone node deployment kits omit OTA updater cleanly
     NodeUpdater = None  # type: ignore[assignment]
     OTA_FULL_RESTART_CODE = 76
 from .usage_monitor import UsageMonitor
+from .usage_receipt import UsageReceiptAggregator
 from .voice import VoiceManager, pick_fast_voice_model
 from .watchers import WatcherManager
 
@@ -1967,6 +1968,30 @@ async def api_get_usage():
 async def api_refresh_usage():
     assert usage_mgr is not None
     return await asyncio.to_thread(usage_mgr.get_usage, True)
+
+
+_receipt_aggregator = UsageReceiptAggregator()
+
+
+@app.get("/api/usage/receipt")
+async def api_get_usage_receipt(
+    range: str = "today",
+    engine: str = "all",
+    session_id: str = "",
+    session_title: str = "",
+    force: bool = False,
+):
+    """Aggregate local zero-token usage receipt across agy / Codex / OpenCode."""
+    cached_usage = usage_mgr.get_cached_usage() if usage_mgr is not None else None
+    return await asyncio.to_thread(
+        _receipt_aggregator.get_receipt,
+        range_key=range,
+        engine=engine,
+        session_id=session_id,
+        session_title=session_title,
+        force=bool(force),
+        usage_snapshot=cached_usage,
+    )
 
 
 # --- Graceful Idle Auto-Restart (Drain 3722 Daemon when all tasks finish) ---

@@ -259,7 +259,25 @@ def _cmd_manual(args: argparse.Namespace) -> None:
     print(json.dumps({"ok": True, "manual": res}, ensure_ascii=False))
 
 
-def _cmd_usage(_args: argparse.Namespace) -> None:
+def _cmd_usage(args: argparse.Namespace) -> None:
+    if getattr(args, "receipt", False) or getattr(args, "ascii", False):
+        q: dict[str, str] = {
+            "range": str(getattr(args, "range", "today") or "today"),
+            "engine": str(getattr(args, "engine", "all") or "all"),
+        }
+        sid = str(getattr(args, "session_id", "") or "").strip()
+        if sid:
+            q["session_id"] = sid
+        if getattr(args, "force", False):
+            q["force"] = "1"
+        from urllib.parse import urlencode
+
+        data = _req("GET", f"/api/usage/receipt?{urlencode(q)}")
+        if getattr(args, "ascii", False):
+            print(data.get("ascii_receipt") or "")
+        else:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
     print(json.dumps(_req("GET", "/api/usage"), ensure_ascii=False, indent=2))
 
 
@@ -562,7 +580,14 @@ def main() -> None:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status").set_defaults(func=_cmd_status)
-    sub.add_parser("usage").set_defaults(func=_cmd_usage)
+    up = sub.add_parser("usage")
+    up.add_argument("--receipt", action="store_true", help="Fetch local cross-engine token usage receipt JSON")
+    up.add_argument("--ascii", action="store_true", help="Print thermal-style ASCII token usage receipt")
+    up.add_argument("--range", default="today", choices=["today", "7d", "30d", "session"])
+    up.add_argument("--engine", default="all", choices=["all", "agy", "codex", "opencode"])
+    up.add_argument("--session-id", dest="session_id", default="")
+    up.add_argument("--force", action="store_true", help="Bypass 60s receipt cache")
+    up.set_defaults(func=_cmd_usage)
 
     u = sub.add_parser("unmanaged")
     u.add_argument("--limit", type=int, default=25)

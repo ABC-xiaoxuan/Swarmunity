@@ -332,6 +332,14 @@ class UsageMonitor:
         self._last_fetch_mono: float = 0.0
         self._inflight_evt: threading.Event | None = None
 
+    def get_cached_usage(self) -> dict[str, Any] | None:
+        """Return currently cached usage snapshot immediately without triggering network/CLI calls."""
+        with self._lock:
+            if self._cache is None:
+                return None
+            age = time.monotonic() - self._last_fetch_mono
+            return {**self._cache, "cached": True, "cache_age_sec": int(age)}
+
     def get_usage(self, force: bool = False) -> dict[str, Any]:
         now_m = time.monotonic()
         with self._lock:

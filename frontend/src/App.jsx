@@ -2280,8 +2280,10 @@ export default function App() {
         usage={usageData}
         loading={usageLoading}
         snapshot={snapshot}
+        selectedWorkId={selectedWorkId}
         onClose={() => setUsageOpen(false)}
         onRefresh={handleRefreshUsage}
+        toast={toast}
       />
 
       <ResultViewerModal
