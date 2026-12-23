@@ -1016,11 +1016,26 @@ export function SettingsModal({
                 </button>
               )}
               {browserNotifPerm !== "unsupported" && onRequestBrowserNotif && (
-                <button type="button" className="btn btn-xs btn-ghost" onClick={onRequestBrowserNotif}>
+                <button
+                  type="button"
+                  className={`a2a-expect-pill ${
+                    browserNotifPerm === "granted" && browserNotifEnabled ? "is-on" : ""
+                  }`}
+                  onClick={onRequestBrowserNotif}
+                  title={
+                    browserNotifPerm === "granted"
+                      ? browserNotifEnabled
+                        ? "当前已开启浏览器通知（点击关闭）"
+                        : "当前已关闭浏览器通知（点击开启）"
+                      : browserNotifPerm === "denied"
+                      ? "浏览器通知已被站点拦截，请在地址栏权限中放行"
+                      : "点击开启浏览器桌面通知"
+                  }
+                >
                   {browserNotifPerm === "granted"
                     ? browserNotifEnabled
-                      ? "🔔 通知：已开"
-                      : "🔕 通知：已关"
+                      ? "🔔 通知已开"
+                      : "🔕 通知已关"
                     : browserNotifPerm === "denied"
                     ? "🚫 通知被拒"
                     : "🔔 开启通知"}

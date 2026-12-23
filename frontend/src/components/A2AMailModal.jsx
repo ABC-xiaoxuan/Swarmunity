@@ -930,13 +930,15 @@ export function A2AMailModal({
             {browserNotifPerm !== "unsupported" && onRequestBrowserNotif && (
               <button
                 type="button"
-                className="btn btn-xs btn-ghost"
+                className={`a2a-expect-pill ${
+                  browserNotifPerm === "granted" && browserNotifEnabled ? "is-on" : ""
+                }`}
                 onClick={onRequestBrowserNotif}
                 title={
                   browserNotifPerm === "granted"
                     ? browserNotifEnabled
-                      ? "浏览器桌面通知已开启（点击关闭）"
-                      : "浏览器桌面通知已关闭（点击开启）"
+                      ? "当前：浏览器桌面通知已开启（点击关闭）"
+                      : "当前：浏览器桌面通知已关闭（点击开启）"
                     : browserNotifPerm === "denied"
                     ? "浏览器通知已被站点拦截，请在地址栏权限中放行"
                     : "开启浏览器系统通知，来新邮件时弹出桌面提醒"
@@ -944,11 +946,11 @@ export function A2AMailModal({
               >
                 {browserNotifPerm === "granted"
                   ? browserNotifEnabled
-                    ? "🔔 通知开"
-                    : "🔕 通知关"
+                    ? "🔔 通知已开"
+                    : "🔕 通知已关"
                   : browserNotifPerm === "denied"
                   ? "🚫 通知被拒"
-                  : "🔔 开通知"}
+                  : "🔔 开启通知"}
               </button>
             )}
             <button
