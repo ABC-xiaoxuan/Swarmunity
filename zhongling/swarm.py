@@ -186,9 +186,8 @@ def _build_opencode_cli_command(exe: str, *args: str, windows: bool | None = Non
     use_windows = os.name == "nt" if windows is None else windows
     if use_windows and exe.lower().endswith((".cmd", ".bat")):
         comspec = os.environ.get("COMSPEC", "cmd.exe")
-        tail = " ".join(args)
-        cmdline = f'"{exe}" {tail}'.strip() if tail else f'"{exe}"'
-        return [comspec, "/d", "/s", "/c", cmdline]
+        # Pass exe and args as separate argv items so Python's list2cmdline never escapes inner quotes into \"...\"
+        return [comspec, "/d", "/c", exe, *args]
     return [exe, *args]
 
 

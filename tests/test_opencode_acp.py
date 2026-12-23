@@ -78,7 +78,7 @@ class OpenCodeACPTests(unittest.TestCase):
     def test_windows_npm_shim_runs_through_cmd(self) -> None:
         self.assertEqual(
             _build_opencode_acp_command(r"C:\Users\demo\AppData\Roaming\npm\opencode.cmd", windows=True),
-            [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", r'"C:\Users\demo\AppData\Roaming\npm\opencode.cmd" acp'],
+            [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", r"C:\Users\demo\AppData\Roaming\npm\opencode.cmd", "acp"],
         )
 
     def test_new_session_is_saved_as_opencode(self) -> None:
