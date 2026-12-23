@@ -47,7 +47,7 @@ from .config import (
 ASSISTANT_STATE_FILE = DATA_DIR / "assistant_session.json"
 UPLOADS_DIR = DATA_DIR / "uploads"
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
-ASSISTANT_CAP_VERSION = 8
+ASSISTANT_CAP_VERSION = 9
 
 _CAPABILITY_DELTAS: dict[int, str] = {
     2: (
@@ -90,6 +90,11 @@ _CAPABILITY_DELTAS: dict[int, str] = {
         "[Swarmunity 个人定制 UI 覆盖层（v8）]\n"
         "- 当主人想定制属于自己的界面布局、菜单嵌套、精简功能或自定义工作台时，**不要直接改 `frontend/` 核心代码**（会被 OTA 覆盖），而是先读 `docs/CUSTOM_UI_GUIDE.md`，把定制代码写进永久保留的 `data/custom_ui/entry.js`（和可选 `data/custom_ui/style.css`）。\n"
         "- 无需 Node 构建，支持 `sdk.html`（htm 模板）直接复用官方 `MessageList` / `DefaultDesktop` / `DefaultMobile` 及全部 `sharedProps` 动作；报错会自动回落官方界面，URL 加 `?safe=1` 可随时强制回退。\n"
+    ),
+    9: (
+        "[Swarmunity 标准会话交接 Handoff 能力（v9）]\n"
+        "- 新增 `python -m zhongling.ctl handoff <work_id> [--next \"下一步重点\"] [--title \"新标题\"] [--wait]`：由旧会话亲自按标准 5 节模板落盘 `data/handoffs/*.md`（吃原 KV cache、高保真），随后自动开新会话继承目录/项目/引擎/模型/备忘/未发草稿，并自动归档休眠旧会话。\n"
+        "- **红线**：严禁替主人自动触发 handoff！仅在主人明确要求对某会话做交接，或巡检发现超长会话并征得主人同意后再执行。\n"
     ),
 }
 
@@ -1195,6 +1200,7 @@ class AssistantSessionManager:
    - `python -m zhongling.ctl watchers` / `unwatch <watcher_id>` ：查看或取消后台盯盘
    - `python -m zhongling.ctl create --cwd "<目录>" [--engine agy|codex] [--title "..."] [--project "..."] [--prompt "..."]` ：新建托管会话
    - `python -m zhongling.ctl adopt|fork <session_id> [--engine agy|codex] [--cwd "..."] [--title "..."]` ：接管或安全分叉未托管会话
+   - `python -m zhongling.ctl handoff <work_id> [--next "下一步重点"] [--title "新标题"] [--wait]` ：标准交接开新（旧会话写 `handoff.md` → 自动开新继承元信息与草稿 → 归档休眠旧会话；**绝不自动触发，仅在用户明确要求时执行**）
    - `python -m zhongling.ctl delete <session_id> [--engine agy|codex]` ：永久删除会话（**严禁擅自删除，仅在用户明确要求删特定会话时才用**）
    - `python -m zhongling.ctl idea|note|rename <work_id> "<内容>"` / `stage <work_id> active|paused|done|archived` / `manual --title "..."`
    - `python -m zhongling.ctl usage` ：查看 agy & Codex 用量额度

@@ -4,6 +4,7 @@ import {
   appUrl,
   getBrandAssets,
   getBrowserNotificationPermission,
+  getHandoffSuggestion,
   notifyDesktop,
   playBellChime,
   requestBrowserNotificationPermission,
@@ -12,7 +13,7 @@ import {
 import { A2AMailModal } from "./components/A2AMailModal";
 import { DesktopApp } from "./components/DesktopApp";
 import { MobileApp } from "./components/MobileApp";
-import { ManualTaskModal, NewSessionModal, SettingsModal } from "./components/Modals";
+import { HandoffModal, ManualTaskModal, NewSessionModal, SettingsModal } from "./components/Modals";
 import { PersonaModal } from "./components/PersonaModal";
 import { ResultViewerModal } from "./components/ResultViewerModal";
 import { StyleMirrorModal } from "./components/StyleMirrorModal";
@@ -72,6 +73,9 @@ export default function App() {
     }
   });
   const [forkingWorkId, setForkingWorkId] = useState(null);
+  const [handoffModalItem, setHandoffModalItem] = useState(null);
+  const [handoffJobs, setHandoffJobs] = useState({});
+  const handoffTimersRef = useRef({});
   const [jumpAssistantSeq, setJumpAssistantSeq] = useState(0);
   const [personaOpen, setPersonaOpen] = useState(false);
   const [personaData, setPersonaData] = useState(null);
@@ -625,6 +629,8 @@ export default function App() {
           setStyleOpen(false);
         } else if (settingsOpen) {
           setSettingsOpen(false);
+        } else if (handoffModalItem) {
+          setHandoffModalItem(null);
         } else if (manualOpen) {
           setManualOpen(false);
         } else if (newModal.open) {
@@ -647,6 +653,7 @@ export default function App() {
           usageOpen ||
           styleOpen ||
           settingsOpen ||
+          Boolean(handoffModalItem) ||
           manualOpen ||
           newModal.open ||
           chatOpen ||
@@ -669,6 +676,7 @@ export default function App() {
     usageOpen,
     styleOpen,
     settingsOpen,
+    handoffModalItem,
     manualOpen,
     newModal.open,
     chatOpen,
@@ -1155,6 +1163,69 @@ export default function App() {
       toast(`Fork 失败: ${err.message}`, "warn");
     } finally {
       setForkingWorkId(null);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      Object.values(handoffTimersRef.current).forEach((t) => clearInterval(t));
+      handoffTimersRef.current = {};
+    };
+  }, []);
+
+  const pollHandoffJob = useCallback(
+    (workId, jobId) => {
+      if (handoffTimersRef.current[jobId]) {
+        clearInterval(handoffTimersRef.current[jobId]);
+      }
+      const timer = setInterval(async () => {
+        try {
+          const res = await api(`/api/handoff/jobs/${encodeURIComponent(jobId)}`);
+          const job = res?.job;
+          if (!job) return;
+          setHandoffJobs((prev) => ({ ...prev, [workId]: job }));
+          if (job.status === "done") {
+            clearInterval(timer);
+            delete handoffTimersRef.current[jobId];
+            await refreshSnapshot();
+            if (selectedWorkIdRef.current === workId && job.new_work_id) {
+              await handleSelectWork(job.new_work_id);
+            }
+            toast(`✨ 交接完成！已开启新会话「${job.new_title || "新对话"}」`, "", {
+              duration: 7000,
+              onClick: job.new_work_id ? () => handleSelectWork(job.new_work_id) : undefined,
+            });
+          } else if (job.status === "error") {
+            clearInterval(timer);
+            delete handoffTimersRef.current[jobId];
+            toast(`交接未完成：${job.error || "未知错误"}（原会话未受影响）`, "warn", { duration: 7000 });
+          }
+        } catch (_) {}
+      }, 2000);
+      handoffTimersRef.current[jobId] = timer;
+    },
+    [toast]
+  );
+
+  const handleStartHandoff = async (item, { nextFocus = "", hibernateOld = true } = {}) => {
+    if (!item?.work_id) return;
+    try {
+      const res = await api(`/api/managed/${encodeURIComponent(item.work_id)}/handoff`, {
+        method: "POST",
+        body: JSON.stringify({
+          next_focus: nextFocus,
+          hibernate_old: hibernateOld,
+        }),
+      });
+      const job = res?.job;
+      setHandoffModalItem(null);
+      if (job?.job_id) {
+        setHandoffJobs((prev) => ({ ...prev, [item.work_id]: job }));
+        pollHandoffJob(item.work_id, job.job_id);
+      }
+      toast(`🔁 已启动标准交接：正在请「${item.title}」整理交接文档…`, "", { duration: 5000 });
+    } catch (err) {
+      toast(`启动交接失败: ${err.message}`, "warn");
     }
   };
 
@@ -1888,6 +1959,8 @@ export default function App() {
     onHibernate: handleHibernate,
     forkingWorkId,
     onForkManaged: handleForkManaged,
+    handoffJobs,
+    onOpenHandoff: (it) => setHandoffModalItem(it),
     onRemoveManaged: handleRemoveManaged,
     onDeletePermanent: handleDeletePermanent,
     onResolvePermission: handleResolvePermission,
@@ -1973,6 +2046,15 @@ export default function App() {
           <CustomOverlay {...sharedProps} sdk={CUSTOM_UI_SDK} />
         </CustomUiErrorBoundary>
       )}
+
+      <HandoffModal
+        open={Boolean(handoffModalItem)}
+        item={handoffModalItem}
+        suggestion={handoffModalItem ? getHandoffSuggestion(handoffModalItem) : null}
+        activeJob={handoffModalItem ? handoffJobs[handoffModalItem.work_id] : null}
+        onClose={() => setHandoffModalItem(null)}
+        onStart={handleStartHandoff}
+      />
 
       <NewSessionModal
         open={newModal.open}

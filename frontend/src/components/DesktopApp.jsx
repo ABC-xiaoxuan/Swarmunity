@@ -7,6 +7,7 @@ import {
   getBrandAssets,
   getEngineModels,
   getEngineModes,
+  getHandoffSuggestion,
   isAgentSource,
   isHibernatedItem,
   readImageFileToPending,
@@ -40,7 +41,7 @@ function mascotSpeechFromCounts(counts, agentAttnCount, undercover = false) {
   return "☕ 当前所有对话都稳着呢，有新想法点我聊聊～";
 }
 
-function WorkCard({ it, onOpen, onWake, onConvertManualToAgent }) {
+function WorkCard({ it, onOpen, onWake, onConvertManualToAgent, onOpenHandoff, handoffJob }) {
   const ideas = it.memory?.ideas || [];
   const queuedIdeas = ideas.filter((i) => i.status === "ready");
   const draftIdeas = ideas.filter((i) => i.status === "draft");
@@ -52,6 +53,8 @@ function WorkCard({ it, onOpen, onWake, onConvertManualToAgent }) {
   const stateLabel = STATE_LABELS[displayState] || displayState;
   const waitStr = it.waiting_seconds > 0 && isAgentAttn ? ` · ${fmtDuration(it.waiting_seconds)}` : "";
   const snippet = it.last_agent_preview || it.last_user_preview || "（空白会话，点开直接开始对话）";
+  const handoffHint = getHandoffSuggestion(it);
+  const jobRunning = handoffJob?.status === "running";
 
   return (
     <article className={`work-card ${stateCls}`} onClick={() => onOpen(it.work_id)}>
@@ -95,6 +98,25 @@ function WorkCard({ it, onOpen, onWake, onConvertManualToAgent }) {
             <strong>💡 {draftIdeas.length} 条草稿：</strong>
             {draftIdeas[0].text.slice(0, 56)}
           </span>
+        </div>
+      ) : null}
+      {jobRunning ? (
+        <div className="card-handoff-hint is-running" onClick={(e) => e.stopPropagation()}>
+          <span>⏳ {handoffJob.phase_label || "正在执行标准交接…"}</span>
+        </div>
+      ) : handoffHint ? (
+        <div
+          className="card-handoff-hint"
+          role="button"
+          tabIndex={0}
+          title="上下文较长容易注意力下降，点击发起标准交接开新（不会自动触发）"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenHandoff?.(it);
+          }}
+        >
+          <span>🔁 {handoffHint.reason}，建议交接开新</span>
+          <span className="card-handoff-cta">去交接 →</span>
         </div>
       ) : null}
       <div className="card-footer">
@@ -191,6 +213,8 @@ export function DesktopApp({
   onHibernate,
   forkingWorkId,
   onForkManaged,
+  handoffJobs,
+  onOpenHandoff,
   onRemoveManaged,
   onDeletePermanent,
   onResolvePermission,
@@ -878,6 +902,8 @@ export function DesktopApp({
                       onOpen={onSelectWork}
                       onWake={onWake}
                       onConvertManualToAgent={onConvertManualToAgent}
+                      onOpenHandoff={onOpenHandoff}
+                      handoffJob={handoffJobs?.[it.work_id]}
                     />
                   ))
                 )}
@@ -1017,6 +1043,25 @@ export function DesktopApp({
                   title="保留完整对话上下文，分支出一个独立并行对话（Fork，不干扰当前对话）"
                 >
                   {forkingWorkId === selectedItem.work_id ? "🔀 分支中…" : "🔀 分支新聊"}
+                </button>
+              )}
+              {selectedItem.source_type !== "manual" && (
+                <button
+                  type="button"
+                  className={`btn btn-sm ${
+                    handoffJobs?.[selectedItem.work_id]?.status === "running" || getHandoffSuggestion(selectedItem)
+                      ? "btn-handoff-suggest"
+                      : "btn-ghost"
+                  }`}
+                  disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
+                  onClick={() => onOpenHandoff?.(selectedItem)}
+                  title="标准交接开新（Handoff）：由旧会话落盘交接文档并自动开干净新会话继承目录与草稿"
+                >
+                  {handoffJobs?.[selectedItem.work_id]?.status === "running"
+                    ? "⏳ 交接中…"
+                    : getHandoffSuggestion(selectedItem)
+                    ? "🔁 建议交接"
+                    : "🔁 交接开新"}
                 </button>
               )}
               {selectedItem.source_type === "manual" && (

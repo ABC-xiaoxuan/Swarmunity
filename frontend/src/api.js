@@ -140,6 +140,27 @@ export function sortStableItems(items) {
   });
 }
 
+export function getHandoffSuggestion(it) {
+  if (!it || it.source_type === "manual" || isHibernatedItem(it)) return null;
+  if (/[（(]旧[·・]交接[^）)]*[）)]\s*$/.test(String(it.title || ""))) return null;
+  const used = Number(it.worker?.used_tokens || 0);
+  const ctx = Number(it.worker?.context_size || 0);
+  const ratio = ctx > 0 ? used / ctx : 0;
+  const msgCount = Number(it.message_count || 0);
+  if (ratio >= 0.72) {
+    const pct = Math.min(99, Math.round(ratio * 100));
+    return { reason: `上下文已用 ${pct}%`, short: `上下文 ${pct}%` };
+  }
+  if (used >= 180000) {
+    const k = Math.round(used / 1000);
+    return { reason: `上下文已达 ${k}k`, short: `${k}k 上下文` };
+  }
+  if (msgCount >= 60) {
+    return { reason: `已累计 ${msgCount} 条消息`, short: `${msgCount} 条消息` };
+  }
+  return null;
+}
+
 export function fmtRelative(iso) {
   if (!iso) return "";
   const ts = Date.parse(iso);

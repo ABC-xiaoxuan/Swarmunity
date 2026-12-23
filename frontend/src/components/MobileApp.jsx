@@ -6,6 +6,7 @@ import {
   getBrandAssets,
   getEngineModels,
   getEngineModes,
+  getHandoffSuggestion,
   isAgentSource,
   isHibernatedItem,
   readImageFileToPending,
@@ -74,6 +75,8 @@ export function MobileApp({
   onHibernate,
   forkingWorkId,
   onForkManaged,
+  handoffJobs,
+  onOpenHandoff,
   onRemoveManaged,
   onDeletePermanent,
   onResolvePermission,
@@ -856,6 +859,21 @@ export function MobileApp({
                           {forkingWorkId === selectedItem.work_id ? "🔀 正在分支…" : "🔀 分支新聊 (Fork)"}
                         </button>
                       )}
+                      {selectedItem.source_type !== "manual" && (
+                        <button
+                          type="button"
+                          className={`btn ${getHandoffSuggestion(selectedItem) ? "btn-handoff-suggest" : "btn-ghost"}`}
+                          disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
+                          onClick={() => {
+                            setShowMoreSheet(false);
+                            onOpenHandoff?.(selectedItem);
+                          }}
+                        >
+                          {handoffJobs?.[selectedItem.work_id]?.status === "running"
+                            ? "⏳ 正在交接…"
+                            : "🔁 标准交接开新 (Handoff)"}
+                        </button>
+                      )}
                       {selectedItem.source_type === "manual" && (
                         <button
                           type="button"
@@ -1287,6 +1305,9 @@ export function MobileApp({
             const hibernated = isHibernatedItem(it);
             const displayState = hibernated ? "hibernated" : it.state;
             const snippet = it.memory?.recap_one_line || it.last_agent_preview || it.last_user_preview || "空白会话，点开直接聊";
+            const handoffHint = getHandoffSuggestion(it);
+            const hJob = handoffJobs?.[it.work_id];
+            const hRunning = hJob?.status === "running";
             return (
               <div
                 key={it.work_id}
@@ -1310,6 +1331,22 @@ export function MobileApp({
                     <span className="m-state-txt">· {STATE_LABELS[displayState] || displayState}</span>
                   </div>
                   <div className="m-inbox-snippet">{snippet}</div>
+                  {hRunning ? (
+                    <div className="m-handoff-hint is-running" onClick={(e) => e.stopPropagation()}>
+                      ⏳ {hJob.phase_label || "正在交接…"}
+                    </div>
+                  ) : handoffHint ? (
+                    <button
+                      type="button"
+                      className="m-handoff-hint"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenHandoff?.(it);
+                      }}
+                    >
+                      🔁 {handoffHint.short} · 建议交接开新
+                    </button>
+                  ) : null}
                 </div>
                 {hibernated ? (
                   <button

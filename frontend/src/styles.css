@@ -1075,6 +1075,42 @@ select:focus {
 }
 .card-idea-preview strong { color: var(--amber); }
 
+.card-handoff-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--amber-bg);
+  border: 1px solid var(--amber-border);
+  font-size: 11.5px;
+  color: var(--amber);
+  cursor: pointer;
+  transition: filter 0.14s ease, border-color 0.14s ease;
+}
+.card-handoff-hint:hover {
+  filter: brightness(1.04);
+  border-color: var(--amber);
+}
+.card-handoff-hint.is-running {
+  cursor: default;
+  border-style: dashed;
+}
+.card-handoff-cta {
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.btn-handoff-suggest {
+  background: var(--amber-bg);
+  border: 1px solid var(--amber-border);
+  color: var(--amber);
+}
+.btn-handoff-suggest:hover {
+  border-color: var(--amber);
+}
+
 .card-footer {
   margin-top: auto;
   padding-top: 6px;
@@ -2835,6 +2871,29 @@ select:focus {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.m-handoff-hint {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--amber-border);
+  background: var(--amber-bg);
+  color: var(--amber);
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.m-handoff-hint.is-running {
+  border-style: dashed;
+  cursor: default;
 }
 .m-wake-mini {
   flex-shrink: 0;

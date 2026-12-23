@@ -1400,3 +1400,107 @@ export function SettingsModal({
     </div>
   );
 }
+
+export function HandoffModal({ open, item, suggestion, activeJob, onClose, onStart }) {
+  const [nextFocus, setNextFocus] = useState("");
+  const [hibernateOld, setHibernateOld] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const backdrop = useBackdropClose(onClose);
+
+  useEffect(() => {
+    if (!open) return;
+    setNextFocus("");
+    setHibernateOld(true);
+    setSubmitting(false);
+  }, [open, item?.work_id]);
+
+  if (!open || !item) return null;
+
+  const isRunning = item.state === "running" || item.worker?.status === "running";
+  const jobRunning = activeJob?.status === "running";
+
+  async function handleSubmit(e) {
+    e?.preventDefault?.();
+    if (submitting || isRunning || jobRunning) return;
+    setSubmitting(true);
+    try {
+      await onStart(item, { nextFocus: nextFocus.trim(), hibernateOld });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" {...backdrop}>
+      <div className="modal">
+        <div className="modal-head">
+          <h3>🔁 标准交接开新（Handoff）</h3>
+          <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
+            ✕
+          </button>
+        </div>
+        <form className="modal-body" onSubmit={handleSubmit}>
+          <div className="card-block subtle" style={{ fontSize: 12.5, lineHeight: 1.55 }}>
+            <div>
+              <strong>当前会话</strong>：{item.title}
+              {item.project ? ` · ${item.project}` : ""}（{item.message_count || 0} 条消息
+              {suggestion?.short ? ` · ${suggestion.short}` : ""}）
+            </div>
+            <div className="muted-sm" style={{ marginTop: 4 }}>
+              标准流程：① 由旧会话自己按 5 节模板落盘高保真交接文档 → ② 自动开新会话继承目录/引擎/备忘与未发草稿 → ③ 旧会话归档休眠，避免同名混淆。
+            </div>
+          </div>
+
+          {isRunning && (
+            <div className="card-block" style={{ borderColor: "var(--amber-border)", background: "var(--amber-bg)", fontSize: 12.5 }}>
+              ⚠ 该会话当前正在运行中，请等本轮回复完成后再发起交接，以免打断当前工作。
+            </div>
+          )}
+
+          {jobRunning && (
+            <div className="card-block" style={{ borderColor: "var(--amber-border)", background: "var(--amber-bg)", fontSize: 12.5 }}>
+              ⏳ {activeJob.phase_label || "正在执行交接中…"}
+            </div>
+          )}
+
+          <label className="field-label">交代给新会话的下一步重点（可选）</label>
+          <textarea
+            rows={3}
+            autoFocus
+            value={nextFocus}
+            onChange={(e) => setNextFocus(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                e.preventDefault();
+                handleSubmit(e);
+              }
+            }}
+            placeholder="例如：先和 Codex 商量防滑方案，改完重跑对比片再汇报（留空则让新会话读完交接文档后先跟你确认计划）…"
+          />
+
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--text-soft)", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={hibernateOld}
+              onChange={(e) => setHibernateOld(e.target.checked)}
+            />
+            交接完成后自动给旧会话标「(旧·交接)」并休眠
+          </label>
+
+          <div className="modal-actions">
+            <button type="button" className="btn btn-ghost" onClick={onClose}>
+              取消
+            </button>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={submitting || isRunning || jobRunning}
+            >
+              {submitting ? "启动中…" : "🔁 开始标准交接"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

@@ -47,6 +47,7 @@ from .bridge import load_bridge_config
 from .character_pack import export_character_pack, import_character_pack
 from .config import BASE_DIR, DAEMON_URL, DATA_DIR, DEFAULT_AGENTIC_MODEL, DEFAULT_HOST, DEFAULT_PORT, WEB_DIR
 from .drain import DaemonDrainManager
+from .handoff import HandoffManager
 from .media_viewer import (
     RangeNotSatisfiableError,
     compute_diff_stats,
@@ -78,6 +79,12 @@ UI_RELOAD_EXIT_CODE = 75
 
 class UpdateApplyReq(BaseModel):
     force: bool = False
+
+
+class HandoffStartReq(BaseModel):
+    next_focus: str = ""
+    new_title: str = ""
+    hibernate_old: bool = True
 
 
 class ChatReq(BaseModel):
@@ -623,6 +630,7 @@ voice_mgr: VoiceManager | None = None
 watcher_mgr: WatcherManager | None = None
 brand_mgr: BrandManager | None = None
 a2a_mgr: A2AManager | None = None
+handoff_mgr: HandoffManager | None = None
 node_updater: Any = None
 
 
@@ -704,8 +712,9 @@ def _get_daemon_url() -> str:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global http_client, radar_mgr, style_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, brand_mgr, a2a_mgr, node_updater
+    global http_client, radar_mgr, style_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, brand_mgr, a2a_mgr, handoff_mgr, node_updater
     http_client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0), trust_env=False)
+    handoff_mgr = HandoffManager(_get_daemon_url)
     radar_mgr = RadarManager()
     persona_mgr = PersonaManager()
     brand_mgr = BrandManager()
@@ -1156,6 +1165,43 @@ async def ui_get_opencode_models(refresh: bool = False):
         "alive": False,
         "source": "ui_fallback",
     }
+
+
+@app.post("/api/managed/{work_id}/handoff")
+async def ui_start_handoff(work_id: str, body: HandoffStartReq | None = None):
+    """Trigger standardized session handoff: old session writes handoff.md -> spawn successor -> archive old."""
+    assert handoff_mgr is not None
+    req = body or HandoffStartReq()
+    try:
+        job = await asyncio.to_thread(
+            handoff_mgr.start_handoff,
+            work_id,
+            next_focus=req.next_focus,
+            new_title=req.new_title,
+            hibernate_old=req.hibernate_old,
+        )
+        return {"ok": True, "job": job}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"启动交接失败：{exc}") from exc
+
+
+@app.get("/api/handoff/jobs")
+async def ui_list_handoff_jobs(limit: int = 20):
+    assert handoff_mgr is not None
+    return {"ok": True, "jobs": handoff_mgr.list_jobs(limit=limit)}
+
+
+@app.get("/api/handoff/jobs/{job_id}")
+async def ui_get_handoff_job(job_id: str):
+    assert handoff_mgr is not None
+    job = handoff_mgr.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="未找到该交接任务")
+    return {"ok": True, "job": job}
 
 
 @app.get("/api/discover/sessions")

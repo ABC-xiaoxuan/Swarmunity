@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 import httpx
@@ -175,6 +176,33 @@ def _cmd_create(args: argparse.Namespace) -> None:
         timeout=45.0,
     )
     print(json.dumps({"ok": True, "created": res}, ensure_ascii=False))
+
+
+def _cmd_handoff(args: argparse.Namespace) -> None:
+    snap = _req("GET", "/api/snapshot")
+    wid = _resolve_work_id(args.work_id, snap.get("items") or [])
+    res = _req(
+        "POST",
+        f"/api/managed/{wid}/handoff",
+        {
+            "next_focus": args.next or "",
+            "new_title": args.title or "",
+            "hibernate_old": not bool(args.no_hibernate),
+        },
+        timeout=30.0,
+    )
+    job = res.get("job") or {}
+    if args.wait and job.get("job_id"):
+        jid = job["job_id"]
+        deadline = time.time() + max(15.0, float(args.timeout or 300.0))
+        while time.time() < deadline:
+            time.sleep(1.5)
+            poll = _req("GET", f"/api/handoff/jobs/{jid}", timeout=15.0)
+            job = poll.get("job") or job
+            if job.get("status") in ("done", "error"):
+                break
+        res = {"ok": job.get("status") == "done", "job": job}
+    print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
 def _cmd_adopt_or_fork(args: argparse.Namespace) -> None:
@@ -561,6 +589,15 @@ def main() -> None:
     cr.add_argument("--project", default="")
     cr.add_argument("--prompt", default="")
     cr.set_defaults(func=_cmd_create)
+
+    ho = sub.add_parser("handoff")
+    ho.add_argument("work_id")
+    ho.add_argument("--next", default="", help="交代给新会话的下一步重点")
+    ho.add_argument("--title", default="", help="新会话标题（留空沿用原标题）")
+    ho.add_argument("--no-hibernate", action="store_true", help="交接后不自动休眠旧会话")
+    ho.add_argument("--wait", action="store_true", help="同步等待交接完成并输出新会话 work_id")
+    ho.add_argument("--timeout", type=float, default=300.0)
+    ho.set_defaults(func=_cmd_handoff)
 
     for act in ("adopt", "fork"):
         af = sub.add_parser(act)
