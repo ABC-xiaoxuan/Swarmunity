@@ -33,7 +33,9 @@ import httpx
 import psutil
 
 from .assistant_codex import AssistantCodexClient
+from .assistant_opencode import AssistantOpenCodeClient
 from .codex_backend import resolve_codex_runtime
+from .swarm import _find_opencode_exe
 from .config import (
     BASE_DIR,
     DATA_DIR,
@@ -238,7 +240,8 @@ def _detect_available_engines() -> dict[str, bool]:
     has_agy = bool(shutil.which("agy") or shutil.which("agy.exe") or (Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe").exists())
     codex_exe, _, _ = resolve_codex_runtime()
     has_codex = bool(codex_exe and (Path(codex_exe).is_file() or shutil.which(codex_exe)))
-    return {"agy": has_agy, "codex": has_codex}
+    has_opencode = bool(_find_opencode_exe())
+    return {"agy": has_agy, "codex": has_codex, "opencode": has_opencode}
 
 
 _INTERNAL_SESSION_MARKERS = (
@@ -279,7 +282,7 @@ class AssistantSessionManager:
         self._pending_rpc: dict[int, Future[dict[str, Any]]] = {}
         self._last_stderr: list[str] = []
 
-        # Dual-engine configuration: "auto" (prefers agy if installed, else codex) | "agy" | "codex"
+        # Multi-engine configuration: "auto" (prefers agy -> codex -> opencode) | "agy" | "codex" | "opencode"
         self._engine_pref: str = "auto"
         self._codex_model: str = ""
         self._codex_client: AssistantCodexClient | None = None
@@ -288,6 +291,14 @@ class AssistantSessionManager:
         self._codex_persona_ver: int = -1
         self._codex_voice_thread_id: str = ""
         self._codex_voice_bootstrapped: bool = False
+        self._opencode_model: str = ""
+        self._opencode_client: AssistantOpenCodeClient | None = None
+        self._opencode_session_id: str = ""
+        self._opencode_bootstrapped: bool = False
+        self._opencode_persona_ver: int = -1
+        self._opencode_cap_ver: int = 0
+        self._opencode_voice_session_id: str = ""
+        self._opencode_voice_bootstrapped: bool = False
         self._active_turn_engine: str = ""
 
         self._session_id: str = ""
@@ -349,16 +360,21 @@ class AssistantSessionManager:
                 self._injected_persona_ver = int(raw.get("injected_persona_ver", -1))
                 self._injected_cap_ver = int(raw.get("injected_cap_ver", 1 if self._bootstrapped else 0))
                 eng = str(raw.get("engine_pref") or "auto").strip().lower()
-                self._engine_pref = eng if eng in ("auto", "agy", "codex") else "auto"
+                self._engine_pref = eng if eng in ("auto", "agy", "codex", "opencode") else "auto"
                 self._codex_model = str(raw.get("codex_model") or "").strip()
                 self._codex_thread_id = str(raw.get("codex_thread_id") or "")
                 self._codex_bootstrapped = bool(raw.get("codex_bootstrapped", False))
                 self._codex_persona_ver = int(raw.get("codex_persona_ver", -1))
                 self._codex_cap_ver = int(raw.get("codex_cap_ver", 1 if self._codex_bootstrapped else 0))
+                self._opencode_model = str(raw.get("opencode_model") or "").strip()
+                self._opencode_session_id = str(raw.get("opencode_session_id") or "")
+                self._opencode_bootstrapped = bool(raw.get("opencode_bootstrapped", False))
+                self._opencode_persona_ver = int(raw.get("opencode_persona_ver", -1))
+                self._opencode_cap_ver = int(raw.get("opencode_cap_ver", 1 if self._opencode_bootstrapped else 0))
                 for old_id in raw.get("known_internal_ids") or []:
                     if isinstance(old_id, str) and old_id.strip():
                         self._known_internal_ids.add(old_id.strip())
-                for cur_id in (self._session_id, self._codex_thread_id):
+                for cur_id in (self._session_id, self._codex_thread_id, self._opencode_session_id):
                     if cur_id:
                         self._known_internal_ids.add(cur_id)
                 self._used_tokens = int(raw.get("used_tokens") or 0)
@@ -446,6 +462,11 @@ class AssistantSessionManager:
                 "codex_bootstrapped": self._codex_bootstrapped,
                 "codex_persona_ver": self._codex_persona_ver,
                 "codex_cap_ver": self._codex_cap_ver,
+                "opencode_model": self._opencode_model,
+                "opencode_session_id": self._opencode_session_id,
+                "opencode_bootstrapped": self._opencode_bootstrapped,
+                "opencode_persona_ver": self._opencode_persona_ver,
+                "opencode_cap_ver": self._opencode_cap_ver,
                 "known_internal_ids": sorted(self._known_internal_ids)[-120:],
                 "used_tokens": self._used_tokens,
                 "context_size": self._context_size,
@@ -467,6 +488,8 @@ class AssistantSessionManager:
                 self._voice_session_id,
                 self._codex_thread_id,
                 self._codex_voice_thread_id,
+                self._opencode_session_id,
+                self._opencode_voice_session_id,
             ):
                 if sid:
                     ids.add(sid)
@@ -584,13 +607,17 @@ class AssistantSessionManager:
             pref = self._engine_pref
         if pref == "codex":
             return "codex"
+        if pref == "opencode":
+            return "opencode"
         if pref == "agy":
             return "agy"
-        # auto: prefer agy when installed (preserves existing Zhongling default!), seamlessly fall back to codex
+        # auto: preserve backward-compatible priority: agy -> codex -> opencode
         if avail.get("agy"):
             return "agy"
         if avail.get("codex"):
             return "codex"
+        if avail.get("opencode"):
+            return "opencode"
         return "agy"
 
     def get_engine_config(self) -> dict[str, Any]:
@@ -601,18 +628,26 @@ class AssistantSessionManager:
                 "engine": self._engine_pref,
                 "effective_engine": eff,
                 "codex_model": self._codex_model,
+                "opencode_model": self._opencode_model,
                 "available_engines": avail,
             }
 
-    def set_engine_config(self, engine: str | None = None, codex_model: str | None = None) -> dict[str, Any]:
+    def set_engine_config(
+        self,
+        engine: str | None = None,
+        codex_model: str | None = None,
+        opencode_model: str | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             if engine is not None:
                 e = str(engine).strip().lower()
-                if e not in ("auto", "agy", "codex"):
-                    raise ValueError("助理引擎仅支持 auto / agy / codex")
+                if e not in ("auto", "agy", "codex", "opencode"):
+                    raise ValueError("助理引擎仅支持 auto / agy / codex / opencode")
                 self._engine_pref = e
             if codex_model is not None:
                 self._codex_model = str(codex_model).strip()
+            if opencode_model is not None:
+                self._opencode_model = str(opencode_model).strip()
             self._save_disk_locked()
         return self.get_engine_config()
 
@@ -621,6 +656,12 @@ class AssistantSessionManager:
             if self._codex_client is None:
                 self._codex_client = AssistantCodexClient()
             return self._codex_client
+
+    def _get_opencode_client(self) -> AssistantOpenCodeClient:
+        with self._lock:
+            if self._opencode_client is None:
+                self._opencode_client = AssistantOpenCodeClient()
+            return self._opencode_client
 
     def _get_brand_name(self) -> str:
         if self._brand_mgr is not None:
@@ -652,9 +693,16 @@ class AssistantSessionManager:
             self._cleanup_process_locked()
             cc = self._codex_client
             self._codex_client = None
+            oc = self._opencode_client
+            self._opencode_client = None
         if cc is not None:
             try:
                 cc.shutdown()
+            except Exception:
+                pass
+        if oc is not None:
+            try:
+                oc.shutdown()
             except Exception:
                 pass
 
@@ -1124,7 +1172,8 @@ class AssistantSessionManager:
 
     def warm_voice_session(self, model: str | None = None) -> dict[str, Any]:
         """Pre-warm the lightweight fast voice session when the user opens Voice Call."""
-        if self.get_effective_engine() == "codex":
+        eff = self.get_effective_engine()
+        if eff == "codex":
             cc = self._get_codex_client()
             with self._lock:
                 existing = self._codex_voice_thread_id
@@ -1136,6 +1185,18 @@ class AssistantSessionManager:
                     self._codex_voice_bootstrapped = False
             self._register_internal_id(tid)
             return {"ok": True, "engine": "codex", "voice_session_id": tid, "model": cmodel or "codex-default"}
+        if eff == "opencode":
+            oc = self._get_opencode_client()
+            with self._lock:
+                existing = self._opencode_voice_session_id
+                omodel = self._opencode_model
+            sid, is_new = oc.ensure_session(existing_sid=existing, model=omodel or None)
+            with self._lock:
+                self._opencode_voice_session_id = sid
+                if is_new:
+                    self._opencode_voice_bootstrapped = False
+            self._register_internal_id(sid)
+            return {"ok": True, "engine": "opencode", "voice_session_id": sid, "model": omodel or "opencode-default"}
         sid = self._ensure_voice_session_ready(model=model)
         return {"ok": True, "engine": "agy", "voice_session_id": sid, "model": self._voice_applied_model or model or ""}
 
@@ -1198,16 +1259,16 @@ class AssistantSessionManager:
    - `python -m zhongling.ctl wake|hibernate|cancel|remove <work_id>` ：唤醒回活跃区 / 休眠放一放（暂挂、归档、休眠统一为休眠） / 打断 / 移出面板
    - `python -m zhongling.ctl watch --after <源work_id或标题> [--then-send <目标work_id或标题> --prompt "<触发后发送的指令>"]` ：挂一个**非阻塞后台盯盘**（秒返回，源会话跑完后由服务端自动发消息给目标会话并回报）
    - `python -m zhongling.ctl watchers` / `unwatch <watcher_id>` ：查看或取消后台盯盘
-   - `python -m zhongling.ctl create --cwd "<目录>" [--engine agy|codex] [--title "..."] [--project "..."] [--prompt "..."]` ：新建托管会话
-   - `python -m zhongling.ctl adopt|fork <session_id> [--engine agy|codex] [--cwd "..."] [--title "..."]` ：接管或安全分叉未托管会话
+   - `python -m zhongling.ctl create --cwd "<目录>" [--engine agy|codex|opencode] [--title "..."] [--project "..."] [--prompt "..."]` ：新建托管会话
+   - `python -m zhongling.ctl adopt|fork <session_id> [--engine agy|codex|opencode] [--cwd "..."] [--title "..."]` ：接管或安全分叉未托管会话
    - `python -m zhongling.ctl handoff <work_id> [--next "下一步重点"] [--title "新标题"] [--wait]` ：标准交接开新（旧会话写 `handoff.md` → 自动开新继承元信息与草稿 → 归档休眠旧会话；**绝不自动触发，仅在用户明确要求时执行**）
-   - `python -m zhongling.ctl delete <session_id> [--engine agy|codex]` ：永久删除会话（**严禁擅自删除，仅在用户明确要求删特定会话时才用**）
+   - `python -m zhongling.ctl delete <session_id> [--engine agy|codex|opencode]` ：永久删除会话（**严禁擅自删除，仅在用户明确要求删特定会话时才用**）
    - `python -m zhongling.ctl idea|note|rename <work_id> "<内容>"` / `stage <work_id> active|paused|done|archived` / `manual --title "..."`
    - `python -m zhongling.ctl usage` ：查看 agy & Codex 用量额度
    - `python -m zhongling.ctl style` / `style-add --trigger "..." --pattern "..."` / `style-del <rule_id>` / `style-learn` ：读写思维镜像
    - `python -m zhongling.ctl persona` / `persona-set --summary "..."` ：读写助理说话风格
    - `python -m zhongling.ctl brand` / `brand-set --name "<新名字>" [--undercover-name "<卧底名>"]` / `brand-image --slot portrait|avatar|undercover_portrait|undercover_avatar --file "<图片路径>" [--auto-avatar] [--no-remove-bg]` / `brand-reset` ：自定义助理名称、立绘（自动抠透明底）、头像与卧底皮肤（**仅在用户明确要求更换形象或改名时才调用，平时严禁擅自修改现有形象与人格！**）
-   - `python -m zhongling.ctl assistant-engine auto|agy|codex` ：切换本助理底层引擎
+   - `python -m zhongling.ctl assistant-engine [auto|agy|codex|opencode] [--codex-model "<模型>"] [--opencode-model "<模型>"]` ：查询或切换本助理底层引擎与模型
    - `python -m zhongling.ctl a2a-inbox [--sync]` / `a2a-peers` / `a2a-contacts` / `a2a-send --to <节点> --summary "<一句话摘要>" --body "<给对方助理的清晰正文>" [--kind request|reply|notify]` / `a2a-contact-mode <联系人> manual|auto_readonly|blocked [--allow-rule "<自动放行标准>"]` ：「站内信 / 外联邮件」（SAP/1 纯助理对助理通信，界面入口在顶部 `✉️` 按钮；全程以本机助理身份与对方助理平等务实对接，不假装主人、不写客套公文，收到来信由你用自然口吻向主人转述）。**当你新开或转派其他托管会话（`ctl create`/`ctl send`）去处理并回复站内信时，普通会话并不知道站内信或 `zhongling.ctl` 位置，务必在给它的首条指令里附上源码目录 `{BASE_DIR}`（或 `PYTHONPATH={BASE_DIR}`）及完整的 `python -m zhongling.ctl a2a-send ...` 命令模板！**
 4. **严禁在本助理会话里调用内置 `schedule` 工具或 `sleep` 循环盯盘**（那会卡住当前聊天轮次导致用户输入框被锁死在停止按钮！需要「等某个 session 跑完再通知另一个/提醒我」时，一律用上面的 `python -m zhongling.ctl watch ...`，挂完立刻结束本轮回复）。
 5. 严禁修改项目源码文件或杀掉 `3722` 进程；只做聊天、听音频、查状态或通过 `zhongling.ctl` 操作。
@@ -1303,12 +1364,16 @@ class AssistantSessionManager:
         with self._lock:
             vsid = self._voice_session_id
             cvtid = self._codex_voice_thread_id
+            ovsid = self._opencode_voice_session_id
             running = self._voice_running
             if running:
                 self._voice_status_detail = "正在停止…"
         if running:
-            if self.get_effective_engine() == "codex" and self._codex_client and cvtid:
+            eff = self.get_effective_engine()
+            if eff == "codex" and self._codex_client and cvtid:
                 self._codex_client.interrupt(cvtid)
+            elif eff == "opencode" and self._opencode_client and ovsid:
+                self._opencode_client.cancel(ovsid)
             elif vsid and self._is_acp_alive():
                 try:
                     self._rpc_notify("session/cancel", {"sessionId": vsid})
@@ -1425,6 +1490,90 @@ class AssistantSessionManager:
                 )
                 with self._lock:
                     self._codex_voice_bootstrapped = True
+                    smsg = self._voice_streaming_message
+                    self._voice_streaming_message = None
+                    reply_txt = (str((smsg or {}).get("content") or "") or full_txt).strip()
+                    tools = list((smsg or {}).get("tools") or [])
+                    now = _utc_now_iso()
+                    self._voice_last_reply = {
+                        "id": (smsg or {}).get("id") or f"vasst-{seq}",
+                        "turn_seq": seq,
+                        "content": reply_txt,
+                        "tools": tools,
+                        "error": False,
+                        "created_at": now,
+                    }
+                    if reply_txt or clean_msg:
+                        self._voice_call_turns.append(
+                            {
+                                "user": clean_msg or "(语音)",
+                                "assistant": reply_txt,
+                                "tools": [str(t.get("title") or "")[:80] for t in tools],
+                                "created_at": now,
+                            }
+                        )
+                    self._voice_running = False
+                    self._voice_status_detail = ""
+                    self._voice_last_error = ""
+                return
+
+            if self.get_effective_engine() == "opencode":
+                if not clean_msg and audio_bytes:
+                    raise RuntimeError("当前助理引擎为 OpenCode，暂不支持直接听原声 WAV；请在「⚙ 音色 → 进阶」配置云端 Whisper STT，或在设置里把助理引擎切回 agy。")
+                oc = self._get_opencode_client()
+                with self._lock:
+                    existing = self._opencode_voice_session_id
+                    omodel = self._opencode_model
+                    need_boot = not self._opencode_voice_bootstrapped
+                sid, is_new = oc.ensure_session(existing_sid=existing, model=omodel or None)
+                if is_new:
+                    need_boot = True
+                with self._lock:
+                    self._opencode_voice_session_id = sid
+                self._register_internal_id(sid)
+                parts: list[str] = []
+                if need_boot:
+                    boot_txt, _ = self._build_voice_bootstrap_prefix()
+                    parts.append(boot_txt)
+                else:
+                    parts.append("[语音通话：口语简短回1~2句，像熟人打电话，不用Markdown或列表；闲聊不调工具。]")
+                parts.append(clean_msg)
+
+                def _on_ovdelta(delta: str) -> None:
+                    with self._lock:
+                        if self._voice_streaming_message is not None:
+                            self._voice_streaming_message["content"] += delta
+                            self._voice_status_detail = "🔊 正在回复…"
+
+                def _on_ovthought() -> None:
+                    with self._lock:
+                        if not self._voice_status_detail:
+                            self._voice_status_detail = "💭 正在思考…"
+
+                def _on_ovtool(tc_id: str, title: str, st: str) -> None:
+                    with self._lock:
+                        if self._voice_streaming_message is not None:
+                            tools = self._voice_streaming_message.setdefault("tools", [])
+                            ex = next((t for t in tools if t["id"] == tc_id), None)
+                            if ex:
+                                if title:
+                                    ex["title"] = title
+                                if st:
+                                    ex["status"] = st
+                            else:
+                                tools.append({"id": tc_id, "title": title or "tool", "status": st or "in_progress"})
+                            self._voice_status_detail = _friendly_tool_status(title)
+
+                full_txt, _ = oc.run_turn(
+                    sid,
+                    [{"type": "text", "text": "\n\n".join(parts)}],
+                    model=omodel or None,
+                    on_text_delta=_on_ovdelta,
+                    on_thought=_on_ovthought,
+                    on_tool_update=_on_ovtool,
+                )
+                with self._lock:
+                    self._opencode_voice_bootstrapped = True
                     smsg = self._voice_streaming_message
                     self._voice_streaming_message = None
                     reply_txt = (str((smsg or {}).get("content") or "") or full_txt).strip()
@@ -1594,13 +1743,22 @@ class AssistantSessionManager:
                 "客观简洁地总结我们这通电话聊了什么、你帮用户查询或转达/操作了哪些后台任务以及结果，方便用户之后在文字聊天里一目了然地回看。"
                 "不要调用任何工具，直接输出那一段总结。"
             )
-            if self.get_effective_engine() == "codex":
-                cc = self._ensure_codex_client()
+            eff = self.get_effective_engine()
+            if eff == "codex":
+                cc = self._get_codex_client()
                 with self._lock:
                     vtid = self._codex_voice_thread_id
                     cmodel = self._codex_model
                 if vtid:
                     text_out, _ = cc.run_turn(vtid, prompt, model=cmodel or None)
+                    summary_text = (text_out or "").strip()
+            elif eff == "opencode":
+                oc = self._get_opencode_client()
+                with self._lock:
+                    ovsid = self._opencode_voice_session_id
+                    omodel = self._opencode_model
+                if ovsid:
+                    text_out, _ = oc.run_turn(ovsid, [{"type": "text", "text": prompt}], model=omodel or None)
                     summary_text = (text_out or "").strip()
             else:
                 sid = self._ensure_voice_session_ready(model=model)
@@ -1654,7 +1812,16 @@ class AssistantSessionManager:
             is_conn = (
                 bool(self._codex_client and self._codex_client.is_alive())
                 if eff == "codex"
+                else bool(self._opencode_client and self._opencode_client.is_alive())
+                if eff == "opencode"
                 else (self._connected and self._is_acp_alive())
+            )
+            cur_sid = (
+                self._codex_thread_id
+                if eff == "codex"
+                else self._opencode_session_id
+                if eff == "opencode"
+                else self._session_id
             )
             return {
                 "messages": msgs,
@@ -1662,13 +1829,14 @@ class AssistantSessionManager:
                 "status_detail": self._status_detail,
                 "last_error": self._last_error,
                 "streaming_message": stream_msg,
-                "session_id": self._codex_thread_id if eff == "codex" else self._session_id,
+                "session_id": cur_sid,
                 "connected": is_conn,
                 "used_tokens": self._used_tokens,
                 "context_size": self._context_size,
                 "engine": eng_cfg["engine"],
                 "effective_engine": eff,
                 "codex_model": eng_cfg["codex_model"],
+                "opencode_model": eng_cfg["opencode_model"],
                 "available_engines": eng_cfg["available_engines"],
             }
 
@@ -1968,6 +2136,238 @@ class AssistantSessionManager:
             self._last_error = ""
             self._save_disk_locked()
 
+    def _build_opencode_prompt_blocks(
+        self,
+        clean_msg: str,
+        attachments: list[dict[str, Any]],
+        include_bootstrap: bool,
+        context_events: list[str] | None = None,
+        *,
+        include_image_blocks: bool = True,
+    ) -> tuple[list[dict[str, Any]], int, bool]:
+        """Build ACP prompt blocks for OpenCode (text + optional ACP images, graceful audio degradation)."""
+        parts: list[str] = []
+        persona_ver = self._opencode_persona_ver
+        if include_bootstrap:
+            boot_txt, persona_ver = self._build_bootstrap_prefix()
+            parts.append(boot_txt)
+        else:
+            delta_txt, persona_ver = self._build_persona_delta_if_changed(current_ver=self._opencode_persona_ver)
+            if delta_txt:
+                parts.append(delta_txt)
+            cap_txt, _ = self._build_capability_delta_if_changed(self._opencode_cap_ver)
+            if cap_txt:
+                parts.append(cap_txt)
+
+        if context_events:
+            ctx_blk = self._format_pending_context_block(context_events)
+            if ctx_blk:
+                parts.append(ctx_blk)
+
+        media_blocks: list[dict[str, Any]] = []
+        notes: list[str] = []
+        for att in attachments:
+            kind = str(att.get("kind") or "")
+            fpath = _resolve_upload_path(att)
+            if fpath is None:
+                continue
+            name = str(att.get("name") or fpath.name)
+            mime = str(att.get("mime_type") or "")
+            if kind == "image":
+                if include_image_blocks:
+                    try:
+                        raw_bytes = fpath.read_bytes()
+                        real_mime = sniff_image_mime(raw_bytes, mime or "image/png")
+                        b64 = base64.b64encode(raw_bytes).decode("ascii")
+                        media_blocks.append({"type": "image", "mimeType": real_mime, "data": b64})
+                    except Exception:
+                        pass
+                notes.append(
+                    f"[用户附带本地图片路径（如需设为立绘/头像可直接用于 ctl brand-image --file）: {fpath} （文件名：{name}）]"
+                )
+            elif kind == "audio":
+                notes.append(
+                    f"[用户附带音频文件（注：当前 OpenCode 引擎不支持直接听音频，可如实告知用户切回 agy 引擎来听歌）: {fpath} （文件名：{name}）]"
+                )
+
+        if notes:
+            parts.append("\n".join(notes))
+        if clean_msg:
+            parts.append(clean_msg)
+        elif media_blocks or any(a.get("kind") == "image" for a in attachments):
+            parts.append("看看我刚发的图。")
+        elif notes:
+            parts.append("请查看以上附件说明并回复我。")
+
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(parts)}]
+        blocks.extend(media_blocks)
+        return blocks, persona_ver, bool(media_blocks)
+
+    def _run_opencode_turn(
+        self,
+        clean_msg: str,
+        attachments: list[dict[str, Any]],
+        voice_mode: bool = False,
+    ) -> None:
+        if not voice_mode:
+            self._wait_voice_summary_if_busy()
+        oc = self._get_opencode_client()
+        with self._lock:
+            existing_sid = self._opencode_session_id
+            omodel = self._opencode_model
+            need_boot = not self._opencode_bootstrapped
+            pending_ctx = [] if voice_mode else list(self._pending_context_events)
+            self._active_turn_engine = "opencode"
+
+        sid, is_new = oc.ensure_session(existing_sid=existing_sid, model=omodel or None)
+        if is_new:
+            need_boot = True
+        with self._lock:
+            self._opencode_session_id = sid
+            self._active_turn_sid = sid
+            if is_new:
+                self._opencode_bootstrapped = False
+                self._opencode_persona_ver = -1
+            self._save_disk_locked()
+        self._register_internal_id(sid)
+
+        blocks, persona_ver, has_image_blocks = self._build_opencode_prompt_blocks(
+            clean_msg,
+            attachments,
+            include_bootstrap=need_boot,
+            context_events=pending_ctx,
+            include_image_blocks=True,
+        )
+
+        def _on_delta(delta: str) -> None:
+            with self._lock:
+                if self._streaming_message is not None:
+                    self._streaming_message["content"] += delta
+                    self._status_detail = f"💬 {self._get_brand_name()}正在回复…"
+
+        def _on_thought() -> None:
+            with self._lock:
+                if not self._status_detail or self._status_detail.endswith("正在思考…"):
+                    self._status_detail = "💭 正在思考…"
+
+        def _on_tool(tc_id: str, title: str, st: str) -> None:
+            with self._lock:
+                if self._streaming_message is not None:
+                    tools = self._streaming_message.setdefault("tools", [])
+                    ex = next((t for t in tools if t["id"] == tc_id), None)
+                    if ex:
+                        if title:
+                            ex["title"] = title
+                        if st:
+                            ex["status"] = st
+                    else:
+                        tools.append({"id": tc_id, "title": title or "tool", "status": st or "in_progress"})
+                    self._status_detail = _friendly_tool_status(title)
+
+        def _on_usage(used: int | None, size: int | None) -> None:
+            with self._lock:
+                if used is not None:
+                    self._used_tokens = used
+                if size is not None:
+                    self._context_size = size
+
+        try:
+            full_text, stop_reason = oc.run_turn(
+                sid,
+                blocks,
+                model=omodel or None,
+                on_text_delta=_on_delta,
+                on_thought=_on_thought,
+                on_tool_update=_on_tool,
+                on_usage_update=_on_usage,
+            )
+        except Exception as first_exc:
+            with self._lock:
+                had_out = bool(
+                    self._streaming_message
+                    and (self._streaming_message.get("content") or self._streaming_message.get("tools"))
+                )
+            if not had_out and has_image_blocks and not _RETRYABLE_RE.search(str(first_exc or "")):
+                # Fallback gracefully if the selected OpenCode model does not accept native ACP image blocks
+                fallback_blocks, persona_ver, _ = self._build_opencode_prompt_blocks(
+                    clean_msg,
+                    attachments,
+                    include_bootstrap=need_boot,
+                    context_events=pending_ctx,
+                    include_image_blocks=False,
+                )
+                full_text, stop_reason = oc.run_turn(
+                    sid,
+                    fallback_blocks,
+                    model=omodel or None,
+                    on_text_delta=_on_delta,
+                    on_thought=_on_thought,
+                    on_tool_update=_on_tool,
+                    on_usage_update=_on_usage,
+                )
+            elif not had_out and _RETRYABLE_RE.search(str(first_exc or "")):
+                time.sleep(0.5)
+                sid, is_new2 = oc.ensure_session(
+                    existing_sid=sid,
+                    model=omodel or None,
+                    force_reconnect=True,
+                )
+                with self._lock:
+                    self._opencode_session_id = sid
+                    self._active_turn_sid = sid
+                    if is_new2:
+                        self._opencode_bootstrapped = False
+                        self._opencode_persona_ver = -1
+                    self._save_disk_locked()
+                self._register_internal_id(sid)
+                need_boot2 = True if is_new2 else need_boot
+                if need_boot2 != need_boot:
+                    blocks, persona_ver, _ = self._build_opencode_prompt_blocks(
+                        clean_msg,
+                        attachments,
+                        include_bootstrap=need_boot2,
+                        context_events=pending_ctx,
+                        include_image_blocks=True,
+                    )
+                full_text, stop_reason = oc.run_turn(
+                    sid,
+                    blocks,
+                    model=omodel or None,
+                    on_text_delta=_on_delta,
+                    on_thought=_on_thought,
+                    on_tool_update=_on_tool,
+                    on_usage_update=_on_usage,
+                )
+            else:
+                raise
+
+        with self._lock:
+            self._opencode_bootstrapped = True
+            self._opencode_persona_ver = persona_ver
+            self._opencode_cap_ver = ASSISTANT_CAP_VERSION
+            if pending_ctx:
+                self._pending_context_events = self._pending_context_events[len(pending_ctx) :]
+            self._active_turn_sid = ""
+            self._active_turn_engine = ""
+            smsg = self._streaming_message
+            self._streaming_message = None
+            text = (str((smsg or {}).get("content") or "") or full_text).strip()
+            tools = list((smsg or {}).get("tools") or [])
+            if text or tools:
+                self._messages.append(
+                    {
+                        "id": (smsg or {}).get("id") or f"asst-{uuid.uuid4().hex[:8]}",
+                        "role": "assistant",
+                        "content": text or ("（已停止生成）" if stop_reason == "cancelled" else "（已完成操作）"),
+                        "tools": tools,
+                        "created_at": _utc_now_iso(),
+                    }
+                )
+            self._running = False
+            self._status_detail = ""
+            self._last_error = ""
+            self._save_disk_locked()
+
     def _run_turn(
         self,
         clean_msg: str,
@@ -1976,8 +2376,12 @@ class AssistantSessionManager:
         voice_mode: bool = False,
     ) -> None:
         try:
-            if self.get_effective_engine() == "codex":
+            eff = self.get_effective_engine()
+            if eff == "codex":
                 self._run_codex_turn(clean_msg, attachments, voice_mode=voice_mode)
+                return
+            if eff == "opencode":
+                self._run_opencode_turn(clean_msg, attachments, voice_mode=voice_mode)
                 return
             if not voice_mode:
                 self._wait_voice_summary_if_busy()
@@ -2086,8 +2490,15 @@ class AssistantSessionManager:
 
     def cancel(self) -> dict[str, Any]:
         with self._lock:
-            sid = self._active_turn_sid or self._session_id
             eng = self._active_turn_engine or self.get_effective_engine()
+            default_sid = (
+                self._codex_thread_id
+                if eng == "codex"
+                else self._opencode_session_id
+                if eng == "opencode"
+                else self._session_id
+            )
+            sid = self._active_turn_sid or default_sid
             running = self._running
             if running:
                 self._status_detail = "正在停止…"
@@ -2095,6 +2506,9 @@ class AssistantSessionManager:
             if eng == "codex":
                 if self._codex_client:
                     self._codex_client.interrupt(sid)
+            elif eng == "opencode":
+                if self._opencode_client:
+                    self._opencode_client.cancel(sid)
             elif self._is_acp_alive():
                 try:
                     self._rpc_notify("session/cancel", {"sessionId": sid})
@@ -2108,6 +2522,8 @@ class AssistantSessionManager:
             old_vsid = self._voice_session_id
             old_ctid = self._codex_thread_id
             old_cvtid = self._codex_voice_thread_id
+            old_osid = self._opencode_session_id
+            old_ovsid = self._opencode_voice_session_id
             was_connected = self._connected and self._is_acp_alive()
             was_vconn = self._voice_connected and self._is_acp_alive()
             was_running = self._running
@@ -2116,6 +2532,8 @@ class AssistantSessionManager:
         if was_running and active_sid:
             if active_eng == "codex" and self._codex_client:
                 self._codex_client.interrupt(active_sid)
+            elif active_eng == "opencode" and self._opencode_client:
+                self._opencode_client.cancel(active_sid)
             elif self._is_acp_alive():
                 try:
                     self._rpc_notify("session/cancel", {"sessionId": active_sid})
@@ -2136,6 +2554,11 @@ class AssistantSessionManager:
                 self._codex_client.close_thread(old_ctid)
             if old_cvtid:
                 self._codex_client.close_thread(old_cvtid)
+        if self._opencode_client and self._opencode_client.is_alive():
+            if old_osid:
+                self._opencode_client.close_session(old_osid)
+            if old_ovsid:
+                self._opencode_client.close_session(old_ovsid)
         with self._lock:
             self._session_id = ""
             self._connected = False
@@ -2149,6 +2572,12 @@ class AssistantSessionManager:
             self._codex_cap_ver = 0
             self._codex_voice_thread_id = ""
             self._codex_voice_bootstrapped = False
+            self._opencode_session_id = ""
+            self._opencode_bootstrapped = False
+            self._opencode_persona_ver = -1
+            self._opencode_cap_ver = 0
+            self._opencode_voice_session_id = ""
+            self._opencode_voice_bootstrapped = False
             self._voice_session_id = ""
             self._voice_connected = False
             self._voice_bootstrapped = False

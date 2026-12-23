@@ -189,6 +189,9 @@ export function DesktopApp({
   brandConfig,
   assistantEngineCfg,
   onChangeAssistantEngine,
+  opencodeModels = [],
+  opencodeModelsLoading = false,
+  onRefreshOpenCodeModels,
   predictionsState,
   onRefreshPrediction,
   onStyleFeedback,
@@ -1518,13 +1521,20 @@ export function DesktopApp({
                     className="mini-model-select"
                     value={assistantEngineCfg?.engine || "auto"}
                     onChange={(e) => onChangeAssistantEngine?.({ engine: e.target.value })}
-                    title="助理底层引擎（自动优先 agy，缺 agy 时自动用 Codex）"
+                    title="助理底层引擎（自动优先级：agy → Codex → OpenCode）"
                   >
                     <option value="auto">
-                      自动 ({assistantEngineCfg?.effective_engine === "codex" ? "⚡ Codex" : "🐝 agy"})
+                      自动 (
+                      {assistantEngineCfg?.effective_engine === "codex"
+                        ? "⚡ Codex"
+                        : assistantEngineCfg?.effective_engine === "opencode"
+                        ? "🧩 OpenCode"
+                        : "🐝 agy"}
+                      )
                     </option>
                     <option value="agy">🐝 agy</option>
                     <option value="codex">⚡ Codex</option>
+                    <option value="opencode">🧩 OpenCode</option>
                   </select>
                   {assistantEngineCfg?.effective_engine === "codex" ? (
                     <select
@@ -1540,6 +1550,42 @@ export function DesktopApp({
                         </option>
                       ))}
                     </select>
+                  ) : assistantEngineCfg?.effective_engine === "opencode" ? (
+                    <>
+                      <select
+                        className="mini-model-select"
+                        value={assistantEngineCfg?.opencode_model || ""}
+                        onChange={(e) => onChangeAssistantEngine?.({ opencode_model: e.target.value })}
+                        title="OpenCode 助理所用模型"
+                      >
+                        <option value="">
+                          {opencodeModelsLoading && opencodeModels.length === 0
+                            ? "正在探测 OpenCode 模型…"
+                            : "默认（跟随 OpenCode）"}
+                        </option>
+                        {assistantEngineCfg?.opencode_model &&
+                          !opencodeModels.some((m) => m.id === assistantEngineCfg.opencode_model) && (
+                            <option value={assistantEngineCfg.opencode_model}>
+                              {assistantEngineCfg.opencode_model}
+                            </option>
+                          )}
+                        {opencodeModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        disabled={opencodeModelsLoading}
+                        onClick={() => onRefreshOpenCodeModels?.(true)}
+                        title="刷新 OpenCode 模型列表"
+                        style={{ padding: "2px 6px", fontSize: 11 }}
+                      >
+                        {opencodeModelsLoading ? "…" : "↻"}
+                      </button>
+                    </>
                   ) : (
                     <select
                       className="mini-model-select"
@@ -1559,7 +1605,7 @@ export function DesktopApp({
               </div>
             </div>
             <div className="drawer-header-actions">
-              {assistantEngineCfg?.effective_engine !== "codex" && (
+              {(assistantEngineCfg?.effective_engine || "agy") === "agy" && (
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => onOpenVoiceCall?.()} title="免提/车载语音聊天">
                   📞 语音聊
                 </button>

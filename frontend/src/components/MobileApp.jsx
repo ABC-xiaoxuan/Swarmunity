@@ -51,6 +51,9 @@ export function MobileApp({
   brandConfig,
   assistantEngineCfg,
   onChangeAssistantEngine,
+  opencodeModels = [],
+  opencodeModelsLoading = false,
+  onRefreshOpenCodeModels,
   predictionsState,
   onRefreshPrediction,
   onStyleFeedback,
@@ -1015,6 +1018,10 @@ export function MobileApp({
 
   // --- Full-Screen Mobile Zhongling Assistant View ---
   if (navTab === "assistant") {
+    const effAsstEng = assistantEngineCfg?.effective_engine || "agy";
+    const asstEngLabel =
+      effAsstEng === "codex" ? "⚡ Codex" : effAsstEng === "opencode" ? "🧩 OpenCode" : "🐝 agy";
+    const activeOcModel = assistantEngineCfg?.opencode_model || "";
     return (
       <div className="m-screen">
         <header className="m-topbar">
@@ -1023,12 +1030,13 @@ export function MobileApp({
             <div className="m-brand-text">
               <div className="m-brand-name">{brand.assistantName}</div>
               <div className="m-brand-sub">
-                {assistantEngineCfg?.effective_engine === "codex" ? "⚡ Codex" : "🐝 agy"}
+                {asstEngLabel}
+                {effAsstEng === "opencode" && activeOcModel ? ` · ${activeOcModel}` : ""}
               </div>
             </div>
           </div>
           <div className="m-top-actions">
-            {assistantEngineCfg?.effective_engine !== "codex" && (
+            {effAsstEng === "agy" && (
               <button type="button" className="btn btn-xs btn-primary" onClick={() => onOpenVoiceCall?.()} title="车载/免提语音聊">
                 📞 语音
               </button>
@@ -1045,6 +1053,37 @@ export function MobileApp({
         </header>
 
         <div className="m-quick-chips">
+          <select
+            className="m-chip-btn"
+            aria-label="切换助理引擎"
+            value={assistantEngineCfg?.engine || "auto"}
+            onChange={(e) => onChangeAssistantEngine?.({ engine: e.target.value })}
+          >
+            <option value="auto">自动 ({asstEngLabel})</option>
+            <option value="agy">🐝 agy</option>
+            <option value="codex">⚡ Codex</option>
+            <option value="opencode">🧩 OpenCode</option>
+          </select>
+          {effAsstEng === "opencode" && (
+            <select
+              className="m-chip-btn"
+              aria-label="切换 OpenCode 助理模型"
+              value={activeOcModel}
+              onChange={(e) => onChangeAssistantEngine?.({ opencode_model: e.target.value })}
+            >
+              <option value="">
+                {opencodeModelsLoading && opencodeModels.length === 0 ? "探测模型中…" : "OpenCode 默认模型"}
+              </option>
+              {activeOcModel && !opencodeModels.some((m) => m.id === activeOcModel) && (
+                <option value={activeOcModel}>{activeOcModel}</option>
+              )}
+              {opencodeModels.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))}
+            </select>
+          )}
           <button type="button" className="m-chip-btn" disabled={chatBusy} onClick={onRunBriefing}>
             ✨ 巡检简报
           </button>
@@ -1052,7 +1091,7 @@ export function MobileApp({
             type="button"
             className="m-chip-btn"
             disabled={chatBusy}
-            onClick={() => onSendChat("看看我还有哪些未托管的 agy / Codex session")}
+            onClick={() => onSendChat("看看我还有哪些未托管的 agy / Codex / OpenCode session")}
           >
             📂 查未托管
           </button>

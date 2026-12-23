@@ -851,6 +851,9 @@ export function SettingsModal({
   onChangeAgenticModel,
   assistantEngineCfg,
   onChangeAssistantEngine,
+  opencodeModels = [],
+  opencodeModelsLoading = false,
+  onRefreshOpenCodeModels,
   healthInfo,
   appVersion = "",
   theme = "dark",
@@ -1042,11 +1045,14 @@ export function SettingsModal({
 
   const models = snapshot?.available_models || [];
   const codexModels = snapshot?.codex_models || [];
+  const ocModels = opencodeModels.length > 0 ? opencodeModels : snapshot?.opencode_models || [];
   const brand = getBrandAssets(undercover);
   const d = healthInfo?.daemon || {};
   const drainArmed = Boolean(drainState?.armed);
   const drainRestarting = drainState?.phase === "restarting";
   const effEng = assistantEngineCfg?.effective_engine || "agy";
+  const effEngLabel = effEng === "codex" ? "⚡ Codex" : effEng === "opencode" ? "🧩 OpenCode" : "🐝 agy";
+  const availEng = assistantEngineCfg?.available_engines || {};
   return (
     <div className="modal-backdrop" {...settingsBackdrop}>
       <div className="modal">
@@ -1105,16 +1111,17 @@ export function SettingsModal({
               )}
             </div>
           </div>
-          <label className="field-label">助理对话底层引擎（支持 agy + Codex 双引擎）</label>
+          <label className="field-label">助理对话底层引擎（支持 agy / Codex / OpenCode 三引擎）</label>
           <select
             value={assistantEngineCfg?.engine || "auto"}
             onChange={(e) => onChangeAssistantEngine?.({ engine: e.target.value })}
           >
             <option value="auto">
-              自动选择（当前生效：{effEng === "codex" ? "⚡ Codex" : "🐝 agy"}）
+              自动选择（当前生效：{effEngLabel}）
             </option>
             <option value="agy">🐝 agy（支持原生听歌与直传语音）</option>
             <option value="codex">⚡ Codex（无 agy 环境也能开箱即用）</option>
+            <option value="opencode">🧩 OpenCode（接入 OpenCode ACP 多模型生态）</option>
           </select>
 
           {effEng === "codex" ? (
@@ -1131,6 +1138,47 @@ export function SettingsModal({
                   </option>
                 ))}
               </select>
+            </>
+          ) : effEng === "opencode" ? (
+            <>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 8 }}>
+                <label className="field-label" style={{ margin: 0 }}>OpenCode 助理所用模型</label>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  disabled={opencodeModelsLoading}
+                  onClick={() => onRefreshOpenCodeModels?.(true)}
+                  title="重新探测本机 OpenCode 可用模型"
+                >
+                  {opencodeModelsLoading ? "探测中…" : "↻ 刷新模型"}
+                </button>
+              </div>
+              <select
+                value={assistantEngineCfg?.opencode_model || ""}
+                onChange={(e) => onChangeAssistantEngine?.({ opencode_model: e.target.value })}
+              >
+                <option value="">
+                  {opencodeModelsLoading && ocModels.length === 0
+                    ? "正在探测 OpenCode 模型…"
+                    : "默认（跟随 OpenCode 设置）"}
+                </option>
+                {assistantEngineCfg?.opencode_model &&
+                  !ocModels.some((m) => m.id === assistantEngineCfg.opencode_model) && (
+                    <option value={assistantEngineCfg.opencode_model}>
+                      {assistantEngineCfg.opencode_model}
+                    </option>
+                  )}
+                {ocModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name}
+                  </option>
+                ))}
+              </select>
+              {availEng.opencode === false && (
+                <p className="muted-sm" style={{ margin: "4px 0 0", color: "var(--amber, #f59e0b)" }}>
+                  未在本机 PATH 检测到 opencode 可执行文件，请确认已安装 OpenCode CLI。
+                </p>
+              )}
             </>
           ) : (
             <>

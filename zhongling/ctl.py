@@ -405,6 +405,8 @@ def _cmd_assistant_engine(args: argparse.Namespace) -> None:
         patch["engine"] = args.engine
     if getattr(args, "codex_model", None) is not None:
         patch["codex_model"] = args.codex_model
+    if getattr(args, "opencode_model", None) is not None:
+        patch["opencode_model"] = args.opencode_model
     if patch:
         print(json.dumps(_req("PATCH", "/api/chat/config", patch), ensure_ascii=False, indent=2))
     else:
@@ -699,8 +701,9 @@ def main() -> None:
     pi.set_defaults(func=_cmd_pack)
 
     ae = sub.add_parser("assistant-engine")
-    ae.add_argument("engine", nargs="?", choices=["auto", "agy", "codex"], default=None)
+    ae.add_argument("engine", nargs="?", choices=["auto", "agy", "codex", "opencode"], default=None)
     ae.add_argument("--codex-model", dest="codex_model", default=None)
+    ae.add_argument("--opencode-model", dest="opencode_model", default=None)
     ae.set_defaults(func=_cmd_assistant_engine)
 
     sub.add_parser("style-learn").set_defaults(func=_cmd_style)
