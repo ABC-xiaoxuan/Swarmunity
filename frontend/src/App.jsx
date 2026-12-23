@@ -64,6 +64,13 @@ export default function App() {
   const [a2aInitialThreadId, setA2AInitialThreadId] = useState("");
   const [a2aState, setA2AState] = useState(null);
   const [browserNotifPerm, setBrowserNotifPerm] = useState(() => getBrowserNotificationPermission());
+  const [browserNotifEnabled, setBrowserNotifEnabled] = useState(() => {
+    try {
+      return localStorage.getItem("zl_browser_notif") !== "0";
+    } catch (_) {
+      return true;
+    }
+  });
   const [forkingWorkId, setForkingWorkId] = useState(null);
   const [jumpAssistantSeq, setJumpAssistantSeq] = useState(0);
   const [personaOpen, setPersonaOpen] = useState(false);
@@ -91,6 +98,7 @@ export default function App() {
 
   const seenAlertIdsRef = useRef(new Set());
   const soundEnabledRef = useRef(true);
+  const browserNotifEnabledRef = useRef(browserNotifEnabled);
   const undercoverRef = useRef(undercover);
   const selectedWorkIdRef = useRef(null);
   const fetchingWorkRef = useRef(null);
@@ -111,6 +119,9 @@ export default function App() {
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
   }, [soundEnabled]);
+  useEffect(() => {
+    browserNotifEnabledRef.current = browserNotifEnabled;
+  }, [browserNotifEnabled]);
   const a2aUnreadCount = Number(a2aState?.unread_count || 0);
 
   useEffect(() => {
@@ -159,28 +170,44 @@ export default function App() {
     setA2AOpen(true);
   }, []);
 
-  const handleRequestBrowserNotif = useCallback(async () => {
+  const handleToggleBrowserNotif = useCallback(async () => {
     const cur = getBrowserNotificationPermission();
+    setBrowserNotifPerm(cur);
     if (cur === "unsupported") {
       toast("当前浏览器不支持系统通知", "warn");
       return;
     }
     if (cur === "denied") {
-      toast("浏览器通知已被拦截，请在地址栏左侧站点权限中允许通知", "warn");
+      toast("浏览器通知已被系统拦截，请在地址栏左侧站点权限中允许通知", "warn");
       return;
     }
     if (cur === "granted") {
-      const brand = getBrandAssets(undercoverRef.current);
-      notifyDesktop(true, `${brand.name} 通知正常`, "收到新站内信或任务提醒时会自动联动弹窗提示", {
-        icon: brand.avatar,
-        tag: "swarmunity-test-notif",
-      });
-      toast("🔔 浏览器通知已开启，已发送一条测试通知");
+      const next = !browserNotifEnabledRef.current;
+      browserNotifEnabledRef.current = next;
+      setBrowserNotifEnabled(next);
+      try {
+        localStorage.setItem("zl_browser_notif", next ? "1" : "0");
+      } catch (_) {}
+      if (next) {
+        const brand = getBrandAssets(undercoverRef.current);
+        notifyDesktop(true, `${brand.name} 浏览器通知已开启`, "收到新站内信或任务提醒时会自动联动弹窗提示", {
+          icon: brand.avatar,
+          tag: "swarmunity-test-notif",
+        });
+        toast("🔔 已开启浏览器通知");
+      } else {
+        toast("🔕 已关闭浏览器通知（本机随时可再开启）");
+      }
       return;
     }
     const perm = await requestBrowserNotificationPermission();
     setBrowserNotifPerm(perm);
     if (perm === "granted") {
+      browserNotifEnabledRef.current = true;
+      setBrowserNotifEnabled(true);
+      try {
+        localStorage.setItem("zl_browser_notif", "1");
+      } catch (_) {}
       const brand = getBrandAssets(undercoverRef.current);
       notifyDesktop(true, `${brand.name} 浏览器通知已开启`, "后续有新站内信或任务待处理时会实时提醒你", {
         icon: brand.avatar,
@@ -271,7 +298,12 @@ export default function App() {
           if (!isInitial && Date.now() - Date.parse(al.at) < 15000) {
             playBellChime(soundEnabledRef.current);
             toast(`🔔 「${al.title}」${al.reason}`, "warn");
-            notifyDesktop(true, `${getBrandAssets(undercoverRef.current).name}提醒：${al.title}`, al.reason);
+            notifyDesktop(
+              browserNotifEnabledRef.current,
+              `${getBrandAssets(undercoverRef.current).name}提醒：${al.title}`,
+              al.reason,
+              { icon: getBrandAssets(undercoverRef.current).avatar, tag: `alert-${al.id}` }
+            );
           }
         }
       }
@@ -857,7 +889,7 @@ export default function App() {
           onClick: () => openA2AThread(latest.threadId),
           duration: 7000,
         });
-        notifyDesktop(true, `✉️ ${latest.peerName} 发来新站内信${countTag}`, latest.preview, {
+        notifyDesktop(browserNotifEnabledRef.current, `✉️ ${latest.peerName} 发来新站内信${countTag}`, latest.preview, {
           icon: brand.avatar,
           tag: `a2a-${latest.id}`,
           onClick: () => openA2AThread(latest.threadId),
@@ -1798,7 +1830,8 @@ export default function App() {
     onToggleSound: handleToggleSound,
     onTestSound: () => playBellChime(true),
     browserNotifPerm,
-    onRequestBrowserNotif: handleRequestBrowserNotif,
+    browserNotifEnabled,
+    onRequestBrowserNotif: handleToggleBrowserNotif,
     onToggleTheme: handleToggleTheme,
     onChangeAgenticModel: handleChangeAgenticModel,
     onReloadUi: handleReloadUi,
@@ -2021,7 +2054,8 @@ export default function App() {
         onReloadUi={handleReloadUi}
         onLogout={handleLogout}
         browserNotifPerm={browserNotifPerm}
-        onRequestBrowserNotif={handleRequestBrowserNotif}
+        browserNotifEnabled={browserNotifEnabled}
+        onRequestBrowserNotif={handleToggleBrowserNotif}
         onStopDaemon={handleStopDaemon}
         onOpenStyleMirror={() => {
           setSettingsOpen(false);
@@ -2081,7 +2115,8 @@ export default function App() {
         a2aState={a2aState}
         onRefreshA2A={refreshA2A}
         browserNotifPerm={browserNotifPerm}
-        onRequestBrowserNotif={handleRequestBrowserNotif}
+        browserNotifEnabled={browserNotifEnabled}
+        onRequestBrowserNotif={handleToggleBrowserNotif}
         undercover={undercover}
         brandConfig={brandConfig}
         onHandoffToAssistant={(chatSnap) => {

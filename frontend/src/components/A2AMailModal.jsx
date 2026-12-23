@@ -108,6 +108,7 @@ export function A2AMailModal({
   onRefreshA2A,
   onHandoffToAssistant,
   browserNotifPerm = "unsupported",
+  browserNotifEnabled = true,
   onRequestBrowserNotif,
   undercover = false,
   brandConfig = null,
@@ -926,14 +927,28 @@ export function A2AMailModal({
           </div>
           {!isCompact && renderTabs("is-inline")}
           <div className="a2a-head-right">
-            {browserNotifPerm === "default" && onRequestBrowserNotif && (
+            {browserNotifPerm !== "unsupported" && onRequestBrowserNotif && (
               <button
                 type="button"
                 className="btn btn-xs btn-ghost"
                 onClick={onRequestBrowserNotif}
-                title="开启浏览器系统通知，来新邮件时弹出桌面提醒"
+                title={
+                  browserNotifPerm === "granted"
+                    ? browserNotifEnabled
+                      ? "浏览器桌面通知已开启（点击关闭）"
+                      : "浏览器桌面通知已关闭（点击开启）"
+                    : browserNotifPerm === "denied"
+                    ? "浏览器通知已被站点拦截，请在地址栏权限中放行"
+                    : "开启浏览器系统通知，来新邮件时弹出桌面提醒"
+                }
               >
-                🔔 开通知
+                {browserNotifPerm === "granted"
+                  ? browserNotifEnabled
+                    ? "🔔 通知开"
+                    : "🔕 通知关"
+                  : browserNotifPerm === "denied"
+                  ? "🚫 通知被拒"
+                  : "🔔 开通知"}
               </button>
             )}
             <button

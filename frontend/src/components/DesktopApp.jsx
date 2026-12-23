@@ -142,6 +142,7 @@ export function DesktopApp({
   onToggleSound,
   onTestSound,
   browserNotifPerm,
+  browserNotifEnabled,
   onRequestBrowserNotif,
   onToggleTheme,
   onChangeAgenticModel,
@@ -653,7 +654,9 @@ export function DesktopApp({
                   >
                     <span>
                       {browserNotifPerm === "granted"
-                        ? "🖥️ 浏览器通知：已开启（点此测试）"
+                        ? browserNotifEnabled
+                          ? "🖥️ 浏览器通知：已开启（点此关闭）"
+                          : "🔕 浏览器通知：已关闭（点此开启）"
                         : browserNotifPerm === "denied"
                         ? "🚫 浏览器通知：已被拦截"
                         : "🖥️ 浏览器通知：点击开启"}

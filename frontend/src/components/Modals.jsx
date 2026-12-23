@@ -797,6 +797,7 @@ export function SettingsModal({
   onReloadUi,
   onLogout,
   browserNotifPerm = "unsupported",
+  browserNotifEnabled = true,
   onRequestBrowserNotif,
   onStopDaemon,
   onOpenStyleMirror,
@@ -1012,7 +1013,13 @@ export function SettingsModal({
               )}
               {browserNotifPerm !== "unsupported" && onRequestBrowserNotif && (
                 <button type="button" className="btn btn-xs btn-ghost" onClick={onRequestBrowserNotif}>
-                  {browserNotifPerm === "granted" ? "🔔 通知已开" : "🔔 开启通知"}
+                  {browserNotifPerm === "granted"
+                    ? browserNotifEnabled
+                      ? "🔔 通知：已开"
+                      : "🔕 通知：已关"
+                    : browserNotifPerm === "denied"
+                    ? "🚫 通知被拒"
+                    : "🔔 开启通知"}
                 </button>
               )}
               {remoteMode && onLogout && (
