@@ -143,6 +143,10 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(new_call["model"], "gemini-pro")
             self.assertIn(done["handoff_path"], new_call["prompt"])
             self.assertIn("跟 Codex 商量防滑方案", new_call["prompt"])
+            self.assertNotIn(HANDOFF_START_MARKER, new_call["prompt"])
+
+            new_patch = next(p for m, u, p in calls if m == "PATCH" and u == "/api/managed/new-work-9999/memory")
+            self.assertEqual(new_patch["recap_one_line"], "已接棒：跟 Codex 商量防滑方案")
 
             # Verify unconsumed ideas migrated as 'draft' (not 'ready', and 'sent' skipped)
             migrated_ideas = [p for m, u, p in calls if m == "POST" and u == "/api/managed/new-work-9999/ideas"]
@@ -158,11 +162,14 @@ class HandoffTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             handoffs_dir = Path(tmp) / "handoffs"
             state = {"sent": False}
+            calls: list[tuple[str, str, Any]] = []
             inline_doc = "# Codex 交接文档\n\n" + ("1. 铁律与路径说明与代码基线实测数据。\n" * 6)
 
             def handler(request: httpx.Request) -> httpx.Response:
                 path = request.url.path
                 method = request.method
+                payload = json.loads(request.content.decode("utf-8")) if request.content else None
+                calls.append((method, path, payload))
                 if method == "GET" and path == "/api/snapshot":
                     return httpx.Response(
                         200,
@@ -224,6 +231,80 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(done["new_work_id"], "codex-2")
             saved = Path(done["handoff_path"]).read_text(encoding="utf-8")
             self.assertIn("Codex 交接文档", saved)
+
+            # Cross-workspace Codex / sandbox fallback must inline the handoff doc in successor prompt
+            new_call = next(p for m, u, p in calls if m == "POST" and u == "/api/managed/new")
+            self.assertIn(HANDOFF_START_MARKER, new_call["prompt"])
+            self.assertIn("Codex 交接文档", new_call["prompt"])
+            self.assertIn(done["handoff_path"], new_call["prompt"])
+
+            # Neutral recap_one_line (never stuck on "正在读取交接文档")
+            new_patch = next(p for m, u, p in calls if m == "PATCH" and u == "/api/managed/codex-2/memory")
+            self.assertEqual(new_patch["recap_one_line"], "已接棒自「修CI」，交接文档已就绪")
+            self.assertNotIn("正在读取", new_patch["recap_one_line"])
+
+    def test_codex_cross_workspace_inlines_even_when_disk_write_succeeded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            handoffs_dir = Path(tmp) / "zhongling" / "handoffs"
+            other_cwd = Path(tmp) / "other_repo"
+            other_cwd.mkdir(parents=True, exist_ok=True)
+            calls: list[tuple[str, str, Any]] = []
+            state = {"sent": False}
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                path = request.url.path
+                method = request.method
+                payload = json.loads(request.content.decode("utf-8")) if request.content else None
+                calls.append((method, path, payload))
+                if method == "GET" and path == "/api/snapshot":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "items": [
+                                {
+                                    "work_id": "codex-disk-1",
+                                    "source_type": "codex",
+                                    "title": "跨仓Codex",
+                                    "cwd": str(other_cwd),
+                                    "state": "waiting_input",
+                                    "message_count": 72 if state["sent"] else 70,
+                                    "worker": {"status": "idle"},
+                                    "memory": {"ideas": []},
+                                }
+                            ]
+                        },
+                    )
+                if method == "GET" and path == "/api/managed/codex-disk-1/messages":
+                    return httpx.Response(200, json={"total": 70, "messages": [{"id": "m1", "role": "assistant", "text": "ok"}]})
+                if method == "POST" and path == "/api/managed/codex-disk-1/send":
+                    for line in payload["prompt"].splitlines():
+                        if "handoff_codex-disk" in line:
+                            p = Path(line.split("`")[1])
+                            p.parent.mkdir(parents=True, exist_ok=True)
+                            p.write_text("# 跨仓交接\n\n" + ("精确路径与基线数据\n" * 8), encoding="utf-8")
+                    state["sent"] = True
+                    return httpx.Response(200, json={"ok": True})
+                if method == "POST" and path == "/api/managed/new":
+                    return httpx.Response(200, json={"work_id": "codex-disk-2", "title": "跨仓Codex"})
+                if method == "PATCH" and path.endswith("/memory"):
+                    return httpx.Response(200, json={"ok": True})
+                if method == "POST" and path.endswith("/hibernate"):
+                    return httpx.Response(200, json={"hibernated": True})
+                return httpx.Response(404)
+
+            transport = httpx.MockTransport(handler)
+            mgr = HandoffManager(
+                lambda: "http://127.0.0.1:3722",
+                handoffs_dir=handoffs_dir,
+                client_factory=lambda: httpx.Client(transport=transport),
+                poll_interval_sec=0.05,
+            )
+            started = mgr.start_handoff("codex-disk-1")
+            done = _wait_job(mgr, started["job_id"])
+            self.assertEqual(done["status"], "done")
+            new_call = next(p for m, u, p in calls if m == "POST" and u == "/api/managed/new")
+            self.assertIn(HANDOFF_START_MARKER, new_call["prompt"])
+            self.assertIn("精确路径与基线数据", new_call["prompt"])
 
     def test_handoff_rejects_running_and_manual_sessions(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:

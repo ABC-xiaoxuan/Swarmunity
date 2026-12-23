@@ -16,6 +16,19 @@ from .config import DATA_DIR
 HANDOFF_START_MARKER = "---HANDOFF_START---"
 HANDOFF_END_MARKER = "---HANDOFF_END---"
 ARCHIVE_SUFFIX_RE = re.compile(r"\s*[（(]旧[·・]交接[^）)]*[）)]\s*$")
+MAX_INLINE_HANDOFF_CHARS = 24000
+
+
+def _is_path_within(path: Path, root: str) -> bool:
+    root_str = str(root or "").strip()
+    if not root_str:
+        return False
+    try:
+        p_norm = os.path.normcase(os.path.abspath(str(path)))
+        r_norm = os.path.normcase(os.path.abspath(root_str))
+        return os.path.commonpath([p_norm, r_norm]) == r_norm
+    except (ValueError, OSError):
+        return False
 
 
 def _utc_now_iso() -> str:
@@ -72,11 +85,24 @@ def build_successor_prompt(
     *,
     old_title: str,
     next_focus: str = "",
+    inline_content: str = "",
 ) -> str:
-    base = (
-        f"这是从上一个较长会话「{old_title}」交接过来的新会话。\n"
-        f"请先完整阅读交接文档：`{handoff_path}`，吸收其中的协作铁律、环境与已缓存资产、当前代码基线以及实测数据（不要重复做已缓存/已验证的工作）。\n\n"
-    )
+    inline = str(inline_content or "").strip()
+    if inline:
+        truncated_note = ""
+        if len(inline) > MAX_INLINE_HANDOFF_CHARS:
+            inline = inline[:MAX_INLINE_HANDOFF_CHARS].rstrip()
+            truncated_note = f"\n\n（注：交接文档较长已按上限截断，完整存档位于 `{handoff_path}`。）"
+        base = (
+            f"这是从上一个较长会话「{old_title}」交接过来的新会话。\n"
+            f"交接文档已存档于 `{handoff_path}`；考虑到跨目录/沙箱可能无法直接读取外部路径，以下直接附上交接文档全文，请完整吸收其中的协作铁律、环境与已缓存资产、当前代码基线以及实测数据（不要重复做已缓存/已验证的工作）：\n\n"
+            f"{HANDOFF_START_MARKER}\n{inline}\n{HANDOFF_END_MARKER}{truncated_note}\n\n"
+        )
+    else:
+        base = (
+            f"这是从上一个较长会话「{old_title}」交接过来的新会话。\n"
+            f"请先完整阅读交接文档：`{handoff_path}`，吸收其中的协作铁律、环境与已缓存资产、当前代码基线以及实测数据（不要重复做已缓存/已验证的工作）。\n\n"
+        )
     if next_focus.strip():
         return (
             base
@@ -323,10 +349,14 @@ class HandoffManager:
 
                 # Verify handoff file on disk; fallback to inline assistant reply if sandbox blocked file write
                 file_ok = False
+                used_inline_fallback = False
+                handoff_text = ""
                 if target_path.is_file():
                     try:
                         content = target_path.read_text(encoding="utf-8", errors="replace").strip()
-                        file_ok = len(content) >= 80
+                        if len(content) >= 80:
+                            file_ok = True
+                            handoff_text = content
                     except Exception:
                         file_ok = False
 
@@ -348,6 +378,8 @@ class HandoffManager:
                         tmp.write_text(extracted + "\n", encoding="utf-8")
                         os.replace(tmp, target_path)
                         file_ok = True
+                        used_inline_fallback = True
+                        handoff_text = extracted
 
                 if not file_ok:
                     raise RuntimeError("旧会话未生成有效的交接文档，已中止交接，原会话保持不变")
@@ -359,10 +391,14 @@ class HandoffManager:
                     phase="creating_new",
                     phase_label=f"交接文档已落盘，正在创建新会话「{successor_title}」…",
                 )
+                need_inline_doc = used_inline_fallback or (
+                    engine == "codex" and not _is_path_within(target_path, cwd)
+                )
                 starter_prompt = build_successor_prompt(
                     target_path,
                     old_title=old_title,
                     next_focus=next_focus,
+                    inline_content=handoff_text if need_inline_doc else "",
                 )
                 nr = client.post(
                     f"{self._base_url()}/api/managed/new",
@@ -395,9 +431,9 @@ class HandoffManager:
                 )
                 try:
                     recap_line = (
-                        f"接棒自旧会话：{next_focus[:42]}"
+                        f"已接棒：{next_focus[:44]}"
                         if next_focus
-                        else f"接棒自「{clean_successor_title(old_title)}」，正在读取交接文档"
+                        else f"已接棒自「{clean_successor_title(old_title)}」，交接文档已就绪"
                     )
                     client.patch(
                         f"{self._base_url()}/api/managed/{new_work_id}/memory",
