@@ -2015,6 +2015,13 @@ export default function App() {
         assistantEngineCfg={assistantEngineCfg}
         onChangeAssistantEngine={handleChangeAssistantEngine}
         healthInfo={healthInfo}
+        appVersion={appVersion}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
+        onReloadUi={handleReloadUi}
+        onLogout={handleLogout}
+        browserNotifPerm={browserNotifPerm}
+        onRequestBrowserNotif={handleRequestBrowserNotif}
         onStopDaemon={handleStopDaemon}
         onOpenStyleMirror={() => {
           setSettingsOpen(false);

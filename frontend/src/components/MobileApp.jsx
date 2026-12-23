@@ -1000,12 +1000,12 @@ export function MobileApp({
     return (
       <div className="m-screen">
         <header className="m-topbar">
-          <div className="m-brand" style={{ minWidth: 0, flex: 1 }}>
+          <div className="m-brand">
             <img src={brand.avatar} alt={brand.name} className="brand-avatar sm" />
-            <div style={{ minWidth: 0, overflow: "hidden" }}>
+            <div className="m-brand-text">
               <div className="m-brand-name">{brand.assistantName}</div>
-              <div className="m-brand-sub" style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                {assistantEngineCfg?.effective_engine === "codex" ? "⚡ Codex 引擎" : "🐝 agy 引擎"} · 可直接说换形象
+              <div className="m-brand-sub">
+                {assistantEngineCfg?.effective_engine === "codex" ? "⚡ Codex" : "🐝 agy"}
               </div>
             </div>
           </div>
@@ -1022,15 +1022,6 @@ export function MobileApp({
               title="助理间通信 (SAP/1)"
             >
               ✉️{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
-            </button>
-            <button type="button" className="btn btn-xs btn-ghost" onClick={() => onOpenPersona?.()} title="回复语气风格">
-              语气
-            </button>
-            <button type="button" className="btn btn-xs btn-accent" onClick={onOpenStyleMirror}>
-              镜像
-            </button>
-            <button type="button" className="btn btn-xs btn-ghost" onClick={onClearChat}>
-              清空
             </button>
           </div>
         </header>
@@ -1054,6 +1045,15 @@ export function MobileApp({
             onClick={() => onSendChat("现在哪些会话在等我回复？给我排个优先级")}
           >
             🔔 谁在等我
+          </button>
+          <button type="button" className="m-chip-btn" onClick={() => onOpenPersona?.()}>
+            🎙 语气
+          </button>
+          <button type="button" className="m-chip-btn" onClick={onOpenStyleMirror}>
+            🧠 镜像
+          </button>
+          <button type="button" className="m-chip-btn" onClick={onClearChat}>
+            🧹 清空
           </button>
         </div>
 
@@ -1172,25 +1172,25 @@ export function MobileApp({
       <header className="m-topbar">
         <div className="m-brand">
           <img src={brand.avatar} alt={brand.name} className="brand-avatar sm" />
-          <div>
+          <div className="m-brand-text">
             <div className="m-brand-name">
-              <span>{brand.name}</span>
+              <span className="m-brand-title">{brand.name}</span>
               <span className={`conn-dot ${connected ? "online" : ""}`} />
-              {appVersion && (
-                <button
-                  type="button"
-                  className="brand-ver-pill"
-                  onClick={onOpenSettings}
-                  title={`当前版本 ${appVersion}（点击打开设置）`}
-                >
-                  {appVersion}
-                </button>
-              )}
             </div>
-            <div className="m-brand-sub">{syncText}</div>
+            <div className="m-brand-sub" title={syncText}>
+              {!connected ? "连接中…" : appVersion || "在线"}
+            </div>
           </div>
         </div>
         <div className="m-top-actions">
+          <button
+            type="button"
+            className={`m-icon-btn ${a2aUnreadCount > 0 ? "has-badge" : ""}`}
+            onClick={onOpenA2A}
+            title="站内信"
+          >
+            ✉️{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
+          </button>
           <button
             type="button"
             className={`usage-pill-btn compact ${usageData?.summary?.low_alert ? "is-low" : ""}`}
@@ -1198,12 +1198,6 @@ export function MobileApp({
             title={formatUsagePillTitle(usageData)}
           >
             {formatUsagePillText(usageData, true)}
-          </button>
-          <button type="button" className="m-icon-btn" onClick={onReloadUi} title="刷新">
-            🔄
-          </button>
-          <button type="button" className="m-icon-btn" onClick={onToggleTheme} title="切换主题">
-            {theme === "light" ? "🌙" : "☀️"}
           </button>
           <button
             type="button"
@@ -1213,11 +1207,6 @@ export function MobileApp({
           >
             {undercover ? "👓" : "🕶️"}
           </button>
-          {remoteMode && (
-            <button type="button" className="m-icon-btn" onClick={onLogout} title="退出登录">
-              🚪
-            </button>
-          )}
         </div>
       </header>
 

@@ -2571,9 +2571,15 @@ select:focus {
 .m-brand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   min-width: 0;
   flex: 1;
+  overflow: hidden;
+}
+.m-brand-text {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
 }
 .m-brand-name {
   display: flex;
@@ -2583,6 +2589,12 @@ select:focus {
   font-weight: 700;
   color: var(--text);
   line-height: 1.25;
+  min-width: 0;
+}
+.m-brand-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .m-brand-sub {
   font-size: 11px;
@@ -2590,11 +2602,18 @@ select:focus {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 58vw;
+  max-width: 100%;
 }
 .m-top-actions {
   display: flex;
   align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.m-icon-btn.has-badge {
+  width: auto;
+  padding: 0 7px;
+}
   gap: 4px;
   flex-shrink: 0;
 }

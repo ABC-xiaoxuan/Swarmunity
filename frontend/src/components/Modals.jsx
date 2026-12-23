@@ -791,6 +791,13 @@ export function SettingsModal({
   assistantEngineCfg,
   onChangeAssistantEngine,
   healthInfo,
+  appVersion = "",
+  theme = "dark",
+  onToggleTheme,
+  onReloadUi,
+  onLogout,
+  browserNotifPerm = "unsupported",
+  onRequestBrowserNotif,
   onStopDaemon,
   onOpenStyleMirror,
   drainState,
@@ -982,12 +989,39 @@ export function SettingsModal({
     <div className="modal-backdrop" {...settingsBackdrop}>
       <div className="modal">
         <div className="modal-head">
-          <h3>⚙️ {brand.name}设置</h3>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+            <h3>⚙️ {brand.name}设置</h3>
+            {appVersion && <span className="tag-chip mono">{appVersion}</span>}
+          </div>
           <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
             ✕
           </button>
         </div>
         <div className="modal-body">
+          <div className="card-block subtle" style={{ marginBottom: 4 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              {onToggleTheme && (
+                <button type="button" className="btn btn-xs btn-ghost" onClick={onToggleTheme}>
+                  {theme === "light" ? "🌙 深色主题" : "☀️ 浅色主题"}
+                </button>
+              )}
+              {onReloadUi && (
+                <button type="button" className="btn btn-xs btn-ghost" onClick={onReloadUi}>
+                  🔄 重新加载
+                </button>
+              )}
+              {browserNotifPerm !== "unsupported" && onRequestBrowserNotif && (
+                <button type="button" className="btn btn-xs btn-ghost" onClick={onRequestBrowserNotif}>
+                  {browserNotifPerm === "granted" ? "🔔 通知已开" : "🔔 开启通知"}
+                </button>
+              )}
+              {remoteMode && onLogout && (
+                <button type="button" className="btn btn-xs btn-ghost" onClick={onLogout}>
+                  🚪 退出登录
+                </button>
+              )}
+            </div>
+          </div>
           <label className="field-label">助理对话底层引擎（支持 agy + Codex 双引擎）</label>
           <select
             value={assistantEngineCfg?.engine || "auto"}
