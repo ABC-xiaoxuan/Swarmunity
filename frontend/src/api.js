@@ -161,12 +161,20 @@ export function fmtDuration(sec) {
   return `${Math.floor(m / 60)}小时${m % 60 ? `${m % 60}分` : ""}`;
 }
 
+let _bellAudioCtx = null;
+
 export function playBellChime(enabled) {
   if (!enabled) return;
   try {
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (!Ctx) return;
-    const ctx = new Ctx();
+    if (!_bellAudioCtx || _bellAudioCtx.state === "closed") {
+      _bellAudioCtx = new Ctx();
+    }
+    const ctx = _bellAudioCtx;
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
     const now = ctx.currentTime;
     [880, 1318.5, 1760].forEach((f, idx) => {
       const osc = ctx.createOscillator();
@@ -184,11 +192,40 @@ export function playBellChime(enabled) {
   } catch (_) {}
 }
 
-export function notifyDesktop(enabled, title, body) {
-  if (!enabled || !("Notification" in window)) return;
+export function getBrowserNotificationPermission() {
+  if (typeof window === "undefined" || !("Notification" in window)) return "unsupported";
+  return Notification.permission || "default";
+}
+
+export async function requestBrowserNotificationPermission() {
+  if (typeof window === "undefined" || !("Notification" in window)) return "unsupported";
+  try {
+    return await Notification.requestPermission();
+  } catch (_) {
+    return Notification.permission || "denied";
+  }
+}
+
+export function notifyDesktop(enabled, title, body, opts = {}) {
+  if (!enabled || typeof window === "undefined" || !("Notification" in window)) return;
   if (Notification.permission === "granted") {
     try {
-      new Notification(title, { body });
+      const n = new Notification(title, {
+        body: String(body || "").slice(0, 220),
+        icon: opts.icon || undefined,
+        tag: opts.tag || undefined,
+      });
+      if (typeof opts.onClick === "function") {
+        n.onclick = () => {
+          try {
+            window.focus();
+          } catch (_) {}
+          try {
+            n.close();
+          } catch (_) {}
+          opts.onClick();
+        };
+      }
     } catch (_) {}
   }
 }

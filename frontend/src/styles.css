@@ -4458,8 +4458,11 @@ select:focus {
 
 /* HTML / Video / Text Views */
 .rv-iframe {
+  flex: 1;
+  min-height: 0;
   width: 100%;
   height: 100%;
+  display: block;
   border: none;
   background: #fff;
 }
@@ -6080,6 +6083,28 @@ select:focus {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+}
+.a2a-nav-badge {
+  margin-left: 4px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--coral, #e5534b);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+}
+.toast.is-clickable {
+  cursor: pointer;
+}
+.toast.is-clickable:hover {
+  filter: brightness(1.06);
 }
 .a2a-chev {
   font-size: 15px;

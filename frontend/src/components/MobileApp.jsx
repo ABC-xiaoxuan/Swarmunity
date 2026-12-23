@@ -981,6 +981,7 @@ export function MobileApp({
           attnCount={visibleAttnCount}
           radarCount={radar?.counts?.pending || 0}
           radarScanning={Boolean(radar?.scanning)}
+          a2aUnreadCount={a2aUnreadCount}
           onSwitchTab={(t) => {
             setNavTab(t);
             if (t === "assistant") onOpenChatTab();
@@ -1013,8 +1014,13 @@ export function MobileApp({
                 📞 语音
               </button>
             )}
-            <button type="button" className="btn btn-xs btn-ghost" onClick={onOpenA2A} title="助理间通信 (SAP/1)">
-              ✉️{a2aUnreadCount > 0 ? ` ${a2aUnreadCount}` : ""}
+            <button
+              type="button"
+              className={`btn btn-xs ${a2aUnreadCount > 0 ? "btn-accent" : "btn-ghost"}`}
+              onClick={onOpenA2A}
+              title="助理间通信 (SAP/1)"
+            >
+              ✉️{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
             </button>
             <button type="button" className="btn btn-xs btn-ghost" onClick={() => onOpenPersona?.()} title="回复语气风格">
               语气
@@ -1146,6 +1152,7 @@ export function MobileApp({
           attnCount={visibleAttnCount}
           radarCount={radar?.counts?.pending || 0}
           radarScanning={Boolean(radar?.scanning)}
+          a2aUnreadCount={a2aUnreadCount}
           onSwitchTab={(t) => {
             setNavTab(t);
             if (t === "assistant") onOpenChatTab();
@@ -1349,12 +1356,13 @@ export function MobileApp({
         onNew={() => onOpenNewModal("fresh")}
         onSettings={onOpenSettings}
         assistantTabLabel={brand.shortTab}
+        a2aUnreadCount={a2aUnreadCount}
       />
     </div>
   );
 }
 
-function MobileBottomDock({ navTab, attnCount, radarCount, radarScanning, onSwitchTab, onNew, onSettings, assistantTabLabel = "助理" }) {
+function MobileBottomDock({ navTab, attnCount, radarCount, radarScanning, a2aUnreadCount = 0, onSwitchTab, onNew, onSettings, assistantTabLabel = "助理" }) {
   return (
     <nav className="m-bottom-dock five-cols" aria-label="移动端导航">
       <button type="button" className={`mnav-btn ${navTab === "inbox" ? "active" : ""}`} onClick={() => onSwitchTab("inbox")}>
@@ -1384,7 +1392,10 @@ function MobileBottomDock({ navTab, attnCount, radarCount, radarScanning, onSwit
         className={`mnav-btn ${navTab === "assistant" ? "active" : ""}`}
         onClick={() => onSwitchTab("assistant")}
       >
-        <span className="mnav-ico">✨</span>
+        <span className="mnav-ico">
+          ✨
+          {a2aUnreadCount > 0 && <em className="mnav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</em>}
+        </span>
         <span>{assistantTabLabel}</span>
       </button>
       <button type="button" className="mnav-btn" onClick={onSettings}>

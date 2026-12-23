@@ -140,6 +140,8 @@ export function DesktopApp({
   agenticModel,
   onToggleSound,
   onTestSound,
+  browserNotifPerm,
+  onRequestBrowserNotif,
   onToggleTheme,
   onChangeAgenticModel,
   onReloadUi,
@@ -537,7 +539,7 @@ export function DesktopApp({
             💬 助理
           </button>
           <button type="button" className="topbar-flat-btn" onClick={onOpenA2A} title="SAP/1 助理间通信信箱">
-            ✉️ 外联{a2aUnreadCount > 0 ? <span className="topbar-ver">{a2aUnreadCount}</span> : null}
+            ✉️ 外联{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
           </button>
           <button type="button" className="topbar-flat-btn" onClick={onOpenStyleMirror} title="思维镜像：个人办事风格与预测">
             🧠 镜像{predictionsState?.profile_version ? <span className="topbar-ver">v{predictionsState.profile_version}</span> : null}
@@ -629,6 +631,24 @@ export function DesktopApp({
                     试听
                   </button>
                 </div>
+                {browserNotifPerm !== "unsupported" && (
+                  <button
+                    type="button"
+                    className="topbar-menu-item"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      onRequestBrowserNotif?.();
+                    }}
+                  >
+                    <span>
+                      {browserNotifPerm === "granted"
+                        ? "🖥️ 浏览器通知：已开启（点此测试）"
+                        : browserNotifPerm === "denied"
+                        ? "🚫 浏览器通知：已被拦截"
+                        : "🖥️ 浏览器通知：点击开启"}
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="topbar-menu-item"

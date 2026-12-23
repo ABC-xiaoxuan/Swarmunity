@@ -103,9 +103,12 @@ function handleExternalMailClick(e) {
 export function A2AMailModal({
   open,
   onClose,
+  initialThreadId = "",
   a2aState,
   onRefreshA2A,
   onHandoffToAssistant,
+  browserNotifPerm = "unsupported",
+  onRequestBrowserNotif,
   undercover = false,
   brandConfig = null,
   toast,
@@ -194,7 +197,13 @@ export function A2AMailModal({
 
   useEffect(() => {
     if (!open) return;
-    setMobileDetailOpen(false);
+    if (initialThreadId) {
+      setSelectedThreadId(initialThreadId);
+      setTab("inbox");
+      setMobileDetailOpen(Boolean(isCompact));
+    } else {
+      setMobileDetailOpen(false);
+    }
     setSearchQuery("");
     onRefreshA2A?.();
     setPeersLoading(true);
@@ -202,7 +211,7 @@ export function A2AMailModal({
       .then((d) => setPeers(d.peers || []))
       .catch(() => setPeers([]))
       .finally(() => setPeersLoading(false));
-  }, [open, onRefreshA2A]);
+  }, [open, initialThreadId, onRefreshA2A]);
 
   useEffect(() => {
     if (!open || !activeThread) return;
@@ -917,6 +926,16 @@ export function A2AMailModal({
           </div>
           {!isCompact && renderTabs("is-inline")}
           <div className="a2a-head-right">
+            {browserNotifPerm === "default" && onRequestBrowserNotif && (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                onClick={onRequestBrowserNotif}
+                title="开启浏览器系统通知，来新邮件时弹出桌面提醒"
+              >
+                🔔 开通知
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-xs btn-ghost"

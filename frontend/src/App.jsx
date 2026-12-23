@@ -1,5 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { api, appUrl, getBrandAssets, notifyDesktop, playBellChime, setActiveBrandConfig } from "./api";
+import {
+  api,
+  appUrl,
+  getBrandAssets,
+  getBrowserNotificationPermission,
+  notifyDesktop,
+  playBellChime,
+  requestBrowserNotificationPermission,
+  setActiveBrandConfig,
+} from "./api";
 import { A2AMailModal } from "./components/A2AMailModal";
 import { DesktopApp } from "./components/DesktopApp";
 import { MobileApp } from "./components/MobileApp";
@@ -48,7 +57,9 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [styleOpen, setStyleOpen] = useState(false);
   const [a2aOpen, setA2AOpen] = useState(false);
+  const [a2aInitialThreadId, setA2AInitialThreadId] = useState("");
   const [a2aState, setA2AState] = useState(null);
+  const [browserNotifPerm, setBrowserNotifPerm] = useState(() => getBrowserNotificationPermission());
   const [forkingWorkId, setForkingWorkId] = useState(null);
   const [jumpAssistantSeq, setJumpAssistantSeq] = useState(0);
   const [personaOpen, setPersonaOpen] = useState(false);
@@ -87,6 +98,7 @@ export default function App() {
   const lastStreamResyncRef = useRef(0);
   const lastWatchersSigRef = useRef("");
   const lastA2ASigRef = useRef("");
+  const seenA2AInIdsRef = useRef(null);
   const lastPredSigRef = useRef("");
   const lastChatMsgsSigRef = useRef("");
   const lastChatStreamSigRef = useRef("");
@@ -95,18 +107,27 @@ export default function App() {
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
   }, [soundEnabled]);
+  const a2aUnreadCount = Number(a2aState?.unread_count || 0);
+
   useEffect(() => {
     undercoverRef.current = undercover;
     setActiveBrandConfig(brandConfig);
     const brand = getBrandAssets(undercover, brandConfig);
-    document.title = brand.docTitle;
+    document.title = a2aUnreadCount > 0 ? `(${a2aUnreadCount}封新信) ${brand.docTitle}` : brand.docTitle;
     document.documentElement.setAttribute("data-undercover", undercover ? "1" : "0");
     try {
       document.querySelectorAll("link[rel='icon'], link[rel='apple-touch-icon']").forEach((el) => {
         el.setAttribute("href", brand.avatar);
       });
     } catch (_) {}
-  }, [undercover, brandConfig]);
+    try {
+      if (a2aUnreadCount > 0 && typeof navigator.setAppBadge === "function") {
+        navigator.setAppBadge(a2aUnreadCount).catch(() => {});
+      } else if (a2aUnreadCount === 0 && typeof navigator.clearAppBadge === "function") {
+        navigator.clearAppBadge().catch(() => {});
+      }
+    } catch (_) {}
+  }, [undercover, brandConfig, a2aUnreadCount]);
 
   const handleToggleUndercover = useCallback(() => {
     setUndercover((prev) => {
@@ -121,11 +142,51 @@ export default function App() {
     selectedWorkIdRef.current = selectedWorkId;
   }, [selectedWorkId]);
 
-  const toast = useCallback((msg, kind = "") => {
+  const toast = useCallback((msg, kind = "", opts = null) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setToasts((prev) => [...prev.slice(-3), { id, msg, kind }]);
-    setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 3500);
+    const onClick = typeof opts?.onClick === "function" ? opts.onClick : null;
+    const duration = Number(opts?.duration || (onClick ? 6000 : 3500));
+    setToasts((prev) => [...prev.slice(-3), { id, msg, kind, onClick }]);
+    setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), duration);
   }, []);
+
+  const openA2AThread = useCallback((threadId = "") => {
+    setA2AInitialThreadId(String(threadId || ""));
+    setA2AOpen(true);
+  }, []);
+
+  const handleRequestBrowserNotif = useCallback(async () => {
+    const cur = getBrowserNotificationPermission();
+    if (cur === "unsupported") {
+      toast("当前浏览器不支持系统通知", "warn");
+      return;
+    }
+    if (cur === "denied") {
+      toast("浏览器通知已被拦截，请在地址栏左侧站点权限中允许通知", "warn");
+      return;
+    }
+    if (cur === "granted") {
+      const brand = getBrandAssets(undercoverRef.current);
+      notifyDesktop(true, `${brand.name} 通知正常`, "收到新站内信或任务提醒时会自动联动弹窗提示", {
+        icon: brand.avatar,
+        tag: "swarmunity-test-notif",
+      });
+      toast("🔔 浏览器通知已开启，已发送一条测试通知");
+      return;
+    }
+    const perm = await requestBrowserNotificationPermission();
+    setBrowserNotifPerm(perm);
+    if (perm === "granted") {
+      const brand = getBrandAssets(undercoverRef.current);
+      notifyDesktop(true, `${brand.name} 浏览器通知已开启`, "后续有新站内信或任务待处理时会实时提醒你", {
+        icon: brand.avatar,
+        tag: "swarmunity-test-notif",
+      });
+      toast("🔔 已开启浏览器系统通知");
+    } else if (perm === "denied") {
+      toast("你拒绝了浏览器通知权限，后续可在浏览器站点设置中重新开启", "warn");
+    }
+  }, [toast]);
 
   const fetchSessionMessages = useCallback(async (workId, opts = {}) => {
     if (!workId) return;
@@ -751,17 +812,65 @@ export default function App() {
   const refreshA2A = useCallback(async () => {
     try {
       const data = await api("/api/a2a/state");
+      const threads = Array.isArray(data?.threads) ? data.threads : [];
+      const newlyArrived = [];
+      if (seenA2AInIdsRef.current === null) {
+        const initSet = new Set();
+        for (const t of threads) {
+          for (const m of t.messages || []) {
+            if (m?.id && m.direction === "in") initSet.add(m.id);
+          }
+        }
+        seenA2AInIdsRef.current = initSet;
+      } else {
+        for (const t of threads) {
+          const peerName = String(t.peer_alias || t.peer_key || "外部节点").trim();
+          for (const m of t.messages || []) {
+            if (!m?.id || m.direction !== "in") continue;
+            if (seenA2AInIdsRef.current.has(m.id)) continue;
+            seenA2AInIdsRef.current.add(m.id);
+            if (m.local_status === "blocked") continue;
+            if (m.envelope?.kind === "ack") continue;
+            newlyArrived.push({
+              id: m.id,
+              threadId: t.thread_id || "",
+              peerName,
+              preview: String(m.display_summary || m.summary || m.body || "收到新站内信")
+                .replace(/\s+/g, " ")
+                .trim()
+                .slice(0, 120),
+            });
+          }
+        }
+      }
+
+      if (newlyArrived.length > 0) {
+        const latest = newlyArrived[newlyArrived.length - 1];
+        const countTag = newlyArrived.length > 1 ? `（共 ${newlyArrived.length} 封）` : "";
+        const brand = getBrandAssets(undercoverRef.current);
+        playBellChime(soundEnabledRef.current);
+        toast(`✉️ 收到来自 ${latest.peerName} 的新站内信${countTag}：${latest.preview}`, "warn", {
+          onClick: () => openA2AThread(latest.threadId),
+          duration: 7000,
+        });
+        notifyDesktop(true, `✉️ ${latest.peerName} 发来新站内信${countTag}`, latest.preview, {
+          icon: brand.avatar,
+          tag: `a2a-${latest.id}`,
+          onClick: () => openA2AThread(latest.threadId),
+        });
+      }
+
       const sig = JSON.stringify(data);
       if (sig !== lastA2ASigRef.current) {
         lastA2ASigRef.current = sig;
         setA2AState(data);
       }
     } catch (_) {}
-  }, []);
+  }, [toast, openA2AThread]);
 
   useEffect(() => {
     refreshA2A();
-    const timer = setInterval(refreshA2A, a2aOpen ? 6000 : 20000);
+    const timer = setInterval(refreshA2A, a2aOpen ? 5000 : 10000);
     return () => clearInterval(timer);
   }, [a2aOpen, refreshA2A]);
 
@@ -1679,6 +1788,8 @@ export default function App() {
     reloadingUi,
     onToggleSound: handleToggleSound,
     onTestSound: () => playBellChime(true),
+    browserNotifPerm,
+    onRequestBrowserNotif: handleRequestBrowserNotif,
     onToggleTheme: handleToggleTheme,
     onChangeAgenticModel: handleChangeAgenticModel,
     onReloadUi: handleReloadUi,
@@ -1690,9 +1801,10 @@ export default function App() {
     onOpenStyleMirror: handleOpenStyleMirror,
     onOpenA2A: () => {
       refreshA2A();
+      setA2AInitialThreadId("");
       setA2AOpen(true);
     },
-    a2aUnreadCount: Number(a2aState?.unread_count || 0),
+    a2aUnreadCount,
     jumpAssistantSeq,
     onOpenPersona: handleOpenPersona,
     usageData,
@@ -1900,9 +2012,15 @@ export default function App() {
 
       <A2AMailModal
         open={a2aOpen}
-        onClose={() => setA2AOpen(false)}
+        onClose={() => {
+          setA2AOpen(false);
+          setA2AInitialThreadId("");
+        }}
+        initialThreadId={a2aInitialThreadId}
         a2aState={a2aState}
         onRefreshA2A={refreshA2A}
+        browserNotifPerm={browserNotifPerm}
+        onRequestBrowserNotif={handleRequestBrowserNotif}
         undercover={undercover}
         brandConfig={brandConfig}
         onHandoffToAssistant={(chatSnap) => {
@@ -1954,7 +2072,16 @@ export default function App() {
 
       <div className="toast-stack">
         {toasts.map((t) => (
-          <div key={t.id} className={`toast ${t.kind}`}>
+          <div
+            key={t.id}
+            className={`toast ${t.kind} ${t.onClick ? "is-clickable" : ""}`}
+            onClick={() => {
+              if (t.onClick) {
+                t.onClick();
+                setToasts((prev) => prev.filter((x) => x.id !== t.id));
+              }
+            }}
+          >
             {t.msg}
           </div>
         ))}
