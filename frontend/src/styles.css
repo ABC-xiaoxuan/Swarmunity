@@ -2614,9 +2614,6 @@ select:focus {
   width: auto;
   padding: 0 7px;
 }
-  gap: 4px;
-  flex-shrink: 0;
-}
 
 .m-icon-btn {
   appearance: none;
