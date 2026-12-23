@@ -1487,6 +1487,8 @@ select:focus {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior-y: contain;
+  overflow-anchor: none;
   -webkit-overflow-scrolling: touch;
   padding: 14px 20px 20px;
   display: flex;
@@ -1499,6 +1501,53 @@ select:focus {
   gap: 14px;
 }
 
+.older-turns-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.older-load-btn {
+  appearance: none;
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--text-soft);
+  border-radius: 999px;
+  padding: 5px 14px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+.older-load-btn:hover:not(:disabled) {
+  border-color: var(--amber-border);
+  color: var(--text);
+  background: var(--bg-card);
+}
+.older-load-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+.older-collapse-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: color 0.14s ease, border-color 0.14s ease;
+}
+.older-collapse-btn:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+.older-all-done {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
 .older-turns-box {
   border: 1px dashed var(--border-strong);
   border-radius: 10px;

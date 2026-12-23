@@ -80,7 +80,7 @@ export default function App() {
   const selectedWorkIdRef = useRef(null);
   const fetchingWorkRef = useRef(null);
   const pendingRefetchWorkRef = useRef(null);
-  const fullLoadedWorkIdRef = useRef(null);
+  const loadedLimitRef = useRef({ workId: null, limit: 16 });
   const lastFetchedCountRef = useRef(-1);
   const lastSnapCountRef = useRef(-1);
   const latestSnapRef = useRef(null);
@@ -129,20 +129,30 @@ export default function App() {
 
   const fetchSessionMessages = useCallback(async (workId, opts = {}) => {
     if (!workId) return;
-    const loadAll = Boolean(opts?.loadAll) || fullLoadedWorkIdRef.current === workId;
-    if (fetchingWorkRef.current === workId && !opts?.loadAll) {
+    const isLoadingOlder = Boolean(opts?.isLoadingOlder || opts?.loadAll);
+    const reqLimit =
+      typeof opts?.limit === "number"
+        ? opts.limit
+        : opts?.loadAll
+        ? 0
+        : loadedLimitRef.current.workId === workId
+        ? loadedLimitRef.current.limit
+        : 16;
+
+    if (fetchingWorkRef.current === workId && !isLoadingOlder) {
       pendingRefetchWorkRef.current = workId;
       return;
     }
     fetchingWorkRef.current = workId;
-    if (opts?.loadAll) setLoadingOlderMessages(true);
+    if (isLoadingOlder) setLoadingOlderMessages(true);
     try {
-      const qs = loadAll ? "" : "?limit=16";
+      const qs = reqLimit > 0 ? `?limit=${reqLimit}` : "";
       const detail = await api(`/api/managed/${encodeURIComponent(workId)}/messages${qs}`);
       if (selectedWorkIdRef.current !== workId) return;
-      if (loadAll || !detail.has_more) {
-        fullLoadedWorkIdRef.current = workId;
-      }
+      loadedLimitRef.current = {
+        workId,
+        limit: !detail.has_more ? 0 : reqLimit,
+      };
       lastFetchedCountRef.current = Number(detail.total_messages ?? (detail.messages || []).length);
       const snapItem = (latestSnapRef.current?.items || []).find((i) => i.work_id === workId);
       if (snapItem && typeof snapItem.message_count === "number") {
@@ -154,7 +164,7 @@ export default function App() {
         toast(`加载消息失败: ${err.message}`, "warn");
       }
     } finally {
-      if (opts?.loadAll) setLoadingOlderMessages(false);
+      if (isLoadingOlder) setLoadingOlderMessages(false);
       if (fetchingWorkRef.current === workId) fetchingWorkRef.current = null;
       if (pendingRefetchWorkRef.current === workId && selectedWorkIdRef.current === workId) {
         pendingRefetchWorkRef.current = null;
@@ -165,10 +175,13 @@ export default function App() {
     }
   }, [toast]);
 
-  const handleLoadOlderMessages = useCallback(() => {
+  const handleLoadOlderMessages = useCallback((requestedLimit) => {
     const wid = selectedWorkIdRef.current;
     if (!wid) return;
-    fetchSessionMessages(wid, { loadAll: true });
+    const cur = loadedLimitRef.current.workId === wid ? loadedLimitRef.current.limit : 16;
+    if (cur === 0) return;
+    const nextLimit = Math.max(cur + 12, Number(requestedLimit || 0));
+    fetchSessionMessages(wid, { limit: nextLimit, isLoadingOlder: true });
   }, [fetchSessionMessages]);
 
   const applySnapshot = useCallback(
@@ -575,7 +588,7 @@ export default function App() {
     setChatOpen(false);
     setSelectedWorkId(workId);
     setSessionDetail(null);
-    fullLoadedWorkIdRef.current = null;
+    loadedLimitRef.current = { workId, limit: 16 };
     setLoadingOlderMessages(false);
     lastFetchedCountRef.current = -1;
     const snapItem = (latestSnapRef.current?.items || []).find((i) => i.work_id === workId);
@@ -1712,7 +1725,7 @@ export default function App() {
     onCloseWork: () => {
       setSelectedWorkId(null);
       setSessionDetail(null);
-      fullLoadedWorkIdRef.current = null;
+      loadedLimitRef.current = { workId: null, limit: 16 };
       setLoadingOlderMessages(false);
     },
     onSendPrompt: handleSendPrompt,

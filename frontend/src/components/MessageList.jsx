@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { appUrl, fmtRelative } from "../api";
 import { renderMarkdown } from "../markdown";
 import { mediaRenderUrl } from "./ResultViewerModal";
@@ -311,6 +311,11 @@ export function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
   );
 }
 
+const HISTORY_REVEAL_STEP = 6;
+const INITIAL_REVEALED_OLDER = 4;
+const AUTO_LOAD_TOP_THRESHOLD_PX = 160;
+const AUTO_LOAD_COOLDOWN_MS = 320;
+
 export function MessageList({
   messages,
   hasMoreOlder = false,
@@ -332,10 +337,13 @@ export function MessageList({
   const nearBottomReportedRef = useRef(true);
   const didInitialScrollRef = useRef(false);
   const lastSignalRef = useRef(null);
-  const lastMsgKeyRef = useRef("");
-  const [showOlder, setShowOlder] = useState(false);
+  const lastTailKeyRef = useRef("");
+  const lastScrollTopRef = useRef(0);
+  const lastAutoLoadAtRef = useRef(0);
+  const scrollAnchorRef = useRef(null);
+  const [revealedOlderCount, setRevealedOlderCount] = useState(INITIAL_REVEALED_OLDER);
 
-  // Split into older turns + latest turn (so chat stays crisp & never endlessly long)
+  // Split into older turns + latest turn (open with recent few turns visible, seamlessly load earlier upward)
   const { olderMsgs, latestMsgs } = useMemo(() => {
     const list = messages || [];
     let lastUserIdx = -1;
@@ -351,6 +359,16 @@ export function MessageList({
     return { olderMsgs: [], latestMsgs: list };
   }, [messages]);
 
+  const visibleOlderMsgs = useMemo(
+    () => (revealedOlderCount > 0 ? olderMsgs.slice(-revealedOlderCount) : []),
+    [olderMsgs, revealedOlderCount]
+  );
+
+  const hiddenLoadedCount = Math.max(0, olderMsgs.length - visibleOlderMsgs.length);
+  const serverUnloadedCount = hasMoreOlder ? Math.max(0, totalMessages - (messages || []).length) : 0;
+  const remainingOlderCount = hiddenLoadedCount + serverUnloadedCount;
+  const nextChunkSize = Math.min(HISTORY_REVEAL_STEP, remainingOlderCount);
+
   // Reset scroll tracking ONLY when switching to a different session
   useEffect(() => {
     if (lastSignalRef.current !== scrollSignal) {
@@ -359,10 +377,62 @@ export function MessageList({
       stickToBottomRef.current = true;
       nearBottomReportedRef.current = true;
       onNearBottomChange?.(true);
-      lastMsgKeyRef.current = "";
-      setShowOlder(false);
+      lastTailKeyRef.current = "";
+      lastScrollTopRef.current = 0;
+      lastAutoLoadAtRef.current = 0;
+      scrollAnchorRef.current = null;
+      setRevealedOlderCount(INITIAL_REVEALED_OLDER);
     }
   }, [scrollSignal, onNearBottomChange]);
+
+  // Pixel-accurate scroll anchoring when older messages are prepended (runs synchronously before paint!)
+  useLayoutEffect(() => {
+    const anchor = scrollAnchorRef.current;
+    const el = scrollerRef.current;
+    if (!anchor || !el) return;
+    if (Date.now() - anchor.ts > 15000) {
+      scrollAnchorRef.current = null;
+      return;
+    }
+    const curVisibleCount = visibleOlderMsgs.length + latestMsgs.length;
+    if (curVisibleCount <= anchor.prevVisibleCount) return;
+
+    const delta = el.scrollHeight - anchor.prevScrollHeight;
+    if (delta > 0) {
+      // Auto-load keeps exact pixel lock for seamless scrolling; manual click at top gives a tiny 36px peek
+      const peek = !anchor.auto && anchor.prevScrollTop < 24 ? Math.min(36, delta) : 0;
+      const nextTop = Math.max(0, anchor.prevScrollTop + delta - peek);
+      el.scrollTop = nextTop;
+      lastScrollTopRef.current = nextTop;
+    }
+    scrollAnchorRef.current = null;
+  }, [visibleOlderMsgs.length, latestMsgs.length]);
+
+  const handleLoadMoreOlder = (opts = {}) => {
+    if (remainingOlderCount <= 0) return;
+    const isAuto = Boolean(opts?.auto);
+    const needServerNow = revealedOlderCount + HISTORY_REVEAL_STEP > olderMsgs.length && hasMoreOlder;
+    if (needServerNow && loadingOlder) return;
+
+    const el = scrollerRef.current;
+    if (el) {
+      scrollAnchorRef.current = {
+        prevScrollHeight: el.scrollHeight,
+        prevScrollTop: el.scrollTop,
+        prevVisibleCount: visibleOlderMsgs.length + latestMsgs.length,
+        auto: isAuto,
+        ts: Date.now(),
+      };
+    }
+    stickToBottomRef.current = false;
+    const targetReveal = revealedOlderCount + HISTORY_REVEAL_STEP;
+    setRevealedOlderCount(targetReveal);
+
+    // Proactively prefetch next small batch from server 1 step ahead so upward scrolling feels instant (0ms)
+    if (hasMoreOlder && !loadingOlder && targetReveal + HISTORY_REVEAL_STEP > olderMsgs.length) {
+      onLoadOlder?.(targetReveal + latestMsgs.length + HISTORY_REVEAL_STEP * 2);
+    }
+  };
 
   // Imperative jump-to-bottom trigger (e.g. mobile floating "↓ 回复" pill)
   useEffect(() => {
@@ -378,7 +448,11 @@ export function MessageList({
   const handleScroll = () => {
     const el = scrollerRef.current;
     if (!el) return;
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const curTop = el.scrollTop;
+    const prevTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = curTop;
+
+    const distFromBottom = el.scrollHeight - curTop - el.clientHeight;
     const isScrollable = el.scrollHeight > el.clientHeight + 80;
     stickToBottomRef.current = distFromBottom < 64;
 
@@ -394,6 +468,20 @@ export function MessageList({
         onNearBottomChange(nextNear);
       }
     }
+
+    // Auto-load older messages smoothly BEFORE hitting scrollTop === 0 (avoids mobile pull-to-refresh!)
+    const scrollingUp = curTop < prevTop;
+    if (
+      didInitialScrollRef.current &&
+      scrollingUp &&
+      curTop <= AUTO_LOAD_TOP_THRESHOLD_PX &&
+      remainingOlderCount > 0 &&
+      !scrollAnchorRef.current &&
+      Date.now() - lastAutoLoadAtRef.current >= AUTO_LOAD_COOLDOWN_MS
+    ) {
+      lastAutoLoadAtRef.current = Date.now();
+      handleLoadMoreOlder({ auto: true });
+    }
   };
 
   useEffect(() => {
@@ -402,16 +490,19 @@ export function MessageList({
     if (!el || list.length === 0) return;
 
     const last = list[list.length - 1];
-    const msgKey = `${list.length}:${last?.id || ""}:${(last?.text || "").length}:${last?.streaming ? 1 : 0}`;
+    // Track ONLY the tail message so prepending older history at the head NEVER yanks scroll back to bottom
+    const tailKey = `${last?.id || ""}:${(last?.text || "").length}:${last?.streaming ? 1 : 0}:${(last?.progress_logs || []).length}:${(last?.tools || []).length}`;
     const isInitialLoad = !didInitialScrollRef.current;
-    const contentChanged = msgKey !== lastMsgKeyRef.current;
-    lastMsgKeyRef.current = msgKey;
+    const tailChanged = tailKey !== lastTailKeyRef.current;
+    lastTailKeyRef.current = tailKey;
 
     if (isInitialLoad) {
       didInitialScrollRef.current = true;
       requestAnimationFrame(() => {
         if (scrollerRef.current) {
-          scrollerRef.current.scrollTop = scrollerRef.current.scrollHeight;
+          const top = scrollerRef.current.scrollHeight;
+          scrollerRef.current.scrollTop = top;
+          lastScrollTopRef.current = scrollerRef.current.scrollTop;
           stickToBottomRef.current = true;
           nearBottomReportedRef.current = true;
           onNearBottomChange?.(true);
@@ -421,10 +512,11 @@ export function MessageList({
     }
 
     // Only follow new output if the user is ALREADY at the bottom; never fight upward scrolling!
-    if (contentChanged && stickToBottomRef.current) {
+    if (tailChanged && stickToBottomRef.current && !scrollAnchorRef.current) {
       requestAnimationFrame(() => {
-        if (scrollerRef.current && stickToBottomRef.current) {
+        if (scrollerRef.current && stickToBottomRef.current && !scrollAnchorRef.current) {
           scrollerRef.current.scrollTop = scrollerRef.current.scrollHeight;
+          lastScrollTopRef.current = scrollerRef.current.scrollTop;
         }
       });
     }
@@ -476,36 +568,32 @@ export function MessageList({
         <div className="empty-state">{emptyText || "新会话已就绪，直接在下方输入消息开始对话。"}</div>
       ) : (
         <div className="session-messages">
-          {(olderMsgs.length > 0 || hasMoreOlder) && (
-            <details
-              className="older-turns-box"
-              open={showOlder}
-              onToggle={(e) => {
-                const nextOpen = e.currentTarget.open;
-                setShowOlder(nextOpen);
-                if (nextOpen && hasMoreOlder && !loadingOlder) {
-                  onLoadOlder?.();
-                }
-              }}
-            >
-              <summary className="older-turns-summary">
-                {hasMoreOlder
-                  ? `📜 展开按需加载更早的 ${Math.max(olderMsgs.length, Math.max(0, totalMessages - latestMsgs.length))} 条历史（当前仅载入最近 ${messages.length} 条）`
-                  : `📜 展开查看更早的 ${Math.max(olderMsgs.length, Math.max(0, totalMessages - latestMsgs.length))} 条历史对话`}
-                {loadingOlder ? " · 加载中…" : ""}
-              </summary>
-              <div className="older-turns-list">
-                {loadingOlder && (
-                  <div className="muted-sm" style={{ padding: "8px 4px", textAlign: "center" }}>
-                    正在加载更早历史…
-                  </div>
-                )}
-                {olderMsgs.map((m, idx) => (
-                  <SingleMessage key={m.id || `old-${idx}`} msg={m} onCopyText={onCopyText} onPreviewMedia={onPreviewMedia} />
-                ))}
-              </div>
-            </details>
+          {(remainingOlderCount > 0 || visibleOlderMsgs.length > INITIAL_REVEALED_OLDER) && (
+            <div className="older-turns-bar">
+              {remainingOlderCount > 0 ? (
+                <button
+                  type="button"
+                  className="older-load-btn"
+                  disabled={loadingOlder && hiddenLoadedCount === 0}
+                  onClick={() => handleLoadMoreOlder({ auto: false })}
+                >
+                  {loadingOlder && hiddenLoadedCount === 0
+                    ? "正在加载更早历史…"
+                    : `↑ 上滑自动加载更早 ${nextChunkSize} 条（还有 ${remainingOlderCount} 条）`}
+                </button>
+              ) : (
+                <span className="older-all-done">已到最早一条历史对话</span>
+              )}
+            </div>
           )}
+          {visibleOlderMsgs.map((m, idx) => (
+            <SingleMessage
+              key={m.id || `old-${m.created_at || ""}-${m.role}-${visibleOlderMsgs.length - idx}`}
+              msg={m}
+              onCopyText={onCopyText}
+              onPreviewMedia={onPreviewMedia}
+            />
+          ))}
           {latestMsgs.map((m, idx) => (
             <SingleMessage key={m.id || `cur-${idx}`} msg={m} onCopyText={onCopyText} onPreviewMedia={onPreviewMedia} />
           ))}
