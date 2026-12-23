@@ -1779,10 +1779,15 @@ export default function App() {
     }
   };
 
+  const appVersion = String(
+    healthInfo?.release_version || (healthInfo?.version ? `v${healthInfo.version}` : "")
+  ).trim();
+
   const sharedProps = {
     snapshot,
     connected,
     remoteMode,
+    appVersion,
     syncText,
     soundEnabled,
     theme,

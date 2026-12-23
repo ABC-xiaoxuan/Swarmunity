@@ -889,11 +889,21 @@ async def health():
             daemon_info = r.json()
     except Exception:
         pass
+    release_version = ""
+    try:
+        rf = BASE_DIR / "release_info.json"
+        if rf.is_file():
+            rdata = json.loads(rf.read_text(encoding="utf-8"))
+            if isinstance(rdata, dict):
+                release_version = str(rdata.get("version") or "").strip()
+    except Exception:
+        pass
     return {
         "status": "ok",
         "role": "ui_server",
         "ui_pid": os.getpid(),
         "version": __version__,
+        "release_version": release_version,
         "daemon_url": _get_daemon_url(),
         "daemon_ok": daemon_ok,
         "daemon": daemon_info,

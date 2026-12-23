@@ -132,6 +132,7 @@ export function DesktopApp({
   snapshot,
   connected,
   remoteMode,
+  appVersion,
   syncText,
   soundEnabled,
   theme,
@@ -525,6 +526,16 @@ export function DesktopApp({
           </a>
           <div className="brand-inline">
             <span className="brand-name">{brand.name}</span>
+            {appVersion && (
+              <button
+                type="button"
+                className="brand-ver-pill"
+                onClick={onOpenSettings}
+                title={`当前版本 ${appVersion}（点击打开设置 / 检查更新）`}
+              >
+                {appVersion}
+              </button>
+            )}
             <span className={`conn-dot ${connected ? "online" : ""}`} title={connected ? "SSE 实时连接正常" : "连接断开"} />
             <span className="brand-status-inline">{syncText}</span>
           </div>

@@ -24,6 +24,7 @@ export function MobileApp({
   snapshot,
   connected,
   remoteMode,
+  appVersion,
   syncText,
   theme,
   undercover,
@@ -1175,6 +1176,16 @@ export function MobileApp({
             <div className="m-brand-name">
               <span>{brand.name}</span>
               <span className={`conn-dot ${connected ? "online" : ""}`} />
+              {appVersion && (
+                <button
+                  type="button"
+                  className="brand-ver-pill"
+                  onClick={onOpenSettings}
+                  title={`当前版本 ${appVersion}（点击打开设置）`}
+                >
+                  {appVersion}
+                </button>
+              )}
             </div>
             <div className="m-brand-sub">{syncText}</div>
           </div>

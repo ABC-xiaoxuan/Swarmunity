@@ -6738,3 +6738,23 @@ select:focus {
   color: #c6b3ff;
   background: rgba(131, 91, 221, 0.12);
 }
+
+.brand-ver-pill {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  border-radius: 999px;
+  padding: 1px 6px;
+  font-size: 10.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: color 0.14s ease, border-color 0.14s ease;
+}
+.brand-ver-pill:hover {
+  color: var(--text);
+  border-color: var(--amber-border);
+}
