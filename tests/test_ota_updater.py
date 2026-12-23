@@ -129,3 +129,117 @@ def test_swap_preserves_data_and_detects_frontend_vs_backend_change(tmp_path: Pa
     assert res2["backend_changed"] is True
     assert (target / "zhongling" / "ui_server.py").read_text(encoding="utf-8") == "VER = 2\n"
     assert read_local_release_info(target)["version"] == "2026.12.20-1405"
+
+
+def test_daemon_health_returns_503_immediately_when_shutting_down(monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+    from fastapi.responses import JSONResponse
+
+    from zhongling import daemon
+
+    # Prevent _exit_soon from actually shutting down backends or sending SIGTERM to pytest
+    killed_evt = daemon.threading.Event()
+    monkeypatch.setattr(daemon.os, "kill", lambda pid, sig: killed_evt.set())
+    monkeypatch.setattr(daemon.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(daemon.daemon_runtime.swarm, "shutdown", lambda: None)
+    monkeypatch.setattr(daemon.daemon_runtime.codex, "shutdown", lambda: None)
+    monkeypatch.setattr(daemon.daemon_runtime.opencode, "shutdown", lambda: None)
+    daemon.daemon_runtime.shutting_down = False
+    try:
+        r_ok = asyncio.run(daemon.daemon_health())
+        assert isinstance(r_ok, dict)
+        assert r_ok["status"] == "ok"
+        assert r_ok["shutting_down"] is False
+
+        r_shut = asyncio.run(daemon.daemon_shutdown())
+        assert r_shut["shutting_down"] is True
+
+        r_after = asyncio.run(daemon.daemon_health())
+        assert isinstance(r_after, JSONResponse)
+        assert r_after.status_code == 503
+        body = json.loads(r_after.body.decode("utf-8"))
+        assert body["shutting_down"] is True
+        assert body["status"] == "shutting_down"
+        assert killed_evt.wait(timeout=2.0)
+    finally:
+        daemon.daemon_runtime.shutting_down = False
+
+
+def test_run_check_daemon_rejects_shutting_down_and_waits_before_respawn(monkeypatch: pytest.MonkeyPatch):
+    import run as zl_run
+
+    # 1. _check_daemon must reject 503 AND any payload marked shutting_down
+    monkeypatch.setattr(zl_run, "_probe_daemon_health", lambda _url: (503, {"pid": 111, "shutting_down": True}))
+    assert zl_run._check_daemon("http://127.0.0.1:3722") is None
+
+    monkeypatch.setattr(zl_run, "_probe_daemon_health", lambda _url: (200, {"pid": 111, "shutting_down": True}))
+    assert zl_run._check_daemon("http://127.0.0.1:3722") is None
+
+    monkeypatch.setattr(zl_run, "_probe_daemon_health", lambda _url: (200, {"pid": 222, "status": "ok", "shutting_down": False}))
+    assert zl_run._check_daemon("http://127.0.0.1:3722")["pid"] == 222
+
+    # 2. _ensure_daemon_running MUST wait for shutting-down daemon to exit BEFORE spawning fresh daemon
+    events: list[str] = []
+    probe_calls = {"n": 0}
+
+    def fake_probe(_url: str):
+        probe_calls["n"] += 1
+        if probe_calls["n"] == 1:
+            return (503, {"pid": 111, "status": "shutting_down", "shutting_down": True})
+        return (200, {"pid": 333, "status": "ok", "shutting_down": False})
+
+    def fake_wait(host: str, port: int, old_pid=None, timeout_sec: float = 10.0) -> bool:
+        events.append(f"wait:{old_pid}")
+        return True
+
+    def fake_popen(*args, **kwargs):
+        events.append("popen")
+        return None
+
+    monkeypatch.setattr(zl_run, "_probe_daemon_health", fake_probe)
+    monkeypatch.setattr(zl_run, "_wait_for_daemon_exit", fake_wait)
+    monkeypatch.setattr(zl_run, "_find_port_listener_pids", lambda _ports: set())
+    monkeypatch.setattr(zl_run.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(zl_run.time, "sleep", lambda _s: None)
+
+    info = zl_run._ensure_daemon_running("127.0.0.1", 3722)
+    assert info["pid"] == 333
+    assert events == ["wait:111", "popen"]
+
+
+def test_ui_server_wait_for_daemon_shutdown_polls_until_gone(monkeypatch: pytest.MonkeyPatch):
+    from zhongling import ui_server
+
+    state = {"pid_polls": 0, "http_polls": 0}
+
+    def fake_pid_running(_pid: int) -> bool:
+        state["pid_polls"] += 1
+        return state["pid_polls"] <= 2
+
+    class _FakeResp:
+        status_code = 503
+
+    class _FakeClient:
+        def __init__(self, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, _url: str):
+            state["http_polls"] += 1
+            if state["http_polls"] <= 2:
+                return _FakeResp()
+            raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(ui_server, "_is_pid_running", fake_pid_running)
+    monkeypatch.setattr(ui_server.httpx, "Client", _FakeClient)
+    monkeypatch.setattr(ui_server.time, "sleep", lambda _s: None)
+
+    ok = ui_server._wait_for_daemon_shutdown("http://127.0.0.1:3722", old_pid=99999, timeout_sec=5.0)
+    assert ok is True
+    assert state["pid_polls"] == 3
+    assert state["http_polls"] == 3

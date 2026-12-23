@@ -28,7 +28,7 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import __version__
@@ -168,6 +168,8 @@ class DaemonRuntime:
     def __init__(self) -> None:
         ensure_data_dirs()
         self.started_at = _utc_now_iso()
+        self.shutting_down: bool = False
+        self._shutdown_lock = threading.Lock()
         self.store = ManagedStore()
         self.loop: asyncio.AbstractEventLoop | None = None
         self.subscribers: set[asyncio.Queue[str]] = set()
@@ -372,6 +374,7 @@ class DaemonRuntime:
         self.loop = asyncio.get_running_loop()
 
     async def stop(self) -> None:
+        self.shutting_down = True
         await asyncio.to_thread(self.swarm.shutdown)
         await asyncio.to_thread(self.codex.shutdown)
         await asyncio.to_thread(self.opencode.shutdown)
@@ -394,8 +397,9 @@ app = FastAPI(title="钟灵 Swarm Daemon", version=__version__, lifespan=lifespa
 
 @app.get("/daemon/health")
 async def daemon_health():
-    return {
-        "status": "ok",
+    payload = {
+        "status": "shutting_down" if daemon_runtime.shutting_down else "ok",
+        "shutting_down": bool(daemon_runtime.shutting_down),
         "role": "swarm_daemon",
         "pid": os.getpid(),
         "started_at": daemon_runtime.started_at,
@@ -407,17 +411,33 @@ async def daemon_health():
         "opencode_pid": daemon_runtime.opencode.get_acp_pid(),
         "managed_count": len(daemon_runtime.store.list_managed()),
     }
+    if daemon_runtime.shutting_down:
+        return JSONResponse(status_code=503, content=payload)
+    return payload
 
 
 @app.post("/daemon/shutdown")
 async def daemon_shutdown():
     """Gracefully shut down Swarm Daemon and all its ACP workers."""
-    def _exit_soon() -> None:
-        time.sleep(0.25)
-        daemon_runtime.swarm.shutdown()
-        os.kill(os.getpid(), signal.SIGTERM)
+    with daemon_runtime._shutdown_lock:
+        already_stopping = daemon_runtime.shutting_down
+        daemon_runtime.shutting_down = True
 
-    threading.Thread(target=_exit_soon, daemon=True).start()
+    if not already_stopping:
+        def _exit_soon() -> None:
+            time.sleep(0.25)
+            for fn in (
+                daemon_runtime.swarm.shutdown,
+                daemon_runtime.codex.shutdown,
+                daemon_runtime.opencode.shutdown,
+            ):
+                try:
+                    fn()
+                except Exception:
+                    pass
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        threading.Thread(target=_exit_soon, daemon=True).start()
     return {"shutting_down": True, "pid": os.getpid()}
 
 

@@ -25,23 +25,68 @@ from zhongling.config import (
 )
 
 
-def _check_daemon(daemon_url: str) -> dict | None:
+def _probe_daemon_health(daemon_url: str) -> tuple[int | None, dict | None]:
     try:
         with httpx.Client(trust_env=False, timeout=1.2) as c:
             r = c.get(f"{daemon_url}/daemon/health")
-            if r.status_code == 200:
-                return r.json()
+            try:
+                data = r.json()
+            except Exception:
+                data = None
+            return r.status_code, data if isinstance(data, dict) else None
     except Exception:
-        pass
+        return None, None
+
+
+def _check_daemon(daemon_url: str) -> dict | None:
+    status, data = _probe_daemon_health(daemon_url)
+    if status == 200 and isinstance(data, dict):
+        if data.get("shutting_down") or str(data.get("status") or "").lower() == "shutting_down":
+            return None
+        return data
     return None
+
+
+def _is_pid_running(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        proc = psutil.Process(int(pid))
+        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
+        return False
+
+
+def _wait_for_daemon_exit(host: str, port: int, old_pid: int | None = None, timeout_sec: float = 10.0) -> bool:
+    """Wait until any shutting-down/old daemon on `port` has fully exited and released its listening socket."""
+    url = f"http://{host}:{port}"
+    deadline = time.monotonic() + max(0.5, float(timeout_sec))
+    while time.monotonic() < deadline:
+        pid_alive = _is_pid_running(old_pid)
+        status, _ = _probe_daemon_health(url)
+        listeners = _find_port_listener_pids((port,))
+        if not pid_alive and status is None and not listeners:
+            return True
+        time.sleep(0.2)
+    return False
 
 
 def _ensure_daemon_running(host: str, port: int) -> dict:
     url = f"http://{host}:{port}"
-    info = _check_daemon(url)
-    if info:
-        print(f"  ✓ 复用底层 Swarm Daemon (PID {info.get('pid')}) -> {url}")
-        return info
+    status, data = _probe_daemon_health(url)
+    if status == 200 and isinstance(data, dict) and not data.get("shutting_down") and str(data.get("status") or "").lower() != "shutting_down":
+        print(f"  ✓ 复用底层 Swarm Daemon (PID {data.get('pid')}) -> {url}")
+        return data
+
+    # If an old daemon is mid-shutdown (503 / shutting_down) or still releasing the port,
+    # wait for it to fully exit before spawning a new daemon so we don't hit EADDRINUSE.
+    old_pid = int(data.get("pid") or 0) or None if isinstance(data, dict) else None
+    if status is not None or _find_port_listener_pids((port,)):
+        print(f"  ⏳ 检测到旧 Swarm Daemon 正在退出（端口 {port}），等待释放后拉起新进程...", flush=True)
+        if not _wait_for_daemon_exit(host, port, old_pid=old_pid, timeout_sec=10.0):
+            print(f"  ⚠️ 旧 Swarm Daemon 超时未退出，清理端口 {port} 残留监听...", flush=True)
+            _kill_port_listeners((port,))
+            _wait_for_daemon_exit(host, port, old_pid=old_pid, timeout_sec=3.0)
 
     ensure_data_dirs()
     log_path = DATA_DIR / "daemon.log"
@@ -308,7 +353,11 @@ def main() -> None:
                 time.sleep(0.25)
                 continue
             if rc == ota_full_restart_code:
-                print("\n  🚀 OTA 更新完成，正在拉起新版钟灵全套服务...\n", flush=True)
+                print("\n  🚀 OTA 更新完成，正在等待旧 Swarm Daemon 完全退出后拉起新版服务...\n", flush=True)
+                if not _wait_for_daemon_exit(args.daemon_host, args.daemon_port, timeout_sec=10.0):
+                    print(f"  ⚠️ 旧 Swarm Daemon 超过 10s 未退出，清理端口 {args.daemon_port} 后重启...", flush=True)
+                    _kill_port_listeners((args.daemon_port,))
+                    _wait_for_daemon_exit(args.daemon_host, args.daemon_port, timeout_sec=3.0)
                 should_reexec = not bool(os.environ.get("INVOCATION_ID"))
                 break
             break

@@ -196,8 +196,11 @@ def _default_restart_daemon(daemon_url: str) -> tuple[int | None, int]:
             try:
                 hr = client.get(f"{daemon_url}/daemon/health")
                 if hr.status_code == 200:
-                    new_pid = int(hr.json().get("pid") or 0)
-                    if new_pid:
+                    hdata = hr.json()
+                    if hdata.get("shutting_down") or str(hdata.get("status") or "").lower() == "shutting_down":
+                        continue
+                    new_pid = int(hdata.get("pid") or 0)
+                    if new_pid and new_pid != old_pid:
                         restarted_pair = (old_pid, new_pid)
                         break
             except Exception:

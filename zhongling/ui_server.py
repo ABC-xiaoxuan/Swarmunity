@@ -650,17 +650,51 @@ def _is_node_idle_for_ota() -> tuple[bool, str]:
     return True, ""
 
 
+def _is_pid_running(pid: int) -> bool:
+    try:
+        import psutil
+
+        proc = psutil.Process(pid)
+        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+    except Exception:
+        return False
+
+
+def _wait_for_daemon_shutdown(daemon_url: str, old_pid: int | None = None, timeout_sec: float = 10.0) -> bool:
+    """Wait until the shutting-down daemon PID has exited and /daemon/health is unreachable."""
+    deadline = time.monotonic() + max(0.5, float(timeout_sec))
+    while time.monotonic() < deadline:
+        pid_alive = _is_pid_running(old_pid) if old_pid else False
+        http_alive = False
+        try:
+            with httpx.Client(timeout=1.0, trust_env=False) as c:
+                c.get(f"{daemon_url}/daemon/health")
+                http_alive = True
+        except Exception:
+            http_alive = False
+        if not pid_alive and not http_alive:
+            return True
+        time.sleep(0.2)
+    return False
+
+
 def _schedule_ota_full_restart() -> None:
-    """Gracefully shut down daemon and exit UI with code 76 so run.py/systemd respawns fresh code."""
+    """Gracefully shut down daemon, wait for it to exit, then exit UI with code 76 so run.py/systemd respawns fresh code."""
     time.sleep(0.8)
     if os.environ.get("ZHONGLING_UI_SUPERVISED") != "1":
         return
+    daemon_url = _get_daemon_url()
+    old_pid: int | None = None
     try:
         with httpx.Client(timeout=3.0, trust_env=False) as c:
-            c.post(f"{_get_daemon_url()}/daemon/shutdown")
+            r = c.post(f"{daemon_url}/daemon/shutdown")
+            if r.status_code == 200:
+                raw_pid = r.json().get("pid")
+                if raw_pid:
+                    old_pid = int(raw_pid)
     except Exception:
         pass
-    time.sleep(0.5)
+    _wait_for_daemon_shutdown(daemon_url, old_pid=old_pid, timeout_sec=10.0)
     os._exit(OTA_FULL_RESTART_CODE)
 
 
