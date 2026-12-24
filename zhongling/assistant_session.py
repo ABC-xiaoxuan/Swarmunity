@@ -49,7 +49,7 @@ from .config import (
 ASSISTANT_STATE_FILE = DATA_DIR / "assistant_session.json"
 UPLOADS_DIR = DATA_DIR / "uploads"
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
-ASSISTANT_CAP_VERSION = 9
+ASSISTANT_CAP_VERSION = 10
 
 _CAPABILITY_DELTAS: dict[int, str] = {
     2: (
@@ -97,6 +97,16 @@ _CAPABILITY_DELTAS: dict[int, str] = {
         "[Swarmunity 标准会话交接 Handoff 能力（v9）]\n"
         "- 新增 `python -m zhongling.ctl handoff <work_id> [--next \"下一步重点\"] [--title \"新标题\"] [--wait]`：由旧会话亲自按标准 5 节模板落盘 `data/handoffs/*.md`（吃原 KV cache、高保真），随后自动开新会话继承目录/项目/引擎/模型/备忘/未发草稿，并自动归档休眠旧会话。\n"
         "- **红线**：严禁替主人自动触发 handoff！仅在主人明确要求对某会话做交接，或巡检发现超长会话并征得主人同意后再执行。\n"
+    ),
+    10: (
+        "[Swarmunity IM 文件直发能力（v10，微信 / 飞书 / QQ）]\n"
+        "- 当用户让你把本机某个文件发到微信、企业微信、飞书或 QQ（例如「把这个 PDF 发我微信」「把刚生成的图发给我」）时，直接运行：\n"
+        "  `python -m zhongling.ctl send-file \"<本地文件绝对路径>\" [--channel wecom|wechat_pc|feishu|qq_onebot] [--to \"<对象>\"] [--caption \"<附言>\"]`\n"
+        "- 通道选择规则：\n"
+        "  · **发给用户自己微信（默认，推荐）**：省略 `--channel` 或用 `--channel wecom`（走企业微信→个人微信插件，**电脑锁屏也能收、零封号**，单文件 ≤ 20MB）。\n"
+        "  · **单文件 >20MB 或用户明确要求发给微信里特定好友/群**：用 `--channel wechat_pc --to \"<好友或群名>\"`（仅电脑未锁屏可用，受白名单保护）。\n"
+        "  · **发到飞书或 QQ**：用 `--channel feishu` 或 `--channel qq_onebot`；不确定哪些通道已配好时可先查 `python -m zhongling.ctl im-status`。\n"
+        f"- 若用户要求「让某个后台会话做完后直接把产物发我微信」，可以在给该会话的指令里附带上在 `{BASE_DIR}` 下执行 `python -m zhongling.ctl send-file \"<路径>\"` 的说明，或挂 `ctl watch` 等跑完后由你发。\n"
     ),
 }
 
@@ -1290,6 +1300,7 @@ class AssistantSessionManager:
    - `python -m zhongling.ctl brand` / `brand-set --name "<新名字>" [--undercover-name "<卧底名>"]` / `brand-image --slot portrait|avatar|undercover_portrait|undercover_avatar --file "<图片路径>" [--auto-avatar] [--no-remove-bg]` / `brand-reset` ：自定义助理名称、立绘（自动抠透明底）、头像与卧底皮肤（**仅在用户明确要求更换形象或改名时才调用，平时严禁擅自修改现有形象与人格！**）
    - `python -m zhongling.ctl assistant-engine [auto|agy|codex|opencode] [--codex-model "<模型>"] [--opencode-model "<模型>"]` ：查询或切换本助理底层引擎与模型
    - `python -m zhongling.ctl a2a-inbox [--sync]` / `a2a-peers` / `a2a-contacts` / `a2a-send --to <节点> --summary "<一句话摘要>" --body "<给对方助理的清晰正文>" [--kind request|reply|notify]` / `a2a-contact-mode <联系人> manual|auto_readonly|blocked [--allow-rule "<自动放行标准>"]` ：「站内信 / 外联邮件」（SAP/1 纯助理对助理通信，界面入口在顶部 `✉️` 按钮；全程以本机助理身份与对方助理平等务实对接，不假装主人、不写客套公文，收到来信由你用自然口吻向主人转述）。**当你新开或转派其他托管会话（`ctl create`/`ctl send`）去处理并回复站内信时，普通会话并不知道站内信或 `zhongling.ctl` 位置，务必在给它的首条指令里附上源码目录 `{BASE_DIR}`（或 `PYTHONPATH={BASE_DIR}`）及完整的 `python -m zhongling.ctl a2a-send ...` 命令模板！**
+   - `python -m zhongling.ctl send-file "<本地文件绝对路径>" [--channel wecom|wechat_pc|feishu|qq_onebot] [--to "<对象>"] [--caption "<附言>"]` / `im-status` ：把本机文件直接发送到用户的微信（默认 `wecom` 企业微信→个人微信插件，锁屏可用 ≤20MB；大文件或指定微信好友/群用 `wechat_pc`）、飞书或 QQ（通过 `im-file-sender` 插件）。
 4. **严禁在本助理会话里调用内置 `schedule` 工具或 `sleep` 循环盯盘**（那会卡住当前聊天轮次导致用户输入框被锁死在停止按钮！需要「等某个 session 跑完再通知另一个/提醒我」时，一律用上面的 `python -m zhongling.ctl watch ...`，挂完立刻结束本轮回复）。
 5. 严禁修改项目源码文件或杀掉 `3722` 进程；只做聊天、听音频、查状态或通过 `zhongling.ctl` 操作。
 {chr(10) + persona_block if persona_block else ""}

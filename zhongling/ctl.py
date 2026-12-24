@@ -552,6 +552,49 @@ def _cmd_a2a(args: argparse.Namespace) -> None:
         return
 
 
+def _cmd_im(args: argparse.Namespace) -> None:
+    if args.cmd == "im-status":
+        data = _req("GET", "/api/plugin-api/im-file-sender/config", timeout=15.0)
+        cfg = data.get("config") or {}
+        summary = {
+            "ok": True,
+            "default_channel": cfg.get("default_channel", "wecom"),
+            "wechat_pc_detected": bool(data.get("wechat_pc_detected")),
+            "channels": {
+                "wecom": {
+                    "configured": bool((cfg.get("wecom") or {}).get("corp_id") and (cfg.get("wecom") or {}).get("has_corp_secret")),
+                    "default_touser": (cfg.get("wecom") or {}).get("default_touser") or "@all",
+                },
+                "wechat_pc": {
+                    "enabled": bool((cfg.get("wechat_pc") or {}).get("enabled", True)),
+                    "default_target": (cfg.get("wechat_pc") or {}).get("default_target") or "文件传输助手",
+                    "allowed_targets": (cfg.get("wechat_pc") or {}).get("allowed_targets") or [],
+                },
+                "feishu": {
+                    "configured": bool((cfg.get("feishu") or {}).get("app_id") and (cfg.get("feishu") or {}).get("has_app_secret")),
+                    "default_receive_id": (cfg.get("feishu") or {}).get("default_receive_id") or "",
+                },
+                "qq_onebot": {
+                    "configured": bool((cfg.get("qq_onebot") or {}).get("enabled") and (cfg.get("qq_onebot") or {}).get("api_base")),
+                    "default_target_id": (cfg.get("qq_onebot") or {}).get("default_target_id") or "",
+                },
+            },
+        }
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return
+
+    file_path = str(Path(args.file_path).expanduser().resolve())
+    payload: dict[str, Any] = {
+        "file_path": file_path,
+        "channel": (args.channel or "").strip(),
+        "target": (args.to or "").strip(),
+        "target_type": (args.target_type or "").strip(),
+        "caption": (args.caption or "").strip(),
+    }
+    res = _req("POST", "/api/plugin-api/im-file-sender/send", payload, timeout=90.0)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         try:
@@ -754,6 +797,16 @@ def main() -> None:
     ad = sub.add_parser("a2a-draft")
     ad.add_argument("msg_id")
     ad.set_defaults(func=_cmd_a2a)
+
+    sf = sub.add_parser("send-file", help="Send a local file to WeChat / Feishu / QQ via im-file-sender plugin")
+    sf.add_argument("file_path", help="Local file path to send")
+    sf.add_argument("--channel", choices=["wecom", "wechat_pc", "feishu", "qq_onebot"], default="")
+    sf.add_argument("--to", default="", help="Optional target override (UserID / chat_id / QQ / WeChat contact)")
+    sf.add_argument("--target-type", dest="target_type", default="", help="Optional target type for feishu/qq_onebot")
+    sf.add_argument("--caption", default="", help="Optional accompanying text note")
+    sf.set_defaults(func=_cmd_im)
+
+    sub.add_parser("im-status", help="Check configured IM file-sender plugin channels").set_defaults(func=_cmd_im)
 
     args = p.parse_args()
     try:
