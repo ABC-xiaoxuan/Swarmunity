@@ -39,6 +39,9 @@ from .models import DashboardSnapshot, ManagedWorkSnapshot, WorkState
 from .store import ManagedStore
 from .swarm import KiroSwarmBackend, OpenCodeSwarmBackend, SwarmManager, discover_existing_sessions, preview_agy_session
 
+AWAKE_SNAPSHOT_FILE = DATA_DIR / "last_awake_sessions.json"
+MAX_AUTO_WAKE_SESSIONS = 24
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -171,6 +174,11 @@ class DaemonRuntime:
         self.started_at = _utc_now_iso()
         self.shutting_down: bool = False
         self._shutdown_lock = threading.Lock()
+        self.awake_snapshot_path: Path = AWAKE_SNAPSHOT_FILE
+        self._last_saved_awake: tuple[str, ...] | None = None
+        self._restoring_awake: bool = False
+        self._restore_pending: list[str] = []
+        self._restore_task: asyncio.Task[None] | None = None
         self.store = ManagedStore()
         self.group_turns = GroupTurns()
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -360,7 +368,111 @@ class DaemonRuntime:
             recent_alerts=self.recent_alerts[-15:],
         )
 
+    def collect_awake_work_ids(self) -> list[str]:
+        """Return currently awake non-manual active sessions ordered by most recently updated."""
+        records = sorted(
+            self.store.list_managed(),
+            key=lambda r: _parse_iso_ts(r.updated_at or r.created_at),
+            reverse=True,
+        )
+        awake: list[str] = []
+        for rec in records:
+            if rec.source_type == "manual" or rec.user_stage != "active":
+                continue
+            w = self.backend_for(rec.work_id).get_worker_state(rec.work_id)
+            if w is not None and (w.connected or w.status in ("running", "waiting_input", "waiting_permission", "idle")):
+                awake.append(rec.work_id)
+        return awake[:MAX_AUTO_WAKE_SESSIONS]
+
+    def save_awake_snapshot(self, *, force: bool = False, include_pending: bool = False) -> list[str]:
+        """Persist currently awake session IDs atomically so they auto-wake after daemon restart."""
+        if self._restoring_awake and not force:
+            return []
+        awake = self.collect_awake_work_ids()
+        if include_pending and self._restore_pending:
+            seen = set(awake)
+            for wid in self._restore_pending:
+                if wid not in seen:
+                    rec = self.store.get(wid)
+                    if rec is not None and rec.source_type != "manual" and rec.user_stage == "active":
+                        awake.append(wid)
+                        seen.add(wid)
+            awake = awake[:MAX_AUTO_WAKE_SESSIONS]
+        key = tuple(awake)
+        if not force and self._last_saved_awake == key:
+            return awake
+        try:
+            self.awake_snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.awake_snapshot_path.with_suffix(".tmp")
+            payload = {"updated_at": _utc_now_iso(), "work_ids": awake}
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.awake_snapshot_path)
+            self._last_saved_awake = key
+        except Exception:
+            pass
+        return awake
+
+    def load_awake_snapshot(self) -> list[str]:
+        """Load valid active non-manual session IDs from the previous run's awake snapshot."""
+        if not self.awake_snapshot_path.is_file():
+            return []
+        try:
+            raw = json.loads(self.awake_snapshot_path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        ids = raw.get("work_ids") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        if not isinstance(ids, list):
+            return []
+        valid: list[str] = []
+        seen: set[str] = set()
+        for item in ids:
+            wid = str(item or "").strip()
+            if not wid or wid in seen:
+                continue
+            rec = self.store.get(wid)
+            if rec is None or rec.source_type == "manual" or rec.user_stage != "active":
+                continue
+            valid.append(wid)
+            seen.add(wid)
+            if len(valid) >= MAX_AUTO_WAKE_SESSIONS:
+                break
+        return valid
+
+    async def _restore_awake_sessions(self, work_ids: list[str], *, initial_delay: float = 0.8, stagger_sec: float = 0.35) -> None:
+        """Sequentially wake sessions that were active before the last daemon shutdown."""
+        self._restore_pending = list(work_ids)
+        try:
+            if initial_delay > 0:
+                await asyncio.sleep(initial_delay)
+            for wid in list(work_ids):
+                if self.shutting_down:
+                    return
+                rec = self.store.get(wid)
+                if rec is not None and rec.source_type != "manual" and rec.user_stage == "active":
+                    backend = self.backend_for(wid)
+                    w = backend.get_worker_state(wid)
+                    already_awake = bool(w is not None and (w.connected or w.status in ("running", "waiting_permission")))
+                    if not already_awake:
+                        try:
+                            await asyncio.to_thread(backend.wake_worker, wid)
+                            self.broadcast_now()
+                        except Exception:
+                            pass
+                if wid in self._restore_pending:
+                    self._restore_pending.remove(wid)
+                if stagger_sec > 0 and self._restore_pending and not self.shutting_down:
+                    await asyncio.sleep(stagger_sec)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self._restoring_awake = False
+            if not self.shutting_down:
+                self._restore_pending = []
+                self.save_awake_snapshot(force=True)
+
     def broadcast_now(self) -> DashboardSnapshot:
+        if not self.shutting_down and not self._restoring_awake:
+            self.save_awake_snapshot()
         snap = self.build_snapshot()
         if not self.subscribers:
             return snap
@@ -388,9 +500,24 @@ class DaemonRuntime:
         self.loop = asyncio.get_running_loop()
         # Non-blockingly warm/refresh OpenCode model catalog from CLI if installed
         self.opencode.refresh_models_async()
+        auto_wake = os.environ.get("SWARMUNITY_AUTO_WAKE", "1").strip().lower() not in ("0", "false", "no", "off")
+        if auto_wake:
+            targets = self.load_awake_snapshot()
+            if targets:
+                self._restoring_awake = True
+                self._restore_pending = list(targets)
+                self._restore_task = asyncio.create_task(self._restore_awake_sessions(targets))
 
     async def stop(self) -> None:
         self.shutting_down = True
+        self.save_awake_snapshot(force=True, include_pending=True)
+        if self._restore_task is not None and not self._restore_task.done():
+            self._restore_task.cancel()
+            try:
+                await self._restore_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._restore_task = None
         await asyncio.to_thread(self.swarm.shutdown)
         await asyncio.to_thread(self.codex.shutdown)
         await asyncio.to_thread(self.opencode.shutdown)
@@ -433,6 +560,7 @@ async def daemon_health():
         "kiro_pid": daemon_runtime.kiro.get_acp_pid(),
         "kiro_available": daemon_runtime.kiro.is_available(),
         "managed_count": len(daemon_runtime.store.list_managed()),
+        "restoring_awake": len(daemon_runtime._restore_pending),
     }
     if daemon_runtime.shutting_down:
         return JSONResponse(status_code=503, content=payload)
@@ -444,6 +572,8 @@ async def daemon_shutdown():
     """Gracefully shut down Swarm Daemon and all its ACP workers."""
     with daemon_runtime._shutdown_lock:
         already_stopping = daemon_runtime.shutting_down
+        if not already_stopping:
+            daemon_runtime.save_awake_snapshot(force=True, include_pending=True)
         daemon_runtime.shutting_down = True
 
     if not already_stopping:
