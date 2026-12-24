@@ -2979,6 +2979,38 @@ select:focus {
   background: var(--coral-bg);
   color: var(--coral);
 }
+.tag-chip.collab-chip {
+  border-color: var(--amber-border);
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+.msg-mode-switch {
+  margin: 12px auto;
+  max-width: min(640px, 94%);
+  padding: 9px 14px;
+  border-radius: 12px;
+  border: 1px dashed var(--amber-border);
+  background: rgba(242, 169, 59, 0.08);
+  text-align: center;
+}
+.msg-mode-switch.is-solo {
+  border-color: var(--border-strong);
+  background: var(--bg-subtle);
+}
+.msg-mode-switch-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--amber);
+}
+.msg-mode-switch.is-solo .msg-mode-switch-title {
+  color: var(--text);
+}
+.msg-mode-switch-detail {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
 .m-wake-mini {
   flex-shrink: 0;
   min-width: 32px;

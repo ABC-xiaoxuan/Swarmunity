@@ -190,6 +190,15 @@ export function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
     return [];
   }, [msg.role, effectiveText, effectiveProgress, msg.streaming]);
 
+  if (msg.role === "mode_switch") {
+    return (
+      <div className={`msg-mode-switch ${msg.to_mode === "collab" ? "is-collab" : "is-solo"}`}>
+        <div className="msg-mode-switch-title">{msg.title || (msg.to_mode === "collab" ? "🔀 已转换为协作 Session" : "👤 已转换为普通 Session")}</div>
+        {msg.detail ? <div className="msg-mode-switch-detail">{msg.detail}</div> : null}
+      </div>
+    );
+  }
+
   if (msg.role === "user") {
     const imgs = msg.images || [];
     return (

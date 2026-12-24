@@ -416,7 +416,13 @@
           throw new Error(data.detail || `登录失败 (HTTP ${res.status})`);
         }
         try { localStorage.setItem("zl_last_node_id", node_id); } catch (_) {}
-        location.href = nextParam === "admin" ? "./admin" : "./";
+        if (nextParam === "admin") {
+          location.href = "./admin";
+        } else if (/^room\/rm_[a-f0-9]{12,40}$/.test(nextParam)) {
+          location.href = `./${nextParam}`;
+        } else {
+          location.href = "./";
+        }
       } catch (err) {
         errBox.textContent = err.message || "登录失败";
         errBox.classList.remove("hidden");

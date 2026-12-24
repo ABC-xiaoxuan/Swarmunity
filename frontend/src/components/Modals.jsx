@@ -1957,3 +1957,147 @@ export function HandoffModal({
     </div>
   );
 }
+
+export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyText }) {
+  const [hostName, setHostName] = useState("");
+  const [allowedText, setAllowedText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const backdrop = useBackdropClose(onClose);
+
+  const isCollab = collabInfo?.mode === "collab";
+
+  useEffect(() => {
+    if (!open || !item) return;
+    setHostName(collabInfo?.host_name || "");
+    setAllowedText(Array.isArray(collabInfo?.allowed_nodes) ? collabInfo.allowed_nodes.join(", ") : "");
+    setBusy(false);
+  }, [open, item?.work_id, collabInfo?.mode, collabInfo?.host_name]);
+
+  if (!open || !item) return null;
+
+  const parseAllowed = () =>
+    allowedText
+      .replace(/，/g, ",")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  async function submitMode(targetMode) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await onSave(item, {
+        mode: targetMode,
+        host_name: hostName.trim(),
+        allowed_nodes: parseAllowed(),
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" {...backdrop}>
+      <div className="modal" style={{ maxWidth: 480 }}>
+        <div className="modal-head">
+          <h3>{isCollab ? "👥 协作 Session 设置" : "👤 转换为协作 Session"}</h3>
+          <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
+            ✕
+          </button>
+        </div>
+        <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="card-block subtle" style={{ fontSize: 12.5, lineHeight: 1.55 }}>
+            <div>
+              <strong>当前会话</strong>：{item.title} · <strong>{isCollab ? "👥 协作 Session" : "👤 普通 Session"}</strong>
+            </div>
+            <div className="muted-sm" style={{ marginTop: 4 }}>
+              模式切换会在上下文末端自动插入一条模式转换说明；处于协作模式时，每位参与者的发言都会自动附带「发言人：」署名，且协作者仅能访问这单个会话。
+            </div>
+          </div>
+
+          {isCollab && collabInfo?.share_url && (
+            <div className="card-block" style={{ borderColor: "var(--amber-border)", background: "var(--amber-bg)", fontSize: 12.5 }}>
+              <div style={{ fontWeight: 600, marginBottom: 6 }}>🔗 协作房间链接（发给中继好友即可加入）</div>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <input
+                  type="text"
+                  readOnly
+                  value={collabInfo.share_url}
+                  style={{ flex: 1, fontSize: 12, fontFamily: "monospace" }}
+                  onFocus={(e) => e.target.select()}
+                />
+                <button
+                  type="button"
+                  className="btn btn-xs btn-primary"
+                  onClick={() => onCopyText?.(collabInfo.share_url, "协作链接")}
+                >
+                  📋 复制
+                </button>
+              </div>
+            </div>
+          )}
+
+          {isCollab && collabInfo?.relay_error && (
+            <div className="muted-sm" style={{ color: "var(--coral)", fontSize: 12 }}>
+              ⚠ {collabInfo.relay_error}
+            </div>
+          )}
+
+          <div>
+            <label className="field-label">你的发言署名</label>
+            <input
+              type="text"
+              value={hostName}
+              onChange={(e) => setHostName(e.target.value)}
+              placeholder="例如：swfly 或 老板（留空默认用节点名）"
+              maxLength={40}
+            />
+          </div>
+
+          <div>
+            <label className="field-label">允许加入的中继节点（可选，留空表示同中继好友均可加入）</label>
+            <input
+              type="text"
+              value={allowedText}
+              onChange={(e) => setAllowedText(e.target.value)}
+              placeholder="例如：daiweixuan, mike（逗号分隔）"
+            />
+          </div>
+
+          <div className="modal-actions" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+            {isCollab ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ color: "var(--coral)" }}
+                  disabled={busy}
+                  onClick={() => submitMode("solo")}
+                >
+                  {busy ? "切换中…" : "👤 转为普通 Session"}
+                </button>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button type="button" className="btn btn-ghost" onClick={onClose}>
+                    关闭
+                  </button>
+                  <button type="button" className="btn btn-primary" disabled={busy} onClick={() => submitMode("collab")}>
+                    {busy ? "保存中…" : "💾 保存设置"}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <button type="button" className="btn btn-ghost" onClick={onClose}>
+                  取消
+                </button>
+                <button type="button" className="btn btn-primary" disabled={busy} onClick={() => submitMode("collab")}>
+                  {busy ? "转换中…" : "👥 转换为协作 Session"}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,143 @@
+"""Unit & API tests for solo/collab session mode switching, speaker prefixing, and relay rooms."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from zhongling import relay as relay_mod
+from zhongling.collab import CollabManager, MODE_TO_COLLAB_TITLE, MODE_TO_SOLO_TITLE
+
+
+def test_collab_mode_transitions_prefix_and_timeline(tmp_path: Path):
+    mgr = CollabManager(state_file=tmp_path / "collab_sessions.json")
+    wid = "work-abc-123"
+
+    # Default is solo -> prompt passes through untouched
+    assert mgr.get_session(wid)["mode"] == "solo"
+    fmt, pending = mgr.prepare_outbound_prompt(wid, "你好", is_host=True)
+    assert fmt == "你好"
+    assert pending == []
+
+    # Switch to collab after message m2
+    rec = mgr.set_mode(
+        wid,
+        mode="collab",
+        title="联调项目",
+        host_name="swfly",
+        allowed_nodes=["daiweixuan"],
+        after_msg_id="m2",
+        after_msg_count=2,
+        sync_relay=False,
+    )
+    assert rec["mode"] == "collab"
+    assert rec["room_token"].startswith("rm_")
+    assert rec["allowed_nodes"] == ["daiweixuan"]
+
+    # First outbound prompt in collab mode includes one-time transition preamble + speaker prefix
+    fmt1, ids1 = mgr.prepare_outbound_prompt(wid, "先看一下接口", sender_name="戴玮轩", is_host=False)
+    assert "本会话已转换为「协作 Session」" in fmt1
+    assert fmt1.endswith("戴玮轩：先看一下接口")
+    assert len(ids1) == 1
+    mgr.mark_transitions_injected(wid, ids1)
+
+    # Subsequent prompt in collab mode only has speaker prefix (no duplicate transition preamble!)
+    fmt2, ids2 = mgr.prepare_outbound_prompt(wid, "我来补测试", is_host=True)
+    assert "模式切换通知" not in fmt2
+    assert fmt2 == "swfly：我来补测试"
+    assert ids2 == []
+
+    # Timeline splicing inserts mode_switch divider right after m2 and cleans raw LLM preamble from user bubble
+    raw_msgs = [
+        {"id": "m1", "role": "user", "text": "初始任务"},
+        {"id": "m2", "role": "assistant", "text": "好的"},
+        {"id": "m3", "role": "user", "text": fmt1},
+        {"id": "m4", "role": "assistant", "text": "收到戴玮轩的建议"},
+    ]
+    spliced = mgr.inject_transitions_into_messages(wid, raw_msgs)
+    assert [m["role"] for m in spliced] == ["user", "assistant", "mode_switch", "user", "assistant"]
+    assert spliced[2]["title"] == MODE_TO_COLLAB_TITLE
+    assert spliced[3]["text"] == "戴玮轩：先看一下接口"
+
+    # Switch back to solo -> clears room token, appends solo transition, next prompt has no speaker prefix
+    rec2 = mgr.set_mode(
+        wid,
+        mode="solo",
+        after_msg_id="m4",
+        after_msg_count=4,
+        sync_relay=False,
+    )
+    assert rec2["mode"] == "solo"
+    assert rec2["room_token"] == ""
+    fmt3, ids3 = mgr.prepare_outbound_prompt(wid, "继续独自收尾", is_host=True)
+    assert "本会话已转换为「普通 Session」" in fmt3
+    assert fmt3.endswith("继续独自收尾")
+    assert "swfly：" not in fmt3
+    assert len(ids3) == 1
+
+    spliced2 = mgr.inject_transitions_into_messages(wid, raw_msgs)
+    assert spliced2[-1]["role"] == "mode_switch"
+    assert spliced2[-1]["title"] == MODE_TO_SOLO_TITLE
+
+
+def test_relay_collab_room_lifecycle_and_access_control(tmp_path: Path, monkeypatch):
+    cfg = tmp_path / "relay_server.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "cookie_secret": "collab-test-cookie-secret-32chars!",
+                "nodes": [
+                    {"node_id": "host-pc", "access_password": "host-password-1", "tunnel_secret": "host-sec"},
+                    {"node_id": "friend-a", "access_password": "friend-a-pass1", "tunnel_secret": "fa-sec"},
+                    {"node_id": "stranger", "access_password": "stranger-pass1", "tunnel_secret": "st-sec"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ZHONGLING_RELAY_SERVER_CONFIG", str(cfg))
+    monkeypatch.delenv("ZHONGLING_NODES", raising=False)
+    monkeypatch.delenv("ZHONGLING_NODE_ID", raising=False)
+    relay_mod.relay_state._load_config()
+    relay_mod.relay_state.failed_logins.clear()
+    relay_mod.relay_state.failed_node_logins.clear()
+
+    client = TestClient(relay_mod.app)
+    tok = "rm_0123456789abcdef"
+
+    # Host registers room via tunnel credentials (matching 3721 CollabManager sync!)
+    r_up = client.post(
+        "/api/relay-collab/rooms",
+        headers={"X-Zhongling-Node-Id": "host-pc", "X-Zhongling-Tunnel-Secret": "host-sec"},
+        json={"token": tok, "work_id": "work-99", "title": "协作测试", "allowed_nodes": ["friend-a"]},
+    )
+    assert r_up.status_code == 200
+
+    # Unauthenticated visit redirects to login?next=room/<tok>
+    r_anon = client.get(f"/room/{tok}", follow_redirects=False)
+    assert r_anon.status_code == 302
+    assert r_anon.headers["location"].endswith(f"/login?next=room/{tok}")
+
+    # Stranger logged in -> 403 Forbidden
+    stranger = TestClient(relay_mod.app)
+    assert stranger.post("/api/auth/login", json={"node_id": "stranger", "password": "stranger-pass1"}).status_code == 200
+    assert stranger.get(f"/room/{tok}").status_code == 403
+    assert stranger.get(f"/api/room/{tok}/state").status_code == 403
+
+    # Allowed friend-a logged in -> gets room HTML (200)
+    friend = TestClient(relay_mod.app)
+    assert friend.post("/api/auth/login", json={"node_id": "friend-a", "password": "friend-a-pass1"}).status_code == 200
+    r_page = friend.get(f"/room/{tok}")
+    assert r_page.status_code == 200
+    assert "协作 Session" in r_page.text
+
+    # Host closes room (switches back to solo) -> room immediately returns 410 Gone
+    r_del = client.delete(
+        f"/api/relay-collab/rooms/{tok}",
+        headers={"X-Zhongling-Node-Id": "host-pc", "X-Zhongling-Tunnel-Secret": "host-sec"},
+    )
+    assert r_del.status_code == 200
+    assert friend.get(f"/room/{tok}").status_code == 410
+    assert friend.get(f"/api/room/{tok}/state").status_code == 410

@@ -43,7 +43,7 @@ function mascotSpeechFromCounts(counts, agentAttnCount, undercover = false) {
   return "☕ 当前所有对话都稳着呢，有新想法点我聊聊～";
 }
 
-function WorkCard({ it, snapshot, onOpen, onWake, onConvertManualToAgent, onOpenHandoff, handoffJob }) {
+function WorkCard({ it, snapshot, isCollab = false, onOpen, onWake, onConvertManualToAgent, onOpenHandoff, handoffJob }) {
   const ideas = it.memory?.ideas || [];
   const queuedIdeas = ideas.filter((i) => i.status === "ready");
   const draftIdeas = ideas.filter((i) => i.status === "draft");
@@ -78,6 +78,7 @@ function WorkCard({ it, snapshot, onOpen, onWake, onConvertManualToAgent, onOpen
           <span className="tag-chip">📝 手动</span>
         )}
         <span className="tag-chip">{it.project}</span>
+        {isCollab ? <span className="tag-chip collab-chip">👥 协作</span> : null}
         {it.connected && !hibernated ? (
           <span className="tag-chip swarm">在线</span>
         ) : hibernated ? (
@@ -238,6 +239,8 @@ export function DesktopApp({
   onForkManaged,
   handoffJobs,
   onOpenHandoff,
+  collabMap,
+  onOpenCollab,
   onRemoveManaged,
   onDeletePermanent,
   onResolvePermission,
@@ -924,6 +927,7 @@ export function DesktopApp({
                       key={it.work_id}
                       it={it}
                       snapshot={snapshot}
+                      isCollab={collabMap?.[it.work_id]?.mode === "collab"}
                       onOpen={onSelectWork}
                       onWake={onWake}
                       onConvertManualToAgent={onConvertManualToAgent}
@@ -1068,6 +1072,18 @@ export function DesktopApp({
                   title="保留完整对话上下文，分支出一个独立并行对话（Fork，不干扰当前对话）"
                 >
                   {forkingWorkId === selectedItem.work_id ? "🔀 分支中…" : "🔀 分支新聊"}
+                </button>
+              )}
+              {selectedItem.source_type !== "manual" && (
+                <button
+                  type="button"
+                  className={`btn btn-sm ${
+                    collabMap?.[selectedItem.work_id]?.mode === "collab" ? "btn-handoff-suggest" : "btn-ghost"
+                  }`}
+                  onClick={() => onOpenCollab?.(selectedItem)}
+                  title="切换普通 Session / 协作 Session（协作模式支持通过中继链接多人共同参与，发言自动带署名）"
+                >
+                  {collabMap?.[selectedItem.work_id]?.mode === "collab" ? "👥 协作中" : "👤 普通"}
                 </button>
               )}
               {selectedItem.source_type !== "manual" && (

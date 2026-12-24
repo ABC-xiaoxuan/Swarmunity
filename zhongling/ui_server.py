@@ -61,6 +61,7 @@ from .media_viewer import (
     resolve_site_asset,
 )
 from .models import ChatMessage, DashboardSnapshot, ManagedRecord, ManagedWorkSnapshot
+from .collab import CollabManager
 from .persona import PersonaManager
 from .plugins import PluginBackendASGI, PluginManager
 from .radar import RadarManager
@@ -93,6 +94,19 @@ class HandoffStartReq(BaseModel):
 
 class PluginToggleReq(BaseModel):
     enabled: bool = True
+
+
+class CollabModeReq(BaseModel):
+    mode: str = Field(pattern="^(solo|collab)$")
+    host_name: str = ""
+    allowed_nodes: list[str] | None = None
+
+
+class CollabRoomSendReq(BaseModel):
+    prompt: str = Field(min_length=1, max_length=24000)
+    sender: str = ""
+    sender_node: str = ""
+    images: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ChatReq(BaseModel):
@@ -641,6 +655,7 @@ brand_mgr: BrandManager | None = None
 a2a_mgr: A2AManager | None = None
 handoff_mgr: HandoffManager | None = None
 plugin_mgr: PluginManager | None = None
+collab_mgr: CollabManager | None = None
 node_updater: Any = None
 
 
@@ -722,10 +737,11 @@ def _get_daemon_url() -> str:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global http_client, radar_mgr, style_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, brand_mgr, a2a_mgr, handoff_mgr, plugin_mgr, node_updater
+    global http_client, radar_mgr, style_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, brand_mgr, a2a_mgr, handoff_mgr, plugin_mgr, collab_mgr, node_updater
     http_client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0), trust_env=False)
     handoff_mgr = HandoffManager(_get_daemon_url)
     plugin_mgr = PluginManager(daemon_url_getter=_get_daemon_url)
+    collab_mgr = CollabManager()
     radar_mgr = RadarManager()
     persona_mgr = PersonaManager()
     brand_mgr = BrandManager()
@@ -1210,7 +1226,190 @@ async def ui_get_managed_messages(work_id: str, limit: int = 0):
         data = await asyncio.to_thread(_enrich_agy_messages_with_progress, work_id, data)
     except Exception:
         pass
+    if collab_mgr is not None:
+        if isinstance(data.get("messages"), list):
+            data["messages"] = collab_mgr.inject_transitions_into_messages(work_id, data["messages"])
+        data["collab"] = collab_mgr.get_session(work_id)
     return data
+
+
+@app.post("/api/managed/{work_id}/send")
+async def ui_send_managed_message(work_id: str, request: Request):
+    """Intercept host message sends to apply collab speaker prefixes & pending mode-switch notices."""
+    assert http_client is not None
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    pending_ids: list[str] = []
+    if collab_mgr is not None and isinstance(body.get("prompt"), str):
+        formatted, pending_ids = collab_mgr.prepare_outbound_prompt(
+            work_id,
+            body.get("prompt") or "",
+            sender_name=str(body.get("sender") or ""),
+            is_host=True,
+        )
+        body = {**body, "prompt": formatted}
+        body.pop("sender", None)
+
+    r = await http_client.post(f"{_get_daemon_url()}/api/managed/{work_id}/send", json=body, timeout=30.0)
+    if r.status_code >= 400:
+        try:
+            detail = r.json().get("detail") or r.text
+        except Exception:
+            detail = r.text
+        raise HTTPException(status_code=r.status_code, detail=detail)
+    if collab_mgr is not None and pending_ids:
+        collab_mgr.mark_transitions_injected(work_id, pending_ids)
+    try:
+        return r.json()
+    except Exception:
+        return {"ok": True}
+
+
+@app.get("/api/collab/sessions")
+async def ui_list_collab_sessions():
+    if collab_mgr is None:
+        return {"ok": True, "sessions": {}}
+    return {"ok": True, "sessions": collab_mgr.list_collab_map()}
+
+
+@app.post("/api/managed/{work_id}/collab")
+async def ui_set_session_collab_mode(work_id: str, body: CollabModeReq):
+    assert http_client is not None and collab_mgr is not None
+    title = ""
+    after_msg_id = ""
+    after_msg_count = 0
+    try:
+        sr = await http_client.get(f"{_get_daemon_url()}/api/snapshot", timeout=10.0)
+        if sr.status_code == 200:
+            for it in sr.json().get("items") or []:
+                if isinstance(it, dict) and str(it.get("work_id") or "") == work_id:
+                    if str(it.get("source_type") or "") == "manual":
+                        raise HTTPException(status_code=400, detail="手动任务卡不支持协作模式，请先转为 AI 会话")
+                    title = str(it.get("title") or "")
+                    after_msg_count = int(it.get("message_count") or 0)
+                    break
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+    try:
+        mr = await http_client.get(f"{_get_daemon_url()}/api/managed/{work_id}/messages", params={"limit": 4}, timeout=10.0)
+        if mr.status_code == 200:
+            mdata = mr.json()
+            mlist = mdata.get("messages") or []
+            after_msg_count = max(after_msg_count, int(mdata.get("total_messages") or len(mlist)))
+            if mlist:
+                after_msg_id = str(mlist[-1].get("id") or "")
+    except Exception:
+        pass
+
+    try:
+        rec = await asyncio.to_thread(
+            collab_mgr.set_mode,
+            work_id,
+            mode=body.mode,
+            title=title,
+            host_name=body.host_name,
+            allowed_nodes=body.allowed_nodes,
+            after_msg_id=after_msg_id,
+            after_msg_count=after_msg_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "collab": rec}
+
+
+@app.get("/api/collab/room/{work_id}/state")
+async def ui_collab_room_state(work_id: str, limit: int = 80):
+    """Strictly single-session view for relay guest collaborators (never leaks other sessions or host config)."""
+    assert http_client is not None
+    if collab_mgr is None or not collab_mgr.is_collab(work_id):
+        raise HTTPException(status_code=410, detail="该会话当前不是协作模式（可能已切换回普通会话）")
+
+    item: dict[str, Any] | None = None
+    sr = await http_client.get(f"{_get_daemon_url()}/api/snapshot", timeout=10.0)
+    if sr.status_code == 200:
+        for it in sr.json().get("items") or []:
+            if isinstance(it, dict) and str(it.get("work_id") or "") == work_id:
+                item = it
+                break
+    if item is None:
+        raise HTTPException(status_code=404, detail="找不到该协作会话")
+
+    eff_limit = max(10, min(int(limit or 80), 200))
+    mr = await http_client.get(f"{_get_daemon_url()}/api/managed/{work_id}/messages", params={"limit": eff_limit}, timeout=15.0)
+    if mr.status_code >= 400:
+        raise HTTPException(status_code=mr.status_code, detail="读取会话消息失败")
+    mdata = mr.json()
+    try:
+        mdata = await asyncio.to_thread(_enrich_agy_messages_with_progress, work_id, mdata)
+    except Exception:
+        pass
+    msgs = mdata.get("messages") if isinstance(mdata.get("messages"), list) else []
+    msgs = collab_mgr.inject_transitions_into_messages(work_id, msgs)
+
+    worker = item.get("worker") or {}
+    rec = collab_mgr.get_session(work_id)
+    return {
+        "ok": True,
+        "work_id": work_id,
+        "title": str(item.get("title") or work_id[:8]),
+        "project": str(item.get("project") or ""),
+        "source_type": str(item.get("source_type") or "agy"),
+        "state": str(item.get("state") or ""),
+        "worker_status": str(worker.get("status") or ""),
+        "status_detail": str(worker.get("status_detail") or ""),
+        "last_error": str(worker.get("last_error") or ""),
+        "host_name": rec.get("host_name") or "",
+        "mode": rec.get("mode") or "collab",
+        "messages": msgs,
+        "total_messages": int(mdata.get("total_messages") or len(msgs)),
+    }
+
+
+@app.post("/api/collab/room/{work_id}/send")
+async def ui_collab_room_send(work_id: str, body: CollabRoomSendReq):
+    """Allow an authenticated relay collaborator to post a speaker-prefixed prompt into this collab session."""
+    assert http_client is not None
+    if collab_mgr is None or not collab_mgr.is_collab(work_id):
+        raise HTTPException(status_code=410, detail="该会话已切换回普通模式，协作已结束")
+
+    # Guard against colliding with an active running turn
+    sr = await http_client.get(f"{_get_daemon_url()}/api/snapshot", timeout=10.0)
+    if sr.status_code == 200:
+        for it in sr.json().get("items") or []:
+            if isinstance(it, dict) and str(it.get("work_id") or "") == work_id:
+                st = str((it.get("worker") or {}).get("status") or it.get("state") or "")
+                if st == "running":
+                    raise HTTPException(status_code=409, detail="Agent 正在回复上一轮，请等几秒完成后再发送")
+                break
+
+    speaker = body.sender.strip() or body.sender_node.strip() or "协作者"
+    formatted, pending_ids = collab_mgr.prepare_outbound_prompt(
+        work_id,
+        body.prompt,
+        sender_name=speaker,
+        is_host=False,
+    )
+    r = await http_client.post(
+        f"{_get_daemon_url()}/api/managed/{work_id}/send",
+        json={"prompt": formatted, "images": body.images or []},
+        timeout=30.0,
+    )
+    if r.status_code >= 400:
+        try:
+            detail = r.json().get("detail") or r.text
+        except Exception:
+            detail = r.text
+        raise HTTPException(status_code=r.status_code, detail=detail)
+    if pending_ids:
+        collab_mgr.mark_transitions_injected(work_id, pending_ids)
+    return {"ok": True, "speaker": speaker}
 
 
 # --- Agentic Routes (live in UI Server so prompt/agentic edits hot-reload freely!) ---

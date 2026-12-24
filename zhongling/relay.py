@@ -82,6 +82,21 @@ class RejectRegistrationReq(BaseModel):
     refund_invite: bool = Field(default=True)
 
 
+class RelayCollabRoomReq(BaseModel):
+    token: str = Field(min_length=12, max_length=48)
+    work_id: str = Field(min_length=1, max_length=128)
+    title: str = Field(default="", max_length=160)
+    allowed_nodes: list[str] = Field(default_factory=list)
+
+
+class RelayRoomSendReq(BaseModel):
+    prompt: str = Field(min_length=1, max_length=24000)
+    sender: str = Field(default="", max_length=48)
+
+
+_ROOM_TOKEN_RE = re.compile(r"^rm_[a-f0-9]{12,40}$")
+
+
 _NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 _INVITE_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{3,39}$")
 _RESERVED_NODE_IDS = frozenset(
@@ -134,6 +149,8 @@ class _RelayState:
         self.registration_path: Path = BASE_DIR / "data" / "relay_registration.json"
         self.invite_codes: list[dict[str, Any]] = []
         self.registration_requests: list[dict[str, Any]] = []
+        self.collab_rooms_path: Path = BASE_DIR / "data" / "relay_collab_rooms.json"
+        self.collab_rooms: dict[str, dict[str, Any]] = {}
         self.tunnels: dict[str, _NodeTunnel] = {}
         self.config_path: Path | None = None
         self._config_lock = threading.Lock()
@@ -328,13 +345,16 @@ class _RelayState:
             self.a2a_mailbox_path = self.config_path.parent / "relay_a2a_mailbox.json"
             self.a2a_attachments_dir = self.config_path.parent / "relay_a2a_attachments"
             self.registration_path = self.config_path.parent / "relay_registration.json"
+            self.collab_rooms_path = self.config_path.parent / "relay_collab_rooms.json"
         else:
             self.a2a_mailbox_path = BASE_DIR / "data" / "relay_a2a_mailbox.json"
             self.a2a_attachments_dir = BASE_DIR / "data" / "relay_a2a_attachments"
             self.registration_path = BASE_DIR / "data" / "relay_registration.json"
+            self.collab_rooms_path = BASE_DIR / "data" / "relay_collab_rooms.json"
         self._load_a2a_mailbox()
         self._load_a2a_attachments()
         self._load_registration_store()
+        self._load_collab_rooms()
 
     def _load_a2a_mailbox(self) -> None:
         with self._a2a_lock:
@@ -1178,6 +1198,96 @@ class _RelayState:
                 "requests": sanitized_reqs,
             }
 
+    # --- Collaborative Session Room Registry ---
+
+    def _load_collab_rooms(self) -> None:
+        with self._config_lock:
+            self.collab_rooms = {}
+            if not self.collab_rooms_path.is_file():
+                return
+            try:
+                raw = json.loads(self.collab_rooms_path.read_text(encoding="utf-8"))
+                rooms = raw.get("rooms") if isinstance(raw, dict) else None
+                if isinstance(rooms, dict):
+                    self.collab_rooms = {
+                        str(k): dict(v)
+                        for k, v in rooms.items()
+                        if isinstance(v, dict) and _ROOM_TOKEN_RE.match(str(k))
+                    }
+            except Exception:
+                self.collab_rooms = {}
+
+    def _save_collab_rooms_locked(self) -> None:
+        self.collab_rooms_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.collab_rooms_path.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps({"rooms": self.collab_rooms}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        tmp.replace(self.collab_rooms_path)
+
+    def upsert_collab_room(
+        self,
+        host_node_id: str,
+        *,
+        token: str,
+        work_id: str,
+        title: str = "",
+        allowed_nodes: list[str] | None = None,
+    ) -> dict[str, Any]:
+        clean_tok = token.strip().lower()
+        if not _ROOM_TOKEN_RE.match(clean_tok):
+            raise ValueError("房间令牌格式非法")
+        clean_wid = work_id.strip()
+        if not clean_wid:
+            raise ValueError("缺少 work_id")
+        clean_allowed = [str(x).strip() for x in (allowed_nodes or []) if str(x).strip()]
+        with self._config_lock:
+            existing = self.collab_rooms.get(clean_tok)
+            if existing and existing.get("host_node_id") != host_node_id:
+                raise PermissionError("无权覆盖其他节点的协作房间")
+            # Remove any stale token for the same (host_node_id, work_id)
+            for old_tok in [
+                k
+                for k, v in self.collab_rooms.items()
+                if k != clean_tok and v.get("host_node_id") == host_node_id and v.get("work_id") == clean_wid
+            ]:
+                self.collab_rooms.pop(old_tok, None)
+            entry = {
+                "token": clean_tok,
+                "host_node_id": host_node_id,
+                "work_id": clean_wid,
+                "title": title.strip()[:160],
+                "allowed_nodes": clean_allowed,
+                "created_at": int((existing or {}).get("created_at") or time.time()),
+                "updated_at": int(time.time()),
+            }
+            self.collab_rooms[clean_tok] = entry
+            self._save_collab_rooms_locked()
+            return dict(entry)
+
+    def delete_collab_room(self, host_node_id: str, token: str) -> bool:
+        clean_tok = token.strip().lower()
+        with self._config_lock:
+            existing = self.collab_rooms.get(clean_tok)
+            if not existing:
+                return False
+            if existing.get("host_node_id") != host_node_id and not self.is_admin(host_node_id):
+                raise PermissionError("无权关闭其他节点的协作房间")
+            self.collab_rooms.pop(clean_tok, None)
+            self._save_collab_rooms_locked()
+            return True
+
+    def get_collab_room(self, token: str) -> dict[str, Any] | None:
+        clean_tok = token.strip().lower()
+        with self._config_lock:
+            r = self.collab_rooms.get(clean_tok)
+            return dict(r) if r else None
+
 
 relay_state = _RelayState()
 COOKIE_NAME = "zl_relay_session"
@@ -1250,7 +1360,7 @@ async def _security_and_cache_middleware(request: Request, call_next):
         if resp.status_code == 200 and "cache-control" not in resp.headers:
             resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return resp
-    if p in ("/", "/login", "/register", "/admin") or p.endswith((".js", ".css", ".html")):
+    if p in ("/", "/login", "/register", "/admin") or p.startswith("/room/") or p.endswith((".js", ".css", ".html")):
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
         resp.headers["Pragma"] = "no-cache"
     return resp
@@ -1638,6 +1748,8 @@ async def login_page(request: Request):
         nxt = (request.query_params.get("next") or "").strip()
         if nxt == "admin":
             return RedirectResponse(url=f"{_url_prefix(request)}/admin", status_code=302)
+        if nxt.startswith("room/") and _ROOM_TOKEN_RE.match(nxt[5:]):
+            return RedirectResponse(url=f"{_url_prefix(request)}/{nxt}", status_code=302)
         return RedirectResponse(url=f"{_url_prefix(request)}/", status_code=302)
     login_file = WEB_DIR / "login.html"
     if login_file.exists():
@@ -1920,6 +2032,152 @@ async def api_relay_admin_delete_node(node_id: str, request: Request):
         except Exception:
             pass
     return {"ok": True, "node_id": node_id.strip()}
+
+
+# --- Collaborative Session Room Gateway (Strictly Scoped to Single Host work_id) ---
+
+
+def _require_room_access(token: str, request: Request) -> tuple[str, dict[str, Any]]:
+    nid = _require_authed_node(request)
+    room = relay_state.get_collab_room(token)
+    if room is None:
+        raise HTTPException(status_code=410, detail="该协作房间不存在或已切换回普通 Session")
+    allowed = room.get("allowed_nodes") or []
+    host_nid = str(room.get("host_node_id") or "")
+    if allowed and nid != host_nid and nid not in allowed:
+        raise HTTPException(status_code=403, detail="当前节点不在该协作房间的允许名单内")
+    return nid, room
+
+
+@app.post("/api/relay-collab/rooms")
+async def api_relay_collab_upsert_room(body: RelayCollabRoomReq, request: Request):
+    host_nid = _require_release_auth(request)
+    try:
+        room = relay_state.upsert_collab_room(
+            host_nid,
+            token=body.token,
+            work_id=body.work_id,
+            title=body.title,
+            allowed_nodes=body.allowed_nodes,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "room": room}
+
+
+@app.delete("/api/relay-collab/rooms/{token}")
+async def api_relay_collab_delete_room(token: str, request: Request):
+    host_nid = _require_release_auth(request)
+    try:
+        deleted = relay_state.delete_collab_room(host_nid, token)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {"ok": True, "deleted": deleted}
+
+
+@app.get("/room/{token}")
+async def collab_room_page(token: str, request: Request):
+    clean_tok = token.strip().lower()
+    if not _ROOM_TOKEN_RE.match(clean_tok):
+        raise HTTPException(status_code=404, detail="无效的协作房间链接")
+    nid = _get_authed_node(request)
+    if not nid:
+        return RedirectResponse(url=f"{_url_prefix(request)}/login?next=room/{clean_tok}", status_code=302)
+    room = relay_state.get_collab_room(clean_tok)
+    if room is None:
+        return HTMLResponse(
+            "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'><title>协作已结束</title>"
+            "<body style='font-family:sans-serif;background:#0f1117;color:#e5e7eb;display:grid;place-items:center;min-height:100vh;margin:0'>"
+            "<div style='text-align:center;max-width:420px;padding:28px;border:1px solid #2b3040;border-radius:14px;background:#171a23'>"
+            "<h2 style='margin:0 0 10px'>👤 协作已结束</h2>"
+            "<p style='color:#9ca3af;font-size:14px;line-height:1.6'>房主已将该会话切换回普通 Session，或房间链接已失效。</p>"
+            "<a href='../' style='color:#f2a93b;text-decoration:none'>← 返回我的指挥台</a></div></body></html>",
+            status_code=410,
+        )
+    allowed = room.get("allowed_nodes") or []
+    host_nid = str(room.get("host_node_id") or "")
+    if allowed and nid != host_nid and nid not in allowed:
+        return HTMLResponse(
+            "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'><title>无权进入</title>"
+            "<body style='font-family:sans-serif;background:#0f1117;color:#e5e7eb;display:grid;place-items:center;min-height:100vh;margin:0'>"
+            "<div style='text-align:center;max-width:420px;padding:28px;border:1px solid #2b3040;border-radius:14px;background:#171a23'>"
+            "<h2 style='margin:0 0 10px'>403 · 无权进入该协作房间</h2>"
+            "<p style='color:#9ca3af;font-size:14px;line-height:1.6'>当前节点未在房主设置的允许名单中。</p>"
+            "<a href='../' style='color:#f2a93b;text-decoration:none'>← 返回我的指挥台</a></div></body></html>",
+            status_code=403,
+        )
+    room_file = WEB_DIR / "collab_room.html"
+    if room_file.exists():
+        return FileResponse(str(room_file))
+    return HTMLResponse("<h1>Swarmunity Collab Room</h1><p>Missing web/collab_room.html</p>", status_code=500)
+
+
+@app.get("/api/room/{token}/state")
+async def api_room_state(token: str, request: Request, limit: int = 80):
+    nid, room = _require_room_access(token, request)
+    host_nid = str(room["host_node_id"])
+    wid = str(room["work_id"])
+    if host_nid not in relay_state.tunnels:
+        raise HTTPException(status_code=503, detail=f"房主主机「{host_nid}」当前离线，请稍后再试")
+    status, _rheaders, body = await _forward_http_via_tunnel(
+        host_nid,
+        "GET",
+        f"/api/collab/room/{wid}/state",
+        query=f"limit={max(10, min(int(limit or 80), 200))}",
+        timeout=20.0,
+    )
+    if status >= 400:
+        try:
+            detail = json.loads(body.decode("utf-8", errors="replace")).get("detail") or body.decode("utf-8", errors="replace")[:200]
+        except Exception:
+            detail = body.decode("utf-8", errors="replace")[:200]
+        if status == 410:
+            # Room was switched back to solo on host -> prune stale relay entry cleanly
+            try:
+                relay_state.delete_collab_room(host_nid, token)
+            except Exception:
+                pass
+        raise HTTPException(status_code=status, detail=detail)
+    data = json.loads(body.decode("utf-8", errors="replace"))
+    data["visitor_node"] = nid
+    data["host_node"] = host_nid
+    data["is_host"] = nid == host_nid
+    return data
+
+
+@app.post("/api/room/{token}/send")
+async def api_room_send(token: str, body_req: RelayRoomSendReq, request: Request):
+    nid, room = _require_room_access(token, request)
+    host_nid = str(room["host_node_id"])
+    wid = str(room["work_id"])
+    if host_nid not in relay_state.tunnels:
+        raise HTTPException(status_code=503, detail=f"房主主机「{host_nid}」当前离线")
+    fwd_payload = json.dumps(
+        {
+            "prompt": body_req.prompt.strip(),
+            "sender": (body_req.sender.strip() or nid)[:48],
+            "sender_node": nid,
+            "images": [],
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    status, _rheaders, body = await _forward_http_via_tunnel(
+        host_nid,
+        "POST",
+        f"/api/collab/room/{wid}/send",
+        headers={"content-type": "application/json"},
+        body=fwd_payload,
+        timeout=30.0,
+    )
+    if status >= 400:
+        try:
+            detail = json.loads(body.decode("utf-8", errors="replace")).get("detail") or body.decode("utf-8", errors="replace")[:200]
+        except Exception:
+            detail = body.decode("utf-8", errors="replace")[:200]
+        raise HTTPException(status_code=status, detail=detail)
+    return json.loads(body.decode("utf-8", errors="replace"))
 
 
 def _resolve_local_web_file(subpath: str) -> Path | None:

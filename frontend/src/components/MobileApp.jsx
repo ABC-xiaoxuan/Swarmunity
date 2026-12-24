@@ -83,6 +83,8 @@ export function MobileApp({
   onForkManaged,
   handoffJobs,
   onOpenHandoff,
+  collabMap,
+  onOpenCollab,
   onRemoveManaged,
   onDeletePermanent,
   onResolvePermission,
@@ -885,6 +887,22 @@ export function MobileApp({
                           }}
                         >
                           {forkingWorkId === selectedItem.work_id ? "🔀 正在分支…" : "🔀 分支新聊 (Fork)"}
+                        </button>
+                      )}
+                      {selectedItem.source_type !== "manual" && (
+                        <button
+                          type="button"
+                          className={`btn ${
+                            collabMap?.[selectedItem.work_id]?.mode === "collab" ? "btn-handoff-suggest" : "btn-ghost"
+                          }`}
+                          onClick={() => {
+                            setShowMoreSheet(false);
+                            onOpenCollab?.(selectedItem);
+                          }}
+                        >
+                          {collabMap?.[selectedItem.work_id]?.mode === "collab"
+                            ? "👥 协作设置（当前：协作 Session）"
+                            : "👥 转换为协作 Session"}
                         </button>
                       )}
                       {selectedItem.source_type !== "manual" && (

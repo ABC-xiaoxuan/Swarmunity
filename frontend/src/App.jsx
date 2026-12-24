@@ -14,7 +14,7 @@ import {
 import { A2AMailModal } from "./components/A2AMailModal";
 import { DesktopApp } from "./components/DesktopApp";
 import { MobileApp } from "./components/MobileApp";
-import { HandoffModal, ManualTaskModal, NewSessionModal, SettingsModal } from "./components/Modals";
+import { CollabModal, HandoffModal, ManualTaskModal, NewSessionModal, SettingsModal } from "./components/Modals";
 import { PersonaModal } from "./components/PersonaModal";
 import { ResultViewerModal } from "./components/ResultViewerModal";
 import { StyleMirrorModal } from "./components/StyleMirrorModal";
@@ -89,6 +89,8 @@ export default function App() {
   const [handoffModalState, setHandoffModalState] = useState(null);
   const [handoffJobs, setHandoffJobs] = useState({});
   const handoffTimersRef = useRef({});
+  const [collabMap, setCollabMap] = useState({});
+  const [collabModalItem, setCollabModalItem] = useState(null);
   const [jumpAssistantSeq, setJumpAssistantSeq] = useState(0);
   const [personaOpen, setPersonaOpen] = useState(false);
   const [personaData, setPersonaData] = useState(null);
@@ -430,6 +432,13 @@ export default function App() {
       } catch (_) {}
 
       try {
+        const cm = await api("/api/collab/sessions");
+        if (!cancelled && cm?.sessions && typeof cm.sessions === "object") {
+          setCollabMap(cm.sessions);
+        }
+      } catch (_) {}
+
+      try {
         const ps = await api("/api/style/predictions");
         if (!cancelled && ps) setPredictionsState(ps);
       } catch (_) {}
@@ -648,6 +657,8 @@ export default function App() {
           setSettingsOpen(false);
         } else if (handoffModalState) {
           setHandoffModalState(null);
+        } else if (collabModalItem) {
+          setCollabModalItem(null);
         } else if (manualOpen) {
           setManualOpen(false);
         } else if (newModal.open) {
@@ -2071,6 +2082,8 @@ export default function App() {
             }
           : null
       ),
+    collabMap,
+    onOpenCollab: (it) => setCollabModalItem(it || null),
     onRemoveManaged: handleRemoveManaged,
     onDeletePermanent: handleDeletePermanent,
     onResolvePermission: handleResolvePermission,
@@ -2192,6 +2205,40 @@ export default function App() {
         activeJob={handoffModalState?.item ? handoffJobs[handoffModalState.item.work_id] : null}
         onClose={() => setHandoffModalState(null)}
         onStart={handleStartHandoff}
+      />
+
+      <CollabModal
+        open={Boolean(collabModalItem)}
+        item={collabModalItem}
+        collabInfo={collabModalItem ? collabMap[collabModalItem.work_id] || null : null}
+        onClose={() => setCollabModalItem(null)}
+        onCopyText={handleCopyText}
+        onSave={async (item, payload) => {
+          try {
+            const res = await api(`/api/managed/${encodeURIComponent(item.work_id)}/collab`, {
+              method: "POST",
+              body: JSON.stringify(payload),
+            });
+            const rec = res?.collab;
+            setCollabMap((prev) => {
+              const next = { ...prev };
+              if (rec?.mode === "collab") next[item.work_id] = rec;
+              else delete next[item.work_id];
+              return next;
+            });
+            if (selectedWorkIdRef.current === item.work_id) {
+              await fetchSessionMessages(item.work_id);
+            }
+            if (rec?.mode === "collab") {
+              toast(rec.share_url ? "👥 已转换为协作 Session，可复制链接邀请好友" : "👥 已转换为协作 Session", "ok");
+            } else {
+              toast("👤 已转换回普通 Session（原协作链接已失效）", "ok");
+              setCollabModalItem(null);
+            }
+          } catch (err) {
+            toast(`切换会话模式失败: ${err.message}`, "warn");
+          }
+        }}
       />
 
       <NewSessionModal
