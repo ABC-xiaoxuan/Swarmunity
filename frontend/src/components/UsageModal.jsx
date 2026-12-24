@@ -1,5 +1,6 @@
 import React, { useMemo } from "react";
 import { useBackdropClose } from "../hooks/useBackdropClose";
+import { tr, useI18n } from "../i18n";
 
 function fmtTokens(n) {
   const v = Number(n || 0);
@@ -24,7 +25,7 @@ function pctLevelClass(pct) {
 
 export function formatUsagePillText(usage, compact = false) {
   const s = usage?.summary;
-  if (!s) return compact ? "用量" : "📊 用量";
+  if (!s) return compact ? tr("用量", "Usage") : tr("📊 用量", "📊 Usage");
   const parts = [];
   const gemPct =
     s.gemini_weekly_pct !== null && s.gemini_weekly_pct !== undefined
@@ -37,34 +38,52 @@ export function formatUsagePillText(usage, compact = false) {
     const bal = Number(s.codex_balance);
     parts.push(compact ? `$${Math.round(bal)}` : `$${bal.toFixed(1)}`);
   }
-  if (parts.length === 0) return compact ? "用量" : "📊 用量";
+  if (parts.length === 0) return compact ? tr("用量", "Usage") : tr("📊 用量", "📊 Usage");
   return compact ? parts.join("·") : `📊 ${parts.join(" · ")}`;
 }
 
 export function formatUsagePillTitle(usage) {
   const s = usage?.summary;
-  if (!s) return "点击查看 agy & Codex 用量与额度";
+  if (!s) return tr("点击查看 agy & Codex 用量与额度", "Click to view agy & Codex usage and quotas");
   const lines = [];
   if (
     (s.gemini_weekly_pct !== null && s.gemini_weekly_pct !== undefined) ||
     (s.gemini_5h_pct !== null && s.gemini_5h_pct !== undefined)
   ) {
-    lines.push(`Gemini: 周 ${s.gemini_weekly_pct ?? "—"}% / 5h ${s.gemini_5h_pct ?? "—"}%`);
+    lines.push(
+      tr(
+        `Gemini: 周 ${s.gemini_weekly_pct ?? "—"}% / 5h ${s.gemini_5h_pct ?? "—"}%`,
+        `Gemini: Weekly ${s.gemini_weekly_pct ?? "—"}% / 5h ${s.gemini_5h_pct ?? "—"}%`
+      )
+    );
   }
   if (
     (s.claude_weekly_pct !== null && s.claude_weekly_pct !== undefined) ||
     (s.claude_5h_pct !== null && s.claude_5h_pct !== undefined)
   ) {
-    lines.push(`Claude/GPT: 周 ${s.claude_weekly_pct ?? "—"}% / 5h ${s.claude_5h_pct ?? "—"}%`);
+    lines.push(
+      tr(
+        `Claude/GPT: 周 ${s.claude_weekly_pct ?? "—"}% / 5h ${s.claude_5h_pct ?? "—"}%`,
+        `Claude/GPT: Weekly ${s.claude_weekly_pct ?? "—"}% / 5h ${s.claude_5h_pct ?? "—"}%`
+      )
+    );
   }
   if (s.codex_balance !== null && s.codex_balance !== undefined) {
-    lines.push(`Codex 余额: $${Number(s.codex_balance).toFixed(2)}（今日 $${Number(s.codex_today_cost || 0).toFixed(2)}）`);
+    lines.push(
+      tr(
+        `Codex 余额: $${Number(s.codex_balance).toFixed(2)}（今日 $${Number(s.codex_today_cost || 0).toFixed(2)}）`,
+        `Codex Balance: $${Number(s.codex_balance).toFixed(2)} (Today $${Number(s.codex_today_cost || 0).toFixed(2)})`
+      )
+    );
   }
-  if (usage?.fetched_local) lines.push(`缓存于 ${usage.fetched_local}（10 分钟缓存）`);
-  return lines.join("\n") + "\n点击展开详情";
+  if (usage?.fetched_local) {
+    lines.push(tr(`缓存于 ${usage.fetched_local}（10 分钟缓存）`, `Cached at ${usage.fetched_local} (10m cache)`));
+  }
+  return lines.join("\n") + "\n" + tr("点击展开详情", "Click to view details");
 }
 
 export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh }) {
+  const { tr } = useI18n();
   const backdropHandlers = useBackdropClose(onClose);
   const activeContexts = useMemo(() => {
     const items = snapshot?.items || [];
@@ -105,16 +124,19 @@ export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh 
       <div className="modal modal-lg usage-modal">
         <div className="modal-head">
           <div>
-            <h3>📊 额度与用量监控</h3>
+            <h3>{tr("📊 额度与用量监控", "📊 Quota & Usage Monitor")}</h3>
             <div className="muted-sm" style={{ marginTop: 2 }}>
               {usage?.fetched_local
-                ? `最近更新：${usage.fetched_local}（后台 10 分钟缓存，零 Token 消耗）`
-                : "按需查询，不频繁轮询"}
+                ? tr(
+                    `最近更新：${usage.fetched_local}（后台 10 分钟缓存，零 Token 消耗）`,
+                    `Updated: ${usage.fetched_local} (10m background cache, zero token cost)`
+                  )
+                : tr("按需查询，不频繁轮询", "Fetched on demand, no frequent polling")}
             </div>
           </div>
           <div className="usage-head-acts">
             <button type="button" className="btn btn-sm btn-ghost" disabled={loading} onClick={onRefresh}>
-              {loading ? "刷新中…" : "🔄 刷新"}
+              {loading ? tr("刷新中…", "Refreshing…") : tr("🔄 刷新", "🔄 Refresh")}
             </button>
             <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
               ✕
@@ -124,14 +146,14 @@ export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh 
 
         <div className="modal-body usage-body">
           {!usage && loading ? (
-            <div className="empty-state">正在读取 agy 与 Codex 用量…</div>
+            <div className="empty-state">{tr("正在读取 agy 与 Codex 用量…", "Loading agy & Codex usage…")}</div>
           ) : (
             <>
               {/* Section 1: agy Account Quota */}
               <section className="usage-sec">
                 <div className="usage-sec-head">
-                  <span className="usage-sec-title">🐝 agy 账号配额</span>
-                  <span className="muted-sm">5 小时 + 周窗口</span>
+                  <span className="usage-sec-title">{tr("🐝 agy 账号配额", "🐝 agy Account Quota")}</span>
+                  <span className="muted-sm">{tr("5 小时 + 周窗口", "5h + Weekly windows")}</span>
                 </div>
                 {agy?.ok ? (
                   <div className="usage-agy-grid">
@@ -147,7 +169,9 @@ export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh 
                                   <span>{b.label}</span>
                                   <span className="usage-bar-val">
                                     <strong>{pct.toFixed(0)}%</strong>
-                                    {b.reset_in ? <span className="muted-sm"> · {b.reset_in}重置</span> : null}
+                                    {b.reset_in ? (
+                                      <span className="muted-sm">{tr(` · ${b.reset_in}重置`, ` · resets ${b.reset_in}`)}</span>
+                                    ) : null}
                                   </span>
                                 </div>
                                 <div className="usage-track">
@@ -164,14 +188,14 @@ export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh 
                     ))}
                   </div>
                 ) : (
-                  <div className="usage-err-box">{agy?.error || "暂未获取到 agy 配额"}</div>
+                  <div className="usage-err-box">{agy?.error || tr("暂未获取到 agy 配额", "Unable to fetch agy quota")}</div>
                 )}
               </section>
 
               {/* Section 2: Codex Balance & Spend */}
               <section className="usage-sec">
                 <div className="usage-sec-head">
-                  <span className="usage-sec-title">⚡ Codex 账单余额</span>
+                  <span className="usage-sec-title">{tr("⚡ Codex 账单余额", "⚡ Codex Billing & Balance")}</span>
                   {codex?.ok && (
                     <span className="muted-sm">
                       {codex.provider}
@@ -184,30 +208,35 @@ export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh 
                   <div className="usage-codex-wrap">
                     <div className="usage-kpi-row">
                       <div className={`usage-kpi ${Number(codex.balance || 0) < 5 ? "warn" : ""}`}>
-                        <span className="usage-kpi-lbl">{codex.plan_name || "剩余余额"}</span>
+                        <span className="usage-kpi-lbl">{codex.plan_name || tr("剩余余额", "Balance")}</span>
                         <strong className="usage-kpi-num">{fmtUsd(codex.balance)}</strong>
                         <span className="muted-sm">{codex.unit || "USD"}</span>
                       </div>
                       <div className="usage-kpi">
-                        <span className="usage-kpi-lbl">今日实付</span>
+                        <span className="usage-kpi-lbl">{tr("今日实付", "Today Spend")}</span>
                         <strong className="usage-kpi-num">{fmtUsd(codex.today?.actual_cost)}</strong>
-                        <span className="muted-sm">{codex.today?.requests || 0} 次请求</span>
+                        <span className="muted-sm">{tr(`${codex.today?.requests || 0} 次请求`, `${codex.today?.requests || 0} reqs`)}</span>
                       </div>
                       <div className="usage-kpi">
-                        <span className="usage-kpi-lbl">累计实付</span>
+                        <span className="usage-kpi-lbl">{tr("累计实付", "Total Spend")}</span>
                         <strong className="usage-kpi-num">{fmtUsd(codex.total?.actual_cost)}</strong>
                         <span className="muted-sm">{fmtTokens(codex.total?.total_tokens)} tok</span>
                       </div>
                       <div className="usage-kpi">
-                        <span className="usage-kpi-lbl">缓存命中率</span>
+                        <span className="usage-kpi-lbl">{tr("缓存命中率", "Cache Hit Rate")}</span>
                         <strong className="usage-kpi-num">{Number(codex.total?.cache_hit_pct || 0).toFixed(1)}%</strong>
-                        <span className="muted-sm">今日 {Number(codex.today?.cache_hit_pct || 0).toFixed(1)}%</span>
+                        <span className="muted-sm">
+                          {tr(
+                            `今日 ${Number(codex.today?.cache_hit_pct || 0).toFixed(1)}%`,
+                            `Today ${Number(codex.today?.cache_hit_pct || 0).toFixed(1)}%`
+                          )}
+                        </span>
                       </div>
                     </div>
 
                     {daily.length > 0 && (
                       <div className="usage-card" style={{ marginTop: 10 }}>
-                        <div className="usage-card-title">每日实际消费</div>
+                        <div className="usage-card-title">{tr("每日实际消费", "Daily Actual Spend")}</div>
                         <div className="usage-daily-list">
                           {[...daily].reverse().slice(0, 7).map((d) => {
                             const wPct = Math.max(2, Math.round((Number(d.actual_cost || 0) / maxDailyCost) * 100));
@@ -219,7 +248,7 @@ export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh 
                                 </div>
                                 <span className="usage-daily-val">
                                   <strong>{fmtUsd(d.actual_cost)}</strong>
-                                  <span className="muted-sm"> · {d.requests}次</span>
+                                  <span className="muted-sm">{tr(` · ${d.requests}次`, ` · ${d.requests} reqs`)}</span>
                                 </span>
                               </div>
                             );
@@ -230,13 +259,16 @@ export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh 
 
                     {(codex.models || []).length > 0 && (
                       <div className="usage-card" style={{ marginTop: 10 }}>
-                        <div className="usage-card-title">按模型统计</div>
+                        <div className="usage-card-title">{tr("按模型统计", "By Model")}</div>
                         <div className="usage-model-list">
                           {codex.models.slice(0, 6).map((m) => (
                             <div key={m.model} className="usage-model-row">
                               <span className="mono">{m.model}</span>
                               <span className="muted-sm">
-                                {m.requests}次 · {fmtTokens(m.total_tokens)} · 命中 {m.cache_hit_pct}%
+                                {tr(
+                                  `${m.requests}次 · ${fmtTokens(m.total_tokens)} · 命中 ${m.cache_hit_pct}%`,
+                                  `${m.requests} reqs · ${fmtTokens(m.total_tokens)} · Hit ${m.cache_hit_pct}%`
+                                )}
                               </span>
                               <strong>{fmtUsd(m.actual_cost)}</strong>
                             </div>
@@ -246,7 +278,7 @@ export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh 
                     )}
                   </div>
                 ) : (
-                  <div className="usage-err-box">{codex?.error || "暂未获取到 Codex 余额"}</div>
+                  <div className="usage-err-box">{codex?.error || tr("暂未获取到 Codex 余额", "Unable to fetch Codex balance")}</div>
                 )}
               </section>
 
@@ -254,8 +286,8 @@ export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh 
               {activeContexts.length > 0 && (
                 <section className="usage-sec">
                   <div className="usage-sec-head">
-                    <span className="usage-sec-title">🧠 活跃会话上下文水位</span>
-                    <span className="muted-sm">来自当前快照，零额外请求</span>
+                    <span className="usage-sec-title">{tr("🧠 活跃会话上下文水位", "🧠 Active Session Context Usage")}</span>
+                    <span className="muted-sm">{tr("来自当前快照，零额外请求", "From live snapshot, zero extra requests")}</span>
                   </div>
                   <div className="usage-card">
                     <div className="usage-ctx-list">

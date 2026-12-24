@@ -1,14 +1,32 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
+import { useI18n } from "../i18n";
 
 const CATEGORIES = ["产品与交互", "工程与实验", "沟通风格", "优先级与止损", "个人偏好"];
 
+function categoryLabel(c, tr) {
+  switch (c) {
+    case "产品与交互":
+      return tr("产品与交互", "Product & UX");
+    case "工程与实验":
+      return tr("工程与实验", "Engineering & Experiments");
+    case "沟通风格":
+      return tr("沟通风格", "Communication Style");
+    case "优先级与止损":
+      return tr("优先级与止损", "Priorities & Stop-Loss");
+    case "个人偏好":
+      return tr("个人偏好", "Personal Preferences");
+    default:
+      return c || tr("个人偏好", "Personal Preferences");
+  }
+}
+
 const OUTCOME_BADGE = {
-  accepted_direct: { label: "✓ 直接采纳", cls: "ok" },
-  accepted_edited: { label: "✏️ 微调采纳", cls: "mid" },
-  ignored_overridden: { label: "✗ 猜歪改写", cls: "miss" },
-  dismissed: { label: "× 忽略", cls: "mute" },
+  accepted_direct: { zh: "✓ 直接采纳", en: "✓ Accepted As-Is", cls: "ok" },
+  accepted_edited: { zh: "✏️ 微调采纳", en: "✏️ Edited & Accepted", cls: "mid" },
+  ignored_overridden: { zh: "✗ 猜歪改写", en: "✗ Overridden", cls: "miss" },
+  dismissed: { zh: "× 忽略", en: "× Dismissed", cls: "mute" },
 };
 
 export function StyleMirrorModal({
@@ -26,6 +44,7 @@ export function StyleMirrorModal({
   onDeleteRule,
   onDeleteExemplar,
 }) {
+  const { tr } = useI18n();
   const [tab, setTab] = useState("rules"); // "rules" | "reviews" | "feedback" | "config"
   const [summaryDraft, setSummaryDraft] = useState("");
   const [savingSummary, setSavingSummary] = useState(false);
@@ -163,7 +182,7 @@ export function StyleMirrorModal({
       <div className="modal modal-wide style-mirror-modal">
         <div className="modal-head">
           <div className="style-head-title">
-            <h3>🧠 思维镜像 · 长期风格复盘</h3>
+            <h3>{tr("🧠 思维镜像 · 长期风格复盘", "🧠 Style Mirror · Long-Term Style Review")}</h3>
             <span className="tag-chip">v{prof.version || 0}</span>
           </div>
           <div className="card-quick-actions">
@@ -172,9 +191,12 @@ export function StyleMirrorModal({
               className="btn btn-xs btn-accent"
               disabled={learning}
               onClick={() => onTriggerRollup?.()}
-              title="跨全部历史会话、全量反馈与历次复盘做一次深度金字塔总复盘"
+              title={tr(
+                "跨全部历史会话、全量反馈与历次复盘做一次深度金字塔总复盘",
+                "Run a deep pyramidal rollup across all session history, feedback, and past reviews"
+              )}
             >
-              📚 深度总复盘
+              {tr("📚 深度总复盘", "📚 Deep Rollup")}
             </button>
             <button
               type="button"
@@ -182,9 +204,9 @@ export function StyleMirrorModal({
               disabled={learning}
               onClick={() => onTriggerLearn(false)}
             >
-              {learning ? "⏳ 提炼中…" : "🧠 增量学习"}
+              {learning ? tr("⏳ 提炼中…", "⏳ Learning…") : tr("🧠 增量学习", "🧠 Incremental Learn")}
             </button>
-            <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
+            <button type="button" className="btn btn-sm btn-icon" onClick={onClose} aria-label={tr("关闭", "Close")}>
               ✕
             </button>
           </div>
@@ -195,45 +217,57 @@ export function StyleMirrorModal({
           <div className="sm-stat">
             <strong>
               {rules.length}
-              {archivedRules.length ? <span className="muted-sm">+{archivedRules.length}归档</span> : null}
+              {archivedRules.length ? (
+                <span className="muted-sm">
+                  {tr(`+${archivedRules.length}归档`, `+${archivedRules.length} archived`)}
+                </span>
+              ) : null}
             </strong>
-            <span>决策规则</span>
+            <span>{tr("决策规则", "Decision Rules")}</span>
           </div>
           <div className="sm-stat">
             <strong>{metrics.session_digests_count || stats.total_sessions_analyzed || 0}</strong>
-            <span>沉淀会话卡</span>
+            <span>{tr("沉淀会话卡", "Session Digests")}</span>
           </div>
           <div className="sm-stat">
             <strong>{metrics.total_reviews || 0}</strong>
-            <span>历史复盘</span>
+            <span>{tr("历史复盘", "Past Reviews")}</span>
           </div>
           <div className="sm-stat hi">
             <strong>{metrics.total_feedback ? `${metrics.adoption_rate}%` : "—"}</strong>
             <span>
-              全量命中{metrics.total_feedback >= 10 ? ` (近20次 ${metrics.recent_adoption_rate}%)` : ""}
+              {tr("全量命中", "Overall Hit Rate")}
+              {metrics.total_feedback >= 10
+                ? tr(` (近20次 ${metrics.recent_adoption_rate}%)`, ` (Last 20: ${metrics.recent_adoption_rate}%)`)
+                : ""}
             </span>
           </div>
         </div>
 
         {(learning || styleData?.learn_status) && (
           <div className={`style-status-bar ${learning ? "live" : ""}`}>
-            {styleData?.learn_status || "正在后台提炼风格…"}
-            {stats.last_learned_local && !learning ? ` · 上次：${stats.last_learned_local}` : ""}
+            {styleData?.learn_status || tr("正在后台提炼风格…", "Distilling style in background…")}
+            {stats.last_learned_local && !learning
+              ? tr(` · 上次：${stats.last_learned_local}`, ` · Last: ${stats.last_learned_local}`)
+              : ""}
           </div>
         )}
 
         <div className="modal-tabs">
           <button type="button" className={`mtab ${tab === "rules" ? "active" : ""}`} onClick={() => setTab("rules")}>
-            📜 风格档案 ({rules.length})
+            {tr(`📜 风格档案 (${rules.length})`, `📜 Style Profile (${rules.length})`)}
           </button>
           <button type="button" className={`mtab ${tab === "reviews" ? "active" : ""}`} onClick={() => setTab("reviews")}>
-            📚 长期复盘 ({milestones.length}/{metrics.total_reviews || 0})
+            {tr(
+              `📚 长期复盘 (${milestones.length}/${metrics.total_reviews || 0})`,
+              `📚 Reviews (${milestones.length}/${metrics.total_reviews || 0})`
+            )}
           </button>
           <button type="button" className={`mtab ${tab === "feedback" ? "active" : ""}`} onClick={() => setTab("feedback")}>
-            🎯 预测闭环 ({metrics.total_feedback || 0})
+            {tr(`🎯 预测闭环 (${metrics.total_feedback || 0})`, `🎯 Prediction Loop (${metrics.total_feedback || 0})`)}
           </button>
           <button type="button" className={`mtab ${tab === "config" ? "active" : ""}`} onClick={() => setTab("config")}>
-            ⚙️ 长效设置
+            {tr("⚙️ 长效设置", "⚙️ Settings")}
           </button>
         </div>
 
@@ -242,7 +276,7 @@ export function StyleMirrorModal({
             <>
               <div className="card-block">
                 <div className="block-head">
-                  <h3>总体办事风格</h3>
+                  <h3>{tr("总体办事风格", "Overall Working Style")}</h3>
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                     <button
                       type="button"
@@ -250,8 +284,14 @@ export function StyleMirrorModal({
                       disabled={savingSummary}
                       title={
                         styleData?.profile?.identity_summary_locked
-                          ? "已锁定：自动总复盘不会覆写总体风格（点击解锁）"
-                          : "未锁定：总复盘默认不动，仅高证据量新特质时微调（点击锁定）"
+                          ? tr(
+                              "已锁定：自动总复盘不会覆写总体风格（点击解锁）",
+                              "Locked: auto rollups will not overwrite your overall style (click to unlock)"
+                            )
+                          : tr(
+                              "未锁定：总复盘默认不动，仅高证据量新特质时微调（点击锁定）",
+                              "Unlocked: rollups preserve this by default and only refine with strong new evidence (click to lock)"
+                            )
                       }
                       onClick={async () => {
                         setSavingSummary(true);
@@ -262,7 +302,9 @@ export function StyleMirrorModal({
                         }
                       }}
                     >
-                      {styleData?.profile?.identity_summary_locked ? "🔒 已锁定" : "🔓 锁定总览"}
+                      {styleData?.profile?.identity_summary_locked
+                        ? tr("🔒 已锁定", "🔒 Locked")
+                        : tr("🔓 锁定总览", "🔓 Lock Summary")}
                     </button>
                     <button
                       type="button"
@@ -277,7 +319,7 @@ export function StyleMirrorModal({
                         }
                       }}
                     >
-                      {savingSummary ? "保存中…" : "💾 保存并锁定"}
+                      {savingSummary ? tr("保存中…", "Saving…") : tr("💾 保存并锁定", "💾 Save & Lock")}
                     </button>
                   </div>
                 </div>
@@ -285,19 +327,19 @@ export function StyleMirrorModal({
                   rows={3}
                   value={summaryDraft}
                   onChange={(e) => setSummaryDraft(e.target.value)}
-                  placeholder="总体决策画像…"
+                  placeholder={tr("总体决策画像…", "Overall decision-making profile…")}
                 />
               </div>
 
               <form className="card-block" onSubmit={handleAddRuleSubmit}>
                 <div className="block-head">
-                  <h3>+ 手动添加一条铁律（也可直接跟助理说）</h3>
+                  <h3>{tr("+ 手动添加一条铁律（也可直接跟助理说）", "+ Add an Iron Rule Manually (or just tell your assistant)")}</h3>
                 </div>
                 <div className="style-add-grid">
                   <select value={newCat} onChange={(e) => setNewCat(e.target.value)}>
                     {CATEGORIES.map((c) => (
                       <option key={c} value={c}>
-                        {c}
+                        {categoryLabel(c, tr)}
                       </option>
                     ))}
                   </select>
@@ -305,7 +347,7 @@ export function StyleMirrorModal({
                     type="text"
                     value={newTrigger}
                     onChange={(e) => setNewTrigger(e.target.value)}
-                    placeholder="当什么情况发生时…"
+                    placeholder={tr("当什么情况发生时…", "When this situation occurs…")}
                   />
                 </div>
                 <div className="idea-add-form">
@@ -313,20 +355,20 @@ export function StyleMirrorModal({
                     type="text"
                     value={newPattern}
                     onChange={(e) => setNewPattern(e.target.value)}
-                    placeholder="我会怎么做 / 怎么要求…"
+                    placeholder={tr("我会怎么做 / 怎么要求…", "How I act / what I require…")}
                   />
                   <button type="submit" className="btn btn-sm btn-primary" disabled={addingRule || !newTrigger.trim() || !newPattern.trim()}>
-                    锁定写入
+                    {tr("锁定写入", "Lock & Add")}
                   </button>
                 </div>
               </form>
 
               <div className="style-filter-bar">
                 <select value={ruleCatFilter} onChange={(e) => setRuleCatFilter(e.target.value)}>
-                  <option value="ALL">全部分类 ({rules.length})</option>
+                  <option value="ALL">{tr(`全部分类 (${rules.length})`, `All Categories (${rules.length})`)}</option>
                   {CATEGORIES.map((c) => (
                     <option key={c} value={c}>
-                      {c} ({rules.filter((r) => r.category === c).length})
+                      {categoryLabel(c, tr)} ({rules.filter((r) => r.category === c).length})
                     </option>
                   ))}
                 </select>
@@ -334,39 +376,49 @@ export function StyleMirrorModal({
                   type="search"
                   value={ruleSearch}
                   onChange={(e) => setRuleSearch(e.target.value)}
-                  placeholder="筛选规则关键词…"
+                  placeholder={tr("筛选规则关键词…", "Filter rules by keyword…")}
                 />
               </div>
 
               <div className="style-rules-list">
                 {filteredRules.length === 0 ? (
-                  <div className="radar-empty">没有匹配的活跃规则。</div>
+                  <div className="radar-empty">{tr("没有匹配的活跃规则。", "No matching active rules.")}</div>
                 ) : (
                   filteredRules.map((r) => (
                     <div key={r.id} className={`style-rule-card ${r.locked ? "is-locked" : ""}`}>
                       <div className="style-rule-top">
                         <div className="card-quick-actions">
-                          <span className="tag-chip">{r.category || "个人偏好"}</span>
+                          <span className="tag-chip">{categoryLabel(r.category || "个人偏好", tr)}</span>
                           <span className="muted-sm">
-                            {r.locked ? "🔒 铁律" : `置信 ${Math.round(Number(r.confidence || 0.6) * 100)}%`} · 印证 {r.evidence_count || 1} 次
-                            {r.source === "rollup" ? " · 归并升维" : ""}
+                            {r.locked
+                              ? tr("🔒 铁律", "🔒 Iron Rule")
+                              : tr(
+                                  `置信 ${Math.round(Number(r.confidence || 0.6) * 100)}%`,
+                                  `Conf ${Math.round(Number(r.confidence || 0.6) * 100)}%`
+                                )}{" "}
+                            · {tr(`印证 ${r.evidence_count || 1} 次`, `${r.evidence_count || 1}× evidenced`)}
+                            {r.source === "rollup" ? tr(" · 归并升维", " · Rollup") : ""}
                           </span>
                         </div>
                         <div className="card-quick-actions">
                           <button
                             type="button"
                             className="btn btn-xs btn-ghost"
-                            title={r.locked ? "解锁（允许衰减/归并）" : "锁定为铁律"}
+                            title={
+                              r.locked
+                                ? tr("解锁（允许衰减/归并）", "Unlock (allow decay/merging)")
+                                : tr("锁定为铁律", "Lock as Iron Rule")
+                            }
                             onClick={() => onUpdateRule(r.id, { locked: !r.locked })}
                           >
                             {r.locked ? "🔒" : "🔓"}
                           </button>
                           <button type="button" className="btn btn-xs btn-danger" onClick={() => onDeleteRule(r.id)}>
-                            删
+                            {tr("删", "Del")}
                           </button>
                         </div>
                       </div>
-                      <div className="style-rule-trig">当：{r.trigger}</div>
+                      <div className="style-rule-trig">{tr("当：", "When: ")}{r.trigger}</div>
                       <div className="style-rule-pat">→ {r.pattern}</div>
                     </div>
                   ))
@@ -376,25 +428,28 @@ export function StyleMirrorModal({
               {archivedRules.length > 0 && (
                 <details className="older-turns-box">
                   <summary className="older-turns-summary">
-                    📦 已归档/已归并规则（{archivedRules.length} 条，永不丢弃，随时可恢复）
+                    {tr(
+                      `📦 已归档/已归并规则（${archivedRules.length} 条，永不丢弃，随时可恢复）`,
+                      `📦 Archived / Merged Rules (${archivedRules.length}, never discarded, restorable anytime)`
+                    )}
                   </summary>
                   <div className="style-rules-list" style={{ marginTop: 8 }}>
                     {archivedRules.map((r) => (
                       <div key={r.id} className="style-rule-card">
                         <div className="style-rule-top">
                           <span className="muted-sm">
-                            [{r.category}] {r.archive_reason || "archived"}
+                            [{categoryLabel(r.category, tr)}] {r.archive_reason || "archived"}
                           </span>
                           <div className="card-quick-actions">
                             <button type="button" className="btn btn-xs btn-primary" onClick={() => onRestoreRule?.(r.id)}>
-                              恢复
+                              {tr("恢复", "Restore")}
                             </button>
                             <button type="button" className="btn btn-xs btn-ghost" onClick={() => onDeleteRule(r.id)}>
-                              删
+                              {tr("删", "Del")}
                             </button>
                           </div>
                         </div>
-                        <div className="style-rule-trig">当：{r.trigger}</div>
+                        <div className="style-rule-trig">{tr("当：", "When: ")}{r.trigger}</div>
                         <div className="style-rule-pat">→ {r.pattern}</div>
                       </div>
                     ))}
@@ -404,7 +459,9 @@ export function StyleMirrorModal({
 
               {exemplars.length > 0 && (
                 <details className="older-turns-box">
-                  <summary className="older-turns-summary">💬 真实语感范例（{exemplars.length} 条）</summary>
+                  <summary className="older-turns-summary">
+                    {tr(`💬 真实语感范例（${exemplars.length} 条）`, `💬 Real Tone Exemplars (${exemplars.length})`)}
+                  </summary>
                   <div className="style-rules-list" style={{ marginTop: 8 }}>
                     {exemplars.map((ex) => (
                       <div key={ex.id} className="style-rule-card">
@@ -414,8 +471,8 @@ export function StyleMirrorModal({
                             ×
                           </button>
                         </div>
-                        <div className="style-rule-pat">「{ex.user_quote}」</div>
-                        {ex.takeaway && <div className="muted-sm">要点：{ex.takeaway}</div>}
+                        <div className="style-rule-pat">{tr(`「${ex.user_quote}」`, `"${ex.user_quote}"`)}</div>
+                        {ex.takeaway && <div className="muted-sm">{tr("要点：", "Takeaway: ")}{ex.takeaway}</div>}
                       </div>
                     ))}
                   </div>
@@ -429,8 +486,12 @@ export function StyleMirrorModal({
               {prof.long_term_chronicle && (
                 <div className="card-block">
                   <div className="block-head">
-                    <h3>🏛 长期演进年鉴</h3>
-                    {stats.last_rollup_local && <span className="muted-sm">上次总复盘：{stats.last_rollup_local}</span>}
+                    <h3>{tr("🏛 长期演进年鉴", "🏛 Long-Term Evolution Chronicle")}</h3>
+                    {stats.last_rollup_local && (
+                      <span className="muted-sm">
+                        {tr(`上次总复盘：${stats.last_rollup_local}`, `Last rollup: ${stats.last_rollup_local}`)}
+                      </span>
+                    )}
                   </div>
                   <div style={{ fontSize: 13, lineHeight: 1.65 }}>{prof.long_term_chronicle}</div>
                 </div>
@@ -439,7 +500,7 @@ export function StyleMirrorModal({
               {projectPatterns.length > 0 && (
                 <div className="card-block">
                   <div className="block-head">
-                    <h3>🗂 分项目专属工作法（预测时自动按项目召回）</h3>
+                    <h3>{tr("🗂 分项目专属工作法（预测时自动按项目召回）", "🗂 Per-Project Playbooks (auto-recalled during prediction)")}</h3>
                   </div>
                   <div className="style-rules-list">
                     {projectPatterns.map((pp, idx) => (
@@ -455,14 +516,17 @@ export function StyleMirrorModal({
               {/* Pyramidal Milestone Rollups */}
               <div className="card-block">
                 <div className="block-head">
-                  <h3>🏔 阶段总复盘里程碑（{milestones.length}）</h3>
+                  <h3>{tr(`🏔 阶段总复盘里程碑（${milestones.length}）`, `🏔 Milestone Rollups (${milestones.length})`)}</h3>
                   <button type="button" className="btn btn-xs btn-accent" disabled={learning} onClick={() => onTriggerRollup?.()}>
-                    {learning ? "复盘中…" : "🔄 立即汇总总复盘"}
+                    {learning ? tr("复盘中…", "Rolling up…") : tr("🔄 立即汇总总复盘", "🔄 Run Rollup Now")}
                   </button>
                 </div>
                 {milestones.length === 0 ? (
                   <div className="muted-sm">
-                    每累积 6 轮增量复盘会自动生成阶段总复盘，也可以点右上角立刻对全部历史数据做一次深度汇总复盘。
+                    {tr(
+                      "每累积 6 轮增量复盘会自动生成阶段总复盘，也可以点右上角立刻对全部历史数据做一次深度汇总复盘。",
+                      "A milestone rollup is generated automatically every 6 incremental reviews, or click the button above to run a deep rollup across all historical data now."
+                    )}
                   </div>
                 ) : (
                   <div className="style-rules-list">
@@ -471,12 +535,16 @@ export function StyleMirrorModal({
                         <div className="style-rule-top">
                           <strong>{ms.title}</strong>
                           <span className="muted-sm">
-                            {ms.local} · {ms.sessions_covered} 会话 / {ms.feedback_covered} 反馈 · 命中 {ms.adoption_rate}%
+                            {ms.local} ·{" "}
+                            {tr(
+                              `${ms.sessions_covered} 会话 / ${ms.feedback_covered} 反馈 · 命中 ${ms.adoption_rate}%`,
+                              `${ms.sessions_covered} sessions / ${ms.feedback_covered} feedback · ${ms.adoption_rate}% hit`
+                            )}
                           </span>
                         </div>
                         {(ms.core_insights || []).length > 0 && (
                           <div className="style-ms-block">
-                            <div className="muted-sm">核心高杠杆规律：</div>
+                            <div className="muted-sm">{tr("核心高杠杆规律：", "High-Leverage Core Insights:")}</div>
                             {ms.core_insights.map((ins, ii) => (
                               <div key={ii} className="style-rule-pat">
                                 • {ins}
@@ -486,7 +554,7 @@ export function StyleMirrorModal({
                         )}
                         {(ms.anti_patterns || []).length > 0 && (
                           <div className="style-ms-block" style={{ marginTop: 4 }}>
-                            <div className="muted-sm">预测误区与避坑：</div>
+                            <div className="muted-sm">{tr("预测误区与避坑：", "Prediction Pitfalls & Anti-Patterns:")}</div>
                             {ms.anti_patterns.map((ap, ai) => (
                               <div key={ai} className="style-rule-trig">
                                 ⚠ {ap}
@@ -504,7 +572,10 @@ export function StyleMirrorModal({
               {sessionDigests.length > 0 && (
                 <details className="older-turns-box" open={milestones.length === 0}>
                   <summary className="older-turns-summary">
-                    🧾 永久会话决策记忆卡（共 {sessionDigests.length} 个会话，不随时间截断）
+                    {tr(
+                      `🧾 永久会话决策记忆卡（共 ${sessionDigests.length} 个会话，不随时间截断）`,
+                      `🧾 Permanent Session Decision Digests (${sessionDigests.length} sessions, never truncated)`
+                    )}
                   </summary>
                   <div className="style-rules-list" style={{ marginTop: 8 }}>
                     {sessionDigests.map((dg) => (
@@ -514,7 +585,7 @@ export function StyleMirrorModal({
                             {dg.title} <span className="tag-chip">{dg.project || dg.engine}</span>
                           </strong>
                           <span className="muted-sm">
-                            累计 {dg.turns_covered || 0} 轮 · {dg.last_updated_local || ""}
+                            {tr(`累计 ${dg.turns_covered || 0} 轮`, `${dg.turns_covered || 0} turns`)} · {dg.last_updated_local || ""}
                           </span>
                         </div>
                         {(dg.key_decisions || []).map((d, di) => (
@@ -524,7 +595,7 @@ export function StyleMirrorModal({
                         ))}
                         {(dg.lessons || []).map((l, li) => (
                           <div key={li} className="muted-sm">
-                            ↳ 教训：{l}
+                            {tr("↳ 教训：", "↳ Lesson: ")}{l}
                           </div>
                         ))}
                       </div>
@@ -536,24 +607,41 @@ export function StyleMirrorModal({
               {/* Full Incremental Review Timeline */}
               <div className="card-block">
                 <div className="block-head">
-                  <h3>🕒 完整历史复盘日志（共 {revTotal} 条，永不截断）</h3>
+                  <h3>
+                    {tr(
+                      `🕒 完整历史复盘日志（共 ${revTotal} 条，永不截断）`,
+                      `🕒 Full Review History (${revTotal} total, never truncated)`
+                    )}
+                  </h3>
                 </div>
                 {revItems.length === 0 ? (
-                  <div className="muted-sm">每次增量学习或深度总复盘都会在这里永久留档。</div>
+                  <div className="muted-sm">
+                    {tr("每次增量学习或深度总复盘都会在这里永久留档。", "Every incremental learning run and deep rollup is permanently archived here.")}
+                  </div>
                 ) : (
                   <div className="style-rules-list">
                     {revItems.map((rv) => (
                       <div key={rv.id} className="style-rule-card">
                         <div className="style-rule-top">
-                          <span className="tag-chip">{rv.kind === "deep_rollup" ? "📚 总复盘" : `v${rv.version} 增量复盘`}</span>
+                          <span className="tag-chip">
+                            {rv.kind === "deep_rollup"
+                              ? tr("📚 总复盘", "📚 Deep Rollup")
+                              : tr(`v${rv.version} 增量复盘`, `v${rv.version} Incremental`)}
+                          </span>
                           <span className="muted-sm">
-                            {rv.local} · {rv.turns_added || 0} 轮 / {rv.feedback_count || 0} 反馈
-                            {rv.adoption_rate !== null && rv.adoption_rate !== undefined ? ` · 命中 ${rv.adoption_rate}%` : ""}
+                            {rv.local} ·{" "}
+                            {tr(
+                              `${rv.turns_added || 0} 轮 / ${rv.feedback_count || 0} 反馈`,
+                              `${rv.turns_added || 0} turns / ${rv.feedback_count || 0} feedback`
+                            )}
+                            {rv.adoption_rate !== null && rv.adoption_rate !== undefined
+                              ? tr(` · 命中 ${rv.adoption_rate}%`, ` · ${rv.adoption_rate}% hit`)
+                              : ""}
                           </span>
                         </div>
                         <div className="style-rule-pat">{rv.summary}</div>
-                        {rv.hits_analysis && <div className="muted-sm">✓ 亮点：{rv.hits_analysis}</div>}
-                        {rv.misses_analysis && <div className="muted-sm">⚠ 纠偏：{rv.misses_analysis}</div>}
+                        {rv.hits_analysis && <div className="muted-sm">{tr("✓ 亮点：", "✓ Hits: ")}{rv.hits_analysis}</div>}
+                        {rv.misses_analysis && <div className="muted-sm">{tr("⚠ 纠偏：", "⚠ Misses: ")}{rv.misses_analysis}</div>}
                       </div>
                     ))}
                     {revItems.length < revTotal && (
@@ -563,7 +651,9 @@ export function StyleMirrorModal({
                         disabled={revLoading}
                         onClick={() => loadReviewsPage(false, revItems.length)}
                       >
-                        {revLoading ? "加载中…" : `加载更多（剩余 ${revTotal - revItems.length} 条）`}
+                        {revLoading
+                          ? tr("加载中…", "Loading…")
+                          : tr(`加载更多（剩余 ${revTotal - revItems.length} 条）`, `Load More (${revTotal - revItems.length} remaining)`)}
                       </button>
                     )}
                   </div>
@@ -576,37 +666,51 @@ export function StyleMirrorModal({
             <div className="style-rules-list">
               <div className="card-block subtle">
                 <div>
-                  全量统计：共 <strong>{metrics.total_feedback || 0}</strong> 条 · 直接采纳{" "}
-                  <strong>{metrics.accepted_direct || 0}</strong> · 微调采纳{" "}
-                  <strong>{metrics.accepted_edited || 0}</strong> · 猜歪改写{" "}
-                  <strong>{metrics.ignored_overridden || 0}</strong> · 手动忽略{" "}
-                  <strong>{metrics.dismissed || 0}</strong> · 待消化{" "}
-                  <strong>{metrics.unlearned_feedback || 0}</strong> 条
+                  {tr("全量统计：共 ", "Totals: ")}
+                  <strong>{metrics.total_feedback || 0}</strong>
+                  {tr(" 条 · 直接采纳 ", " total · Direct ")}
+                  <strong>{metrics.accepted_direct || 0}</strong>
+                  {tr(" · 微调采纳 ", " · Edited ")}
+                  <strong>{metrics.accepted_edited || 0}</strong>
+                  {tr(" · 猜歪改写 ", " · Overridden ")}
+                  <strong>{metrics.ignored_overridden || 0}</strong>
+                  {tr(" · 手动忽略 ", " · Dismissed ")}
+                  <strong>{metrics.dismissed || 0}</strong>
+                  {tr(" · 待消化 ", " · Pending learn ")}
+                  <strong>{metrics.unlearned_feedback || 0}</strong>
+                  {tr(" 条", "")}
                 </div>
               </div>
 
               <div className="style-filter-bar">
                 <select value={fbOutcome} onChange={(e) => setFbOutcome(e.target.value)}>
-                  <option value="">全部结果 ({metrics.total_feedback || 0})</option>
-                  <option value="accepted_direct">✓ 直接采纳</option>
-                  <option value="accepted_edited">✏️ 微调采纳</option>
-                  <option value="ignored_overridden">✗ 猜歪改写</option>
-                  <option value="dismissed">× 手动忽略</option>
+                  <option value="">{tr(`全部结果 (${metrics.total_feedback || 0})`, `All Outcomes (${metrics.total_feedback || 0})`)}</option>
+                  <option value="accepted_direct">{tr("✓ 直接采纳", "✓ Accepted As-Is")}</option>
+                  <option value="accepted_edited">{tr("✏️ 微调采纳", "✏️ Edited & Accepted")}</option>
+                  <option value="ignored_overridden">{tr("✗ 猜歪改写", "✗ Overridden")}</option>
+                  <option value="dismissed">{tr("× 手动忽略", "× Dismissed")}</option>
                 </select>
                 <input
                   type="search"
                   value={fbSearch}
                   onChange={(e) => setFbSearch(e.target.value)}
-                  placeholder="搜索会话名、项目或发言内容…"
+                  placeholder={tr("搜索会话名、项目或发言内容…", "Search session, project, or text…")}
                 />
               </div>
 
               {fbItems.length === 0 ? (
-                <div className="radar-empty">{fbLoading ? "加载历史反馈中…" : "暂无匹配的预测反馈记录。"}</div>
+                <div className="radar-empty">
+                  {fbLoading
+                    ? tr("加载历史反馈中…", "Loading feedback history…")
+                    : tr("暂无匹配的预测反馈记录。", "No matching prediction feedback records.")}
+                </div>
               ) : (
                 <>
                   {fbItems.map((fb) => {
-                    const b = OUTCOME_BADGE[fb.outcome] || { label: fb.outcome, cls: "mute" };
+                    const meta = OUTCOME_BADGE[fb.outcome];
+                    const b = meta
+                      ? { label: tr(meta.zh, meta.en), cls: meta.cls }
+                      : { label: fb.outcome, cls: "mute" };
                     return (
                       <div key={fb.id} className="style-rule-card">
                         <div className="style-rule-top">
@@ -617,10 +721,14 @@ export function StyleMirrorModal({
                         </div>
                         {(fb.predicted_options || []).map((opt, oi) => (
                           <div key={oi} className="muted-sm">
-                            🔮 猜{oi + 1}：「{opt}」
+                            {tr(`🔮 猜${oi + 1}：「${opt}」`, `🔮 Pred ${oi + 1}: "${opt}"`)}
                           </div>
                         ))}
-                        {fb.actual_user_text && <div className="style-rule-pat">🧑 你实际发：「{fb.actual_user_text}」</div>}
+                        {fb.actual_user_text && (
+                          <div className="style-rule-pat">
+                            {tr(`🧑 你实际发：「${fb.actual_user_text}」`, `🧑 You actually sent: "${fb.actual_user_text}"`)}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -631,7 +739,12 @@ export function StyleMirrorModal({
                       disabled={fbLoading}
                       onClick={() => loadFeedbackPage(false, fbItems.length)}
                     >
-                      {fbLoading ? "加载中…" : `加载更多历史记录（已显示 ${fbItems.length} / ${fbTotal}）`}
+                      {fbLoading
+                        ? tr("加载中…", "Loading…")
+                        : tr(
+                            `加载更多历史记录（已显示 ${fbItems.length} / ${fbTotal}）`,
+                            `Load More (${fbItems.length} / ${fbTotal} shown)`
+                          )}
                     </button>
                   )}
                 </>
@@ -643,27 +756,37 @@ export function StyleMirrorModal({
             <div className="card-block">
               <label className="inline-check">
                 <input type="checkbox" checked={autoPredict} onChange={(e) => setAutoPredict(e.target.checked)} />
-                <span>每次会话进入「等你输入」时，后台自动悄悄预测好下一步（推荐开启）</span>
+                <span>
+                  {tr(
+                    "每次会话进入「等你输入」时，后台自动悄悄预测好下一步（推荐开启）",
+                    "Silently predict the next reply in the background whenever a session enters \"Waiting for You\" (recommended)"
+                  )}
+                </span>
               </label>
               <label className="inline-check">
                 <input type="checkbox" checked={autoLearn} onChange={(e) => setAutoLearn(e.target.checked)} />
-                <span>长效增量学习 + 金字塔总复盘：不截断历史对话，每累积 6 轮自动沉淀里程碑</span>
+                <span>
+                  {tr(
+                    "长效增量学习 + 金字塔总复盘：不截断历史对话，每累积 6 轮自动沉淀里程碑",
+                    "Long-term incremental learning + pyramidal rollups: never truncate history; auto-distill a milestone every 6 rounds"
+                  )}
+                </span>
               </label>
               <div className="two-col">
                 <div>
-                  <label className="field-label">自动进化周期（小时）</label>
+                  <label className="field-label">{tr("自动进化周期（小时）", "Auto-Evolution Interval (hours)")}</label>
                   <select value={intervalHours} onChange={(e) => setIntervalHours(Number(e.target.value))}>
                     {[2, 4, 6, 12, 24, 48].map((h) => (
                       <option key={h} value={h}>
-                        每 {h} 小时
+                        {tr(`每 ${h} 小时`, `Every ${h} hours`)}
                       </option>
                     ))}
                   </select>
                 </div>
                 <div>
-                  <label className="field-label">预测 / 学习所用模型</label>
+                  <label className="field-label">{tr("预测 / 学习所用模型", "Prediction / Learning Model")}</label>
                   <select value={predictModel} onChange={(e) => setPredictModel(e.target.value)}>
-                    <option value="">默认（跟随助理设置）</option>
+                    <option value="">{tr("默认（跟随助理设置）", "Default (follow assistant settings)")}</option>
                     {models.map((m) => (
                       <option key={m.id} value={m.id}>
                         {m.name}
@@ -675,10 +798,10 @@ export function StyleMirrorModal({
               <div className="card-quick-actions" style={{ marginTop: 10, justifyContent: "space-between" }}>
                 <div className="card-quick-actions">
                   <button type="button" className="btn btn-sm btn-ghost" disabled={learning} onClick={() => onTriggerLearn(true)}>
-                    🔄 分批全量重学全部会话
+                    {tr("🔄 分批全量重学全部会话", "🔄 Re-Learn All Sessions")}
                   </button>
                   <button type="button" className="btn btn-sm btn-accent" disabled={learning} onClick={() => onTriggerRollup?.()}>
-                    📚 执行阶段总复盘
+                    {tr("📚 执行阶段总复盘", "📚 Run Milestone Rollup")}
                   </button>
                 </div>
                 <button
@@ -693,7 +816,7 @@ export function StyleMirrorModal({
                     })
                   }
                 >
-                  💾 保存长效设置
+                  {tr("💾 保存长效设置", "💾 Save Settings")}
                 </button>
               </div>
             </div>

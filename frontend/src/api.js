@@ -1,6 +1,7 @@
 /* Subpath-aware API & utilities for Zhongling (works identically at `/` and `/zl/`). */
+import { isEnglish, tr } from "./i18n";
 
-export const STATE_LABELS = {
+const STATE_LABELS_ZH = {
   waiting_input: "等你输入",
   waiting_approval: "等你批准",
   error: "执行报错",
@@ -8,13 +9,37 @@ export const STATE_LABELS = {
   hibernated: "已休眠",
   manual: "手动计划",
 };
+const STATE_LABELS_EN = {
+  waiting_input: "Waiting",
+  waiting_approval: "Needs Approval",
+  error: "Error",
+  running: "Running",
+  hibernated: "Hibernated",
+  manual: "Manual",
+};
+export const STATE_LABELS = new Proxy(STATE_LABELS_ZH, {
+  get(_target, prop) {
+    return (isEnglish() ? STATE_LABELS_EN : STATE_LABELS_ZH)[prop];
+  },
+});
 
-export const IDEA_STATUS_LABELS = {
+const IDEA_STATUS_LABELS_ZH = {
   draft: "草稿",
   ready: "排队待发",
   sent: "已发出",
   done: "已完成",
 };
+const IDEA_STATUS_LABELS_EN = {
+  draft: "Draft",
+  ready: "Queued",
+  sent: "Sent",
+  done: "Done",
+};
+export const IDEA_STATUS_LABELS = new Proxy(IDEA_STATUS_LABELS_ZH, {
+  get(_target, prop) {
+    return (isEnglish() ? IDEA_STATUS_LABELS_EN : IDEA_STATUS_LABELS_ZH)[prop];
+  },
+});
 
 export const BASE_PATH = (() => {
   const p = window.location.pathname || "/";
@@ -43,11 +68,11 @@ export function getBrandAssets(undercover = false, overrideCfg = null) {
   if (undercover) {
     const ucPortraitRaw = hidePortrait ? "" : String(cfg.undercover_portrait_url || "").trim();
     return {
-      name: cfg.undercover_name || "工作台",
-      assistantName: cfg.undercover_assistant_name || "系统助理",
-      shortTab: cfg.undercover_short_tab || "助理",
+      name: cfg.undercover_name || tr("工作台", "Workspace"),
+      assistantName: cfg.undercover_assistant_name || tr("系统助理", "Assistant"),
+      shortTab: cfg.undercover_short_tab || tr("助理", "Assistant"),
       railTag: cfg.undercover_rail_tag || "💼 WORKSPACE",
-      docTitle: cfg.undercover_doc_title || "Swarmunity Workspace — 多代理工作台",
+      docTitle: cfg.undercover_doc_title || tr("Swarmunity Workspace — 多代理工作台", "Swarmunity Workspace"),
       avatar: appUrl(cfg.undercover_avatar_url || "static/assets/swarmunity_undercover.svg"),
       portrait: ucPortraitRaw ? appUrl(ucPortraitRaw) : "",
       tvhead,
@@ -57,10 +82,10 @@ export function getBrandAssets(undercover = false, overrideCfg = null) {
   const portraitRaw = hidePortrait ? "" : String(cfg.portrait_url || "").trim();
   return {
     name: cfg.name || "Swarmunity",
-    assistantName: cfg.assistant_name || "Swarmunity 助理",
-    shortTab: cfg.short_tab || "助理",
+    assistantName: cfg.assistant_name || tr("Swarmunity 助理", "Swarmunity Assistant"),
+    shortTab: cfg.short_tab || tr("助理", "Assistant"),
     railTag: cfg.rail_tag || "⚡ SWARMUNITY",
-    docTitle: cfg.doc_title || "Swarmunity — 多 Agent 托管指挥台",
+    docTitle: cfg.doc_title || tr("Swarmunity — 多 Agent 托管指挥台", "Swarmunity — Multi-Agent Swarm Cockpit"),
     avatar: appUrl(cfg.avatar_url || "static/assets/swarmunity_avatar.svg"),
     portrait: portraitRaw ? appUrl(portraitRaw) : "",
     tvhead,
@@ -75,7 +100,7 @@ export async function api(url, options = {}) {
   });
   if (res.status === 401) {
     window.location.href = appUrl("login");
-    throw new Error("登录已失效，正在跳转验证页…");
+    throw new Error(tr("登录已失效，正在跳转验证页…", "Session expired, redirecting to login…"));
   }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
@@ -158,9 +183,9 @@ export function getEngineModes(snap, engine) {
     return snap?.codex_modes?.length
       ? snap.codex_modes
       : [
-          { id: "auto", name: "自动执行" },
-          { id: "workspace-write", name: "仅改工作区" },
-          { id: "read-only", name: "只读模式" },
+          { id: "auto", name: tr("自动执行", "Auto") },
+          { id: "workspace-write", name: tr("仅改工作区", "Workspace Write") },
+          { id: "read-only", name: tr("只读模式", "Read-Only") },
         ];
   }
   return snap?.available_modes?.length
@@ -192,8 +217,8 @@ export function getHandoffSuggestion(it) {
   const msgCount = Number(it.message_count || 0);
   if (msgCount >= HANDOFF_SUGGEST_MIN_MESSAGES) {
     return {
-      reason: `对话已超长（${msgCount} 条消息）`,
-      short: `${msgCount} 条消息`,
+      reason: tr(`对话已超长（${msgCount} 条消息）`, `Very long session (${msgCount} msgs)`),
+      short: tr(`${msgCount} 条消息`, `${msgCount} msgs`),
       bucket: `${it.work_id}:${Math.floor(msgCount / 60)}`,
     };
   }
@@ -205,20 +230,20 @@ export function fmtRelative(iso) {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return "";
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 15) return "刚刚";
-  if (diffSec < 60) return `${diffSec} 秒前`;
+  if (diffSec < 15) return tr("刚刚", "just now");
+  if (diffSec < 60) return tr(`${diffSec} 秒前`, `${diffSec}s ago`);
   const min = Math.floor(diffSec / 60);
-  if (min < 60) return `${min} 分钟前`;
+  if (min < 60) return tr(`${min} 分钟前`, `${min}m ago`);
   const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr} 小时前`;
-  return `${Math.floor(hr / 24)} 天前`;
+  if (hr < 24) return tr(`${hr} 小时前`, `${hr}h ago`);
+  return tr(`${Math.floor(hr / 24)} 天前`, `${Math.floor(hr / 24)}d ago`);
 }
 
 export function fmtDuration(sec) {
-  if (!sec || sec < 60) return `${Math.max(0, sec || 0)}秒`;
+  if (!sec || sec < 60) return tr(`${Math.max(0, sec || 0)}秒`, `${Math.max(0, sec || 0)}s`);
   const m = Math.floor(sec / 60);
-  if (m < 60) return `${m}分钟`;
-  return `${Math.floor(m / 60)}小时${m % 60 ? `${m % 60}分` : ""}`;
+  if (m < 60) return tr(`${m}分钟`, `${m}m`);
+  return tr(`${Math.floor(m / 60)}小时${m % 60 ? `${m % 60}分` : ""}`, `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ""}`);
 }
 
 let _bellAudioCtx = null;

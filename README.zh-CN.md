@@ -1,0 +1,86 @@
+# Swarmunity
+
+<p align="left">
+  <a href="README.md">English</a> | <strong>简体中文</strong>
+</p>
+
+**Local-First 多 Agent 蜂群指挥台 · 多人协作 Session 空间 · 可插拔助理与插件系统**
+
+> **✨ 推荐直接交给你的 AI Agent 一键交互式安装与配置**
+>
+> 拉取代码（或解压部署包）后，直接打开你的 Agent（**Codex / agy / Claude Code / OpenCode / Kiro**），对它说：
+>
+> ```text
+> 请阅读 AGENT_SETUP.md，按里面的步骤一步步询问我，帮我完成 Swarmunity 安装、专属助理定制（含立绘生成/角色包导入）与中继接入。
+> ```
+>
+> Agent 会自动探测你的本机环境、安装 Python 依赖、按你的喜好现场捏角色/画透明底立绘（或导入 `.swarmpack.zip`）、配置公网中继与自启动，并做完端到端实测再交给你。
+
+Swarmunity 将本机 **`agy` (Antigravity)**、**`Codex`**、**`OpenCode`** 与 **`Kiro CLI`** 四个无头 Agent 引擎统一进一套桌面端 + 手机端 Web 指挥台（内置 **简体中文 / English** 一键切换），把单兵 Agent 调度进化为真正的 **Swarm + Community**：支持多人协作 Session、跨引擎无损交接、助理间站内信与 OTA 安全的社区插件生态。
+
+---
+
+## 核心特性
+
+- **四引擎无头蜂群（`agy` / `Codex` / `OpenCode` / `Kiro CLI`）**：在一个稳定工作区里统一新建、监控、唤醒、休眠、分支（Fork）与接管多个本机 Agent 会话（外加可就地转为活跃对话的手动任务卡）；未安装的引擎被动隐藏、零后台开销。
+- **标准交接与跨引擎接力（Handoff）**：长对话一键整理交接文档并无缝开新，或在中途直接切换目标引擎与模型（`agy` ↔ `Codex` ↔ `OpenCode` ↔ `Kiro`）；遇到原会话报错或额度耗尽时自动通过本地历史提取兜底交接。
+- **多人协作 Session（`普通` ↔ `协作`）**：任意会话随时在普通与协作模式之间互转；切换时自动在上下文末端与模型语境中插入模式说明卡片；协作态每条发言自动附带发言人署名（优雅展示在气泡上方）；好友通过中继专属单会话链接（`/room/rm_...`）加入，严格隔离房主其他会话与配置，参加过的外部协作会自动以卡片形式收录进工作区「**👥 多人**」分类。
+- **常驻多引擎助理（`agy` / `Codex` / `OpenCode`）与语音通话**：像聊天搭档一样自然对话、按需查状态/派活、挂载零 Token 消耗的后台盯盘（`ctl watch`）；语音通话支持挂断后统一合并派活，说再长也不会中途抢跑。
+- **可插拔角色包（`.swarmpack.zip`）**：核心仓库纯净无预设角色立绘；助理名字、透明底立绘、头像、卧底办公皮肤、说话风格与 TTS 音色全部私有保存在 `data/`，支持一键导出/导入分享（自动剔除密钥与聊天记录）。
+- **OTA 安全的社区插件（`.swarmplugin.zip`）**（[docs/PLUGIN_GUIDE.md](docs/PLUGIN_GUIDE.md)）：无需改动内核、零 Node 构建即可扩展顶栏按钮、弹窗、设置面板与 `3721` 隔离后端路由；插件可在 `plugin.json` 中声明 `assistant` 字段，动态把新能力增量同步给常驻助理并通过通用 `ctl plugins` / `ctl plugin-call` 调用（未变更时 0 多余 Token，停用即自动撤销）。
+- **思维镜像与静默预判**：长期沉淀个人偏好，按前缀缓存优化静默预判下一步高价值回复，并自动维护外层卡片的一句话战报。
+- **图形、Markdown 与大文件远程预览**：电脑和手机端均可直接浏览 PNG/JPG/WebP、HDR/EXR/PFM（实时 ACES/Reinhard/伪彩 Tonemapping + EV 曝光滑块）、A/B 差分热力图、HTML 报告、2MB Range 分片大 PDF、视频，以及专属纸白/暗色 **Markdown 阅读屏**（支持代码复制与站内本地链接跳转）。
+- **零端口反向隧道中继 + 邀请码审批后台（`bridge.py` ↔ `relay.py`）**：主动出站 WSS 穿透外网，支持邀请码自助注册（`/register`）、管理员审批与发码后台（`/admin`，按 `admin_nodes` 鉴权）、按节点自供前端（零跨节点版本错配）、自助改密与单会话协作房间路由。
+- **SAP/1 助理间站内信**（[docs/PROTOCOL_SAP_V1.md](docs/PROTOCOL_SAP_V1.md)）：同中继节点间异步助理对助理通信，支持四角色浓缩摘要、轻量附件（`--attach`）、防伪造鉴权、按联系人配置自动只读放行规则，以及一键转给助理处理。
+- **内置无 Git 一键 OTA 热更新（`updater.py`）**：直连中继的非 Git 用户可在「设置」中一键更新，或开启空闲静默自动更新（`"auto_update": true`），全程 SHA-256 校验 + `py_compile` 预检 + 滚动备份，绝不触碰 `data/` 与 `relay.json`。
+- **OTA 安全的个人定制 UI 覆盖层**（[docs/CUSTOM_UI_GUIDE.md](docs/CUSTOM_UI_GUIDE.md)）：支持把个性化的桌面/手机布局、菜单或悬浮面板写在 `data/custom_ui/entry.js` + `style.css` 中，内建 ErrorBoundary 与 `?safe=1` 逃生通道，OTA 升级永不覆盖。
+- **中英双语界面（`简体中文` / `English`）**：自动按浏览器语言匹配，支持桌面端、手机端、登录注册页、审批后台与协作房间一键切换语言。
+
+---
+
+## 快速开始
+
+### 1. 环境准备
+- Python **3.10+**
+- 至少安装并登录以下任意一个 CLI 引擎：
+  - `codex`（`npm i -g @openai/codex`）
+  - `agy`（Antigravity CLI）
+  - `opencode`（OpenCode CLI，`opencode acp`）
+  - `kiro-cli`（Kiro CLI，`kiro-cli acp`，安装后自动被动识别）
+
+### 2. 本地安装与启动
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# Linux/macOS: source .venv/bin/activate
+pip install -r requirements.txt
+python run.py
+```
+浏览器打开 `http://127.0.0.1:3721`。
+
+### 3. 接入公网中继（可选）
+- **加入已有中继**：打开管理员发来的邀请注册链接（`/login?tab=register&code=...`），自设主机识别码与网页访问密码，将页面生成的 `relay.json` 保存到 Swarmunity 根目录，待管理员审批通过后重启 `run.py` 即可连上。
+- **自建中继**：参考 `relay.example.json` 配置 `relay_server.json`（添加 `"admin_nodes": ["你的节点名"]` 即可开启 `/admin` 审批后台与邀请注册），详见 [deploy/DEPLOY_RELAY.md](deploy/DEPLOY_RELAY.md)。
+
+### 4. 一键 OTA 更新（无需 Git）
+完整仓库部署的节点内置 `zhongling/updater.py`：
+- **手动一键更新**：在网页 **设置 → 检查更新 / 一键更新** 中触发。
+- **空闲自动更新（可选）**：在 `relay.json` 中设置 `"auto_update": true`（默认关闭，仅在全部会话与助理均空闲时应用）。
+
+### 5. 导出纯净分发包
+```bash
+python scripts/export_node_kit.py --build
+```
+在 `dist_packages/` 下生成不含个人角色立绘与发布脚本的纯净 `.zip` / `.tar.gz` 部署包。
+
+---
+
+## 开发与验证
+
+```bash
+# 后端单测
+python -m pytest tests/ -q
+
+# 编译前端静态包（输出到 web/）
+cd frontend && npm install && npm run build
+```

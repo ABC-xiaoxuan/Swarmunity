@@ -14,6 +14,7 @@ import {
   readImageFileToPending,
   sortStableItems,
 } from "../api";
+import { useI18n, tr as globalTr } from "../i18n";
 import { renderInlineMd, renderMarkdown } from "../markdown";
 import { PluginToolbarSlot } from "../plugins";
 import { useBackdropClose } from "../hooks/useBackdropClose";
@@ -30,20 +31,21 @@ function mascotSpeechFromCounts(counts, agentAttnCount, undercover = false) {
   const run = Number(counts?.running || 0);
   const ideas = Number(counts?.ideas_pending || 0);
   if (undercover) {
-    if (total === 0) return "工作区暂无对话，点击右上角「+ 新建」开始第一个任务。";
-    if (attn > 0) return `待处理：${attn} 个对话等待回复，可点击「等你输入」筛选查看。`;
-    if (run > 0) return `后台有 ${run} 个任务执行中，完成后将自动通知。`;
-    if (ideas > 0) return `各任务状态正常，草稿箱中有 ${ideas} 条待办记录。`;
-    return "所有任务运行正常，点击此处可打开系统助理。";
+    if (total === 0) return globalTr("工作区暂无对话，点击右上角「+ 新建」开始第一个任务。", "Workspace is empty. Click \"+ New\" at top right to start.");
+    if (attn > 0) return globalTr(`待处理：${attn} 个对话等待回复，可点击「等你输入」筛选查看。`, `Pending: ${attn} session(s) waiting for your reply.`);
+    if (run > 0) return globalTr(`后台有 ${run} 个任务执行中，完成后将自动通知。`, `${run} task(s) running in the background.`);
+    if (ideas > 0) return globalTr(`各任务状态正常，草稿箱中有 ${ideas} 条待办记录。`, `All clear. ${ideas} draft note(s) saved.`);
+    return globalTr("所有任务运行正常，点击此处可打开系统助理。", "All tasks look healthy. Click here to open Assistant.");
   }
-  if (total === 0) return "👋 这里还空着呢，点右上角「+ 新建」开始第一个对话吧～";
-  if (attn > 0) return `🔔 有 ${attn} 个对话等你回复，琥珀高亮卡片就是哦，点「等你输入」可一键筛选～`;
-  if (run > 0) return `⚡ ${run} 个任务正在后台跑着，我帮你盯着，跑完叫你。`;
-  if (ideas > 0) return `💡 当前都挺稳，还有 ${ideas} 条未发想法存在草稿箱里。`;
-  return "☕ 当前所有对话都稳着呢，有新想法点我聊聊～";
+  if (total === 0) return globalTr("👋 这里还空着呢，点右上角「+ 新建」开始第一个对话吧～", "👋 Nothing here yet — click \"+ New\" to start your first session!");
+  if (attn > 0) return globalTr(`🔔 有 ${attn} 个对话等你回复，琥珀高亮卡片就是哦，点「等你输入」可一键筛选～`, `🔔 ${attn} session(s) waiting for your reply — highlighted in amber!`);
+  if (run > 0) return globalTr(`⚡ ${run} 个任务正在后台跑着，我帮你盯着，跑完叫你。`, `⚡ ${run} task(s) running in the background. I'll watch them for you.`);
+  if (ideas > 0) return globalTr(`💡 当前都挺稳，还有 ${ideas} 条未发想法存在草稿箱里。`, `💡 Everything's smooth. You have ${ideas} unsent draft(s).`);
+  return globalTr("☕ 当前所有对话都稳着呢，有新想法点我聊聊～", "☕ All sessions look steady — click me anytime to chat!");
 }
 
 function WorkCard({ it, snapshot, isCollab = false, onOpen, onWake, onConvertManualToAgent, onOpenHandoff, handoffJob }) {
+  const { tr } = useI18n();
   const ideas = it.memory?.ideas || [];
   const queuedIdeas = ideas.filter((i) => i.status === "ready");
   const draftIdeas = ideas.filter((i) => i.status === "draft");
@@ -54,7 +56,7 @@ function WorkCard({ it, snapshot, isCollab = false, onOpen, onWake, onConvertMan
     displayState === "error" ? "is-error" : isAgentAttn ? "is-attention" : displayState === "running" ? "is-running" : "";
   const stateLabel = STATE_LABELS[displayState] || displayState;
   const waitStr = it.waiting_seconds > 0 && isAgentAttn ? ` · ${fmtDuration(it.waiting_seconds)}` : "";
-  const snippet = it.last_agent_preview || it.last_user_preview || "（空白会话，点开直接开始对话）";
+  const snippet = it.last_agent_preview || it.last_user_preview || tr("（空白会话，点开直接开始对话）", "(Empty session — click to start chatting)");
   const handoffHint = getHandoffSuggestion(it);
   const jobRunning = handoffJob?.status === "running";
 
@@ -77,14 +79,14 @@ function WorkCard({ it, snapshot, isCollab = false, onOpen, onWake, onConvertMan
         ) : it.source_type === "agy" ? (
           <span className="tag-chip engine-agy">🐝 agy</span>
         ) : (
-          <span className="tag-chip">📝 手动</span>
+          <span className="tag-chip">📝 {tr("手动", "Manual")}</span>
         )}
         <span className="tag-chip">{it.project}</span>
-        {isCollab ? <span className="tag-chip collab-chip">👥 协作</span> : null}
+        {isCollab ? <span className="tag-chip collab-chip">👥 {tr("协作", "Collab")}</span> : null}
         {it.connected && !hibernated ? (
-          <span className="tag-chip swarm">在线</span>
+          <span className="tag-chip swarm">{tr("在线", "Live")}</span>
         ) : hibernated ? (
-          <span className="tag-chip offline">💤 已休眠</span>
+          <span className="tag-chip offline">💤 {tr("已休眠", "Hibernated")}</span>
         ) : null}
         {it.cwd ? <span className="tag-chip mono">{it.cwd}</span> : null}
       </div>
@@ -93,28 +95,28 @@ function WorkCard({ it, snapshot, isCollab = false, onOpen, onWake, onConvertMan
       {queuedIdeas.length > 0 ? (
         <div className="card-idea-preview is-queue">
           <span>
-            <strong>⏳ 排队待发（{queuedIdeas.length}）：</strong>
+            <strong>⏳ {tr(`排队待发（${queuedIdeas.length}）：`, `Queued (${queuedIdeas.length}): `)}</strong>
             {queuedIdeas[0].text.slice(0, 52)}
           </span>
         </div>
       ) : draftIdeas.length > 0 ? (
         <div className="card-idea-preview">
           <span>
-            <strong>💡 {draftIdeas.length} 条草稿：</strong>
+            <strong>💡 {tr(`${draftIdeas.length} 条草稿：`, `${draftIdeas.length} draft(s): `)}</strong>
             {draftIdeas[0].text.slice(0, 56)}
           </span>
         </div>
       ) : null}
       {jobRunning ? (
         <div className="card-handoff-hint is-running" onClick={(e) => e.stopPropagation()}>
-          <span>⏳ {handoffJob.phase_label || "正在执行标准交接…"}</span>
+          <span>⏳ {handoffJob.phase_label || tr("正在执行标准交接…", "Running handoff…")}</span>
         </div>
       ) : it.source_type !== "manual" && (it.state === "error" || it.worker?.status === "error") ? (
         <div
           className="card-handoff-hint is-error"
           role="button"
           tabIndex={0}
-          title="原会话异常或额度耗尽，点击一键换其他引擎接力（自动本地历史兜底）"
+          title={tr("原会话异常或额度耗尽，点击一键换其他引擎接力（自动本地历史兜底）", "Session hit an error or quota limit. Click to switch engine with local history fallback.")}
           onClick={(e) => {
             e.stopPropagation();
             onOpenHandoff?.(it, {
@@ -123,27 +125,27 @@ function WorkCard({ it, snapshot, isCollab = false, onOpen, onWake, onConvertMan
             });
           }}
         >
-          <span>⚠️ 会话报错 / 额度受限</span>
-          <span className="card-handoff-cta">换其他引擎接力 →</span>
+          <span>⚠️ {tr("会话报错 / 额度受限", "Error / Quota Limit")}</span>
+          <span className="card-handoff-cta">{tr("换其他引擎接力 →", "Switch Engine →")}</span>
         </div>
       ) : handoffHint ? (
         <div
           className="card-handoff-hint"
           role="button"
           tabIndex={0}
-          title="对话轮次已很长，容易在多轮压缩后丢失早期细节，点击可按标准流程交接开新（不会自动触发）"
+          title={tr("对话轮次已很长，容易在多轮压缩后丢失早期细节，点击可按标准流程交接开新（不会自动触发）", "Long session — click to run a clean Handoff to a fresh continuation")}
           onClick={(e) => {
             e.stopPropagation();
             onOpenHandoff?.(it);
           }}
         >
           <span>🔁 {handoffHint.reason}</span>
-          <span className="card-handoff-cta">交接开新 →</span>
+          <span className="card-handoff-cta">{tr("交接开新 →", "Handoff →")}</span>
         </div>
       ) : null}
       <div className="card-footer">
         <span>
-          {fmtRelative(it.updated_at)} · {it.message_count} 条消息
+          {fmtRelative(it.updated_at)} · {tr(`${it.message_count} 条消息`, `${it.message_count} msgs`)}
         </span>
         <div className="card-quick-actions" onClick={(e) => e.stopPropagation()}>
           {it.source_type === "manual" && (
@@ -151,9 +153,9 @@ function WorkCard({ it, snapshot, isCollab = false, onOpen, onWake, onConvertMan
               type="button"
               className="btn btn-xs btn-primary"
               onClick={() => onConvertManualToAgent?.(it)}
-              title="将此手动卡就地转为 agy / Codex 会话"
+              title={tr("将此手动卡就地转为 agy / Codex 会话", "Convert manual card in-place into a live agent session")}
             >
-              🚀 转 Agent
+              🚀 {tr("转 Agent", "To Agent")}
             </button>
           )}
           {hibernated && (
@@ -161,9 +163,9 @@ function WorkCard({ it, snapshot, isCollab = false, onOpen, onWake, onConvertMan
               type="button"
               className="btn btn-xs btn-primary"
               onClick={() => onWake(it.work_id)}
-              title={it.source_type === "manual" ? "恢复到活跃区" : "唤醒并回到活跃区"}
+              title={it.source_type === "manual" ? tr("恢复到活跃区", "Restore to active") : tr("唤醒并回到活跃区", "Wake to active")}
             >
-              {it.source_type === "manual" ? "⚡ 恢复" : "⚡ 唤醒"}
+              {it.source_type === "manual" ? tr("⚡ 恢复", "⚡ Restore") : tr("⚡ 唤醒", "⚡ Wake")}
             </button>
           )}
         </div>
@@ -274,6 +276,7 @@ export function DesktopApp({
   onPreviewMedia,
   toast,
 }) {
+  const { lang, toggleLang, tr } = useI18n();
   const [activeTab, setActiveTab] = useState("active");
   const [selectedProject, setSelectedProject] = useState("__ALL__");
   const [search, setSearch] = useState("");
@@ -620,17 +623,17 @@ export function DesktopApp({
 
         <div className="header-actions">
           <button type="button" className="btn btn-primary btn-sm topbar-cta" onClick={() => onOpenNewModal("fresh")}>
-            + 新建
+            {tr("+ 新建", "+ New")}
           </button>
 
           <button type="button" className="topbar-flat-btn" onClick={onOpenChat} title={`${brand.assistantName} (Ctrl+K)`}>
-            💬 助理
+            💬 {tr("助理", "Assistant")}
           </button>
-          <button type="button" className="topbar-flat-btn" onClick={onOpenA2A} title="SAP/1 助理间通信信箱">
-            ✉️ 外联{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
+          <button type="button" className="topbar-flat-btn" onClick={onOpenA2A} title={tr("SAP/1 助理间通信信箱", "SAP/1 Assistant Mail")}>
+            ✉️ {tr("外联", "Mail")}{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
           </button>
-          <button type="button" className="topbar-flat-btn" onClick={onOpenStyleMirror} title="思维镜像：个人办事风格与预测">
-            🧠 镜像{predictionsState?.profile_version ? <span className="topbar-ver">v{predictionsState.profile_version}</span> : null}
+          <button type="button" className="topbar-flat-btn" onClick={onOpenStyleMirror} title={tr("思维镜像：个人办事风格与预测", "Style Mirror & Next-Move Predictor")}>
+            🧠 {tr("镜像", "Mirror")}{predictionsState?.profile_version ? <span className="topbar-ver">v{predictionsState.profile_version}</span> : null}
           </button>
           <button
             type="button"
@@ -647,25 +650,34 @@ export function DesktopApp({
           <button
             type="button"
             className="topbar-icon-btn"
+            onClick={toggleLang}
+            title={tr("切换为英文界面 (Switch to English)", "Switch to Chinese (切换为中文)")}
+            style={{ fontSize: 11.5, fontWeight: 700, minWidth: 32 }}
+          >
+            {lang === "en" ? "中" : "EN"}
+          </button>
+          <button
+            type="button"
+            className="topbar-icon-btn"
             disabled={reloadingUi}
             onClick={onReloadUi}
             title={
               remoteMode
-                ? "刷新当前页面（远程模式仅刷新浏览器，不重启家里主机 3721）"
-                : "安全重新加载 Web UI（不打断底层 3722 任务）"
+                ? tr("刷新当前页面（远程模式仅刷新浏览器，不重启家里主机 3721）", "Refresh page (remote mode only reloads browser)")
+                : tr("安全重新加载 Web UI（不打断底层 3722 任务）", "Safely reload Web UI (does not interrupt 3722 workers)")
             }
           >
             {reloadingUi ? "…" : "🔄"}
           </button>
-          <button type="button" className="topbar-icon-btn" onClick={onToggleTheme} title="切换深色 / 宣纸浅色主题">
+          <button type="button" className="topbar-icon-btn" onClick={onToggleTheme} title={tr("切换深色 / 宣纸浅色主题", "Toggle Dark / Light theme")}>
             {theme === "light" ? "🌙" : "🌓"}
           </button>
           <button
             type="button"
             className={`topbar-icon-btn ${undercover ? "is-undercover" : ""}`}
             onClick={onToggleUndercover}
-            title={undercover ? "卧底模式已开启（点击恢复正常模式）" : "开启卧底模式（严肃职场形象并隐藏名称）"}
-            aria-label="卧底模式"
+            title={undercover ? tr("卧底模式已开启（点击恢复正常模式）", "Undercover mode ON (click to restore)") : tr("开启卧底模式（严肃职场形象并隐藏名称）", "Enable Undercover mode (office-safe skin)")}
+            aria-label={tr("卧底模式", "Undercover mode")}
           >
             {undercover ? "👓" : "🕶️"}
           </button>
@@ -675,8 +687,8 @@ export function DesktopApp({
               type="button"
               className={`topbar-icon-btn ${moreMenuOpen ? "active" : ""}`}
               onClick={() => setMoreMenuOpen((v) => !v)}
-              title="更多操作与设置"
-              aria-label="更多操作"
+              title={tr("更多操作与设置", "More actions & settings")}
+              aria-label={tr("更多操作", "More actions")}
             >
               ⋯
             </button>
@@ -690,7 +702,7 @@ export function DesktopApp({
                     onOpenManualModal();
                   }}
                 >
-                  <span>📝 新建手动任务卡</span>
+                  <span>📝 {tr("新建手动任务卡", "New Manual Card")}</span>
                 </button>
                 <button
                   type="button"
@@ -700,7 +712,7 @@ export function DesktopApp({
                     onRunBriefing();
                   }}
                 >
-                  <span>✨ 生成巡检简报</span>
+                  <span>✨ {tr("生成巡检简报", "Run Status Briefing")}</span>
                 </button>
                 <div className="topbar-menu-row">
                   <button
@@ -709,15 +721,15 @@ export function DesktopApp({
                     style={{ flex: 1 }}
                     onClick={() => onToggleSound()}
                   >
-                    <span>{soundEnabled ? "🔔 提醒音：已开启" : "🔕 提醒音：已静音"}</span>
+                    <span>{soundEnabled ? tr("🔔 提醒音：已开启", "🔔 Sound: On") : tr("🔕 提醒音：已静音", "🔕 Sound: Muted")}</span>
                   </button>
                   <button
                     type="button"
                     className="btn btn-xs btn-ghost"
                     onClick={() => onTestSound()}
-                    title="试听提示音"
+                    title={tr("试听提示音", "Test sound")}
                   >
-                    试听
+                    {tr("试听", "Test")}
                   </button>
                 </div>
                 {browserNotifPerm !== "unsupported" && (
@@ -732,11 +744,11 @@ export function DesktopApp({
                     <span>
                       {browserNotifPerm === "granted"
                         ? browserNotifEnabled
-                          ? "🖥️ 浏览器通知：已开启（点此关闭）"
-                          : "🔕 浏览器通知：已关闭（点此开启）"
+                          ? tr("🖥️ 浏览器通知：已开启（点此关闭）", "🖥️ Desktop Alerts: On (click to mute)")
+                          : tr("🔕 浏览器通知：已关闭（点此开启）", "🔕 Desktop Alerts: Off (click to enable)")
                         : browserNotifPerm === "denied"
-                        ? "🚫 浏览器通知：已被拦截"
-                        : "🖥️ 浏览器通知：点击开启"}
+                        ? tr("🚫 浏览器通知：已被拦截", "🚫 Desktop Alerts: Blocked")
+                        : tr("🖥️ 浏览器通知：点击开启", "🖥️ Desktop Alerts: Enable")}
                     </span>
                   </button>
                 )}
@@ -748,7 +760,7 @@ export function DesktopApp({
                     onOpenPersona?.();
                   }}
                 >
-                  <span>{undercover ? "🎙 回复语气设置" : `🎙 ${brand.name}说话风格`}</span>
+                  <span>{undercover ? tr("🎙 回复语气设置", "🎙 Assistant Tone") : tr(`🎙 ${brand.name}说话风格`, `🎙 ${brand.name} Persona`)}</span>
                 </button>
                 <button
                   type="button"
@@ -761,10 +773,10 @@ export function DesktopApp({
                 >
                   <span>
                     {drainState?.phase === "restarting"
-                      ? "🔄 正在重启 3722…"
+                      ? tr("🔄 正在重启 3722…", "🔄 Restarting 3722…")
                       : drainState?.armed
-                      ? "⏹ 取消预约空闲重启"
-                      : "🕒 跑完自动重启 3722"}
+                      ? tr("⏹ 取消预约空闲重启", "⏹ Cancel Idle Restart")
+                      : tr("🕒 跑完自动重启 3722", "🕒 Restart 3722 When Idle")}
                   </span>
                 </button>
                 <div className="topbar-menu-div" />
@@ -776,7 +788,7 @@ export function DesktopApp({
                     onOpenSettings();
                   }}
                 >
-                  <span>⚙️ 系统设置</span>
+                  <span>⚙️ {tr("系统设置", "Settings")}</span>
                 </button>
                 {remoteMode && (
                   <button
@@ -787,7 +799,7 @@ export function DesktopApp({
                       onLogout();
                     }}
                   >
-                    <span>🚪 退出远程登录</span>
+                    <span>🚪 {tr("退出远程登录", "Sign Out")}</span>
                   </button>
                 )}
               </div>
@@ -873,18 +885,24 @@ export function DesktopApp({
           {items.length === 0 ? (
             <section className="empty-hero">
               <img src={brand.avatar} alt={brand.name} className="empty-avatar" />
-              <h1>{brand.name}已就位</h1>
+              <h1>{tr(`${brand.name}已就位`, `${brand.name} Ready`)}</h1>
               <p>
-                这里汇总了你的全部 AI 对话与后台任务，不打扰电脑上的其他窗口。
+                {tr(
+                  "这里汇总了你的全部 AI 对话与后台任务，不打扰电脑上的其他窗口。",
+                  "All your local AI sessions and background tasks in one distraction-free cockpit."
+                )}
                 <br />
-                现在还是空的，直接开始一个新对话，或者接着之前的历史对话聊吧。
+                {tr(
+                  "现在还是空的，直接开始一个新对话，或者接着之前的历史对话聊吧。",
+                  "Start a fresh session or adopt an existing one to get going."
+                )}
               </p>
               <div className="empty-hero-actions">
                 <button type="button" className="btn btn-primary btn-lg" onClick={() => onOpenNewModal("fresh")}>
-                  ✨ 新建对话
+                  ✨ {tr("新建对话", "New Session")}
                 </button>
                 <button type="button" className="btn btn-accent btn-lg" onClick={() => onOpenNewModal("adopt")}>
-                  📂 继续历史对话
+                  📂 {tr("继续历史对话", "Adopt Existing")}
                 </button>
               </div>
             </section>
@@ -894,12 +912,12 @@ export function DesktopApp({
               <section className="toolbar">
                 <div className="tab-group">
                   {[
-                    ["active", `全部活跃 (${activeItemsCount})`],
-                    ["attention", `🔔 等你输入 (${attnItems.length})`, attnItems.length > 0 ? "tab-warn" : ""],
-                    ["running", `⚡ 运行中 (${counts.running ?? 0})`],
-                    ["collab", `👥 多人 (${collabItemsCount})`],
-                    ["ideas", "💡 有草稿"],
-                    ["hibernated", `💤 已休眠 (${hibernatedItemsCount})`],
+                    ["active", tr(`全部活跃 (${activeItemsCount})`, `Active (${activeItemsCount})`)],
+                    ["attention", tr(`🔔 等你输入 (${attnItems.length})`, `🔔 Needs You (${attnItems.length})`), attnItems.length > 0 ? "tab-warn" : ""],
+                    ["running", tr(`⚡ 运行中 (${counts.running ?? 0})`, `⚡ Running (${counts.running ?? 0})`)],
+                    ["collab", tr(`👥 多人 (${collabItemsCount})`, `👥 Collab (${collabItemsCount})`)],
+                    ["ideas", tr("💡 有草稿", "💡 Drafts")],
+                    ["hibernated", tr(`💤 已休眠 (${hibernatedItemsCount})`, `💤 Hibernated (${hibernatedItemsCount})`)],
                   ].map(([k, lbl, extraCls]) => (
                     <button
                       key={k}
@@ -914,9 +932,9 @@ export function DesktopApp({
                     type="button"
                     className={`tab tab-toggle ${showManual ? "is-on" : ""}`}
                     onClick={toggleShowManual}
-                    title={showManual ? "点击隐藏手动任务卡" : "点击显示手动任务卡"}
+                    title={showManual ? tr("点击隐藏手动任务卡", "Hide manual cards") : tr("点击显示手动任务卡", "Show manual cards")}
                   >
-                    {showManual ? "✓ " : ""}📝 显示手动{manualCount > 0 ? ` (${manualCount})` : ""}
+                    {showManual ? "✓ " : ""}📝 {tr("显示手动", "Manual")}{manualCount > 0 ? ` (${manualCount})` : ""}
                   </button>
                 </div>
                 <div className="search-wrap">
@@ -925,7 +943,7 @@ export function DesktopApp({
                     type="search"
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
-                    placeholder="搜索标题、项目、目录或记忆… (/)"
+                    placeholder={tr("搜索标题、项目、目录或记忆… (/)", "Search title, project, path or memo… (/)")}
                   />
                 </div>
               </section>
@@ -939,7 +957,7 @@ export function DesktopApp({
                     className={`proj-pill ${selectedProject === p ? "active" : ""}`}
                     onClick={() => setSelectedProject(p)}
                   >
-                    {p === "__ALL__" ? "全部项目" : p}
+                    {p === "__ALL__" ? tr("全部项目", "All Projects") : p}
                   </button>
                 ))}
               </div>
@@ -960,7 +978,7 @@ export function DesktopApp({
                           <button
                             type="button"
                             className="btn btn-xs btn-ghost"
-                            title="从工作区移出此协作卡片"
+                            title={tr("从工作区移出此协作卡片", "Remove collab card from workspace")}
                             onClick={(e) => {
                               e.stopPropagation();
                               onRemoveJoinedCollab?.(rm.token);
@@ -970,25 +988,25 @@ export function DesktopApp({
                           </button>
                         </div>
                         <div className="card-meta-tags">
-                          <span className="tag-chip collab-chip">👥 外部协作</span>
-                          <span className="tag-chip">房主：{rm.host_node_id}</span>
+                          <span className="tag-chip collab-chip">👥 {tr("外部协作", "External Collab")}</span>
+                          <span className="tag-chip">{tr(`房主：${rm.host_node_id}`, `Host: ${rm.host_node_id}`)}</span>
                           {!rm.active ? (
-                            <span className="tag-chip offline">已结束</span>
+                            <span className="tag-chip offline">{tr("已结束", "Closed")}</span>
                           ) : rm.host_online ? (
-                            <span className="tag-chip swarm">房主在线</span>
+                            <span className="tag-chip swarm">{tr("房主在线", "Host Online")}</span>
                           ) : (
-                            <span className="tag-chip offline">房主离线</span>
+                            <span className="tag-chip offline">{tr("房主离线", "Host Offline")}</span>
                           )}
                         </div>
                         <div className="card-snippet">
                           {rm.active
-                            ? `你参与过的 ${rm.host_node_id} 协作 Session · 点击直接进入继续对话`
-                            : "房主已切回普通 Session（协作已结束，可点右上角 ✕ 移出）"}
+                            ? tr(`你参与过的 ${rm.host_node_id} 协作 Session · 点击直接进入继续对话`, `Joined collab session from ${rm.host_node_id} · Click to resume`)
+                            : tr("房主已切回普通 Session（协作已结束，可点右上角 ✕ 移出）", "Host switched back to Solo mode (click ✕ to remove)")}
                         </div>
                       </article>
                     ))}
                 {filteredItems.length === 0 && visibleExternalCollab.length === 0 ? (
-                  <div className="empty-state">当前筛选下没有会话。</div>
+                  <div className="empty-state">{tr("当前筛选下没有会话。", "No sessions match this filter.")}</div>
                 ) : (
                   filteredItems.map((it) => (
                     <WorkCard
@@ -1099,7 +1117,7 @@ export function DesktopApp({
               />
               <div className="drawer-meta-row">
                 <label className="inline-field">
-                  <span>项目</span>
+                  <span>{tr("项目", "Project")}</span>
                   <input
                     key={`proj-${selectedItem.work_id}`}
                     type="text"
@@ -1111,14 +1129,14 @@ export function DesktopApp({
                   />
                 </label>
                 <label className="inline-field">
-                  <span>优先级</span>
+                  <span>{tr("优先级", "Priority")}</span>
                   <select
                     value={selectedItem.memory?.priority || "normal"}
                     onChange={(e) => onPatchMemory(selectedItem.work_id, { priority: e.target.value })}
                   >
-                    <option value="high">高</option>
-                    <option value="normal">普通</option>
-                    <option value="low">低</option>
+                    <option value="high">{tr("高", "High")}</option>
+                    <option value="normal">{tr("普通", "Normal")}</option>
+                    <option value="low">{tr("低", "Low")}</option>
                   </select>
                 </label>
               </div>
@@ -1130,9 +1148,9 @@ export function DesktopApp({
                   type="button"
                   className="btn btn-sm btn-ghost"
                   onClick={() => onPreviewMedia?.(selectedItem.cwd)}
-                  title="浏览该项目目录里的图片 / EXR / HTML 报告"
+                  title={tr("浏览该项目目录里的图片 / EXR / HTML 报告", "Browse images / EXR / HTML reports in workspace")}
                 >
-                  🖼 画廊
+                  🖼 {tr("画廊", "Gallery")}
                 </button>
               )}
               {selectedItem.source_type !== "manual" && (
@@ -1141,9 +1159,9 @@ export function DesktopApp({
                   className="btn btn-sm btn-ghost"
                   disabled={Boolean(forkingWorkId)}
                   onClick={() => onForkManaged?.(selectedItem)}
-                  title="保留完整对话上下文，分支出一个独立并行对话（Fork，不干扰当前对话）"
+                  title={tr("保留完整对话上下文，分支出一个独立并行对话（Fork，不干扰当前对话）", "Fork into an independent parallel session")}
                 >
-                  {forkingWorkId === selectedItem.work_id ? "🔀 分支中…" : "🔀 分支新聊"}
+                  {forkingWorkId === selectedItem.work_id ? tr("🔀 分支中…", "🔀 Forking…") : tr("🔀 分支新聊", "🔀 Fork")}
                 </button>
               )}
               {selectedItem.source_type !== "manual" && (
@@ -1153,9 +1171,9 @@ export function DesktopApp({
                     collabMap?.[selectedItem.work_id]?.mode === "collab" ? "btn-handoff-suggest" : "btn-ghost"
                   }`}
                   onClick={() => onOpenCollab?.(selectedItem)}
-                  title="切换普通 Session / 协作 Session（协作模式支持通过中继链接多人共同参与，发言自动带署名）"
+                  title={tr("切换普通 Session / 协作 Session（协作模式支持通过中继链接多人共同参与，发言自动带署名）", "Toggle Solo / Collaborative session")}
                 >
-                  {collabMap?.[selectedItem.work_id]?.mode === "collab" ? "👥 协作中" : "👤 普通"}
+                  {collabMap?.[selectedItem.work_id]?.mode === "collab" ? tr("👥 协作中", "👥 Collab") : tr("👤 普通", "👤 Solo")}
                 </button>
               )}
               {selectedItem.source_type !== "manual" && (
@@ -1171,23 +1189,23 @@ export function DesktopApp({
                   }`}
                   disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
                   onClick={() => onOpenHandoff?.(selectedItem)}
-                  title="标准交接开新（Handoff）：同引擎开新或切换至其他可用引擎接力，继承目录与草稿（报错自动本地兜底）"
+                  title={tr("标准交接开新（Handoff）：同引擎开新或切换至其他可用引擎接力，继承目录与草稿（报错自动本地兜底）", "Handoff to a fresh session or switch engine")}
                 >
                   {handoffJobs?.[selectedItem.work_id]?.status === "running"
-                    ? "⏳ 交接中…"
+                    ? tr("⏳ 交接中…", "⏳ Handoff…")
                     : getHandoffSuggestion(selectedItem)
-                    ? "🔁 建议交接"
-                    : "🔁 交接开新"}
+                    ? tr("🔁 建议交接", "🔁 Handoff Suggested")
+                    : tr("🔁 交接开新", "🔁 Handoff")}
                 </button>
               )}
               {selectedItem.source_type === "manual" && (
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => onConvertManualToAgent(selectedItem)}>
-                  🚀 转为 Agent 会话
+                  🚀 {tr("转为 Agent 会话", "Convert to Agent")}
                 </button>
               )}
               {w?.status === "running" && (
                 <button type="button" className="btn btn-sm btn-danger" onClick={() => onCancel(selectedItem.work_id)}>
-                  ⏹ 打断
+                  ⏹ {tr("打断", "Stop")}
                 </button>
               )}
               {isHibernatedItem(selectedItem) ? (
@@ -1195,22 +1213,22 @@ export function DesktopApp({
                   type="button"
                   className="btn btn-sm btn-primary"
                   onClick={() => onWake(selectedItem.work_id)}
-                  title="拉回活跃区继续推进"
+                  title={tr("拉回活跃区继续推进", "Restore to active workspace")}
                 >
-                  {selectedItem.source_type === "manual" ? "⚡ 恢复活跃" : "⚡ 唤醒"}
+                  {selectedItem.source_type === "manual" ? tr("⚡ 恢复活跃", "⚡ Restore") : tr("⚡ 唤醒", "⚡ Wake")}
                 </button>
               ) : (
                 <button
                   type="button"
                   className="btn btn-sm btn-ghost"
                   onClick={() => onHibernate(selectedItem.work_id)}
-                  title="先放一放：休眠释放进程并移出活跃区（随时发消息或点唤醒即可回来）"
+                  title={tr("先放一放：休眠释放进程并移出活跃区（随时发消息或点唤醒即可回来）", "Hibernate to release process (send a message anytime to wake)")}
                 >
-                  💤 休眠
+                  💤 {tr("休眠", "Hibernate")}
                 </button>
               )}
               <button type="button" className="btn btn-sm btn-ghost" onClick={() => onRemoveManaged(selectedItem.work_id)}>
-                移出
+                {tr("移出", "Remove")}
               </button>
               <button
                 type="button"
@@ -1224,7 +1242,7 @@ export function DesktopApp({
                   onDeletePermanent(selectedItem);
                 }}
               >
-                {confirmDel ? "确认删?" : "🗑 删"}
+                {confirmDel ? tr("确认删?", "Confirm?") : tr("🗑 删", "🗑 Del")}
               </button>
               <button type="button" className="btn btn-sm btn-icon" onClick={onCloseWork}>
                 ✕
@@ -1234,10 +1252,10 @@ export function DesktopApp({
 
           <div className="drawer-tabs">
             <button type="button" className={`dtab ${drawerTab === "session" ? "active" : ""}`} onClick={() => setDrawerTab("session")}>
-              💬 对话
+              💬 {tr("对话", "Chat")}
             </button>
             <button type="button" className={`dtab ${drawerTab === "memory" ? "active" : ""}`} onClick={() => setDrawerTab("memory")}>
-              🧠 记忆 & 草稿箱
+              🧠 {tr("记忆 & 草稿箱", "Memory & Drafts")}
             </button>
           </div>
 
@@ -1546,8 +1564,8 @@ export function DesktopApp({
                     }}
                     placeholder={
                       isSelectedRunning
-                        ? "Agent 正在运行… 直接输入并回车即可「⏳ 排队发」，本轮跑完自动发出"
-                        : "直接输入消息…（Enter 发送，Shift+Enter 换行，支持 Ctrl+V 粘贴或拖拽图片）"
+                        ? tr("Agent 正在运行… 直接输入并回车即可「⏳ 排队发」，本轮跑完自动发出", "Agent is running… Press Enter to queue for after this turn")
+                        : tr("直接输入消息…（Enter 发送，Shift+Enter 换行，支持 Ctrl+V 粘贴或拖拽图片）", "Type a message… (Enter to send, Shift+Enter for newline, paste or drop images)")
                     }
                   />
 
@@ -1557,7 +1575,7 @@ export function DesktopApp({
                         value={selectedItem.model || ""}
                         onChange={(e) => onPatchMemory(selectedItem.work_id, { model: e.target.value })}
                       >
-                        <option value="">默认（跟随 {eng === "codex" ? "Codex" : "agy"} 设置）</option>
+                        <option value="">{tr(`默认（跟随 ${eng === "codex" ? "Codex" : eng === "opencode" ? "OpenCode" : eng === "kiro" ? "Kiro" : "agy"} 设置）`, `Default (${eng})`)}</option>
                         {drawerModels.map((m) => (
                           <option key={m.id} value={m.id}>
                             {m.name}
@@ -1580,7 +1598,7 @@ export function DesktopApp({
                           checked={Boolean(selectedItem.memory?.auto_approve ?? true)}
                           onChange={(e) => onPatchMemory(selectedItem.work_id, { auto_approve: e.target.checked })}
                         />
-                        <span>自动放行权限</span>
+                        <span>{tr("自动放行权限", "Auto-approve")}</span>
                       </label>
                     </div>
                     <div className="composer-btns">
@@ -1596,7 +1614,7 @@ export function DesktopApp({
                         }}
                       />
                       <button type="button" className="btn btn-sm btn-ghost" onClick={() => fileInputRef.current?.click()}>
-                        🖼 贴图
+                        🖼 {tr("贴图", "Image")}
                       </button>
                       <button
                         type="button"
@@ -1611,7 +1629,7 @@ export function DesktopApp({
                           }
                         }}
                       >
-                        💡 存草稿
+                        💡 {tr("存草稿", "Draft")}
                       </button>
                       <button
                         type="button"
@@ -1619,7 +1637,7 @@ export function DesktopApp({
                         disabled={sending || (!promptText.trim() && pendingImages.length === 0)}
                         onClick={() => handleSend()}
                       >
-                        {sending ? "发送中…" : isSelectedRunning ? "⏳ 排队发" : "⚡ 发送"}
+                        {sending ? tr("发送中…", "Sending…") : isSelectedRunning ? tr("⏳ 排队发", "⏳ Queue") : tr("⚡ 发送", "⚡ Send")}
                       </button>
                     </div>
                   </div>
@@ -1740,18 +1758,18 @@ export function DesktopApp({
             </div>
             <div className="drawer-header-actions">
               {(assistantEngineCfg?.effective_engine || "agy") === "agy" && (
-                <button type="button" className="btn btn-sm btn-primary" onClick={() => onOpenVoiceCall?.()} title="免提/车载语音聊天">
-                  📞 语音聊
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => onOpenVoiceCall?.()} title={tr("免提/车载语音聊天", "Hands-free voice call")}>
+                  📞 {tr("语音聊", "Voice")}
                 </button>
               )}
-              <button type="button" className="btn btn-sm btn-ghost" onClick={() => onOpenPersona?.()} title="定义助理回复风格">
-                🎙 风格
+              <button type="button" className="btn btn-sm btn-ghost" onClick={() => onOpenPersona?.()} title={tr("定义助理回复风格", "Customize assistant persona")}>
+                🎙 {tr("风格", "Tone")}
               </button>
               <button type="button" className="btn btn-sm btn-accent" disabled={chatBusy} onClick={onRunBriefing}>
-                ✨ 巡检简报
+                ✨ {tr("巡检简报", "Briefing")}
               </button>
               <button type="button" className="btn btn-sm btn-ghost" onClick={onClearChat}>
-                清空
+                {tr("清空", "Clear")}
               </button>
               <button type="button" className="btn btn-sm btn-icon" onClick={onCloseChat}>
                 ✕
@@ -1850,11 +1868,11 @@ export function DesktopApp({
                     }
                   }
                 }}
-                placeholder={undercover ? "输入指令、问题或拖入文件（Enter 发送）…" : "闲聊、拖首歌进来听，或直接吩咐干活（Enter 发送）…"}
+                placeholder={undercover ? tr("输入指令、问题或拖入文件（Enter 发送）…", "Type a message or drop files (Enter to send)…") : tr("闲聊、拖首歌进来听，或直接吩咐干活（Enter 发送）…", "Chat casually, drop audio/images, or assign tasks (Enter to send)…")}
               />
               {chatBusy && (
-                <button type="button" className="btn btn-danger" onClick={onCancelChat} title="停止当前生成/等待">
-                  ⏹ 停止
+                <button type="button" className="btn btn-danger" onClick={onCancelChat} title={tr("停止当前生成/等待", "Stop generating")}>
+                  ⏹ {tr("停止", "Stop")}
                 </button>
               )}
               {(!chatBusy || chatInput.trim() || chatAtts.length > 0) && (
@@ -1862,9 +1880,9 @@ export function DesktopApp({
                   type="submit"
                   className="btn btn-primary"
                   disabled={chatUploading || (!chatInput.trim() && chatAtts.length === 0)}
-                  title={chatBusy ? "打断当前等待并立即发送" : "发送"}
+                  title={chatBusy ? tr("打断当前等待并立即发送", "Interrupt and send now") : tr("发送", "Send")}
                 >
-                  发送
+                  {tr("发送", "Send")}
                 </button>
               )}
             </div>

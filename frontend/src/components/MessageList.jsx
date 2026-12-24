@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { appUrl, fmtRelative } from "../api";
+import { useI18n } from "../i18n";
 import { renderMarkdown } from "../markdown";
 import { mediaRenderUrl } from "./ResultViewerModal";
 
@@ -169,6 +170,7 @@ function ProgressLogItem({ text, idx }) {
 }
 
 export function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
+  const { tr } = useI18n();
   const rawProgress = Array.isArray(msg.progress_logs) ? msg.progress_logs.filter((s) => String(s || "").trim()) : [];
   let effectiveText = String(msg.text || "");
   let effectiveProgress = rawProgress;
@@ -193,15 +195,23 @@ export function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
   if (msg.role === "mode_switch") {
     return (
       <div className={`msg-mode-switch ${msg.to_mode === "collab" ? "is-collab" : "is-solo"}`}>
-        <div className="msg-mode-switch-title">{msg.title || (msg.to_mode === "collab" ? "🔀 已转换为协作 Session" : "👤 已转换为普通 Session")}</div>
-        {msg.detail ? <div className="msg-mode-switch-detail">{msg.detail}</div> : null}
+        <div className="msg-mode-switch-title">
+          {msg.to_mode === "collab"
+            ? tr(msg.title || "🔀 已转换为协作 Session", "🔀 Switched to Collaborative Session")
+            : tr(msg.title || "👤 已转换为普通 Session", "👤 Switched to Solo Session")}
+        </div>
+        <div className="msg-mode-switch-detail">
+          {msg.to_mode === "collab"
+            ? tr(msg.detail || "", "Multiple collaborators can participate; messages are attributed to each speaker.")
+            : tr(msg.detail || "", "Collaboration ended and previous invite links were revoked.")}
+        </div>
       </div>
     );
   }
 
   if (msg.role === "user") {
     const imgs = msg.images || [];
-    const speakerLabel = msg.speaker ? String(msg.speaker) : "你";
+    const speakerLabel = msg.speaker ? String(msg.speaker) : tr("你", "You");
     return (
       <div className="msg-row user">
         <div className="msg-role-head">
@@ -216,8 +226,8 @@ export function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
               {imgs.map((img, idx) => {
                 const src = appUrl(img.url || img.dataUrl || "");
                 return (
-                  <a key={idx} href={src || "#"} target="_blank" rel="noopener noreferrer" className="msg-image-link" title={img.name || "查看大图"}>
-                    <img src={src} alt={img.name || "图片"} />
+                  <a key={idx} href={src || "#"} target="_blank" rel="noopener noreferrer" className="msg-image-link" title={img.name || tr("查看大图", "View full image")}>
+                    <img src={src} alt={img.name || tr("图片", "Image")} />
                   </a>
                 );
               })}
@@ -233,7 +243,7 @@ export function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
     return (
       <div className="msg-row error">
         <div className="msg-role-head">
-          <span>⚠️ 错误 · {fmtRelative(msg.created_at)}</span>
+          <span>⚠️ {tr("错误", "Error")} · {fmtRelative(msg.created_at)}</span>
         </div>
         <div className="msg-bubble-error">{msg.text}</div>
       </div>
@@ -249,22 +259,22 @@ export function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
   return (
     <div className="msg-row assistant">
       <div className="msg-role-head">
-        <span>Agent · {msg.streaming ? "实时输出中…" : fmtRelative(msg.created_at)}</span>
+        <span>Agent · {msg.streaming ? tr("实时输出中…", "Streaming…") : fmtRelative(msg.created_at)}</span>
         {effectiveText ? (
           <button
             type="button"
             className="btn btn-xs btn-ghost"
             onClick={() => onCopyText?.(effectiveText)}
-            title={effectiveProgress.length > 0 ? "复制最终报告正文" : "复制"}
+            title={effectiveProgress.length > 0 ? tr("复制最终报告正文", "Copy final report") : tr("复制", "Copy")}
           >
-            {effectiveProgress.length > 0 ? "复制报告" : "复制"}
+            {effectiveProgress.length > 0 ? tr("复制报告", "Copy Report") : tr("复制", "Copy")}
           </button>
         ) : null}
       </div>
       <div className={`msg-bubble-assistant ${msg.streaming ? "streaming" : ""}`}>
         {msg.thinking ? (
           <details className="msg-thinking">
-            <summary>💭 思考过程</summary>
+            <summary>💭 {tr("思考过程", "Thinking")}</summary>
             <div className="msg-thinking-body">{msg.thinking}</div>
           </details>
         ) : null}
@@ -273,13 +283,14 @@ export function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
             <summary className="msg-tools-summary">
               {runningTool ? (
                 <>
-                  <span>⚡ 执行中（{doneCount}/{tools.length}）：</span>
+                  <span>⚡ {tr(`执行中（${doneCount}/${tools.length}）：`, `Running (${doneCount}/${tools.length}): `)}</span>
                   <span className="msg-tools-preview">{shortToolLabel(runningTool.title, 64)}</span>
                 </>
               ) : (
                 <>
                   <span>
-                    🛠 已执行 {tools.length} 步工具调用{failedCount ? `（${failedCount} 步失败）` : ""}
+                    🛠 {tr(`已执行 ${tools.length} 步工具调用`, `Ran ${tools.length} tool call${tools.length > 1 ? "s" : ""}`)}
+                    {failedCount ? tr(`（${failedCount} 步失败）`, ` (${failedCount} failed)`) : ""}
                   </span>
                 </>
               )}
@@ -294,7 +305,7 @@ export function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
         {effectiveProgress.length > 0 ? (
           <details className="msg-progress-box">
             <summary className="msg-progress-summary">
-              <span className="msg-progress-badge">📋 过程输出（{effectiveProgress.length} 段）</span>
+              <span className="msg-progress-badge">📋 {tr(`过程输出（${effectiveProgress.length} 段）`, `Progress (${effectiveProgress.length})`)}</span>
               <span className="msg-progress-preview">{latestProgressPreview}</span>
             </summary>
             <div className="msg-progress-list">
@@ -306,7 +317,7 @@ export function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
         ) : null}
         {effectiveProgress.length > 0 && effectiveText && !msg.streaming ? (
           <div className="msg-final-divider">
-            <span>📌 最终汇报</span>
+            <span>📌 {tr("最终汇报", "Final Report")}</span>
           </div>
         ) : null}
         {effectiveText ? (
@@ -314,8 +325,8 @@ export function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
         ) : msg.streaming ? (
           <div className="streaming-dots">
             {effectiveProgress.length > 0
-              ? `⚡ 最新进展：${shortToolLabel(effectiveProgress[effectiveProgress.length - 1], 110)}`
-              : "⚡ 正在思考并生成回复…"}
+              ? tr(`⚡ 最新进展：${shortToolLabel(effectiveProgress[effectiveProgress.length - 1], 110)}`, `⚡ Latest: ${shortToolLabel(effectiveProgress[effectiveProgress.length - 1], 110)}`)
+              : tr("⚡ 正在思考并生成回复…", "⚡ Thinking and generating reply…")}
           </div>
         ) : null}
         {resultItems.length > 0 && <ResultStrip items={resultItems} onPreviewMedia={onPreviewMedia} />}
@@ -345,6 +356,7 @@ export function MessageList({
   bottomPadPx = null,
   extraClass = "",
 }) {
+  const { tr } = useI18n();
   const scrollerRef = useRef(null);
   const stickToBottomRef = useRef(true);
   const nearBottomReportedRef = useRef(true);
@@ -553,9 +565,9 @@ export function MessageList({
       const pre = copyBtn.closest(".md-code-wrap")?.querySelector("pre code");
       if (pre) {
         onCopyText?.(pre.textContent || "");
-        copyBtn.textContent = "已复制";
+        copyBtn.textContent = tr("已复制", "Copied");
         setTimeout(() => {
-          if (copyBtn.isConnected) copyBtn.textContent = "复制";
+          if (copyBtn.isConnected) copyBtn.textContent = tr("复制", "Copy");
         }, 1200);
       }
       return;
@@ -578,7 +590,7 @@ export function MessageList({
       onClick={handleClick}
     >
       {!messages || messages.length === 0 ? (
-        <div className="empty-state">{emptyText || "新会话已就绪，直接在下方输入消息开始对话。"}</div>
+        <div className="empty-state">{emptyText || tr("新会话已就绪，直接在下方输入消息开始对话。", "Session ready. Type a message below to start.")}</div>
       ) : (
         <div className="session-messages">
           {(remainingOlderCount > 0 || visibleOlderMsgs.length > INITIAL_REVEALED_OLDER) && (
@@ -591,11 +603,14 @@ export function MessageList({
                   onClick={() => handleLoadMoreOlder({ auto: false })}
                 >
                   {loadingOlder && hiddenLoadedCount === 0
-                    ? "正在加载更早历史…"
-                    : `↑ 上滑自动加载更早 ${nextChunkSize} 条（还有 ${remainingOlderCount} 条）`}
+                    ? tr("正在加载更早历史…", "Loading older messages…")
+                    : tr(
+                        `↑ 上滑自动加载更早 ${nextChunkSize} 条（还有 ${remainingOlderCount} 条）`,
+                        `↑ Load ${nextChunkSize} older messages (${remainingOlderCount} left)`
+                      )}
                 </button>
               ) : (
-                <span className="older-all-done">已到最早一条历史对话</span>
+                <span className="older-all-done">{tr("已到最早一条历史对话", "Start of conversation")}</span>
               )}
             </div>
           )}

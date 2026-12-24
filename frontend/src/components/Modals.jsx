@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api, appUrl, engineDisplayName, fmtRelative, getBrandAssets, getEngineModels, getEngineModes, hasKiroSupport } from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
+import { useI18n } from "../i18n";
 import { PluginErrorBoundary } from "../plugins";
 import { SingleMessage } from "./MessageList";
 
@@ -16,6 +17,7 @@ export function NewSessionModal({
   onCopyText,
   onLocalLink,
 }) {
+  const { tr } = useI18n();
   const [tab, setTab] = useState(initialTab);
   const [engine, setEngine] = useState("agy");
   const [cwd, setCwd] = useState("");
@@ -105,10 +107,13 @@ export function NewSessionModal({
       if (list.length > 0) {
         setProbedOcModels(list);
       } else if (forceRefresh) {
-        toast("未探测到 OpenCode 模型，请确认本机已安装并配置 opencode", "warn");
+        toast(
+          tr("未探测到 OpenCode 模型，请确认本机已安装并配置 opencode", "No OpenCode models detected. Please ensure opencode is installed and configured locally"),
+          "warn"
+        );
       }
     } catch (err) {
-      if (forceRefresh) toast(`刷新 OpenCode 模型失败: ${err.message}`, "warn");
+      if (forceRefresh) toast(tr(`刷新 OpenCode 模型失败: ${err.message}`, `Failed to refresh OpenCode models: ${err.message}`), "warn");
     } finally {
       setLoadingOcModels(false);
     }
@@ -128,7 +133,7 @@ export function NewSessionModal({
       const data = await api(`/api/fs/dirs?path=${encodeURIComponent(path)}`);
       setDirData(data);
     } catch (err) {
-      toast(`读取目录失败: ${err.message}`, "warn");
+      toast(tr(`读取目录失败: ${err.message}`, `Failed to read directory: ${err.message}`), "warn");
     }
   }
 
@@ -138,7 +143,7 @@ export function NewSessionModal({
       const data = await api(`/api/discover/sessions?limit=60&engine=${encodeURIComponent(targetEngine)}`);
       setDiscovered(data.sessions || []);
     } catch (err) {
-      toast(`扫描历史对话失败: ${err.message}`, "warn");
+      toast(tr(`扫描历史对话失败: ${err.message}`, `Failed to scan local sessions: ${err.message}`), "warn");
     } finally {
       setLoadingDisc(false);
     }
@@ -178,15 +183,15 @@ export function NewSessionModal({
       await onCreated(rec.work_id);
       toast(
         engine === "codex"
-          ? "⚡ Codex 新对话已就绪"
+          ? tr("⚡ Codex 新对话已就绪", "⚡ New Codex session ready")
           : engine === "opencode"
-          ? "🧩 OpenCode 新对话已就绪"
+          ? tr("🧩 OpenCode 新对话已就绪", "🧩 New OpenCode session ready")
           : engine === "kiro"
-          ? "👻 Kiro 新对话已就绪"
-          : "🐝 新对话已创建"
+          ? tr("👻 Kiro 新对话已就绪", "👻 New Kiro session ready")
+          : tr("🐝 新对话已创建", "🐝 New session created")
       );
     } catch (err) {
-      toast(`创建失败: ${err.message}`, "warn");
+      toast(tr(`创建失败: ${err.message}`, `Creation failed: ${err.message}`), "warn");
     } finally {
       setSubmitting(false);
     }
@@ -227,9 +232,13 @@ export function NewSessionModal({
       });
       onClose();
       await onCreated(rec.work_id);
-      toast(releasePid ? `🐝 已关闭旧终端 PID ${releasePid} 并接入` : "✓ 已接入托管列表");
+      toast(
+        releasePid
+          ? tr(`🐝 已关闭旧终端 PID ${releasePid} 并接入`, `🐝 Closed old terminal PID ${releasePid} and adopted`)
+          : tr("✓ 已接入托管列表", "✓ Adopted into workspace")
+      );
     } catch (err) {
-      toast(`接入失败: ${err.message}`, "warn");
+      toast(tr(`接入失败: ${err.message}`, `Adopt failed: ${err.message}`), "warn");
     } finally {
       setBusySid(null);
       setConfirmForceSid(null);
@@ -252,9 +261,9 @@ export function NewSessionModal({
       });
       onClose();
       await onCreated(rec.work_id);
-      toast("🔀 已 Fork 独立会话并接入托管");
+      toast(tr("🔀 已 Fork 独立会话并接入托管", "🔀 Forked independent session & adopted"));
     } catch (err) {
-      toast(`Fork 失败: ${err.message}`, "warn");
+      toast(tr(`Fork 失败: ${err.message}`, `Fork failed: ${err.message}`), "warn");
     } finally {
       setBusySid(null);
     }
@@ -272,9 +281,9 @@ export function NewSessionModal({
         method: "DELETE",
       });
       setDiscovered((prev) => prev.filter((x) => x.session_id !== s.session_id));
-      toast("🗑 已永久删除该会话");
+      toast(tr("🗑 已永久删除该会话", "🗑 Session permanently deleted"));
     } catch (err) {
-      toast(`删除失败: ${err.message}`, "warn");
+      toast(tr(`删除失败: ${err.message}`, `Delete failed: ${err.message}`), "warn");
     } finally {
       setBusySid(null);
       setConfirmDelSid(null);
@@ -293,28 +302,33 @@ export function NewSessionModal({
     <div className="modal-backdrop" {...newBackdrop}>
       <div className="modal modal-wide">
         <div className="modal-head">
-          <h3>{prefill?.convertManualItem ? "🚀 转为 AI 对话" : "+ 新建对话"}</h3>
+          <h3>{prefill?.convertManualItem ? tr("🚀 转为 AI 对话", "🚀 Convert to AI Session") : tr("+ 新建对话", "+ New Session")}</h3>
           <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
             ✕
           </button>
         </div>
         {prefill?.convertManualItem && (
           <div className="convert-banner">
-            正在把手动任务 <strong>「{prefill.convertManualItem.title}」</strong> 转为 AI 对话——直接点下方创建即可，原备忘和草稿会自动带入。
+            {tr("正在把手动任务 ", "Converting manual task ")}
+            <strong>{tr(`「${prefill.convertManualItem.title}」`, `"${prefill.convertManualItem.title}"`)}</strong>
+            {tr(
+              " 转为 AI 对话——直接点下方创建即可，原备忘和草稿会自动带入。",
+              " into an AI session — click below to start; existing notes and drafts will carry over."
+            )}
           </div>
         )}
         <div className="modal-tabs">
           <button type="button" className={`mtab ${tab === "fresh" ? "active" : ""}`} onClick={() => setTab("fresh")}>
-            ✨ 新建对话
+            {tr("✨ 新建对话", "✨ New Session")}
           </button>
           <button type="button" className={`mtab ${tab === "adopt" ? "active" : ""}`} onClick={() => setTab("adopt")}>
-            📂 继续历史对话
+            {tr("📂 继续历史对话", "📂 Resume Existing")}
           </button>
         </div>
 
         {tab === "fresh" ? (
           <form className="modal-body" onSubmit={handleCreateFresh}>
-            <label className="field-label">想聊什么 / 任务说明</label>
+            <label className="field-label">{tr("想聊什么 / 任务说明", "Prompt / Task Description")}</label>
             <textarea
               rows={3}
               autoFocus
@@ -326,13 +340,21 @@ export function NewSessionModal({
                   handleCreateFresh(e);
                 }
               }}
-              placeholder="输入你想问的问题或交代的事情（也可以先留空创建空白对话，Ctrl+Enter 快捷创建）…"
+              placeholder={tr(
+                "输入你想问的问题或交代的事情（也可以先留空创建空白对话，Ctrl+Enter 快捷创建）…",
+                "Enter your question or task (or leave blank for an empty session; Ctrl+Enter to start)…"
+              )}
             />
 
-            <label className="field-label">对话标题（可选）</label>
-            <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="留空将自动命名" />
+            <label className="field-label">{tr("对话标题（可选）", "Title (Optional)")}</label>
+            <input
+              type="text"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder={tr("留空将自动命名", "Auto-named if left blank")}
+            />
 
-            <label className="field-label">关联本地文件夹（可选，一般聊天不用填）</label>
+            <label className="field-label">{tr("关联本地文件夹（可选，一般聊天不用填）", "Working Directory (Optional)")}</label>
             <div className="path-input-row">
               <div style={{ position: "relative", flex: 1, display: "flex", alignItems: "center" }}>
                 <input
@@ -340,14 +362,17 @@ export function NewSessionModal({
                   type="text"
                   value={cwd}
                   onChange={(e) => setCwd(e.target.value)}
-                  placeholder="不填则使用默认主目录（仅需读写本地文件/代码时再选）"
+                  placeholder={tr(
+                    "不填则使用默认主目录（仅需读写本地文件/代码时再选）",
+                    "Defaults to home directory (pick a folder when working on local files/code)"
+                  )}
                   style={{ width: "100%", paddingRight: cwd ? 28 : undefined }}
                 />
                 {cwd && (
                   <button
                     type="button"
-                    aria-label="清空路径"
-                    title="清空路径"
+                    aria-label={tr("清空路径", "Clear path")}
+                    title={tr("清空路径", "Clear path")}
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => {
                       setCwd("");
@@ -378,7 +403,7 @@ export function NewSessionModal({
                   if (next) loadDir(cwd);
                 }}
               >
-                📁 选择文件夹
+                {tr("📁 选择文件夹", "📁 Browse")}
               </button>
             </div>
 
@@ -402,7 +427,7 @@ export function NewSessionModal({
               <div className="dir-browser">
                 <div className="dir-browser-head">
                   <span className="mono muted-sm" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {dirData.current || "选择目录"}
+                    {dirData.current || tr("选择目录", "Choose directory")}
                   </span>
                   <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
                     {dirData.home && dirData.current !== dirData.home && (
@@ -414,7 +439,7 @@ export function NewSessionModal({
                           loadDir(dirData.home);
                         }}
                       >
-                        🏠 主目录
+                        {tr("🏠 主目录", "🏠 Home")}
                       </button>
                     )}
                     <button
@@ -427,7 +452,7 @@ export function NewSessionModal({
                         loadDir(target);
                       }}
                     >
-                      ⬆ 上一级
+                      {tr("⬆ 上一级", "⬆ Up")}
                     </button>
                     <button
                       type="button"
@@ -438,7 +463,7 @@ export function NewSessionModal({
                         setShowBrowser(false);
                       }}
                     >
-                      ✓ 选定
+                      {tr("✓ 选定", "✓ Select")}
                     </button>
                   </div>
                 </div>
@@ -462,7 +487,7 @@ export function NewSessionModal({
                 <div className="dir-entries">
                   {(dirData.entries || []).length === 0 ? (
                     <div className="muted-sm" style={{ padding: "10px 12px" }}>
-                      当前目录下无子文件夹，可直接点右上角「✓ 选定」使用此路径。
+                      {tr("当前目录下无子文件夹，可直接点右上角「✓ 选定」使用此路径。", "No subfolders here. Click \"✓ Select\" above to use this directory.")}
                     </div>
                   ) : (
                     (dirData.entries || []).map((p) => {
@@ -491,15 +516,15 @@ export function NewSessionModal({
               className="new-adv-toggle"
               onClick={() => setShowAdvanced((v) => !v)}
             >
-              <span>{showAdvanced ? "▾ 收起更多设置" : "▸ 更多设置"}</span>
+              <span>{showAdvanced ? tr("▾ 收起更多设置", "▾ Hide Advanced") : tr("▸ 更多设置", "▸ More Options")}</span>
               <span className="muted-sm">
-                {engineDisplayName(engine)} · {model || "默认模型"} · {(modes.find((m) => m.id === mode)?.name || mode)}
+                {engineDisplayName(engine)} · {model || tr("默认模型", "Default model")} · {(modes.find((m) => m.id === mode)?.name || mode)}
               </span>
             </button>
 
             {showAdvanced && (
               <div className="new-adv-panel">
-                <label className="field-label">AI 引擎</label>
+                <label className="field-label">{tr("AI 引擎", "AI Engine")}</label>
                 <div className="engine-switch-row">
                   <button
                     type="button"
@@ -552,7 +577,7 @@ export function NewSessionModal({
                 <div className="two-col">
                   <div>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                      <label className="field-label" style={{ marginBottom: 0 }}>模型</label>
+                      <label className="field-label" style={{ marginBottom: 0 }}>{tr("模型", "Model")}</label>
                       {engine === "opencode" && (
                         <button
                           type="button"
@@ -560,17 +585,17 @@ export function NewSessionModal({
                           style={{ padding: "1px 6px", fontSize: 11 }}
                           disabled={loadingOcModels}
                           onClick={() => fetchOpenCodeModels(true)}
-                          title="从本机 OpenCode CLI 重新探测可用模型列表"
+                          title={tr("从本机 OpenCode CLI 重新探测可用模型列表", "Re-probe available models from local OpenCode CLI")}
                         >
-                          {loadingOcModels ? "探测中…" : "↻ 刷新"}
+                          {loadingOcModels ? tr("探测中…", "Probing…") : tr("↻ 刷新", "↻ Refresh")}
                         </button>
                       )}
                     </div>
                     <select value={model} onChange={(e) => setModel(e.target.value)} style={{ marginTop: 4 }}>
                       <option value="">
                         {engine === "opencode" && loadingOcModels && models.length === 0
-                          ? "正在探测 OpenCode 模型…"
-                          : `默认（跟随 ${engineDisplayName(engine)} 设置）`}
+                          ? tr("正在探测 OpenCode 模型…", "Probing OpenCode models…")
+                          : tr(`默认（跟随 ${engineDisplayName(engine)} 设置）`, `Default (${engineDisplayName(engine)} setting)`)}
                       </option>
                       {models.map((m) => (
                         <option key={m.id} value={m.id}>
@@ -580,7 +605,7 @@ export function NewSessionModal({
                     </select>
                   </div>
                   <div>
-                    <label className="field-label">执行权限</label>
+                    <label className="field-label">{tr("执行权限", "Execution Mode")}</label>
                     <select value={mode} onChange={(e) => setMode(e.target.value)}>
                       {modes.map((m) => (
                         <option key={m.id} value={m.id}>
@@ -592,18 +617,27 @@ export function NewSessionModal({
                 </div>
 
                 <div>
-                  <label className="field-label">分组标签（可选）</label>
-                  <input type="text" value={project} onChange={(e) => setProject(e.target.value)} placeholder="默认按文件夹归类" />
+                  <label className="field-label">{tr("分组标签（可选）", "Project Group (Optional)")}</label>
+                  <input
+                    type="text"
+                    value={project}
+                    onChange={(e) => setProject(e.target.value)}
+                    placeholder={tr("默认按文件夹归类", "Auto-grouped by folder")}
+                  />
                 </div>
               </div>
             )}
 
             <div className="modal-actions">
               <button type="button" className="btn btn-ghost" onClick={onClose}>
-                取消
+                {tr("取消", "Cancel")}
               </button>
               <button type="submit" className="btn btn-primary" disabled={submitting}>
-                {submitting ? "启动中…" : prefill?.convertManualItem ? "🚀 转换并打开" : "✨ 开始对话"}
+                {submitting
+                  ? tr("启动中…", "Starting…")
+                  : prefill?.convertManualItem
+                  ? tr("🚀 转换并打开", "🚀 Convert & Open")
+                  : tr("✨ 开始对话", "✨ Start Session")}
               </button>
             </div>
           </form>
@@ -614,10 +648,10 @@ export function NewSessionModal({
                 type="search"
                 value={discQuery}
                 onChange={(e) => setDiscQuery(e.target.value)}
-                placeholder="搜索本机 agy / Codex 历史…"
+                placeholder={tr("搜索本机 agy / Codex 历史…", "Search local agy / Codex sessions…")}
               />
               <select value={discEngine} onChange={(e) => setDiscEngine(e.target.value)} style={{ width: "auto", minWidth: 108 }}>
-                <option value="all">全部引擎</option>
+                <option value="all">{tr("全部引擎", "All Engines")}</option>
                 <option value="agy">🐝 agy</option>
                 <option value="codex">⚡ Codex</option>
                 <option value="opencode">🧩 OpenCode</option>
@@ -630,9 +664,9 @@ export function NewSessionModal({
 
             <div className="discover-list">
               {loadingDisc ? (
-                <div className="muted-sm">正在扫描本机历史对话…</div>
+                <div className="muted-sm">{tr("正在扫描本机历史对话…", "Scanning local session history…")}</div>
               ) : filteredDisc.length === 0 ? (
-                <div className="muted-sm">没有匹配的历史对话。</div>
+                <div className="muted-sm">{tr("没有匹配的历史对话。", "No matching local sessions found.")}</div>
               ) : (
                 filteredDisc.map((s) => {
                   const sEng = s.engine || "agy";
@@ -644,23 +678,29 @@ export function NewSessionModal({
                           <span className={`tag-chip ${sEng === "codex" ? "engine-codex" : sEng === "opencode" ? "engine-opencode" : sEng === "kiro" ? "engine-kiro" : "engine-agy"}`}>
                             {sEng === "codex" ? "⚡ Codex" : sEng === "opencode" ? "🧩 OpenCode" : sEng === "kiro" ? "👻 Kiro" : "🐝 agy"}
                           </span>
-                          {s.is_subagent ? <span className="tag-chip">🤖 子Agent</span> : null}
+                          {s.is_subagent ? <span className="tag-chip">{tr("🤖 子Agent", "🤖 Subagent")}</span> : null}
                           <span>{s.title}</span>
                           {s.external_pid ? (
                             <span className={`discover-ext-badge ${s.external_active ? "hot" : ""}`}>
-                              {s.external_active ? `⚡ PID ${s.external_pid} 运行中` : `💻 PID ${s.external_pid} 待机`}
+                              {s.external_active
+                                ? tr(`⚡ PID ${s.external_pid} 运行中`, `⚡ PID ${s.external_pid} Running`)
+                                : tr(`💻 PID ${s.external_pid} 待机`, `💻 PID ${s.external_pid} Idle`)}
                             </span>
                           ) : null}
                         </div>
                         <div className="discover-meta">
                           {s.project} {s.cwd ? `· ${s.cwd}` : ""} · {fmtRelative(s.updated_at)}
-                          {s.message_count ? ` · ${s.message_count} 条消息` : s.step_count ? ` · ${s.step_count} 步` : ""}
+                          {s.message_count
+                            ? tr(` · ${s.message_count} 条消息`, ` · ${s.message_count} msgs`)
+                            : s.step_count
+                            ? tr(` · ${s.step_count} 步`, ` · ${s.step_count} steps`)
+                            : ""}
                         </div>
                         {s.preview ? <div className="discover-preview">{s.preview}</div> : null}
                       </div>
                       <div className="card-quick-actions">
                         <button type="button" className="btn btn-xs btn-ghost" onClick={() => handlePreview(s)}>
-                          👁 预览
+                          {tr("👁 预览", "👁 Preview")}
                         </button>
                         {s.already_managed ? (
                           <button
@@ -671,7 +711,7 @@ export function NewSessionModal({
                               onOpenExisting(s.session_id);
                             }}
                           >
-                            已托管 · 打开
+                            {tr("已托管 · 打开", "Managed · Open")}
                           </button>
                         ) : s.external_pid && s.external_active ? (
                           <>
@@ -684,7 +724,7 @@ export function NewSessionModal({
                               disabled={busy}
                               onClick={() => handleAdopt(s, s.external_pid)}
                             >
-                              {confirmForceSid === s.session_id ? "确认关终端?" : "强制接管"}
+                              {confirmForceSid === s.session_id ? tr("确认关终端?", "Kill & Take Over?") : tr("强制接管", "Force Takeover")}
                             </button>
                           </>
                         ) : s.external_pid ? (
@@ -695,7 +735,7 @@ export function NewSessionModal({
                               disabled={busy}
                               onClick={() => handleAdopt(s, s.external_pid)}
                             >
-                              关旧终端接管
+                              {tr("关旧终端接管", "Close Old & Adopt")}
                             </button>
                             <button type="button" className="btn btn-xs btn-ghost" disabled={busy} onClick={() => handleFork(s)}>
                               🔀 Fork
@@ -704,7 +744,7 @@ export function NewSessionModal({
                         ) : (
                           <>
                             <button type="button" className="btn btn-xs btn-primary" disabled={busy} onClick={() => handleAdopt(s, null)}>
-                              接入继续
+                              {tr("接入继续", "Adopt")}
                             </button>
                             <button type="button" className="btn btn-xs btn-ghost" disabled={busy} onClick={() => handleFork(s)}>
                               🔀 Fork
@@ -712,7 +752,7 @@ export function NewSessionModal({
                           </>
                         )}
                         <button type="button" className="btn btn-xs btn-danger" disabled={busy} onClick={() => handleDelete(s)}>
-                          {confirmDelSid === s.session_id ? "确认删除?" : "🗑"}
+                          {confirmDelSid === s.session_id ? tr("确认删除?", "Confirm?") : "🗑"}
                         </button>
                       </div>
                     </div>
@@ -736,7 +776,7 @@ export function NewSessionModal({
             </div>
             <div className="modal-body">
               {previewLoading || previewData.loading ? (
-                <div className="muted-sm">正在只读读取会话记录…</div>
+                <div className="muted-sm">{tr("正在只读读取会话记录…", "Loading read-only session preview…")}</div>
               ) : previewData.error ? (
                 <div className="msg-bubble-error">{previewData.error}</div>
               ) : (
@@ -745,10 +785,12 @@ export function NewSessionModal({
                     <span className={`tag-chip ${previewData.engine === "codex" ? "engine-codex" : previewData.engine === "opencode" ? "engine-opencode" : previewData.engine === "kiro" ? "engine-kiro" : "engine-agy"}`}>
                       {previewData.engine === "codex" ? "⚡ Codex" : previewData.engine === "opencode" ? "🧩 OpenCode" : previewData.engine === "kiro" ? "👻 Kiro" : "🐝 agy"}
                     </span>
-                    {previewData.is_subagent ? <span className="tag-chip">🤖 子Agent</span> : null}
-                    <span className="tag-chip">{previewData.project || "未归类"}</span>
+                    {previewData.is_subagent ? <span className="tag-chip">{tr("🤖 子Agent", "🤖 Subagent")}</span> : null}
+                    <span className="tag-chip">{previewData.project || tr("未归类", "Uncategorized")}</span>
                     {previewData.cwd ? <span className="tag-chip mono">{previewData.cwd}</span> : null}
-                    <span className="tag-chip">{previewData.message_count || 0} 条消息</span>
+                    <span className="tag-chip">
+                      {tr(`${previewData.message_count || 0} 条消息`, `${previewData.message_count || 0} msgs`)}
+                    </span>
                   </div>
                   <div
                     className="preview-messages-box"
@@ -761,7 +803,7 @@ export function NewSessionModal({
                     }}
                   >
                     {(previewData.messages || []).length === 0 ? (
-                      <div className="empty-state">该会话暂无可展示的文本消息。</div>
+                      <div className="empty-state">{tr("该会话暂无可展示的文本消息。", "No displayable text messages in this session.")}</div>
                     ) : (
                       previewData.messages.map((m, idx) => <SingleMessage key={m.id || idx} msg={m} onCopyText={onCopyText} />)
                     )}
@@ -770,7 +812,7 @@ export function NewSessionModal({
               )}
               <div className="modal-actions">
                 <button type="button" className="btn btn-primary" onClick={() => setPreviewData(null)}>
-                  关闭预览
+                  {tr("关闭预览", "Close Preview")}
                 </button>
               </div>
             </div>
@@ -782,6 +824,7 @@ export function NewSessionModal({
 }
 
 export function ManualTaskModal({ open, onClose, onCreated, toast }) {
+  const { tr } = useI18n();
   const [title, setTitle] = useState("");
   const [project, setProject] = useState("");
   const [priority, setPriority] = useState("normal");
@@ -798,7 +841,7 @@ export function ManualTaskModal({ open, onClose, onCreated, toast }) {
         method: "POST",
         body: JSON.stringify({
           title: title.trim(),
-          project: project.trim() || "个人计划",
+          project: project.trim() || tr("个人计划", "Personal"),
           priority,
           current_status_note: note.trim(),
           first_idea: idea.trim(),
@@ -810,9 +853,9 @@ export function ManualTaskModal({ open, onClose, onCreated, toast }) {
       setIdea("");
       onClose();
       await onCreated(rec.work_id);
-      toast("📝 已新建手动任务卡");
+      toast(tr("📝 已新建手动任务卡", "📝 Manual task card created"));
     } catch (err) {
-      toast(`创建失败: ${err.message}`, "warn");
+      toast(tr(`创建失败: ${err.message}`, `Creation failed: ${err.message}`), "warn");
     }
   }
 
@@ -820,38 +863,49 @@ export function ManualTaskModal({ open, onClose, onCreated, toast }) {
     <div className="modal-backdrop" {...manualBackdrop}>
       <div className="modal">
         <div className="modal-head">
-          <h3>📝 新建手动任务卡（无 Agent）</h3>
+          <h3>{tr("📝 新建手动任务卡（无 Agent）", "📝 New Manual Task Card (No Agent)")}</h3>
           <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
             ✕
           </button>
         </div>
         <form className="modal-body" onSubmit={handleSubmit}>
-          <label className="field-label">标题</label>
-          <input type="text" required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="例如：规划下周渲染管线评审" />
+          <label className="field-label">{tr("标题", "Title")}</label>
+          <input
+            type="text"
+            required
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder={tr("例如：规划下周渲染管线评审", "e.g., Plan next week's render pipeline review")}
+          />
           <div className="two-col">
             <div>
-              <label className="field-label">项目</label>
-              <input type="text" value={project} onChange={(e) => setProject(e.target.value)} placeholder="个人计划" />
+              <label className="field-label">{tr("项目", "Project")}</label>
+              <input
+                type="text"
+                value={project}
+                onChange={(e) => setProject(e.target.value)}
+                placeholder={tr("个人计划", "Personal")}
+              />
             </div>
             <div>
-              <label className="field-label">优先级</label>
+              <label className="field-label">{tr("优先级", "Priority")}</label>
               <select value={priority} onChange={(e) => setPriority(e.target.value)}>
-                <option value="normal">普通</option>
-                <option value="high">高</option>
-                <option value="low">低</option>
+                <option value="normal">{tr("普通", "Normal")}</option>
+                <option value="high">{tr("高", "High")}</option>
+                <option value="low">{tr("低", "Low")}</option>
               </select>
             </div>
           </div>
-          <label className="field-label">现状 / 备注</label>
+          <label className="field-label">{tr("现状 / 备注", "Status / Notes")}</label>
           <textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} />
-          <label className="field-label">第一条想法</label>
+          <label className="field-label">{tr("第一条想法", "First Idea / Draft")}</label>
           <textarea rows={2} value={idea} onChange={(e) => setIdea(e.target.value)} />
           <div className="modal-actions">
             <button type="button" className="btn btn-ghost" onClick={onClose}>
-              取消
+              {tr("取消", "Cancel")}
             </button>
             <button type="submit" className="btn btn-primary">
-              创建
+              {tr("创建", "Create")}
             </button>
           </div>
         </form>
@@ -890,6 +944,7 @@ export function SettingsModal({
   pluginsState,
   onPackApplied,
 }) {
+  const { lang, setLang, tr } = useI18n();
   const [otaInfo, setOtaInfo] = useState(null);
   const [otaBusy, setOtaBusy] = useState(false);
   const [otaMsg, setOtaMsg] = useState("");
@@ -954,12 +1009,12 @@ export function SettingsModal({
         credentials: "same-origin",
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data?.detail || `导入失败 (${res.status})`);
+      if (!res.ok) throw new Error(data?.detail || tr(`导入失败 (${res.status})`, `Import failed (${res.status})`));
       await pluginsState?.refreshPlugins?.(data?.plugins);
       const name = data?.plugin?.name || data?.plugin?.id || file.name;
-      setPluginMsg({ ok: true, text: `已安装并加载插件「${name}」` });
+      setPluginMsg({ ok: true, text: tr(`已安装并加载插件「${name}」`, `Installed & loaded plugin "${name}"`) });
     } catch (err) {
-      setPluginMsg({ ok: false, text: err.message || "导入插件失败" });
+      setPluginMsg({ ok: false, text: err.message || tr("导入插件失败", "Failed to import plugin") });
     } finally {
       setPluginBusy(false);
     }
@@ -971,9 +1026,12 @@ export function SettingsModal({
     try {
       const res = await api("/api/plugins/reload", { method: "POST" });
       await pluginsState?.refreshPlugins?.(res?.plugins, res?.dir);
-      setPluginMsg({ ok: true, text: `已重新扫描插件目录（共 ${res?.plugins?.length || 0} 个）` });
+      setPluginMsg({
+        ok: true,
+        text: tr(`已重新扫描插件目录（共 ${res?.plugins?.length || 0} 个）`, `Rescanned plugins directory (${res?.plugins?.length || 0} found)`),
+      });
     } catch (err) {
-      setPluginMsg({ ok: false, text: err.message || "扫描失败" });
+      setPluginMsg({ ok: false, text: err.message || tr("扫描失败", "Scan failed") });
     } finally {
       setPluginBusy(false);
     }
@@ -989,16 +1047,28 @@ export function SettingsModal({
         body: JSON.stringify({ enabled: next }),
       });
       await pluginsState?.refreshPlugins?.(res?.plugins);
-      setPluginMsg({ ok: true, text: `${next ? "已启用" : "已停用"}「${plg.name || plg.id}」` });
+      setPluginMsg({
+        ok: true,
+        text: next
+          ? tr(`已启用「${plg.name || plg.id}」`, `Enabled "${plg.name || plg.id}"`)
+          : tr(`已停用「${plg.name || plg.id}」`, `Disabled "${plg.name || plg.id}"`),
+      });
     } catch (err) {
-      setPluginMsg({ ok: false, text: err.message || "切换插件状态失败" });
+      setPluginMsg({ ok: false, text: err.message || tr("切换插件状态失败", "Failed to toggle plugin") });
     } finally {
       setPluginBusy(false);
     }
   };
 
   const handleUninstallPlugin = async (plg) => {
-    if (!window.confirm(`确定卸载插件「${plg.name || plg.id}」吗？\n（仅删除 data/plugins/${plg.id}，不影响核心代码与数据）`)) {
+    if (
+      !window.confirm(
+        tr(
+          `确定卸载插件「${plg.name || plg.id}」吗？\n（仅删除 data/plugins/${plg.id}，不影响核心代码与数据）`,
+          `Uninstall plugin "${plg.name || plg.id}"?\n(Only removes data/plugins/${plg.id}; core code and data are unaffected.)`
+        )
+      )
+    ) {
       return;
     }
     setPluginBusy(true);
@@ -1006,9 +1076,9 @@ export function SettingsModal({
     try {
       const res = await api(`/api/plugins/${encodeURIComponent(plg.id)}`, { method: "DELETE" });
       await pluginsState?.refreshPlugins?.(res?.plugins);
-      setPluginMsg({ ok: true, text: `已卸载「${plg.name || plg.id}」` });
+      setPluginMsg({ ok: true, text: tr(`已卸载「${plg.name || plg.id}」`, `Uninstalled "${plg.name || plg.id}"`) });
     } catch (err) {
-      setPluginMsg({ ok: false, text: err.message || "卸载失败" });
+      setPluginMsg({ ok: false, text: err.message || tr("卸载失败", "Uninstall failed") });
     } finally {
       setPluginBusy(false);
     }
@@ -1021,16 +1091,16 @@ export function SettingsModal({
       const res = await api("/api/update/check", { method: "POST" });
       setOtaInfo(res);
       if (res?.last_error) {
-        setOtaMsg(`检查失败：${res.last_error}`);
+        setOtaMsg(tr(`检查失败：${res.last_error}`, `Check failed: ${res.last_error}`));
       } else if (res?.update_available) {
-        setOtaMsg(`发现新版本 ${res.remote?.version || ""}`);
+        setOtaMsg(tr(`发现新版本 ${res.remote?.version || ""}`, `New version available: ${res.remote?.version || ""}`));
       } else if (res?.remote && res.remote.available === false) {
-        setOtaMsg("公网中继尚未发布代码包");
+        setOtaMsg(tr("公网中继尚未发布代码包", "No release package published on relay yet"));
       } else {
-        setOtaMsg("当前已是最新版本");
+        setOtaMsg(tr("当前已是最新版本", "Already up to date"));
       }
     } catch (err) {
-      setOtaMsg(`检查失败：${err.message}`);
+      setOtaMsg(tr(`检查失败：${err.message}`, `Check failed: ${err.message}`));
     } finally {
       setOtaBusy(false);
     }
@@ -1038,21 +1108,21 @@ export function SettingsModal({
 
   const handleApplyUpdate = async () => {
     setOtaBusy(true);
-    setOtaMsg("正在下载、校验并更新代码包…");
+    setOtaMsg(tr("正在下载、校验并更新代码包…", "Downloading, verifying, and applying update…"));
     try {
       const res = await api("/api/update/apply", {
         method: "POST",
         body: JSON.stringify({ force: false }),
       });
       if (res?.status) setOtaInfo(res.status);
-      setOtaMsg(res?.detail || (res?.ok ? "更新完成" : "更新未执行"));
+      setOtaMsg(res?.detail || (res?.ok ? tr("更新完成", "Update complete") : tr("更新未执行", "Update skipped")));
       if (res?.ok) {
         setTimeout(() => {
           window.location.reload();
         }, res?.restarting ? 5500 : 1200);
       }
     } catch (err) {
-      setOtaMsg(`更新失败：${err.message}`);
+      setOtaMsg(tr(`更新失败：${err.message}`, `Update failed: ${err.message}`));
     } finally {
       setOtaBusy(false);
     }
@@ -1062,15 +1132,15 @@ export function SettingsModal({
     e?.preventDefault?.();
     setPwMsg({ ok: false, text: "" });
     if (!curPw) {
-      setPwMsg({ ok: false, text: "请输入当前连接密码" });
+      setPwMsg({ ok: false, text: tr("请输入当前连接密码", "Please enter your current password") });
       return;
     }
     if (newPw.trim().length < 6) {
-      setPwMsg({ ok: false, text: "新密码至少需要 6 位字符" });
+      setPwMsg({ ok: false, text: tr("新密码至少需要 6 位字符", "New password must be at least 6 characters") });
       return;
     }
     if (newPw !== confirmPw) {
-      setPwMsg({ ok: false, text: "两次输入的新密码不一致" });
+      setPwMsg({ ok: false, text: tr("两次输入的新密码不一致", "New passwords do not match") });
       return;
     }
     setPwBusy(true);
@@ -1086,16 +1156,19 @@ export function SettingsModal({
       setNewPw("");
       setConfirmPw("");
       setPwOpen(false);
-      setPwMsg({ ok: true, text: res?.detail || "连接密码已修改" });
+      setPwMsg({ ok: true, text: res?.detail || tr("连接密码已修改", "Access password updated") });
     } catch (err) {
-      setPwMsg({ ok: false, text: err.message || "修改密码失败" });
+      setPwMsg({ ok: false, text: err.message || tr("修改密码失败", "Failed to change password") });
     } finally {
       setPwBusy(false);
     }
   };
 
   const handleExportPack = () => {
-    setPackMsg({ ok: true, text: "正在打包下载角色包（不含任何 API Key 或聊天记录）…" });
+    setPackMsg({
+      ok: true,
+      text: tr("正在打包下载角色包（不含任何 API Key 或聊天记录）…", "Packaging character pack (no API keys or chat history included)…"),
+    });
     const a = document.createElement("a");
     a.href = appUrl("/api/character-pack/export");
     a.download = "";
@@ -1109,7 +1182,7 @@ export function SettingsModal({
     e.target.value = "";
     if (!file) return;
     if (file.size > 25 * 1024 * 1024) {
-      setPackMsg({ ok: false, text: "角色包不能超过 25MB" });
+      setPackMsg({ ok: false, text: tr("角色包不能超过 25MB", "Character pack must be under 25MB") });
       return;
     }
     setPackBusy(true);
@@ -1123,27 +1196,35 @@ export function SettingsModal({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.detail || `导入失败 (HTTP ${res.status})`);
+        throw new Error(data.detail || tr(`导入失败 (HTTP ${res.status})`, `Import failed (HTTP ${res.status})`));
       }
-      setPackMsg({ ok: true, text: data.summary || "角色包导入成功" });
+      setPackMsg({ ok: true, text: data.summary || tr("角色包导入成功", "Character pack imported") });
       onPackApplied?.(data);
     } catch (err) {
-      setPackMsg({ ok: false, text: err.message || "导入失败" });
+      setPackMsg({ ok: false, text: err.message || tr("导入失败", "Import failed") });
     } finally {
       setPackBusy(false);
     }
   };
 
   const handleResetPack = async () => {
-    if (!window.confirm("确定恢复为纯净默认 Swarmunity 工作台（无立绘 + 默认助理风格）吗？")) return;
+    if (
+      !window.confirm(
+        tr(
+          "确定恢复为纯净默认 Swarmunity 工作台（无立绘 + 默认助理风格）吗？",
+          "Reset to the clean default Swarmunity workspace (no character art + default assistant style)?"
+        )
+      )
+    )
+      return;
     setPackBusy(true);
     setPackMsg({ ok: false, text: "" });
     try {
       const res = await api("/api/character-pack/reset", { method: "POST" });
-      setPackMsg({ ok: true, text: res?.summary || "已恢复默认工作台" });
+      setPackMsg({ ok: true, text: res?.summary || tr("已恢复默认工作台", "Reset to default workspace") });
       onPackApplied?.(res);
     } catch (err) {
-      setPackMsg({ ok: false, text: err.message || "恢复失败" });
+      setPackMsg({ ok: false, text: err.message || tr("恢复失败", "Reset failed") });
     } finally {
       setPackBusy(false);
     }
@@ -1164,7 +1245,7 @@ export function SettingsModal({
       <div className="modal">
         <div className="modal-head">
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <h3>⚙️ {brand.name}设置</h3>
+            <h3>{tr(`⚙️ ${brand.name}设置`, `⚙️ ${brand.name} Settings`)}</h3>
             {appVersion && <span className="tag-chip mono">{appVersion}</span>}
           </div>
           <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
@@ -1173,15 +1254,34 @@ export function SettingsModal({
         </div>
         <div className="modal-body">
           <div className="card-block subtle" style={{ marginBottom: 4 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+              <span style={{ fontWeight: 600, fontSize: 13 }}>🌐 界面语言 / Language</span>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  type="button"
+                  className={`btn btn-xs ${lang === "zh" ? "btn-primary" : "btn-ghost"}`}
+                  onClick={() => setLang("zh")}
+                >
+                  简体中文
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-xs ${lang === "en" ? "btn-primary" : "btn-ghost"}`}
+                  onClick={() => setLang("en")}
+                >
+                  English
+                </button>
+              </div>
+            </div>
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               {onToggleTheme && (
                 <button type="button" className="btn btn-xs btn-ghost" onClick={onToggleTheme}>
-                  {theme === "light" ? "🌙 深色主题" : "☀️ 浅色主题"}
+                  {theme === "light" ? tr("🌙 深色主题", "🌙 Dark Theme") : tr("☀️ 浅色主题", "☀️ Light Theme")}
                 </button>
               )}
               {onReloadUi && (
                 <button type="button" className="btn btn-xs btn-ghost" onClick={onReloadUi}>
-                  🔄 重新加载
+                  {tr("🔄 重新加载", "🔄 Reload UI")}
                 </button>
               )}
               {browserNotifPerm !== "unsupported" && onRequestBrowserNotif && (
@@ -1194,50 +1294,52 @@ export function SettingsModal({
                   title={
                     browserNotifPerm === "granted"
                       ? browserNotifEnabled
-                        ? "当前已开启浏览器通知（点击关闭）"
-                        : "当前已关闭浏览器通知（点击开启）"
+                        ? tr("当前已开启浏览器通知（点击关闭）", "Browser notifications enabled (click to disable)")
+                        : tr("当前已关闭浏览器通知（点击开启）", "Browser notifications muted (click to enable)")
                       : browserNotifPerm === "denied"
-                      ? "浏览器通知已被站点拦截，请在地址栏权限中放行"
-                      : "点击开启浏览器桌面通知"
+                      ? tr("浏览器通知已被站点拦截，请在地址栏权限中放行", "Browser notifications blocked; allow in site permissions")
+                      : tr("点击开启浏览器桌面通知", "Click to enable desktop notifications")
                   }
                 >
                   {browserNotifPerm === "granted"
                     ? browserNotifEnabled
-                      ? "🔔 通知已开"
-                      : "🔕 通知已关"
+                      ? tr("🔔 通知已开", "🔔 Notifs On")
+                      : tr("🔕 通知已关", "🔕 Notifs Off")
                     : browserNotifPerm === "denied"
-                    ? "🚫 通知被拒"
-                    : "🔔 开启通知"}
+                    ? tr("🚫 通知被拒", "🚫 Blocked")
+                    : tr("🔔 开启通知", "🔔 Enable Notifs")}
                 </button>
               )}
               {remoteMode && onLogout && (
                 <button type="button" className="btn btn-xs btn-ghost" onClick={onLogout}>
-                  🚪 退出登录
+                  {tr("🚪 退出登录", "🚪 Sign Out")}
                 </button>
               )}
             </div>
           </div>
-          <label className="field-label">助理对话底层引擎（支持 agy / Codex / OpenCode 三引擎）</label>
+          <label className="field-label">
+            {tr("助理对话底层引擎（支持 agy / Codex / OpenCode 三引擎）", "Assistant Backend Engine (agy / Codex / OpenCode)")}
+          </label>
           <select
             value={assistantEngineCfg?.engine || "auto"}
             onChange={(e) => onChangeAssistantEngine?.({ engine: e.target.value })}
           >
             <option value="auto">
-              自动选择（当前生效：{effEngLabel}）
+              {tr(`自动选择（当前生效：${effEngLabel}）`, `Auto (Active: ${effEngLabel})`)}
             </option>
-            <option value="agy">🐝 agy（支持原生听歌与直传语音）</option>
-            <option value="codex">⚡ Codex（无 agy 环境也能开箱即用）</option>
-            <option value="opencode">🧩 OpenCode（接入 OpenCode ACP 多模型生态）</option>
+            <option value="agy">{tr("🐝 agy（支持原生听歌与直传语音）", "🐝 agy (Native audio & voice support)")}</option>
+            <option value="codex">{tr("⚡ Codex（无 agy 环境也能开箱即用）", "⚡ Codex (Works out of the box without agy)")}</option>
+            <option value="opencode">{tr("🧩 OpenCode（接入 OpenCode ACP 多模型生态）", "🧩 OpenCode (OpenCode ACP multi-model ecosystem)")}</option>
           </select>
 
           {effEng === "codex" ? (
             <>
-              <label className="field-label" style={{ marginTop: 8 }}>Codex 助理所用模型</label>
+              <label className="field-label" style={{ marginTop: 8 }}>{tr("Codex 助理所用模型", "Codex Assistant Model")}</label>
               <select
                 value={assistantEngineCfg?.codex_model || ""}
                 onChange={(e) => onChangeAssistantEngine?.({ codex_model: e.target.value })}
               >
-                <option value="">默认（跟随 Codex 设置）</option>
+                <option value="">{tr("默认（跟随 Codex 设置）", "Default (Follow Codex settings)")}</option>
                 {codexModels.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.name}
@@ -1248,15 +1350,15 @@ export function SettingsModal({
           ) : effEng === "opencode" ? (
             <>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 8 }}>
-                <label className="field-label" style={{ margin: 0 }}>OpenCode 助理所用模型</label>
+                <label className="field-label" style={{ margin: 0 }}>{tr("OpenCode 助理所用模型", "OpenCode Assistant Model")}</label>
                 <button
                   type="button"
                   className="btn btn-xs btn-ghost"
                   disabled={opencodeModelsLoading}
                   onClick={() => onRefreshOpenCodeModels?.(true)}
-                  title="重新探测本机 OpenCode 可用模型"
+                  title={tr("重新探测本机 OpenCode 可用模型", "Re-probe available local OpenCode models")}
                 >
-                  {opencodeModelsLoading ? "探测中…" : "↻ 刷新模型"}
+                  {opencodeModelsLoading ? tr("探测中…", "Probing…") : tr("↻ 刷新模型", "↻ Refresh Models")}
                 </button>
               </div>
               <select
@@ -1265,8 +1367,8 @@ export function SettingsModal({
               >
                 <option value="">
                   {opencodeModelsLoading && ocModels.length === 0
-                    ? "正在探测 OpenCode 模型…"
-                    : "默认（跟随 OpenCode 设置）"}
+                    ? tr("正在探测 OpenCode 模型…", "Probing OpenCode models…")
+                    : tr("默认（跟随 OpenCode 设置）", "Default (Follow OpenCode settings)")}
                 </option>
                 {assistantEngineCfg?.opencode_model &&
                   !ocModels.some((m) => m.id === assistantEngineCfg.opencode_model) && (
@@ -1282,17 +1384,23 @@ export function SettingsModal({
               </select>
               {availEng.opencode === false && (
                 <p className="muted-sm" style={{ margin: "4px 0 0", color: "var(--amber, #f59e0b)" }}>
-                  未在本机 PATH 检测到 opencode 可执行文件，请确认已安装 OpenCode CLI。
+                  {tr(
+                    "未在本机 PATH 检测到 opencode 可执行文件，请确认已安装 OpenCode CLI。",
+                    "opencode binary not found in local PATH. Please ensure OpenCode CLI is installed."
+                  )}
                 </p>
               )}
             </>
           ) : (
             <>
               <label className="field-label" style={{ marginTop: 8 }}>
-                {brand.name}「提炼前情 / 巡检简报 / 助理对话」所用模型
+                {tr(
+                  `${brand.name}「提炼前情 / 巡检简报 / 助理对话」所用模型`,
+                  `${brand.name} Model (Recaps / Briefings / Assistant Chat)`
+                )}
               </label>
               <select value={agenticModel} onChange={(e) => onChangeAgenticModel(e.target.value)}>
-                <option value="">默认（跟随 agy 设置）</option>
+                <option value="">{tr("默认（跟随 agy 设置）", "Default (Follow agy settings)")}</option>
                 {models.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.name}
@@ -1302,7 +1410,10 @@ export function SettingsModal({
             </>
           )}
           <p className="muted-sm" style={{ margin: 0 }}>
-            提示：想更换助理名字、立绘、头像或说话性格时，直接拖图或在对话框里跟{brand.name}说，或直接导入/导出角色包即可实时生效。
+            {tr(
+              `提示：想更换助理名字、立绘、头像或说话性格时，直接拖图或在对话框里跟${brand.name}说，或直接导入/导出角色包即可实时生效。`,
+              `Tip: To customize your assistant's name, portrait, avatar, or personality, drop an image, tell ${brand.name} in chat, or import/export a Character Pack below.`
+            )}
           </p>
 
           <div className="card-block subtle" style={{ marginTop: 8 }}>
@@ -1314,15 +1425,18 @@ export function SettingsModal({
                   style={{ width: 34, height: 34, borderRadius: 8, objectFit: "cover", flexShrink: 0 }}
                 />
                 <div>
-                  <strong>🎭 角色包（{brand.name}）</strong>
+                  <strong>{tr(`🎭 角色包（${brand.name}）`, `🎭 Character Pack (${brand.name})`)}</strong>
                   <div className="muted-sm" style={{ marginTop: 2 }}>
-                    打包名称、立绘/头像、卧底皮肤、说话风格与音色（零密钥零聊天记录，可一键分享）
+                    {tr(
+                      "打包名称、立绘/头像、卧底皮肤、说话风格与音色（零密钥零聊天记录，可一键分享）",
+                      "Bundles name, portrait/avatar, undercover skin, style & voice (no keys or chat logs, safe to share)"
+                    )}
                   </div>
                 </div>
               </div>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", flexShrink: 0 }}>
                 <button type="button" className="btn btn-xs btn-ghost" disabled={packBusy} onClick={handleExportPack}>
-                  📤 导出
+                  {tr("📤 导出", "📤 Export")}
                 </button>
                 <button
                   type="button"
@@ -1330,10 +1444,10 @@ export function SettingsModal({
                   disabled={packBusy}
                   onClick={() => packInputRef.current?.click()}
                 >
-                  {packBusy ? "导入中…" : "📥 导入"}
+                  {packBusy ? tr("导入中…", "Importing…") : tr("📥 导入", "📥 Import")}
                 </button>
                 <button type="button" className="btn btn-xs btn-ghost" disabled={packBusy} onClick={handleResetPack}>
-                  ↺ 恢复纯净
+                  {tr("↺ 恢复纯净", "↺ Reset")}
                 </button>
                 <input
                   ref={packInputRef}
@@ -1361,10 +1475,14 @@ export function SettingsModal({
           <div className="card-block subtle" style={{ marginTop: 4 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
               <div style={{ flex: 1, minWidth: 180 }}>
-                <strong>🧩 社区插件（.swarmplugin.zip）</strong>
+                <strong>{tr("🧩 社区插件（.swarmplugin.zip）", "🧩 Community Plugins (.swarmplugin.zip)")}</strong>
                 <div className="muted-sm" style={{ marginTop: 2 }}>
-                  按需安装趣味扩展与小工具，存放于私有 <code>data/plugins/</code>，OTA 升级不覆盖、不污染主内核
-                  {pluginsState?.safeMode ? " · 当前处于 ?safe=1 安全模式（已临时停用前端插件）" : ""}
+                  {tr("按需安装趣味扩展与小工具，存放于私有 ", "Install optional extensions in private ")}
+                  <code>data/plugins/</code>
+                  {tr("，OTA 升级不覆盖、不污染主内核", " — survives OTA updates cleanly")}
+                  {pluginsState?.safeMode
+                    ? tr(" · 当前处于 ?safe=1 安全模式（已临时停用前端插件）", " · Safe mode (?safe=1) active — UI plugins paused")
+                    : ""}
                 </div>
               </div>
               <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
@@ -1380,9 +1498,9 @@ export function SettingsModal({
                   className="btn btn-xs btn-ghost"
                   disabled={pluginBusy}
                   onClick={handleReloadPlugins}
-                  title="重新扫描 data/plugins/ 目录"
+                  title={tr("重新扫描 data/plugins/ 目录", "Rescan data/plugins/ directory")}
                 >
-                  ↻ 扫描
+                  {tr("↻ 扫描", "↻ Scan")}
                 </button>
                 <button
                   type="button"
@@ -1390,7 +1508,7 @@ export function SettingsModal({
                   disabled={pluginBusy}
                   onClick={() => pluginInputRef.current?.click()}
                 >
-                  {pluginBusy ? "处理中…" : "📦 导入插件"}
+                  {pluginBusy ? tr("处理中…", "Working…") : tr("📦 导入插件", "📦 Import Plugin")}
                 </button>
               </div>
             </div>
@@ -1440,15 +1558,15 @@ export function SettingsModal({
                             disabled={pluginBusy || Boolean(plg.manifest_error)}
                             onClick={() => handleTogglePlugin(plg)}
                           >
-                            {plg.enabled ? "已启用" : "已停用"}
+                            {plg.enabled ? tr("已启用", "Enabled") : tr("已停用", "Disabled")}
                           </button>
                           <a
                             href={appUrl(`/api/plugins/${encodeURIComponent(plg.id)}/export`)}
                             className="btn btn-xs btn-ghost"
                             style={{ textDecoration: "none" }}
-                            title="导出为 .swarmplugin.zip 分享"
+                            title={tr("导出为 .swarmplugin.zip 分享", "Export as .swarmplugin.zip to share")}
                           >
-                            导出
+                            {tr("导出", "Export")}
                           </a>
                           <button
                             type="button"
@@ -1456,7 +1574,7 @@ export function SettingsModal({
                             disabled={pluginBusy}
                             onClick={() => handleUninstallPlugin(plg)}
                           >
-                            卸载
+                            {tr("卸载", "Uninstall")}
                           </button>
                         </div>
                       </div>
@@ -1482,7 +1600,11 @@ export function SettingsModal({
               </div>
             ) : (
               <div className="muted-sm" style={{ marginTop: 8 }}>
-                暂未安装插件。朋友打包好的 <code>.swarmplugin.zip</code> 可直接点右上角导入，开发规范见 <code>docs/PLUGIN_GUIDE.md</code>。
+                {tr("暂未安装插件。朋友打包好的 ", "No plugins installed yet. Import any ")}
+                <code>.swarmplugin.zip</code>
+                {tr(" 可直接点右上角导入，开发规范见 ", " above, or see ")}
+                <code>docs/PLUGIN_GUIDE.md</code>
+                {tr("。", ".")}
               </div>
             )}
 
@@ -1502,9 +1624,9 @@ export function SettingsModal({
 
           <div className="card-block subtle" style={{ marginTop: 4 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <span>🧠 个人思维镜像与静默预测</span>
+              <span>{tr("🧠 个人思维镜像与静默预测", "🧠 Mind Mirror & Silent Predictions")}</span>
               <button type="button" className="btn btn-xs btn-accent" onClick={onOpenStyleMirror}>
-                打开思维镜像
+                {tr("打开思维镜像", "Open Mind Mirror")}
               </button>
             </div>
           </div>
@@ -1512,13 +1634,19 @@ export function SettingsModal({
           <div className="card-block subtle" style={{ marginTop: 4 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <div>
-                <strong>🕒 跑完自动重启底层（3722）</strong>
+                <strong>{tr("🕒 跑完自动重启底层（3722）", "🕒 Graceful Daemon Restart (3722)")}</strong>
                 <div className="muted-sm" style={{ marginTop: 2 }}>
                   {drainRestarting
-                    ? "正在无感重启 3722 Daemon…"
+                    ? tr("正在无感重启 3722 Daemon…", "Restarting 3722 Daemon gracefully…")
                     : drainArmed
-                    ? `已预约 · 当前 ${drainState?.busy_count || 0} 个任务运行中${drainState?.queued_count ? `，${drainState.queued_count} 条排队` : ""}，全员空闲 12 秒后自动重启`
-                    : "不打断当前在跑的长任务，等所有任务与排队自然结束后自动重启生效（支持手机远程预约）"}
+                    ? tr(
+                        `已预约 · 当前 ${drainState?.busy_count || 0} 个任务运行中${drainState?.queued_count ? `，${drainState.queued_count} 条排队` : ""}，全员空闲 12 秒后自动重启`,
+                        `Armed · ${drainState?.busy_count || 0} running${drainState?.queued_count ? `, ${drainState.queued_count} queued` : ""}; will restart 12s after all idle`
+                      )
+                    : tr(
+                        "不打断当前在跑的长任务，等所有任务与排队自然结束后自动重启生效（支持手机远程预约）",
+                        "Waits for all running & queued tasks to finish before restarting cleanly (works remotely too)"
+                      )}
                 </div>
                 {drainState?.last_result && !drainArmed && !drainRestarting && (
                   <div className="muted-sm" style={{ marginTop: 3, color: "var(--green, #4ade80)" }}>
@@ -1537,7 +1665,7 @@ export function SettingsModal({
                 disabled={drainRestarting}
                 onClick={() => (drainArmed ? onCancelDrain?.() : onArmDrain?.())}
               >
-                {drainRestarting ? "重启中…" : drainArmed ? "取消预约" : "预约重启"}
+                {drainRestarting ? tr("重启中…", "Restarting…") : drainArmed ? tr("取消预约", "Cancel") : tr("预约重启", "Schedule Restart")}
               </button>
             </div>
           </div>
@@ -1546,19 +1674,22 @@ export function SettingsModal({
             <div className="card-block subtle" style={{ marginTop: 4 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                 <div style={{ flex: 1, minWidth: 180 }}>
-                  <strong>📦 公网代码包热更新</strong>
+                  <strong>{tr("📦 公网代码包热更新", "📦 OTA Code Updates")}</strong>
                   <div className="muted-sm" style={{ marginTop: 2 }}>
-                    当前版本：<code>{otaInfo?.current?.version || "本地开发版"}</code>
+                    {tr("当前版本：", "Current: ")}
+                    <code>{otaInfo?.current?.version || tr("本地开发版", "local dev")}</code>
                     {otaInfo?.remote?.version ? (
                       <>
-                        {" "}· 公网最新：<code>{otaInfo.remote.version}</code>
+                        {tr(" · 公网最新：", " · Latest: ")}
+                        <code>{otaInfo.remote.version}</code>
                       </>
                     ) : null}
-                    {otaInfo?.auto_update ? " · 空闲自动更新已开" : ""}
+                    {otaInfo?.auto_update ? tr(" · 空闲自动更新已开", " · Auto-update on idle") : ""}
                   </div>
                   {otaInfo?.remote?.notes && (
                     <div className="muted-sm" style={{ marginTop: 2 }}>
-                      更新说明：{otaInfo.remote.notes}
+                      {tr("更新说明：", "Release notes: ")}
+                      {otaInfo.remote.notes}
                     </div>
                   )}
                   {(otaMsg || otaInfo?.last_result || otaInfo?.last_error) && (
@@ -1580,7 +1711,7 @@ export function SettingsModal({
                     disabled={otaBusy || !otaInfo?.configured}
                     onClick={handleCheckUpdate}
                   >
-                    {otaBusy ? "处理中…" : "检查更新"}
+                    {otaBusy ? tr("处理中…", "Working…") : tr("检查更新", "Check Updates")}
                   </button>
                   {otaInfo?.update_available && (
                     <button
@@ -1589,7 +1720,7 @@ export function SettingsModal({
                       disabled={otaBusy}
                       onClick={handleApplyUpdate}
                     >
-                      ⬇️ 立即更新
+                      {tr("⬇️ 立即更新", "⬇️ Update Now")}
                     </button>
                   )}
                 </div>
@@ -1602,7 +1733,7 @@ export function SettingsModal({
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <div>
                   <strong>
-                    🛡️ 中继审批与邀请码
+                    {tr("🛡️ 中继审批与邀请码", "🛡️ Relay Admin & Invite Codes")}
                     {Number(relayAuthMe.pending_registrations || 0) > 0 && (
                       <span
                         style={{
@@ -1615,12 +1746,12 @@ export function SettingsModal({
                           color: "var(--amber)",
                         }}
                       >
-                        {relayAuthMe.pending_registrations} 待审批
+                        {tr(`${relayAuthMe.pending_registrations} 待审批`, `${relayAuthMe.pending_registrations} pending`)}
                       </span>
                     )}
                   </strong>
                   <div className="muted-sm" style={{ marginTop: 2 }}>
-                    生成邀请码、审批新节点注册申请、管理已接入节点
+                    {tr("生成邀请码、审批新节点注册申请、管理已接入节点", "Generate invite codes, approve new nodes, and manage connected hosts")}
                   </div>
                 </div>
                 <a
@@ -1628,7 +1759,7 @@ export function SettingsModal({
                   className="btn btn-xs btn-primary"
                   style={{ textDecoration: "none", whiteSpace: "nowrap" }}
                 >
-                  打开管理台
+                  {tr("打开管理台", "Open Admin")}
                 </a>
               </div>
             </div>
@@ -1638,9 +1769,12 @@ export function SettingsModal({
             <div className="card-block subtle" style={{ marginTop: 4 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <div>
-                  <strong>🔐 远程连接密码</strong>
+                  <strong>{tr("🔐 远程连接密码", "🔐 Remote Access Password")}</strong>
                   <div className="muted-sm" style={{ marginTop: 2 }}>
-                    仅修改网页登录密码（不影响后台隧道连接）；修改后其他旧设备需重新登录
+                    {tr(
+                      "仅修改网页登录密码（不影响后台隧道连接）；修改后其他旧设备需重新登录",
+                      "Changes web login password only (tunnel unaffected); other devices will need to sign in again"
+                    )}
                   </div>
                 </div>
                 <button
@@ -1651,7 +1785,7 @@ export function SettingsModal({
                     setPwMsg({ ok: false, text: "" });
                   }}
                 >
-                  {pwOpen ? "收起" : "修改密码"}
+                  {pwOpen ? tr("收起", "Collapse") : tr("修改密码", "Change Password")}
                 </button>
               </div>
               {pwOpen && (
@@ -1661,7 +1795,7 @@ export function SettingsModal({
                     autoComplete="current-password"
                     value={curPw}
                     onChange={(e) => setCurPw(e.target.value)}
-                    placeholder="当前连接密码"
+                    placeholder={tr("当前连接密码", "Current password")}
                     disabled={pwBusy}
                   />
                   <input
@@ -1669,7 +1803,7 @@ export function SettingsModal({
                     autoComplete="new-password"
                     value={newPw}
                     onChange={(e) => setNewPw(e.target.value)}
-                    placeholder="新密码（至少 6 位）"
+                    placeholder={tr("新密码（至少 6 位）", "New password (min 6 chars)")}
                     disabled={pwBusy}
                   />
                   <input
@@ -1677,15 +1811,15 @@ export function SettingsModal({
                     autoComplete="new-password"
                     value={confirmPw}
                     onChange={(e) => setConfirmPw(e.target.value)}
-                    placeholder="再次输入新密码"
+                    placeholder={tr("再次输入新密码", "Confirm new password")}
                     disabled={pwBusy}
                   />
                   <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
                     <button type="button" className="btn btn-xs btn-ghost" disabled={pwBusy} onClick={() => setPwOpen(false)}>
-                      取消
+                      {tr("取消", "Cancel")}
                     </button>
                     <button type="submit" className="btn btn-xs btn-primary" disabled={pwBusy}>
-                      {pwBusy ? "保存中…" : "💾 保存新密码"}
+                      {pwBusy ? tr("保存中…", "Saving…") : tr("💾 保存新密码", "💾 Save Password")}
                     </button>
                   </div>
                 </form>
@@ -1707,17 +1841,24 @@ export function SettingsModal({
 
           <div className="card-block subtle" style={{ marginTop: 4 }}>
             <div>
-              <strong>运行状态</strong>：
+              <strong>{tr("运行状态", "Runtime Status")}</strong>
+              {tr("：", ": ")}
               {remoteMode
-                ? `🌐 远程接入 (${healthInfo?.node_id || ""}) · ${healthInfo?.node_online ? "家里主机在线" : "离线"}`
+                ? tr(
+                    `🌐 远程接入 (${healthInfo?.node_id || ""}) · ${healthInfo?.node_online ? "家里主机在线" : "离线"}`,
+                    `🌐 Remote (${healthInfo?.node_id || ""}) · ${healthInfo?.node_online ? "Host Online" : "Offline"}`
+                  )
                 : healthInfo?.daemon_ok
-                ? `在线 (Daemon PID ${d.pid || "?"} · agy ${d.acp_alive ? "在线" : "待机"} · Codex ${d.codex_alive ? "在线" : "待机"})`
-                : "连接中…"}
+                ? tr(
+                    `在线 (Daemon PID ${d.pid || "?"} · agy ${d.acp_alive ? "在线" : "待机"} · Codex ${d.codex_alive ? "在线" : "待机"})`,
+                    `Online (Daemon PID ${d.pid || "?"} · agy ${d.acp_alive ? "Online" : "Standby"} · Codex ${d.codex_alive ? "Online" : "Standby"})`
+                  )
+                : tr("连接中…", "Connecting…")}
             </div>
             {!remoteMode && (
               <div className="block-actions" style={{ marginTop: 6 }}>
                 <button type="button" className="btn btn-sm btn-danger" onClick={onStopDaemon}>
-                  关闭底层 Swarm Daemon
+                  {tr("关闭底层 Swarm Daemon", "Stop Swarm Daemon")}
                 </button>
               </div>
             )}
@@ -1725,7 +1866,7 @@ export function SettingsModal({
 
           <div className="modal-actions">
             <button type="button" className="btn btn-primary" onClick={onClose}>
-              完成
+              {tr("完成", "Done")}
             </button>
           </div>
         </div>
@@ -1748,6 +1889,7 @@ export function HandoffModal({
   onClose,
   onStart,
 }) {
+  const { tr } = useI18n();
   const [nextFocus, setNextFocus] = useState("");
   const [hibernateOld, setHibernateOld] = useState(true);
   const [targetEngine, setTargetEngine] = useState("");
@@ -1825,7 +1967,11 @@ export function HandoffModal({
     <div className="modal-backdrop" {...backdrop}>
       <div className="modal">
         <div className="modal-head">
-          <h3>{isCrossEngine ? "🔀 跨引擎切换接力（Handoff）" : "🔁 标准交接开新（Handoff）"}</h3>
+          <h3>
+            {isCrossEngine
+              ? tr("🔀 跨引擎切换接力（Handoff）", "🔀 Cross-Engine Handoff")
+              : tr("🔁 标准交接开新（Handoff）", "🔁 Standard Session Handoff")}
+          </h3>
           <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
             ✕
           </button>
@@ -1833,36 +1979,53 @@ export function HandoffModal({
         <form className="modal-body" onSubmit={handleSubmit}>
           <div className="card-block subtle" style={{ fontSize: 12.5, lineHeight: 1.55 }}>
             <div>
-              <strong>当前会话</strong>：{item.title}
-              {item.project ? ` · ${item.project}` : ""} · <strong>{engineLabel(sourceEngine)}</strong>（{item.message_count || 0} 条消息
-              {suggestion?.short ? ` · ${suggestion.short}` : ""}）
+              <strong>{tr("当前会话", "Current Session")}</strong>
+              {tr("：", ": ")}
+              {item.title}
+              {item.project ? ` · ${item.project}` : ""} · <strong>{engineLabel(sourceEngine)}</strong>
+              {tr(
+                `（${item.message_count || 0} 条消息${suggestion?.short ? ` · ${suggestion.short}` : ""}）`,
+                ` (${item.message_count || 0} msgs${suggestion?.short ? ` · ${suggestion.short}` : ""})`
+              )}
             </div>
             <div className="muted-sm" style={{ marginTop: 4 }}>
               {isCrossEngine
-                ? `将从 ${engineLabel(sourceEngine)} 无损交接至 ${engineLabel(effectiveEngine)} 接棒，自动清洗不兼容模型并继承目录、备忘与未发草稿。`
-                : "标准流程：① 由旧会话自己按 5 节模板落盘高保真交接文档 → ② 自动开新会话继承目录/引擎/备忘与未发草稿 → ③ 旧会话归档休眠，避免同名混淆。"}
+                ? tr(
+                    `将从 ${engineLabel(sourceEngine)} 无损交接至 ${engineLabel(effectiveEngine)} 接棒，自动清洗不兼容模型并继承目录、备忘与未发草稿。`,
+                    `Cleanly hands off from ${engineLabel(sourceEngine)} to ${engineLabel(effectiveEngine)}, carrying over working directory, memo, and unsent drafts.`
+                  )
+                : tr(
+                    "标准流程：① 由旧会话自己按 5 节模板落盘高保真交接文档 → ② 自动开新会话继承目录/引擎/备忘与未发草稿 → ③ 旧会话归档休眠，避免同名混淆。",
+                    "Standard flow: 1) Old session writes a structured 5-section handoff doc → 2) New session inherits dir, engine, memo & drafts → 3) Old session hibernates cleanly."
+                  )}
             </div>
           </div>
 
           {isRunning && (
             <div className="card-block" style={{ borderColor: "var(--amber-border)", background: "var(--amber-bg)", fontSize: 12.5 }}>
-              ⚠ 该会话当前正在运行中，请等本轮回复完成后再发起交接，以免打断当前工作。
+              {tr(
+                "⚠ 该会话当前正在运行中，请等本轮回复完成后再发起交接，以免打断当前工作。",
+                "⚠ This session is currently running. Wait for the turn to finish before starting a handoff."
+              )}
             </div>
           )}
 
           {isErrorState && (
             <div className="card-block" style={{ borderColor: "var(--coral-border)", background: "var(--coral-bg)", fontSize: 12.5 }}>
-              ⚠️ 原会话当前处于异常/报错状态{item.worker?.last_error ? `（${String(item.worker.last_error).slice(0, 90)}）` : ""}，将自动改用本地历史兜底提取上下文，无需旧引擎响应即可切换接力。
+              {tr(
+                `⚠️ 原会话当前处于异常/报错状态${item.worker?.last_error ? `（${String(item.worker.last_error).slice(0, 90)}）` : ""}，将自动改用本地历史兜底提取上下文，无需旧引擎响应即可切换接力。`,
+                `⚠️ Original session is in an error state${item.worker?.last_error ? ` (${String(item.worker.last_error).slice(0, 90)})` : ""}. Local history fallback will extract context automatically without needing the old engine.`
+              )}
             </div>
           )}
 
           {jobRunning && (
             <div className="card-block" style={{ borderColor: "var(--amber-border)", background: "var(--amber-bg)", fontSize: 12.5 }}>
-              ⏳ {activeJob.phase_label || "正在执行交接中…"}
+              ⏳ {activeJob.phase_label || tr("正在执行交接中…", "Handoff in progress…")}
             </div>
           )}
 
-          <label className="field-label">接棒引擎（选当前引擎即普通交接）</label>
+          <label className="field-label">{tr("接棒引擎（选当前引擎即普通交接）", "Target Engine (same engine = standard handoff)")}</label>
           <div className="handoff-engine-grid">
             {engineOptions.map((opt) => {
               const selected = effectiveEngine === opt.value;
@@ -1881,7 +2044,7 @@ export function HandoffModal({
                   }}
                 >
                   <span>{opt.label}</span>
-                  {isCurrentSame && <span className="muted-sm">（当前）</span>}
+                  {isCurrentSame && <span className="muted-sm">{tr("（当前）", " (Current)")}</span>}
                 </button>
               );
             })}
@@ -1889,7 +2052,7 @@ export function HandoffModal({
 
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 4 }}>
             <label className="field-label" style={{ margin: 0 }}>
-              目标模型（{engineLabel(effectiveEngine)}，留空走默认）
+              {tr(`目标模型（${engineLabel(effectiveEngine)}，留空走默认）`, `Target Model (${engineLabel(effectiveEngine)}, blank = default)`)}
             </label>
             {effectiveEngine === "opencode" && (
               <button
@@ -1897,19 +2060,19 @@ export function HandoffModal({
                 className="btn btn-xs btn-ghost"
                 disabled={opencodeModelsLoading}
                 onClick={() => onRefreshOpenCodeModels?.(true)}
-                title="重新探测本机 OpenCode 可用模型"
+                title={tr("重新探测本机 OpenCode 可用模型", "Re-probe available local OpenCode models")}
               >
-                {opencodeModelsLoading ? "探测中…" : "↻ 刷新模型"}
+                {opencodeModelsLoading ? tr("探测中…", "Probing…") : tr("↻ 刷新模型", "↻ Refresh Models")}
               </button>
             )}
           </div>
           <select value={targetModel} onChange={(e) => setTargetModel(e.target.value)}>
             <option value="">
               {effectiveEngine === "opencode" && opencodeModelsLoading && availableTargetModels.length === 0
-                ? "正在探测 OpenCode 模型…"
+                ? tr("正在探测 OpenCode 模型…", "Probing OpenCode models…")
                 : isCrossEngine
-                ? `默认（使用 ${engineLabel(effectiveEngine)} 默认模型）`
-                : "默认（沿用原模型 / 引擎默认）"}
+                ? tr(`默认（使用 ${engineLabel(effectiveEngine)} 默认模型）`, `Default (${engineLabel(effectiveEngine)} default model)`)
+                : tr("默认（沿用原模型 / 引擎默认）", "Default (keep original / engine default)")}
             </option>
             {targetModel && !availableTargetModels.some((m) => m.id === targetModel) && (
               <option value={targetModel}>{targetModel}</option>
@@ -1921,7 +2084,7 @@ export function HandoffModal({
             ))}
           </select>
 
-          <label className="field-label">交代给新会话的下一步重点（可选）</label>
+          <label className="field-label">{tr("交代给新会话的下一步重点（可选）", "Next Focus for the New Session (Optional)")}</label>
           <textarea
             rows={3}
             autoFocus
@@ -1933,7 +2096,10 @@ export function HandoffModal({
                 handleSubmit(e);
               }
             }}
-            placeholder="例如：继续完成刚才未改完的单元测试，跑通后汇报结果（留空则让新会话读完交接文档后先跟你确认计划）…"
+            placeholder={tr(
+              "例如：继续完成刚才未改完的单元测试，跑通后汇报结果（留空则让新会话读完交接文档后先跟你确认计划）…",
+              "e.g., Finish the remaining unit tests and report results (leave blank to have the new session confirm the plan first)…"
+            )}
           />
 
           <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--text-soft)", cursor: "pointer" }}>
@@ -1942,10 +2108,16 @@ export function HandoffModal({
               checked={directFallback}
               onChange={(e) => setDirectFallback(e.target.checked)}
             />
-            直接基于本地历史兜底交接（跳过旧会话总结，适合额度耗尽 / 报错或快速切换）
+            {tr(
+              "直接基于本地历史兜底交接（跳过旧会话总结，适合额度耗尽 / 报错或快速切换）",
+              "Use local history fallback directly (skips old session summary; ideal for quota limits, errors, or quick switches)"
+            )}
           </label>
           <div className="muted-sm" style={{ marginTop: -4, fontSize: 11.5 }}>
-            提示：即使不勾选，若原会话异常、报错或额度耗尽，系统也会自动改用本地历史兜底交接。
+            {tr(
+              "提示：即使不勾选，若原会话异常、报错或额度耗尽，系统也会自动改用本地历史兜底交接。",
+              "Tip: Even if unchecked, the system automatically falls back to local history if the original session errors or hits quota limits."
+            )}
           </div>
 
           <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--text-soft)", cursor: "pointer" }}>
@@ -1954,12 +2126,12 @@ export function HandoffModal({
               checked={hibernateOld}
               onChange={(e) => setHibernateOld(e.target.checked)}
             />
-            交接完成后自动给旧会话标「(旧·交接)」并休眠
+            {tr("交接完成后自动给旧会话标「(旧·交接)」并休眠", "Auto-tag old session as \"(Old·Handoff)\" and hibernate when done")}
           </label>
 
           <div className="modal-actions">
             <button type="button" className="btn btn-ghost" onClick={onClose}>
-              取消
+              {tr("取消", "Cancel")}
             </button>
             <button
               type="submit"
@@ -1967,10 +2139,10 @@ export function HandoffModal({
               disabled={submitting || isRunning || jobRunning}
             >
               {submitting
-                ? "启动中…"
+                ? tr("启动中…", "Starting…")
                 : isCrossEngine
-                ? `🔀 切换至 ${engineLabel(effectiveEngine)} 接棒`
-                : "🔁 开始标准交接"}
+                ? tr(`🔀 切换至 ${engineLabel(effectiveEngine)} 接棒`, `🔀 Hand Off to ${engineLabel(effectiveEngine)}`)
+                : tr("🔁 开始标准交接", "🔁 Start Handoff")}
             </button>
           </div>
         </form>
@@ -1980,6 +2152,7 @@ export function HandoffModal({
 }
 
 export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyText }) {
+  const { tr } = useI18n();
   const [hostName, setHostName] = useState("");
   const [allowedText, setAllowedText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -2021,7 +2194,7 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
     <div className="modal-backdrop" {...backdrop}>
       <div className="modal" style={{ maxWidth: 480 }}>
         <div className="modal-head">
-          <h3>{isCollab ? "👥 协作 Session 设置" : "👤 转换为协作 Session"}</h3>
+          <h3>{isCollab ? tr("👥 协作 Session 设置", "👥 Collab Session Settings") : tr("👤 转换为协作 Session", "👤 Convert to Collab Session")}</h3>
           <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
             ✕
           </button>
@@ -2029,16 +2202,23 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
         <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div className="card-block subtle" style={{ fontSize: 12.5, lineHeight: 1.55 }}>
             <div>
-              <strong>当前会话</strong>：{item.title} · <strong>{isCollab ? "👥 协作 Session" : "👤 普通 Session"}</strong>
+              <strong>{tr("当前会话", "Current Session")}</strong>
+              {tr("：", ": ")}
+              {item.title} · <strong>{isCollab ? tr("👥 协作 Session", "👥 Collab Session") : tr("👤 普通 Session", "👤 Solo Session")}</strong>
             </div>
             <div className="muted-sm" style={{ marginTop: 4 }}>
-              模式切换会在上下文末端自动插入一条模式转换说明；处于协作模式时，每位参与者的发言都会自动附带「发言人：」署名，且协作者仅能访问这单个会话。
+              {tr(
+                "模式切换会在上下文末端自动插入一条模式转换说明；处于协作模式时，每位参与者的发言都会自动附带「发言人：」署名，且协作者仅能访问这单个会话。",
+                "Switching modes inserts a transition note at the end of context. In Collab mode, each message is attributed to its speaker, and collaborators can only access this single session."
+              )}
             </div>
           </div>
 
           {isCollab && collabInfo?.share_url && (
             <div className="card-block" style={{ borderColor: "var(--amber-border)", background: "var(--amber-bg)", fontSize: 12.5 }}>
-              <div style={{ fontWeight: 600, marginBottom: 6 }}>🔗 协作房间链接（发给中继好友即可加入）</div>
+              <div style={{ fontWeight: 600, marginBottom: 6 }}>
+                {tr("🔗 协作房间链接（发给中继好友即可加入）", "🔗 Collab Room Link (share with relay peers to join)")}
+              </div>
               <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                 <input
                   type="text"
@@ -2050,9 +2230,9 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
                 <button
                   type="button"
                   className="btn btn-xs btn-primary"
-                  onClick={() => onCopyText?.(collabInfo.share_url, "协作链接")}
+                  onClick={() => onCopyText?.(collabInfo.share_url, tr("协作链接", "Collab link"))}
                 >
-                  📋 复制
+                  {tr("📋 复制", "📋 Copy")}
                 </button>
               </div>
             </div>
@@ -2065,23 +2245,25 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
           )}
 
           <div>
-            <label className="field-label">你的发言署名</label>
+            <label className="field-label">{tr("你的发言署名", "Your Speaker Name")}</label>
             <input
               type="text"
               value={hostName}
               onChange={(e) => setHostName(e.target.value)}
-              placeholder="例如：swfly 或 老板（留空默认用节点名）"
+              placeholder={tr("例如：swfly 或 老板（留空默认用节点名）", "e.g., Alex or Host (defaults to node name)")}
               maxLength={40}
             />
           </div>
 
           <div>
-            <label className="field-label">允许加入的中继节点（可选，留空表示同中继好友均可加入）</label>
+            <label className="field-label">
+              {tr("允许加入的中继节点（可选，留空表示同中继好友均可加入）", "Allowed Relay Nodes (Optional; leave blank for all relay peers)")}
+            </label>
             <input
               type="text"
               value={allowedText}
               onChange={(e) => setAllowedText(e.target.value)}
-              placeholder="例如：daiweixuan, mike（逗号分隔）"
+              placeholder={tr("例如：daiweixuan, mike（逗号分隔）", "e.g., alice, mike (comma-separated)")}
             />
           </div>
 
@@ -2095,24 +2277,24 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
                   disabled={busy}
                   onClick={() => submitMode("solo")}
                 >
-                  {busy ? "切换中…" : "👤 转为普通 Session"}
+                  {busy ? tr("切换中…", "Switching…") : tr("👤 转为普通 Session", "👤 Switch to Solo")}
                 </button>
                 <div style={{ display: "flex", gap: 8 }}>
                   <button type="button" className="btn btn-ghost" onClick={onClose}>
-                    关闭
+                    {tr("关闭", "Close")}
                   </button>
                   <button type="button" className="btn btn-primary" disabled={busy} onClick={() => submitMode("collab")}>
-                    {busy ? "保存中…" : "💾 保存设置"}
+                    {busy ? tr("保存中…", "Saving…") : tr("💾 保存设置", "💾 Save Settings")}
                   </button>
                 </div>
               </>
             ) : (
               <>
                 <button type="button" className="btn btn-ghost" onClick={onClose}>
-                  取消
+                  {tr("取消", "Cancel")}
                 </button>
                 <button type="button" className="btn btn-primary" disabled={busy} onClick={() => submitMode("collab")}>
-                  {busy ? "转换中…" : "👥 转换为协作 Session"}
+                  {busy ? tr("转换中…", "Converting…") : tr("👥 转换为协作 Session", "👥 Enable Collab Mode")}
                 </button>
               </>
             )}

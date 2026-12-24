@@ -20,6 +20,7 @@ import { RadarBoard } from "./components/RadarBoard";
 import { mediaDiffUrl, mediaRawUrl, mediaRenderUrl } from "./components/ResultViewerModal";
 import { SessionMemoryPanel } from "./components/SessionMemoryPanel";
 import { formatUsagePillText, formatUsagePillTitle } from "./components/UsageModal";
+import { getLang, setLang, toggleLang, tr, useI18n } from "./i18n";
 import { renderMarkdown } from "./markdown";
 
 export const html = htm.bind(React.createElement);
@@ -47,6 +48,11 @@ export const CUSTOM_UI_SDK = Object.freeze({
   renderMarkdown,
   STATE_LABELS,
   IDEA_STATUS_LABELS,
+  useI18n,
+  tr,
+  getLang,
+  setLang,
+  toggleLang,
   mediaRenderUrl,
   mediaDiffUrl,
   mediaRawUrl,

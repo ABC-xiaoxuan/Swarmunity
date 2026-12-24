@@ -1,6 +1,24 @@
 import React, { useEffect, useState } from "react";
+import { useI18n } from "../i18n";
 
 const PRESET_TARGETS = ["微信", "QQ", "飞书", "企业微信", "钉钉"];
+
+function targetLabel(name, tr) {
+  switch (name) {
+    case "微信":
+      return tr("微信", "WeChat");
+    case "QQ":
+      return "QQ";
+    case "飞书":
+      return tr("飞书", "Feishu");
+    case "企业微信":
+      return tr("企业微信", "WeCom");
+    case "钉钉":
+      return tr("钉钉", "DingTalk");
+    default:
+      return name;
+  }
+}
 
 export function RadarBoard({
   radar,
@@ -15,6 +33,7 @@ export function RadarBoard({
   onDismissItem,
   onDeleteItem,
 }) {
+  const { tr } = useI18n();
   const [showSettings, setShowSettings] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [viewFilter, setViewFilter] = useState("pending"); // "pending" | "scheduled" | "dismissed"
@@ -86,30 +105,38 @@ export function RadarBoard({
       <div className="radar-head">
         <div className="radar-title-group">
           <span className={`radar-dot ${scanning ? "scanning" : pendingCount > 0 ? "active" : ""}`} />
-          <h2>📡 聊天提示板</h2>
-          <span className="radar-targets-chip">{(cfg.targets || ["微信", "QQ"]).join(" · ")}</span>
-          {pendingCount > 0 && <span className="count-chip warn">{pendingCount} 待安排</span>}
+          <h2>{tr("📡 聊天提示板", "📡 Chat Radar")}</h2>
+          <span className="radar-targets-chip">
+            {(cfg.targets || ["微信", "QQ"]).map((t) => targetLabel(t, tr)).join(" · ")}
+          </span>
+          {pendingCount > 0 && (
+            <span className="count-chip warn">
+              {tr(`${pendingCount} 待安排`, `${pendingCount} pending`)}
+            </span>
+          )}
           {!scanning && radar?.last_scan_local && (
-            <span className="muted-sm radar-last-ts">上次：{radar.last_scan_local}</span>
+            <span className="muted-sm radar-last-ts">
+              {tr(`上次：${radar.last_scan_local}`, `Last: ${radar.last_scan_local}`)}
+            </span>
           )}
         </div>
         <div className="radar-head-actions">
           {scanning ? (
             <button type="button" className="btn btn-sm btn-danger" onClick={onCancelScan}>
-              ⏹ 停止巡检
+              {tr("⏹ 停止巡检", "⏹ Stop Scan")}
             </button>
           ) : (
             <button type="button" className="btn btn-sm btn-primary" onClick={() => onTriggerScan()}>
-              📡 扫一下
+              {tr("📡 扫一下", "📡 Scan Now")}
             </button>
           )}
           <button
             type="button"
             className={`btn btn-sm ${showSettings ? "btn-accent" : "btn-ghost"}`}
             onClick={() => setShowSettings((v) => !v)}
-            title="巡逻设置"
+            title={tr("巡逻设置", "Radar settings")}
           >
-            ⚙ 设置
+            {tr("⚙ 设置", "⚙ Settings")}
           </button>
         </div>
       </div>
@@ -117,18 +144,24 @@ export function RadarBoard({
       {/* Live scanning progress / last scan summary / error */}
       {scanning && (
         <div className="radar-live-bar">
-          <span className="streaming-dots">⚡ {radar?.status_text || "临时 Codex 巡逻工正在检查聊天窗口…"}</span>
+          <span className="streaming-dots">
+            ⚡ {radar?.status_text || tr("临时 Codex 巡逻工正在检查聊天窗口…", "Temporary Codex scout is checking chat windows…")}
+          </span>
         </div>
       )}
       {!scanning && radar?.last_error && (
-        <div className="radar-live-bar error">⚠️ 上次巡检异常：{radar.last_error}</div>
+        <div className="radar-live-bar error">
+          {tr(`⚠️ 上次巡检异常：${radar.last_error}`, `⚠️ Last scan error: ${radar.last_error}`)}
+        </div>
       )}
       {!scanning && !radar?.last_error && radar?.last_summary && (hasContent || !compact) && (
         <div className="radar-summary-line">
           <span>{radar.last_summary}</span>
           {(radar?.scan_history || []).length > 0 && (
             <button type="button" className="btn btn-xs btn-ghost" onClick={() => setShowHistory((v) => !v)}>
-              {showHistory ? "收起记录" : `记录 (${radar.scan_history.length})`}
+              {showHistory
+                ? tr("收起记录", "Hide History")
+                : tr(`记录 (${radar.scan_history.length})`, `History (${radar.scan_history.length})`)}
             </button>
           )}
         </div>
@@ -138,7 +171,7 @@ export function RadarBoard({
       {showSettings && (
         <div className="radar-settings-box">
           <div className="radar-cfg-row">
-            <span className="field-label" style={{ margin: 0 }}>巡检目标</span>
+            <span className="field-label" style={{ margin: 0 }}>{tr("巡检目标", "Scan Targets")}</span>
             <div className="radar-target-pills">
               {PRESET_TARGETS.map((t) => (
                 <button
@@ -148,7 +181,7 @@ export function RadarBoard({
                   onClick={() => toggleTarget(t)}
                 >
                   {targets.includes(t) ? "✓ " : ""}
-                  {t}
+                  {targetLabel(t, tr)}
                 </button>
               ))}
             </div>
@@ -158,23 +191,23 @@ export function RadarBoard({
             <div>
               <label className="inline-check" style={{ marginBottom: 6 }}>
                 <input type="checkbox" checked={autoEnabled} onChange={(e) => setAutoEnabled(e.target.checked)} />
-                <span>开启定时自动巡逻（默认手动）</span>
+                <span>{tr("开启定时自动巡逻（默认手动）", "Enable scheduled auto-scan (manual by default)")}</span>
               </label>
               {autoEnabled && (
                 <div className="radar-inline-nums">
-                  <span>每</span>
+                  <span>{tr("每", "Every")}</span>
                   <select value={intervalMin} onChange={(e) => setIntervalMin(Number(e.target.value))}>
                     {[10, 15, 30, 60, 120].map((m) => (
                       <option key={m} value={m}>
-                        {m} 分钟
+                        {tr(`${m} 分钟`, `${m} min`)}
                       </option>
                     ))}
                   </select>
-                  <span>且键鼠空闲 ≥</span>
+                  <span>{tr("且键鼠空闲 ≥", "when idle ≥")}</span>
                   <select value={idleMin} onChange={(e) => setIdleMin(Number(e.target.value))}>
                     {[0, 1, 3, 5, 10].map((m) => (
                       <option key={m} value={m}>
-                        {m === 0 ? "不限" : `${m} 分钟`}
+                        {m === 0 ? tr("不限", "Any") : tr(`${m} 分钟`, `${m} min`)}
                       </option>
                     ))}
                   </select>
@@ -182,9 +215,9 @@ export function RadarBoard({
               )}
             </div>
             <div>
-              <label className="field-label">Codex 巡逻模型</label>
+              <label className="field-label">{tr("Codex 巡逻模型", "Codex Scout Model")}</label>
               <select value={model} onChange={(e) => setModel(e.target.value)}>
-                <option value="">默认（跟随 Codex 配置）</option>
+                <option value="">{tr("默认（跟随 Codex 配置）", "Default (follow Codex config)")}</option>
                 {codexModels.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.name}
@@ -195,7 +228,9 @@ export function RadarBoard({
           </div>
 
           <div>
-            <label className="field-label">筛选规则（自然语言，告诉 Codex 哪些要报、哪些忽略）</label>
+            <label className="field-label">
+              {tr("筛选规则（自然语言，告诉 Codex 哪些要报、哪些忽略）", "Filter Rules (natural language: tell Codex what to report vs. ignore)")}
+            </label>
             <textarea rows={2} value={filterRules} onChange={(e) => setFilterRules(e.target.value)} />
           </div>
 
@@ -204,19 +239,29 @@ export function RadarBoard({
               type="button"
               className="btn btn-xs btn-ghost"
               onClick={() => {
-                if (window.confirm("确定重置所有聊天水位线与去重记录吗？下次巡检会重新扫描近期未读消息。")) {
+                if (
+                  window.confirm(
+                    tr(
+                      "确定重置所有聊天水位线与去重记录吗？下次巡检会重新扫描近期未读消息。",
+                      "Reset all chat watermarks and deduplication history? The next scan will re-check recent unread messages."
+                    )
+                  )
+                ) {
                   onClearWatermarks?.();
                 }
               }}
             >
-              🔄 重置水位线（已记 {radar?.watermarks_count || 0} 个窗口）
+              {tr(
+                `🔄 重置水位线（已记 ${radar?.watermarks_count || 0} 个窗口）`,
+                `🔄 Reset Watermarks (${radar?.watermarks_count || 0} chats tracked)`
+              )}
             </button>
             <div className="card-quick-actions">
               <button type="button" className="btn btn-sm btn-ghost" onClick={() => setShowSettings(false)}>
-                取消
+                {tr("取消", "Cancel")}
               </button>
               <button type="button" className="btn btn-sm btn-primary" disabled={savingCfg} onClick={handleSaveCfg}>
-                {savingCfg ? "保存中…" : "💾 保存设置"}
+                {savingCfg ? tr("保存中…", "Saving…") : tr("💾 保存设置", "💾 Save Settings")}
               </button>
             </div>
           </div>
@@ -229,9 +274,11 @@ export function RadarBoard({
           {[...(radar.scan_history || [])].reverse().slice(0, 6).map((h, idx) => (
             <div key={idx} className={`radar-hist-row ${h.ok ? "" : "err"}`}>
               <span className="mono">{h.local || h.at}</span>
-              <span>{h.trigger === "auto" ? "定时" : "手动"}</span>
+              <span>{h.trigger === "auto" ? tr("定时", "Auto") : tr("手动", "Manual")}</span>
               <span>{h.duration_s}s</span>
-              <span className="radar-hist-msg">{h.ok ? `新增 ${h.found} 条 · ${h.summary}` : h.error}</span>
+              <span className="radar-hist-msg">
+                {h.ok ? tr(`新增 ${h.found} 条 · ${h.summary}`, `+${h.found} found · ${h.summary}`) : h.error}
+              </span>
             </div>
           ))}
         </div>
@@ -246,29 +293,32 @@ export function RadarBoard({
               className={`btn btn-xs ${viewFilter === "pending" ? "btn-primary" : "btn-ghost"}`}
               onClick={() => setViewFilter("pending")}
             >
-              待安排 ({pendingCount})
+              {tr(`待安排 (${pendingCount})`, `Pending (${pendingCount})`)}
             </button>
             <button
               type="button"
               className={`btn btn-xs ${viewFilter === "scheduled" ? "btn-accent" : "btn-ghost"}`}
               onClick={() => setViewFilter("scheduled")}
             >
-              已安排 ({scheduledCount})
+              {tr(`已安排 (${scheduledCount})`, `Scheduled (${scheduledCount})`)}
             </button>
             <button
               type="button"
               className={`btn btn-xs ${viewFilter === "dismissed" ? "btn-accent" : "btn-ghost"}`}
               onClick={() => setViewFilter("dismissed")}
             >
-              已忽略 ({dismissedCount})
+              {tr(`已忽略 (${dismissedCount})`, `Dismissed (${dismissedCount})`)}
             </button>
           </div>
 
           {visibleItems.length === 0 ? (
             <div className="radar-empty">
               {viewFilter === "pending"
-                ? "✨ 提示板清爽无积压。点右上角「📡 扫一下」，系统会拉起一次性 Codex 检查微信 / QQ 新消息，用完即删不留历史。"
-                : "当前分类下暂无记录。"}
+                ? tr(
+                    "✨ 提示板清爽无积压。点右上角「📡 扫一下」，系统会拉起一次性 Codex 检查微信 / QQ 新消息，用完即删不留历史。",
+                    "✨ Radar board is clear. Click \"📡 Scan Now\" in the top right to launch a one-shot Codex scout to check WeChat / QQ messages — auto-cleaned after each run."
+                  )
+                : tr("当前分类下暂无记录。", "No items in this category.")}
             </div>
           ) : (
             <div className="radar-grid">
@@ -276,12 +326,14 @@ export function RadarBoard({
                 <article key={it.id} className={`radar-card prio-${it.priority || "normal"}`}>
                   <div className="radar-card-top">
                     <div className="radar-card-meta">
-                      <span className={`radar-src-tag ${it.source === "QQ" ? "qq" : "wx"}`}>{it.source}</span>
+                      <span className={`radar-src-tag ${it.source === "QQ" ? "qq" : "wx"}`}>
+                        {targetLabel(it.source, tr)}
+                      </span>
                       <strong>{it.chat_name}</strong>
                       {it.sender && it.sender !== it.chat_name && <span className="muted-sm">· {it.sender}</span>}
                       {it.msg_time && <span className="muted-sm">· {it.msg_time}</span>}
                     </div>
-                    {it.priority === "high" && <span className="radar-prio-high">急</span>}
+                    {it.priority === "high" && <span className="radar-prio-high">{tr("急", "Urgent")}</span>}
                   </div>
                   <div className="radar-card-title">{it.title}</div>
                   {it.summary && <div className="radar-card-summary">{it.summary}</div>}
@@ -290,22 +342,22 @@ export function RadarBoard({
                     {it.status === "pending" ? (
                       <>
                         <button type="button" className="btn btn-xs btn-primary" onClick={() => onDispatchAgent(it)}>
-                          🚀 派给 Agent
+                          {tr("🚀 派给 Agent", "🚀 Dispatch to Agent")}
                         </button>
                         <button type="button" className="btn btn-xs btn-accent" onClick={() => onConvertManual(it)}>
-                          📝 转手动卡
+                          {tr("📝 转手动卡", "📝 Convert to Manual")}
                         </button>
                         <button type="button" className="btn btn-xs btn-ghost" onClick={() => onDismissItem(it)}>
-                          ✓ 忽略
+                          {tr("✓ 忽略", "✓ Dismiss")}
                         </button>
                       </>
                     ) : (
                       <>
                         <button type="button" className="btn btn-xs btn-ghost" onClick={() => onDispatchAgent(it)}>
-                          🚀 重新派发
+                          {tr("🚀 重新派发", "🚀 Re-dispatch")}
                         </button>
                         <button type="button" className="btn btn-xs btn-danger" onClick={() => onDeleteItem(it)}>
-                          删
+                          {tr("删", "Delete")}
                         </button>
                       </>
                     )}

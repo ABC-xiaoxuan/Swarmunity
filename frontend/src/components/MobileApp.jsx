@@ -14,6 +14,7 @@ import {
   sortStableItems,
 } from "../api";
 import { renderInlineMd, renderMarkdown } from "../markdown";
+import { useI18n } from "../i18n";
 import { PluginToolbarSlot } from "../plugins";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { AssistantAttachmentsPreview, AssistantChatTimeline, WatchersStrip } from "./AssistantChatBody";
@@ -114,6 +115,7 @@ export function MobileApp({
   onPreviewMedia,
   toast,
 }) {
+  const { lang, toggleLang, tr } = useI18n();
   const [navTab, setNavTab] = useState("inbox"); // "inbox" | "radar" | "assistant"
   useEffect(() => {
     if (jumpAssistantSeq > 0) {
@@ -408,7 +410,7 @@ export function MobileApp({
     const displaySelectedState = isSelectedHibernated ? "hibernated" : selectedItem.state;
     const statusText =
       w?.status === "running"
-        ? w.status_detail || "运行中…"
+        ? w.status_detail || tr("运行中…", "Running…")
         : STATE_LABELS[displaySelectedState] || displaySelectedState;
 
     return (
@@ -434,7 +436,7 @@ export function MobileApp({
               <span>{selectedItem.title}</span>
             </div>
             <div className="m-chat-sub">
-              {selectedItem.source_type === "codex" ? "Codex" : selectedItem.source_type === "opencode" ? "OpenCode" : selectedItem.source_type === "kiro" ? "Kiro" : selectedItem.source_type === "agy" ? "agy" : "手动"} ·{" "}
+              {selectedItem.source_type === "codex" ? "Codex" : selectedItem.source_type === "opencode" ? "OpenCode" : selectedItem.source_type === "kiro" ? "Kiro" : selectedItem.source_type === "agy" ? "agy" : tr("手动", "Manual")} ·{" "}
               {statusText}
             </div>
           </div>
@@ -444,19 +446,19 @@ export function MobileApp({
                 type="button"
                 className="m-icon-btn"
                 onClick={() => onPreviewMedia?.(selectedItem.cwd)}
-                title="浏览目录结果画廊（图片/EXR/HTML）"
-                aria-label="结果画廊"
+                title={tr("浏览目录结果画廊（图片/EXR/HTML）", "Browse media gallery")}
+                aria-label={tr("结果画廊", "Gallery")}
               >
                 🖼
               </button>
             )}
             {selectedItem.source_type === "manual" ? (
               <button type="button" className="btn btn-xs btn-primary" onClick={() => onConvertManualToAgent(selectedItem)}>
-                🚀 转 Agent
+                🚀 {tr("转 Agent", "To Agent")}
               </button>
             ) : isAgentSource(selectedItem) && isHibernatedItem(selectedItem) ? (
               <button type="button" className="btn btn-xs btn-primary" onClick={() => onWake(selectedItem.work_id)}>
-                ⚡ 唤醒
+                ⚡ {tr("唤醒", "Wake")}
               </button>
             ) : w?.status === "running" ? (
               <button type="button" className="btn btn-xs btn-danger" onClick={() => onCancel(selectedItem.work_id)}>
@@ -471,7 +473,7 @@ export function MobileApp({
                 setConfirmDel(false);
                 setShowMoreSheet(true);
               }}
-              aria-label="更多"
+              aria-label={tr("更多", "More")}
             >
               ⋯
             </button>
@@ -482,7 +484,7 @@ export function MobileApp({
         {selectedItem.source_type !== "manual" && (selectedItem.state === "error" || w?.status === "error") && (
           <div className="m-error-handoff-bar">
             <span className="m-error-handoff-text">
-              ✗ {w?.last_error || w?.status_detail || "当前会话异常或额度受限"}
+              ✗ {w?.last_error || w?.status_detail || tr("当前会话异常或额度受限", "Session error or quota limit")}
             </span>
             <button
               type="button"
@@ -495,7 +497,7 @@ export function MobileApp({
                 })
               }
             >
-              🔀 换其他引擎接力
+              🔀 {tr("换其他引擎接力", "Switch Engine")}
             </button>
           </div>
         )}
@@ -504,7 +506,7 @@ export function MobileApp({
         {sessionDetail && sessionDetail.recap_source === "memory" && sessionDetail.recap_one_line && (
           <div className={`m-recap-strip ${recapOpen ? "open" : ""}`} onClick={() => setRecapOpen((v) => !v)}>
             <div className="m-recap-line">
-              <span className="recap-pill-sm">备忘</span>
+              <span className="recap-pill-sm">{tr("备忘", "Memo")}</span>
               <span className="m-recap-text">{sessionDetail.recap_one_line}</span>
               <span className="m-recap-chev">{recapOpen ? "▴" : "▾"}</span>
             </div>
@@ -515,7 +517,7 @@ export function MobileApp({
         {/* Interactive Permission Prompt if auto-approve is off */}
         {w?.pending_permission && (
           <div className="m-perm-bar">
-            <div className="pq-item-q">🔐 等待批准：{w.pending_permission.tool_title}</div>
+            <div className="pq-item-q">🔐 {tr("等待批准：", "Approval needed: ")}{w.pending_permission.tool_title}</div>
             <div className="pq-opts">
               {(w.pending_permission.options || []).map((o) => (
                 <button
@@ -837,23 +839,23 @@ export function MobileApp({
           <div className="modal-backdrop" {...moreSheetBackdrop}>
             <div className="modal m-sheet">
               <div className="modal-head">
-                <h3>会话管理</h3>
+                <h3>{tr("会话管理", "Session Options")}</h3>
                 <button type="button" className="btn btn-sm btn-icon" onClick={() => setShowMoreSheet(false)}>
                   ✕
                 </button>
               </div>
               <div className="modal-tabs">
                 <button type="button" className={`mtab ${moreTab === "actions" ? "active" : ""}`} onClick={() => setMoreTab("actions")}>
-                  ⚙️ 操作与信息
+                  ⚙️ {tr("操作与信息", "Actions")}
                 </button>
                 <button type="button" className={`mtab ${moreTab === "memory" ? "active" : ""}`} onClick={() => setMoreTab("memory")}>
-                  🧠 记忆 & 草稿箱
+                  🧠 {tr("记忆 & 草稿箱", "Memory & Drafts")}
                 </button>
               </div>
               <div className="modal-body" style={{ maxHeight: "68dvh", overflowY: "auto" }}>
                 {moreTab === "actions" ? (
                   <>
-                    <label className="field-label">标题</label>
+                    <label className="field-label">{tr("标题", "Title")}</label>
                     <input
                       type="text"
                       defaultValue={selectedItem.title}
@@ -864,7 +866,7 @@ export function MobileApp({
                     />
                     <div className="two-col">
                       <div>
-                        <label className="field-label">项目</label>
+                        <label className="field-label">{tr("项目", "Project")}</label>
                         <input
                           type="text"
                           defaultValue={selectedItem.project}
@@ -875,14 +877,14 @@ export function MobileApp({
                         />
                       </div>
                       <div>
-                        <label className="field-label">优先级</label>
+                        <label className="field-label">{tr("优先级", "Priority")}</label>
                         <select
                           value={selectedItem.memory?.priority || "normal"}
                           onChange={(e) => onPatchMemory(selectedItem.work_id, { priority: e.target.value })}
                         >
-                          <option value="high">高</option>
-                          <option value="normal">普通</option>
-                          <option value="low">低</option>
+                          <option value="high">{tr("高", "High")}</option>
+                          <option value="normal">{tr("普通", "Normal")}</option>
+                          <option value="low">{tr("低", "Low")}</option>
                         </select>
                       </div>
                     </div>
@@ -896,7 +898,7 @@ export function MobileApp({
                             onPreviewMedia?.(selectedItem.cwd);
                           }}
                         >
-                          🖼 浏览目录结果画廊
+                          🖼 {tr("浏览目录结果画廊", "Browse Media Gallery")}
                         </button>
                       )}
                       {selectedItem.source_type !== "manual" && (
@@ -909,7 +911,7 @@ export function MobileApp({
                             onForkManaged?.(selectedItem);
                           }}
                         >
-                          {forkingWorkId === selectedItem.work_id ? "🔀 正在分支…" : "🔀 分支新聊 (Fork)"}
+                          {forkingWorkId === selectedItem.work_id ? tr("🔀 正在分支…", "🔀 Forking…") : tr("🔀 分支新聊 (Fork)", "🔀 Fork Session")}
                         </button>
                       )}
                       {selectedItem.source_type !== "manual" && (
@@ -924,8 +926,8 @@ export function MobileApp({
                           }}
                         >
                           {collabMap?.[selectedItem.work_id]?.mode === "collab"
-                            ? "👥 协作设置（当前：协作 Session）"
-                            : "👥 转换为协作 Session"}
+                            ? tr("👥 协作设置（当前：协作 Session）", "👥 Collab Settings (Active)")
+                            : tr("👥 转换为协作 Session", "👥 Switch to Collab Session")}
                         </button>
                       )}
                       {selectedItem.source_type !== "manual" && (
@@ -945,8 +947,8 @@ export function MobileApp({
                           }}
                         >
                           {handoffJobs?.[selectedItem.work_id]?.status === "running"
-                            ? "⏳ 正在交接…"
-                            : "🔁 交接开新（支持换引擎）"}
+                            ? tr("⏳ 正在交接…", "⏳ Handoff running…")
+                            : tr("🔁 交接开新（支持换引擎）", "🔁 Handoff / Switch Engine")}
                         </button>
                       )}
                       {selectedItem.source_type === "manual" && (
@@ -958,7 +960,7 @@ export function MobileApp({
                             onConvertManualToAgent(selectedItem);
                           }}
                         >
-                          🚀 转为 Agent 会话
+                          🚀 {tr("转为 Agent 会话", "Convert to Agent")}
                         </button>
                       )}
                       {isHibernatedItem(selectedItem) ? (
@@ -970,7 +972,7 @@ export function MobileApp({
                             onWake(selectedItem.work_id);
                           }}
                         >
-                          {selectedItem.source_type === "manual" ? "⚡ 恢复活跃" : "⚡ 唤醒回活跃区"}
+                          {selectedItem.source_type === "manual" ? tr("⚡ 恢复活跃", "⚡ Restore Active") : tr("⚡ 唤醒回活跃区", "⚡ Wake Session")}
                         </button>
                       ) : (
                         <button
@@ -981,7 +983,7 @@ export function MobileApp({
                             onHibernate(selectedItem.work_id);
                           }}
                         >
-                          💤 休眠（放一放）
+                          💤 {tr("休眠（放一放）", "Hibernate")}
                         </button>
                       )}
                       <button
@@ -1307,16 +1309,25 @@ export function MobileApp({
               <span className={`conn-dot ${connected ? "online" : ""}`} />
             </div>
             <div className="m-brand-sub" title={syncText}>
-              {!connected ? "连接中…" : appVersion || "在线"}
+              {!connected ? tr("连接中…", "Connecting…") : appVersion || tr("在线", "Online")}
             </div>
           </div>
         </div>
         <div className="m-top-actions">
           <button
             type="button"
+            className="m-icon-btn"
+            onClick={toggleLang}
+            title={tr("切换为英文", "Switch to Chinese")}
+            style={{ fontSize: 11, fontWeight: 700 }}
+          >
+            {lang === "en" ? "中" : "EN"}
+          </button>
+          <button
+            type="button"
             className={`m-icon-btn ${a2aUnreadCount > 0 ? "has-badge" : ""}`}
             onClick={onOpenA2A}
-            title="站内信"
+            title={tr("站内信", "Mail")}
           >
             ✉️{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
           </button>
@@ -1333,7 +1344,7 @@ export function MobileApp({
             type="button"
             className={`m-icon-btn ${undercover ? "is-undercover" : ""}`}
             onClick={onToggleUndercover}
-            title={undercover ? "卧底模式已开启（点击恢复）" : "开启卧底模式"}
+            title={undercover ? tr("卧底模式已开启（点击恢复）", "Undercover ON") : tr("开启卧底模式", "Undercover Mode")}
           >
             {undercover ? "👓" : "🕶️"}
           </button>
@@ -1344,21 +1355,21 @@ export function MobileApp({
         <div className={`drain-banner compact ${drainState.phase === "countdown" ? "is-countdown" : ""}`}>
           <div className="drain-banner-text">
             {drainState.phase === "restarting" ? (
-              <span>🔄 正在无感重启 3722 Daemon…</span>
+              <span>🔄 {tr("正在无感重启 3722 Daemon…", "Restarting 3722 Daemon…")}</span>
             ) : drainState.phase === "countdown" ? (
               <span>
-                🕒 全员空闲，<strong>{Math.max(1, (drainState.quiet_window_sec || 12) - (drainState.idle_elapsed_sec || 0))}s</strong> 后自动重启…
+                🕒 {tr("全员空闲，", "All idle, restarting in ")}<strong>{Math.max(1, (drainState.quiet_window_sec || 12) - (drainState.idle_elapsed_sec || 0))}s</strong>{tr(" 后自动重启…", "…")}
               </span>
             ) : (
               <span>
-                🕒 已预约跑完重启 · 等 {drainState.busy_count || 0} 个任务
-                {drainState.queued_count > 0 ? ` + ${drainState.queued_count} 排队` : ""}
+                🕒 {tr(`已预约跑完重启 · 等 ${drainState.busy_count || 0} 个任务`, `Restart scheduled · waiting on ${drainState.busy_count || 0} task(s)`)}
+                {drainState.queued_count > 0 ? tr(` + ${drainState.queued_count} 排队`, ` + ${drainState.queued_count} queued`) : ""}
               </span>
             )}
           </div>
           {drainState.phase !== "restarting" && (
             <button type="button" className="btn btn-xs btn-ghost" onClick={onCancelDrain}>
-              取消
+              {tr("取消", "Cancel")}
             </button>
           )}
         </div>
@@ -1369,12 +1380,12 @@ export function MobileApp({
       {/* Clean single-row filter pills */}
       <div className="m-filter-bar">
         {[
-          ["attention", `🔔 待处理${visibleAttnCount ? ` (${visibleAttnCount})` : ""}`],
-          ["all", `活跃 (${activeCount})`],
-          ["running", `⚡ 运行中${counts.running ? ` (${counts.running})` : ""}`],
-          ["collab", `👥 多人${collabCount ? ` (${collabCount})` : ""}`],
-          ["ideas", "💡 有草稿"],
-          ["hibernated", `💤 已休眠${hibernatedCount ? ` (${hibernatedCount})` : ""}`],
+          ["attention", tr(`🔔 待处理${visibleAttnCount ? ` (${visibleAttnCount})` : ""}`, `🔔 Waiting${visibleAttnCount ? ` (${visibleAttnCount})` : ""}`)],
+          ["all", tr(`活跃 (${activeCount})`, `Active (${activeCount})`)],
+          ["running", tr(`⚡ 运行中${counts.running ? ` (${counts.running})` : ""}`, `⚡ Running${counts.running ? ` (${counts.running})` : ""}`)],
+          ["collab", tr(`👥 多人${collabCount ? ` (${collabCount})` : ""}`, `👥 Collab${collabCount ? ` (${collabCount})` : ""}`)],
+          ["ideas", tr("💡 有草稿", "💡 Drafts")],
+          ["hibernated", tr(`💤 已休眠${hibernatedCount ? ` (${hibernatedCount})` : ""}`, `💤 Hibernated${hibernatedCount ? ` (${hibernatedCount})` : ""}`)],
         ].map(([key, label]) => (
           <button
             key={key}
@@ -1390,12 +1401,12 @@ export function MobileApp({
           className={`m-filter-pill m-filter-toggle ${showManual ? "is-on" : ""}`}
           onClick={toggleShowManual}
         >
-          {showManual ? "✓ " : ""}📝 显示手动{manualCount > 0 ? ` (${manualCount})` : ""}
+          {showManual ? "✓ " : ""}📝 {tr("显示手动", "Manual")}{manualCount > 0 ? ` (${manualCount})` : ""}
         </button>
       </div>
 
       <div className="m-search-bar">
-        <input type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="搜索会话、项目或内容…" />
+        <input type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder={tr("搜索会话、项目或内容…", "Search sessions, projects…")} />
       </div>
 
       {/* Unified Clean Inbox List (zero duplicate cards!) */}
@@ -1420,35 +1431,35 @@ export function MobileApp({
                   </button>
                 </div>
                 <div className="m-inbox-meta">
-                  <span className="m-eng-tag collab">外部协作</span>
-                  <span className="m-proj-name">房主：{rm.host_node_id}</span>
+                  <span className="m-eng-tag collab">{tr("外部协作", "External Collab")}</span>
+                  <span className="m-proj-name">{tr(`房主：${rm.host_node_id}`, `Host: ${rm.host_node_id}`)}</span>
                   <span className="m-state-txt">
-                    · {!rm.active ? "已结束" : rm.host_online ? "在线" : "房主离线"}
+                    · {!rm.active ? tr("已结束", "Closed") : rm.host_online ? tr("在线", "Online") : tr("房主离线", "Host Offline")}
                   </span>
                 </div>
                 <div className="m-inbox-snip">
-                  {rm.active ? "点击直接回到该协作 Session 继续对话" : "房主已结束协作，点右侧 ✕ 移出"}
+                  {rm.active ? tr("点击直接回到该协作 Session 继续对话", "Tap to rejoin this collab session") : tr("房主已结束协作，点右侧 ✕ 移出", "Host ended collab — tap ✕ to remove")}
                 </div>
               </div>
             ))}
         {items.length === 0 && visibleExternalCollab.length === 0 ? (
           <div className="m-empty-box">
             <img src={brand.avatar} alt={brand.name} className="empty-avatar" />
-            <h3>{brand.name}已就位</h3>
-            <p className="muted-sm">还没有进行中的对话，点下方「新建」开始吧。</p>
+            <h3>{tr(`${brand.name}已就位`, `${brand.name} Ready`)}</h3>
+            <p className="muted-sm">{tr("还没有进行中的对话，点下方「新建」开始吧。", "No active sessions yet — tap New below to start.")}</p>
             <button type="button" className="btn btn-primary" onClick={() => onOpenNewModal("fresh")}>
-              ✨ 新建对话
+              ✨ {tr("新建对话", "New Session")}
             </button>
           </div>
         ) : filteredItems.length === 0 && visibleExternalCollab.length === 0 ? (
           <div className="empty-state" style={{ margin: 16 }}>
-            {filterTab === "attention" ? "✨ 当前没有等待你输入的会话" : "当前筛选下没有会话"}
+            {filterTab === "attention" ? tr("✨ 当前没有等待你输入的会话", "✨ No sessions waiting for you") : tr("当前筛选下没有会话", "No sessions match this filter")}
           </div>
         ) : (
           filteredItems.map((it) => {
             const hibernated = isHibernatedItem(it);
             const displayState = hibernated ? "hibernated" : it.state;
-            const snippet = it.memory?.recap_one_line || it.last_agent_preview || it.last_user_preview || "空白会话，点开直接聊";
+            const snippet = it.memory?.recap_one_line || it.last_agent_preview || it.last_user_preview || tr("空白会话，点开直接聊", "Empty session — tap to chat");
             const handoffHint = getHandoffSuggestion(it);
             const hJob = handoffJobs?.[it.work_id];
             const hRunning = hJob?.status === "running";
@@ -1469,7 +1480,7 @@ export function MobileApp({
                   </div>
                   <div className="m-inbox-meta">
                     <span className={`m-eng-tag ${it.source_type === "codex" ? "codex" : it.source_type === "opencode" ? "opencode" : it.source_type === "kiro" ? "kiro" : "agy"}`}>
-                      {it.source_type === "codex" ? "Codex" : it.source_type === "opencode" ? "OpenCode" : it.source_type === "kiro" ? "Kiro" : it.source_type === "agy" ? "agy" : "手动"}
+                      {it.source_type === "codex" ? "Codex" : it.source_type === "opencode" ? "OpenCode" : it.source_type === "kiro" ? "Kiro" : it.source_type === "agy" ? "agy" : tr("手动", "Manual")}
                     </span>
                     <span className="m-proj-name">{it.project}</span>
                     <span className="m-state-txt">· {STATE_LABELS[displayState] || displayState}</span>
@@ -1477,7 +1488,7 @@ export function MobileApp({
                   <div className="m-inbox-snippet">{snippet}</div>
                   {hRunning ? (
                     <div className="m-handoff-hint is-running" onClick={(e) => e.stopPropagation()}>
-                      ⏳ {hJob.phase_label || "正在交接…"}
+                      ⏳ {hJob.phase_label || tr("正在交接…", "Handoff running…")}
                     </div>
                   ) : it.source_type !== "manual" && (it.state === "error" || it.worker?.status === "error") ? (
                     <button
@@ -1491,7 +1502,7 @@ export function MobileApp({
                         });
                       }}
                     >
-                      ⚠️ 会话异常 · 换其他引擎接力 →
+                      ⚠️ {tr("会话异常 · 换其他引擎接力 →", "Error · Switch Engine →")}
                     </button>
                   ) : handoffHint ? (
                     <button
@@ -1502,7 +1513,7 @@ export function MobileApp({
                         onOpenHandoff?.(it);
                       }}
                     >
-                      🔁 对话较长（{handoffHint.short}）· 可交接开新
+                      🔁 {tr(`对话较长（${handoffHint.short}）· 可交接开新`, `Long (${handoffHint.short}) · Handoff`)}
                     </button>
                   ) : null}
                 </div>
@@ -1510,7 +1521,7 @@ export function MobileApp({
                   <button
                     type="button"
                     className="btn btn-xs btn-primary m-wake-mini"
-                    title={it.source_type === "manual" ? "恢复到活跃区" : "唤醒并回到活跃区"}
+                    title={it.source_type === "manual" ? tr("恢复到活跃区", "Restore") : tr("唤醒并回到活跃区", "Wake")}
                     onClick={(e) => {
                       e.stopPropagation();
                       onWake(it.work_id);
@@ -1522,7 +1533,7 @@ export function MobileApp({
                   <button
                     type="button"
                     className="btn btn-xs btn-primary m-wake-mini"
-                    title="转为 Agent 会话"
+                    title={tr("转为 Agent 会话", "Convert to Agent")}
                     onClick={(e) => {
                       e.stopPropagation();
                       onConvertManualToAgent(it);
@@ -1558,14 +1569,15 @@ export function MobileApp({
 }
 
 function MobileBottomDock({ navTab, attnCount, radarCount, radarScanning, a2aUnreadCount = 0, onSwitchTab, onNew, onSettings, assistantTabLabel = "助理" }) {
+  const { tr } = useI18n();
   return (
-    <nav className="m-bottom-dock five-cols" aria-label="移动端导航">
+    <nav className="m-bottom-dock five-cols" aria-label={tr("移动端导航", "Mobile navigation")}>
       <button type="button" className={`mnav-btn ${navTab === "inbox" ? "active" : ""}`} onClick={() => onSwitchTab("inbox")}>
         <span className="mnav-ico">
           💬
           {attnCount > 0 && <em className="mnav-badge">{attnCount > 99 ? "99+" : attnCount}</em>}
         </span>
-        <span>会话</span>
+        <span>{tr("会话", "Sessions")}</span>
       </button>
       <button type="button" className={`mnav-btn ${navTab === "radar" ? "active" : ""}`} onClick={() => onSwitchTab("radar")}>
         <span className="mnav-ico">
@@ -1576,11 +1588,11 @@ function MobileBottomDock({ navTab, attnCount, radarCount, radarScanning, a2aUnr
             <em className="mnav-badge">{radarCount > 99 ? "99+" : radarCount}</em>
           ) : null}
         </span>
-        <span>提示板</span>
+        <span>{tr("提示板", "Radar")}</span>
       </button>
       <button type="button" className="mnav-btn mnav-primary" onClick={onNew}>
         <span className="mnav-ico">➕</span>
-        <span>新建</span>
+        <span>{tr("新建", "New")}</span>
       </button>
       <button
         type="button"
@@ -1595,7 +1607,7 @@ function MobileBottomDock({ navTab, attnCount, radarCount, radarScanning, a2aUnr
       </button>
       <button type="button" className="mnav-btn" onClick={onSettings}>
         <span className="mnav-ico">⚙️</span>
-        <span>设置</span>
+        <span>{tr("设置", "Settings")}</span>
       </button>
     </nav>
   );

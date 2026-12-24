@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, appUrl, getBrandAssets } from "../api";
+import { tr as trStatic, useI18n } from "../i18n";
 
 // 44-byte valid silent WAV for reliable iOS Safari / Mobile Chrome audio autoplay unlock
 const SILENT_WAV_DATA_URI =
@@ -12,11 +13,11 @@ const COMPLETE_TAIL_RE =
   /(?:[。！？?!]|吗|呢|没|没有|了吧|行不行|怎么样|好不好|对不对|算了|就这样|拜拜|可以|好的|行吧|谢谢)$/;
 
 const SPEED_OPTIONS = [
-  { label: "0.96x", rate: "-4%" },
-  { label: "1.0x", rate: "+0%" },
-  { label: "1.02x 推荐", rate: "+2%" },
-  { label: "1.08x", rate: "+8%" },
-  { label: "1.15x", rate: "+15%" },
+  { zh: "0.96x", en: "0.96x", rate: "-4%" },
+  { zh: "1.0x", en: "1.0x", rate: "+0%" },
+  { zh: "1.02x 推荐", en: "1.02x Rec.", rate: "+2%" },
+  { zh: "1.08x", en: "1.08x", rate: "+8%" },
+  { zh: "1.15x", en: "1.15x", rate: "+15%" },
 ];
 
 function computeSilenceDelayMs(rawText) {
@@ -114,11 +115,11 @@ function extractSpeakableChunks(fullText, consumed, isFinal) {
       if (endFence === -1) {
         if (!isFinal) break;
         pos = src.length;
-        chunks.push("具体代码我发在屏幕上了。");
+        chunks.push(trStatic("具体代码我发在屏幕上了。", "I've put the code on screen for you."));
         break;
       }
       pos += endFence + 3;
-      chunks.push("具体代码我发在屏幕上了。");
+      chunks.push(trStatic("具体代码我发在屏幕上了。", "I've put the code on screen for you."));
       continue;
     }
 
@@ -174,6 +175,7 @@ export function VoiceCallOverlay({
   onRefreshAfterCall,
   toast,
 }) {
+  const { tr } = useI18n();
   const brand = getBrandAssets(undercover);
   const srSupported = useMemo(() => Boolean(getSpeechRecognitionCtor()), []);
 
@@ -515,10 +517,10 @@ export function VoiceCallOverlay({
     }
 
     if (!window.isSecureContext) {
-      throw new Error("当前不是 HTTPS 安全连接，浏览器禁止访问麦克风");
+      throw new Error(trStatic("当前不是 HTTPS 安全连接，浏览器禁止访问麦克风", "HTTPS is required — the browser blocks microphone access on insecure connections"));
     }
     if (!navigator.mediaDevices?.getUserMedia) {
-      throw new Error("当前浏览器不支持 getUserMedia 麦克风接口");
+      throw new Error(trStatic("当前浏览器不支持 getUserMedia 麦克风接口", "This browser does not support the getUserMedia microphone API"));
     }
 
     let stream = null;
@@ -543,7 +545,7 @@ export function VoiceCallOverlay({
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) {
       stream.getTracks().forEach((t) => t.stop());
-      throw new Error("当前浏览器不支持 AudioContext");
+      throw new Error(trStatic("当前浏览器不支持 AudioContext", "This browser does not support AudioContext"));
     }
     if (!audioCtxRef.current || audioCtxRef.current.state === "closed") {
       audioCtxRef.current = new AC();
@@ -609,7 +611,7 @@ export function VoiceCallOverlay({
               vs.lastSpeechMs = nowMs;
               pcmChunksRef.current = [...preRollRef.current];
               setVadSpeaking(true);
-              setWaitHint("听着呢，说完停顿 1 秒自动发…");
+              setWaitHint(trStatic("听着呢，说完停顿 1 秒自动发…", "Listening — pause 1s after speaking to send automatically…"));
             }
           } else {
             vs.aboveCount = 0;
@@ -639,7 +641,7 @@ export function VoiceCallOverlay({
             } else {
               // Too brief (likely a road bump / click) — quietly keep listening!
               captureModeRef.current = "vad";
-              setWaitHint("免提待命中，直接开口说…");
+              setWaitHint(trStatic("免提待命中，直接开口说…", "Hands-free ready — just start speaking…"));
             }
           }
         }
@@ -672,7 +674,12 @@ export function VoiceCallOverlay({
           audioBuf = await item.promise;
         } catch (err) {
           if (ttsGenRef.current === myGen && openRef.current && err?.name !== "AbortError") {
-            setErrorNote(`语音合成失败：${err?.message || "网络异常"}`);
+            setErrorNote(
+              trStatic(
+                `语音合成失败：${err?.message || "网络异常"}`,
+                `TTS failed: ${err?.message || "Network error"}`
+              )
+            );
           }
           audioBuf = null;
         }
@@ -754,7 +761,12 @@ export function VoiceCallOverlay({
             a.src = blobUrl;
             a.play().catch((playErr) => {
               if (ttsGenRef.current === myGen && openRef.current) {
-                setErrorNote(`浏览器拦截自动播放 (${playErr?.name || "blocked"})，点「🔊 重播」即可听`);
+                setErrorNote(
+                  trStatic(
+                    `浏览器拦截自动播放 (${playErr?.name || "blocked"})，点「🔊 重播」即可听`,
+                    `Browser blocked autoplay (${playErr?.name || "blocked"}) — tap "🔊 Replay" to listen`
+                  )
+                );
               }
               finish();
             });
@@ -864,7 +876,7 @@ export function VoiceCallOverlay({
       } catch (err) {
         activeTurnRef.current = false;
         setPhase("idle");
-        setErrorNote(err?.message || "发送语音失败");
+        setErrorNote(err?.message || trStatic("发送语音失败", "Failed to send voice message"));
       }
     },
     [applyVoiceState, playCue, stopTtsPlayback]
@@ -874,13 +886,13 @@ export function VoiceCallOverlay({
   const submitWavBlob = useCallback(
     async (wavBlob) => {
       if (!openRef.current || !wavBlob || wavBlob.size < 3200) {
-        setWaitHint("声音太短了，再说一遍吧");
+        setWaitHint(trStatic("声音太短了，再说一遍吧", "Audio too short — please try again"));
         setPhase("idle");
         return;
       }
 
       setErrorNote("");
-      setWaitHint("正在听你说…");
+      setWaitHint(trStatic("正在听你说…", "Processing your voice…"));
       stopTtsPlayback();
       playCue("sent");
 
@@ -889,7 +901,7 @@ export function VoiceCallOverlay({
       activeTurnRef.current = true;
       lastSentUtteranceRef.current = "";
       lastSentAtRef.current = Date.now();
-      setLastUserLine("🎙 语音已发出");
+      setLastUserLine(trStatic("🎙 语音已发出", "🎙 Voice sent"));
       setLiveTranscript("");
       setAiCaption("");
       setPhase("thinking");
@@ -909,7 +921,7 @@ export function VoiceCallOverlay({
         if (data?.empty) {
           activeTurnRef.current = false;
           setPhase("idle");
-          setWaitHint("没听清刚才那句，再说一遍吧");
+          setWaitHint(trStatic("没听清刚才那句，再说一遍吧", "Didn't catch that — please say it again"));
           return;
         }
         if (data?.transcribed_text) {
@@ -919,7 +931,7 @@ export function VoiceCallOverlay({
       } catch (err) {
         activeTurnRef.current = false;
         setPhase("idle");
-        setErrorNote(`发送语音失败：${err.message}`);
+        setErrorNote(trStatic(`发送语音失败：${err.message}`, `Failed to send voice: ${err.message}`));
       }
     },
     [applyVoiceState, playCue, stopTtsPlayback]
@@ -933,7 +945,12 @@ export function VoiceCallOverlay({
   const startSpeechRecognitionOnly = useCallback(() => {
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
-      setErrorNote("当前浏览器不支持内置语音转文字，已为你切回「车载点按」（原生录音，无需 Google 服务）");
+      setErrorNote(
+        trStatic(
+          "当前浏览器不支持内置语音转文字，已为你切回「车载点按」（原生录音，无需 Google 服务）",
+          "Built-in speech recognition is unavailable — switched back to \"Tap to Talk\" (native mic, no Google services required)"
+        )
+      );
       setInputMode("tap");
       inputModeRef.current = "tap";
       return false;
@@ -943,7 +960,7 @@ export function VoiceCallOverlay({
     finalBufRef.current = "";
     interimBufRef.current = "";
     setLiveTranscript("");
-    setWaitHint("实时字幕识别中…");
+    setWaitHint(trStatic("实时字幕识别中…", "Live transcription active…"));
     setErrorNote("");
 
     const sr = new Ctor();
@@ -970,7 +987,7 @@ export function VoiceCallOverlay({
       if (combined) {
         clearSilenceTimer();
         const delay = computeSilenceDelayMs(combined);
-        setWaitHint(INCOMPLETE_TAIL_RE.test(combined) ? "听着呢，你接着说…" : "");
+        setWaitHint(INCOMPLETE_TAIL_RE.test(combined) ? trStatic("听着呢，你接着说…", "Listening, go on…") : "");
         silenceTimerRef.current = setTimeout(() => {
           if (srRef.current !== sr || !openRef.current) return;
           const utter = (finalBufRef.current + interimBufRef.current).trim();
@@ -995,7 +1012,12 @@ export function VoiceCallOverlay({
       if (code === "no-speech" || code === "aborted") return;
       stopSpeechRecognition();
       // Domestic Android / HarmonyOS phones block Google Speech service -> auto fallback to pure WebAudio WAV!
-      setErrorNote(`浏览器内置转写不可用 (${code})，已自动切到「车载点按」原生麦克风录音`);
+      setErrorNote(
+        trStatic(
+          `浏览器内置转写不可用 (${code})，已自动切到「车载点按」原生麦克风录音`,
+          `Browser speech recognition unavailable (${code}) — switched to native "Tap to Talk"`
+        )
+      );
       setInputMode("tap");
       inputModeRef.current = "tap";
       setPhase("idle");
@@ -1021,7 +1043,12 @@ export function VoiceCallOverlay({
       return true;
     } catch (err) {
       srRef.current = null;
-      setErrorNote(`浏览器内置转写启动失败 (${err?.name || "error"})，请切到「车载点按」或「智能免提」`);
+      setErrorNote(
+        trStatic(
+          `浏览器内置转写启动失败 (${err?.name || "error"})，请切到「车载点按」或「智能免提」`,
+          `Failed to start browser speech recognition (${err?.name || "error"}) — switch to "Tap to Talk" or "Hands-Free"`
+        )
+      );
       return false;
     }
   }, [clearSilenceTimer, dispatchVoiceTurn, stopSpeechRecognition, teardownMicGraph]);
@@ -1053,17 +1080,19 @@ export function VoiceCallOverlay({
         };
         captureModeRef.current = "vad";
         setVadSpeaking(false);
-        setWaitHint("免提已开启，直接开口说话（停顿 1 秒自动发）…");
+        setWaitHint(
+          trStatic("免提已开启，直接开口说话（停顿 1 秒自动发）…", "Hands-free active — just speak (auto-sends after 1s pause)…")
+        );
       } else {
         tapStartMsRef.current = Date.now();
         captureModeRef.current = "tap";
-        setWaitHint("正在录音… 说完再点一下下方大区发送");
+        setWaitHint(trStatic("正在录音… 说完再点一下下方大区发送", "Recording… Tap the large pad below when finished"));
       }
       setPhase("listening");
     } catch (err) {
       const code = err?.name || "MicError";
       const detail = err?.message || String(err || "");
-      setErrorNote(`无法打开麦克风 [${code}]：${detail}`);
+      setErrorNote(trStatic(`无法打开麦克风 [${code}]：${detail}`, `Cannot open microphone [${code}]: ${detail}`));
       setPhase("idle");
     }
   }, [ensureMicGraph, startSpeechRecognitionOnly, unlockAudio]);
@@ -1107,7 +1136,7 @@ export function VoiceCallOverlay({
         .then((res) => {
           if (res?.chat) onApplyChatState?.(res.chat);
           if (res?.summarizing) {
-            toast?.("📞 通话已结束，正在生成一段话小结…");
+            toast?.(trStatic("📞 通话已结束，正在生成一段话小结…", "📞 Call ended — generating a brief summary…"));
             onRefreshAfterCall?.();
           }
         })
@@ -1136,7 +1165,7 @@ export function VoiceCallOverlay({
         if (utter) dispatchVoiceTurn({ text: utter });
         else {
           setPhase("idle");
-          setWaitHint("没录到声音，再点一下开始说");
+          setWaitHint(trStatic("没录到声音，再点一下开始说", "No audio captured — tap again to speak"));
         }
         return;
       }
@@ -1151,7 +1180,7 @@ export function VoiceCallOverlay({
         }
       }
       setPhase("idle");
-      setWaitHint("刚才还没录到声音，点一下重说吧");
+      setWaitHint(trStatic("刚才还没录到声音，点一下重说吧", "No audio recorded yet — tap to try again"));
       return;
     }
 
@@ -1348,7 +1377,7 @@ export function VoiceCallOverlay({
       setVoiceCfg(updated);
       return updated;
     } catch (err) {
-      toast?.(`保存语音设置失败: ${err.message}`, "warn");
+      toast?.(tr(`保存语音设置失败: ${err.message}`, `Failed to save voice settings: ${err.message}`), "warn");
       return null;
     }
   };
@@ -1356,7 +1385,13 @@ export function VoiceCallOverlay({
   const handleSwitchMode = async (nextMode) => {
     unlockAudio();
     if (nextMode === "sr" && !srSupported) {
-      toast?.("当前手机浏览器不支持内置转写，请使用「车载点按」或「智能免提」", "warn");
+      toast?.(
+        tr(
+          "当前手机浏览器不支持内置转写，请使用「车载点按」或「智能免提」",
+          "Built-in browser transcription is unsupported here — please use \"Tap to Talk\" or \"Hands-Free\""
+        ),
+        "warn"
+      );
       return;
     }
     pausePcmCapture();
@@ -1380,7 +1415,9 @@ export function VoiceCallOverlay({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          text: v.sample || "好呀，路上慢点开，电脑那边我帮你盯着呢。",
+          text:
+            v.sample ||
+            tr("好呀，路上慢点开，电脑那边我帮你盯着呢。", "Sure thing, drive safe — I'll keep an eye on your computer."),
           voice: v.id,
           rate: voiceCfg.rate || v.default_rate || "+6%",
           pitch: voiceCfg.pitch || "+0Hz",
@@ -1413,7 +1450,7 @@ export function VoiceCallOverlay({
       await a.play();
     } catch (err) {
       setPreviewingVoice("");
-      toast?.(`试听失败: ${err.message}`, "warn");
+      toast?.(tr(`试听失败: ${err.message}`, `Preview failed: ${err.message}`), "warn");
     }
   };
 
@@ -1424,46 +1461,48 @@ export function VoiceCallOverlay({
 
   const statusHeadline =
     undercover && !undercoverConfirmed
-      ? "🕶️ 卧底模式已静音保护"
+      ? tr("🕶️ 卧底模式已静音保护", "🕶️ Undercover Mode — Audio Muted")
       : phase === "listening"
       ? inputMode === "handsfree"
         ? vadSpeaking
-          ? "🎙 正在收音中…"
-          : "👂 免提监听中，直接开口说"
+          ? tr("🎙 正在收音中…", "🎙 Capturing voice…")
+          : tr("👂 免提监听中，直接开口说", "👂 Hands-free listening — just speak")
         : inputMode === "sr"
-        ? "🔤 实时转写中…"
-        : "🎙 录音中，说完点下方发送"
+        ? tr("🔤 实时转写中…", "🔤 Live transcribing…")
+        : tr("🎙 录音中，说完点下方发送", "🎙 Recording — tap below to send")
       : phase === "thinking"
-      ? voiceStatusDetail || "正在想怎么回你…"
+      ? voiceStatusDetail || tr("正在想怎么回你…", "Thinking…")
       : phase === "speaking"
-      ? `${brand.name}正在说…`
+      ? tr(`${brand.name}正在说…`, `${brand.name} is speaking…`)
       : muted
-      ? "麦克风已静音"
+      ? tr("麦克风已静音", "Microphone muted")
       : inputMode === "handsfree"
-      ? "点下方开启免提监听"
-      : "点下方大区开始说话";
+      ? tr("点下方开启免提监听", "Tap below to start hands-free")
+      : tr("点下方大区开始说话", "Tap the pad below to speak");
 
   const mainPadLabel =
     undercover && !undercoverConfirmed
-      ? "🔊 确认环境安全，开启语音"
+      ? tr("🔊 确认环境安全，开启语音", "🔊 Safe to speak — enable audio")
       : phase === "speaking"
-      ? "✋ 点一下打断并说话"
+      ? tr("✋ 点一下打断并说话", "✋ Tap to interrupt & speak")
       : phase === "thinking"
-      ? "✋ 点一下打断重说"
+      ? tr("✋ 点一下打断重说", "✋ Tap to interrupt & retry")
       : phase === "listening"
-      ? "📤 说完了 · 立刻发送"
+      ? tr("📤 说完了 · 立刻发送", "📤 Done · Send Now")
       : inputMode === "handsfree"
-      ? "🎙 点一下开启免提"
-      : "🎙 点一下开始说话";
+      ? tr("🎙 点一下开启免提", "🎙 Tap to Start Hands-Free")
+      : tr("🎙 点一下开始说话", "🎙 Tap to Start Speaking");
 
   return (
-    <div className="vc-overlay" role="dialog" aria-modal="true" aria-label="语音通话">
+    <div className="vc-overlay" role="dialog" aria-modal="true" aria-label={tr("语音通话", "Voice Call")}>
       {/* Top Bar */}
       <div className="vc-topbar">
         <div className="vc-peer">
           <img src={brand.avatar} alt={brand.name} className="vc-avatar" />
           <div className="vc-peer-meta">
-            <div className="vc-peer-name">{undercover ? "系统语音通话" : `${brand.name} · 语音通话`}</div>
+            <div className="vc-peer-name">
+              {undercover ? tr("系统语音通话", "System Voice Call") : tr(`${brand.name} · 语音通话`, `${brand.name} · Voice Call`)}
+            </div>
             <div className="vc-peer-sub">
               {curVoiceObj ? `${curVoiceObj.name} (${voiceCfg.rate})` : voiceCfg.voice}
               {voiceCfg.effective_voice_model ? ` · ${voiceCfg.effective_voice_model}` : ""}
@@ -1476,10 +1515,10 @@ export function VoiceCallOverlay({
             className={`btn btn-xs ${showSettings ? "btn-primary" : "btn-ghost"}`}
             onClick={() => setShowSettings((v) => !v)}
           >
-            ⚙ 音色
+            {tr("⚙ 音色", "⚙ Voice")}
           </button>
           <button type="button" className="btn btn-xs btn-danger" onClick={handleHangup}>
-            挂断
+            {tr("挂断", "Hang Up")}
           </button>
         </div>
       </div>
@@ -1487,9 +1526,9 @@ export function VoiceCallOverlay({
       {/* Mode Switcher: Car Blind-Tap (default) | Hands-Free Native VAD | Browser SR */}
       <div className="vc-mode-bar">
         {[
-          ["tap", "👆 车载点按"],
-          ["handsfree", "🎙 智能免提"],
-          ["sr", "🔤 实时字幕"],
+          ["tap", tr("👆 车载点按", "👆 Tap to Talk")],
+          ["handsfree", tr("🎙 智能免提", "🎙 Hands-Free")],
+          ["sr", tr("🔤 实时字幕", "🔤 Live Captions")],
         ].map(([k, lbl]) => (
           <button
             key={k}
@@ -1506,7 +1545,9 @@ export function VoiceCallOverlay({
       {showSettings && (
         <div className="vc-settings-panel">
           <div className="vc-set-section">
-            <div className="vc-set-title">选择自然音色（零本地显存 · 云端神经语音）</div>
+            <div className="vc-set-title">
+              {tr("选择自然音色（零本地显存 · 云端神经语音）", "Select Neural Voice (zero local VRAM · cloud TTS)")}
+            </div>
             <div className="vc-voice-grid">
               {(voiceCfg.voices || []).map((v) => {
                 const active = voiceCfg.voice === v.id && voiceCfg.tts_provider !== "openai_compat";
@@ -1528,7 +1569,7 @@ export function VoiceCallOverlay({
                         handlePreviewVoice(v);
                       }}
                     >
-                      {previewingVoice === v.id ? "🔊…" : "试听"}
+                      {previewingVoice === v.id ? "🔊…" : tr("试听", "Preview")}
                     </button>
                   </div>
                 );
@@ -1537,7 +1578,7 @@ export function VoiceCallOverlay({
           </div>
 
           <div className="vc-set-row">
-            <span className="vc-set-label">语速</span>
+            <span className="vc-set-label">{tr("语速", "Speed")}</span>
             <div className="vc-speed-pills">
               {SPEED_OPTIONS.map((sp) => (
                 <button
@@ -1546,20 +1587,25 @@ export function VoiceCallOverlay({
                   className={`vc-mini-pill ${voiceCfg.rate === sp.rate ? "active" : ""}`}
                   onClick={() => saveVoicePatch({ rate: sp.rate })}
                 >
-                  {sp.label}
+                  {tr(sp.zh, sp.en)}
                 </button>
               ))}
             </div>
           </div>
 
           <div className="vc-set-row">
-            <span className="vc-set-label">语音模型</span>
+            <span className="vc-set-label">{tr("语音模型", "Voice Model")}</span>
             <select
               className="vc-select"
               value={voiceCfg.voice_model || ""}
               onChange={(e) => saveVoicePatch({ voice_model: e.target.value })}
             >
-              <option value="">自动选最快模型（当前：{voiceCfg.effective_voice_model || "auto"}）</option>
+              <option value="">
+                {tr(
+                  `自动选最快模型（当前：${voiceCfg.effective_voice_model || "auto"}）`,
+                  `Auto-pick fastest model (current: ${voiceCfg.effective_voice_model || "auto"})`
+                )}
+              </option>
               {(availableModels || []).map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.name || m.id}
@@ -1575,19 +1621,29 @@ export function VoiceCallOverlay({
                 checked={Boolean(voiceCfg.beep_enabled)}
                 onChange={(e) => saveVoicePatch({ beep_enabled: e.target.checked })}
               />
-              <span>发句确认轻提示音（车上盲听确认已收到）</span>
+              <span>{tr("发句确认轻提示音（车上盲听确认已收到）", "Soft confirmation chime on send (eyes-free feedback)")}</span>
             </label>
           </div>
 
           <div className="vc-set-adv-toggle">
             <button type="button" className="btn btn-xs btn-ghost" onClick={() => setShowAdvancedApi((v) => !v)}>
-              {showAdvancedApi ? "▾ 收起外接云端 API（可选）" : "▸ 进阶：接入真人级 TTS（Fish Audio / CosyVoice）或 Groq Whisper"}
+              {showAdvancedApi
+                ? tr("▾ 收起外接云端 API（可选）", "▾ Hide External Cloud APIs (optional)")
+                : tr(
+                    "▸ 进阶：接入真人级 TTS（Fish Audio / CosyVoice）或 Groq Whisper",
+                    "▸ Advanced: Connect Lifelike TTS (Fish Audio / CosyVoice) or Groq Whisper"
+                  )}
             </button>
           </div>
 
           {showAdvancedApi && (
             <div className="vc-adv-box">
-              <div className="vc-adv-sub">① 真人级外接 TTS（Fish Audio / 硅基流动 CosyVoice / OpenAI gpt-4o-mini-tts）</div>
+              <div className="vc-adv-sub">
+                {tr(
+                  "① 真人级外接 TTS（Fish Audio / 硅基流动 CosyVoice / OpenAI gpt-4o-mini-tts）",
+                  "① External TTS (Fish Audio / SiliconFlow CosyVoice / OpenAI gpt-4o-mini-tts)"
+                )}
+              </div>
               <div className="vc-adv-grid">
                 <select
                   className="vc-select"
@@ -1612,13 +1668,13 @@ export function VoiceCallOverlay({
                     }));
                   }}
                 >
-                  <option value="edge">免费 Edge 神经语音（默认）</option>
-                  <option value="fish_audio">Fish Audio（超自然拟人）</option>
-                  <option value="openai_compat">OpenAI 兼容（硅基流动 CosyVoice / OpenAI）</option>
+                  <option value="edge">{tr("免费 Edge 神经语音（默认）", "Free Edge Neural Voice (Default)")}</option>
+                  <option value="fish_audio">{tr("Fish Audio（超自然拟人）", "Fish Audio (Lifelike)")}</option>
+                  <option value="openai_compat">{tr("OpenAI 兼容（硅基流动 CosyVoice / OpenAI）", "OpenAI-Compatible (CosyVoice / OpenAI)")}</option>
                 </select>
                 <input
                   type="password"
-                  placeholder={voiceCfg.has_tts_key ? "已配置 TTS Key（留空不变）" : "TTS API Key"}
+                  placeholder={voiceCfg.has_tts_key ? tr("已配置 TTS Key（留空不变）", "TTS Key configured (leave blank to keep)") : "TTS API Key"}
                   value={advDraft.tts_api_key}
                   onChange={(e) => setAdvDraft((p) => ({ ...p, tts_api_key: e.target.value }))}
                 />
@@ -1634,13 +1690,13 @@ export function VoiceCallOverlay({
                   <div className="vc-adv-grid">
                     <input
                       type="text"
-                      placeholder="模型名（如 s1 / FunAudioLLM/CosyVoice2-0.5B）"
+                      placeholder={tr("模型名（如 s1 / FunAudioLLM/CosyVoice2-0.5B）", "Model name (e.g., s1 / FunAudioLLM/CosyVoice2-0.5B)")}
                       value={advDraft.tts_api_model}
                       onChange={(e) => setAdvDraft((p) => ({ ...p, tts_api_model: e.target.value }))}
                     />
                     <input
                       type="text"
-                      placeholder="音色 ID / reference_id"
+                      placeholder={tr("音色 ID / reference_id", "Voice ID / reference_id")}
                       value={advDraft.tts_api_voice}
                       onChange={(e) => setAdvDraft((p) => ({ ...p, tts_api_voice: e.target.value }))}
                     />
@@ -1649,24 +1705,30 @@ export function VoiceCallOverlay({
               )}
 
               <div className="vc-adv-sub" style={{ marginTop: 4 }}>
-                ② 云端抗噪 STT（可选，如 Groq Whisper；不填则默认由 agy 原生内联直听 WAV）
+                {tr(
+                  "② 云端抗噪 STT（可选，如 Groq Whisper；不填则默认由 agy 原生内联直听 WAV）",
+                  "② Cloud Noise-Robust STT (optional, e.g., Groq Whisper; blank uses agy native inline WAV)"
+                )}
               </div>
               <input
                 type="text"
-                placeholder="API URL，例如 https://api.groq.com/openai/v1/audio/transcriptions"
+                placeholder={tr(
+                  "API URL，例如 https://api.groq.com/openai/v1/audio/transcriptions",
+                  "API URL, e.g., https://api.groq.com/openai/v1/audio/transcriptions"
+                )}
                 value={advDraft.stt_api_url}
                 onChange={(e) => setAdvDraft((p) => ({ ...p, stt_api_url: e.target.value }))}
               />
               <div className="vc-adv-grid">
                 <input
                   type="password"
-                  placeholder={voiceCfg.has_stt_key ? "已配置 STT Key（留空不变）" : "STT API Key"}
+                  placeholder={voiceCfg.has_stt_key ? tr("已配置 STT Key（留空不变）", "STT Key configured (leave blank to keep)") : "STT API Key"}
                   value={advDraft.stt_api_key}
                   onChange={(e) => setAdvDraft((p) => ({ ...p, stt_api_key: e.target.value }))}
                 />
                 <input
                   type="text"
-                  placeholder="模型名，如 whisper-large-v3-turbo"
+                  placeholder={tr("模型名，如 whisper-large-v3-turbo", "Model name, e.g., whisper-large-v3-turbo")}
                   value={advDraft.stt_model}
                   onChange={(e) => setAdvDraft((p) => ({ ...p, stt_model: e.target.value }))}
                 />
@@ -1689,10 +1751,10 @@ export function VoiceCallOverlay({
                       stt_model: advDraft.stt_model.trim() || "whisper-large-v3-turbo",
                     });
                     setAdvDraft((p) => ({ ...p, stt_api_key: "", tts_api_key: "" }));
-                    toast?.("✓ 已保存云端语音接口设置");
+                    toast?.(tr("✓ 已保存云端语音接口设置", "✓ Cloud voice API settings saved"));
                   }}
                 >
-                  保存接口
+                  {tr("保存接口", "Save API")}
                 </button>
                 {(voiceCfg.has_stt_key || voiceCfg.has_tts_key) && (
                   <button
@@ -1707,7 +1769,7 @@ export function VoiceCallOverlay({
                       })
                     }
                   >
-                    恢复默认免费方案
+                    {tr("恢复默认免费方案", "Reset to Free Default")}
                   </button>
                 )}
               </div>
@@ -1728,7 +1790,7 @@ export function VoiceCallOverlay({
         <div className="vc-captions">
           {(liveTranscript || lastUserLine) && (
             <div className="vc-cap-user">
-              <span className="vc-cap-tag">你</span>
+              <span className="vc-cap-tag">{tr("你", "You")}</span>
               <span>{liveTranscript || lastUserLine}</span>
             </div>
           )}
@@ -1747,10 +1809,19 @@ export function VoiceCallOverlay({
           <span className="vc-pad-main">{mainPadLabel}</span>
           <span className="vc-pad-sub">
             {inputMode === "handsfree"
-              ? "原生麦克风自适应降噪 VAD · 说完停顿自动发，播报中点此随时打断"
+              ? tr(
+                  "原生麦克风自适应降噪 VAD · 说完停顿自动发，播报中点此随时打断",
+                  "Native adaptive-noise VAD · auto-sends after pause; tap anytime to interrupt"
+                )
               : inputMode === "sr"
-              ? "浏览器实时字幕识别（需 Safari / Google 语音服务）"
-              : "原生 16kHz 麦克风录音 · 无需 Google 服务，100% 免疫车噪"}
+              ? tr(
+                  "浏览器实时字幕识别（需 Safari / Google 语音服务）",
+                  "Browser live speech recognition (requires Safari / Google Speech service)"
+                )
+              : tr(
+                  "原生 16kHz 麦克风录音 · 无需 Google 服务，100% 免疫车噪",
+                  "Native 16kHz mic capture · no Google services needed, immune to cabin noise"
+                )}
           </span>
         </button>
 
@@ -1772,7 +1843,7 @@ export function VoiceCallOverlay({
             }}
           >
             <span>{muted ? "🔇" : "🎙"}</span>
-            <small>{muted ? "已静音" : "麦克风"}</small>
+            <small>{muted ? tr("已静音", "Muted") : tr("麦克风", "Mic")}</small>
           </button>
 
           <button
@@ -1787,7 +1858,7 @@ export function VoiceCallOverlay({
             }}
           >
             <span>🔊</span>
-            <small>重播</small>
+            <small>{tr("重播", "Replay")}</small>
           </button>
 
           <button
@@ -1797,12 +1868,12 @@ export function VoiceCallOverlay({
             onClick={() => handleInterrupt(false)}
           >
             <span>⏹</span>
-            <small>闭嘴</small>
+            <small>{tr("闭嘴", "Stop")}</small>
           </button>
 
           <button type="button" className="vc-round-btn is-hangup" onClick={handleHangup}>
             <span>📞</span>
-            <small>挂断</small>
+            <small>{tr("挂断", "Hang Up")}</small>
           </button>
         </div>
       </div>

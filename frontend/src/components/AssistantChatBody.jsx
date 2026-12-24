@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { appUrl, getBrandAssets } from "../api";
+import { tr, useI18n } from "../i18n";
 import { renderInlineMd, renderMarkdown } from "../markdown";
 
 function fmtSize(bytes) {
@@ -9,20 +10,23 @@ function fmtSize(bytes) {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function summarizeTools(tools) {
+function summarizeTools(tools, t = tr) {
   if (!tools || tools.length === 0) return "";
-  const hasAudio = tools.some((t) => {
-    const s = String(t.title || "").toLowerCase();
+  const hasAudio = tools.some((tl) => {
+    const s = String(tl.title || "").toLowerCase();
     return /\.(mp3|wav|m4a|flac|ogg|aac|opus)\b/.test(s) || s.includes("aud-");
   });
-  const hasCtl = tools.some((t) => String(t.title || "").toLowerCase().includes("zhongling.ctl"));
-  if (hasAudio && hasCtl) return `🎧 已听音频并查询了实时状态（${tools.length} 步）`;
-  if (hasAudio) return "🎧 已聆听音频";
-  if (hasCtl) return `⚡ 已查询/操作实时状态（${tools.length} 步）`;
-  return `🛠 已执行 ${tools.length} 步工具`;
+  const hasCtl = tools.some((tl) => String(tl.title || "").toLowerCase().includes("zhongling.ctl"));
+  if (hasAudio && hasCtl) {
+    return t(`🎧 已听音频并查询了实时状态（${tools.length} 步）`, `🎧 Listened to audio & checked live status (${tools.length} steps)`);
+  }
+  if (hasAudio) return t("🎧 已聆听音频", "🎧 Listened to audio");
+  if (hasCtl) return t(`⚡ 已查询/操作实时状态（${tools.length} 步）`, `⚡ Queried/updated live status (${tools.length} steps)`);
+  return t(`🛠 已执行 ${tools.length} 步工具`, `🛠 Ran ${tools.length} tool steps`);
 }
 
 export function AssistantAttachmentsPreview({ attachments, onRemove }) {
+  const { tr } = useI18n();
   if (!attachments || attachments.length === 0) return null;
   return (
     <div className="chat-att-pending">
@@ -38,7 +42,7 @@ export function AssistantAttachmentsPreview({ attachments, onRemove }) {
             {att.size ? ` (${fmtSize(att.size)})` : ""}
           </span>
           {onRemove && (
-            <button type="button" className="chat-att-rm" onClick={() => onRemove(att.id || att.url)} aria-label="移除">
+            <button type="button" className="chat-att-rm" onClick={() => onRemove(att.id || att.url)} aria-label={tr("移除", "Remove")}>
               ×
             </button>
           )}
@@ -55,7 +59,7 @@ function parseLegacyA2AHandoff(content) {
     const instM = s.match(/^- 主人指示：(.+)$/m);
     const actM = s.match(/^- 动作类型：(.+)$/m);
     const peerRaw = (peerM?.[1] || "").trim();
-    const peerShort = peerRaw.split("@")[0] || peerRaw || "外部节点";
+    const peerShort = peerRaw.split("@")[0] || peerRaw || tr("外部节点", "External Node");
     return {
       kind: "a2a_instruct",
       action: (actM?.[1] || "").includes("回复") ? "reply" : "compose",
@@ -70,7 +74,7 @@ function parseLegacyA2AHandoff(content) {
   const instM = s.match(/^- 我的交代事项：(.+)$/m);
   const bodyM = s.match(/【最新来信[^\n]*】\n([\s\S]*?)(?:\n【最新来信|\n<\/EXTERNAL_PEER_MAIL>)/);
   const peerRaw = (peerM?.[1] || "").trim();
-  const peerShort = peerRaw.split("@")[0] || peerRaw || "外部节点";
+  const peerShort = peerRaw.split("@")[0] || peerRaw || tr("外部节点", "External Node");
   const inst = (instM?.[1] || "").trim();
   const isDefaultInst = inst.startsWith("请结合本机实际情况帮我处理这封外联来信");
   const preview = (bodyM?.[1] || "").replace(/\s+/g, " ").trim().slice(0, 110);
@@ -84,9 +88,10 @@ function parseLegacyA2AHandoff(content) {
 }
 
 export function AssistantMessageBubble({ msg }) {
+  const { tr } = useI18n();
   const atts = msg.attachments || [];
   const tools = msg.tools || [];
-  const toolSummary = summarizeTools(tools);
+  const toolSummary = summarizeTools(tools, tr);
   const handoff =
     msg.role === "user"
       ? msg.handoff && (msg.handoff.kind === "a2a_mail" || msg.handoff.kind === "a2a_instruct")
@@ -96,9 +101,9 @@ export function AssistantMessageBubble({ msg }) {
   const handoffTitle =
     handoff?.kind === "a2a_instruct"
       ? handoff.action === "reply"
-        ? "✉️ 指示回复"
-        : "✉️ 指示发信"
-      : "✉️ 转交站内信";
+        ? tr("✉️ 指示回复", "✉️ Reply Instruction")
+        : tr("✉️ 指示发信", "✉️ Compose Instruction")
+      : tr("✉️ 转交站内信", "✉️ Forwarded Peer Mail");
 
   return (
     <div className={`chat-bubble ${msg.role} ${msg.error ? "is-error" : ""} ${msg.streaming ? "is-streaming" : ""}`}>
@@ -108,7 +113,7 @@ export function AssistantMessageBubble({ msg }) {
             att.kind === "audio" ? (
               <div key={att.id || ai} className="chat-audio-card">
                 <div className="chat-audio-meta">
-                  <span>🎵 {att.name || "音频"}</span>
+                  <span>🎵 {att.name || tr("音频", "Audio")}</span>
                   {att.size ? <span className="muted-sm">{fmtSize(att.size)}</span> : null}
                 </div>
                 <audio controls preload="metadata" src={appUrl(att.url)} className="chat-audio-player" />
@@ -121,7 +126,7 @@ export function AssistantMessageBubble({ msg }) {
                 rel="noopener noreferrer"
                 className="chat-img-att-link"
               >
-                <img src={appUrl(att.url)} alt={att.name || "图片"} className="chat-img-att" />
+                <img src={appUrl(att.url)} alt={att.name || tr("图片", "Image")} className="chat-img-att" />
               </a>
             )
           )}
@@ -151,7 +156,7 @@ export function AssistantMessageBubble({ msg }) {
           {handoff.instruction ? (
             <div className="chat-handoff-inst">{handoff.instruction}</div>
           ) : (
-            <div className="chat-handoff-inst muted-sm">请查核后处理或汇报建议</div>
+            <div className="chat-handoff-inst muted-sm">{tr("请查核后处理或汇报建议", "Please review and handle or suggest next steps")}</div>
           )}
         </div>
       ) : msg.content ? (
@@ -169,7 +174,7 @@ export function AssistantMessageBubble({ msg }) {
             return (
               <div key={ai} className={`action-pill ${isErr ? "error" : ""}`}>
                 {isErr ? "✗" : "✓"} {a.label}
-                {a.detail ? `：${a.detail.slice(0, 70)}` : ""}
+                {a.detail ? `${tr("：", ": ")}${a.detail.slice(0, 70)}` : ""}
               </div>
             );
           })}
@@ -180,6 +185,7 @@ export function AssistantMessageBubble({ msg }) {
 }
 
 export function WatchersStrip({ watchers = [], onCancelWatcher, compact = false }) {
+  const { tr } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const list = Array.isArray(watchers) ? watchers : [];
   if (list.length === 0) return null;
@@ -187,14 +193,16 @@ export function WatchersStrip({ watchers = [], onCancelWatcher, compact = false 
   const first = list[0];
   const summary =
     list.length === 1
-      ? `${first.source_title || first.source_work_id?.slice(0, 8)}${first.target_title ? ` → ${first.target_title}` : "（完成后提醒）"}`
-      : `${first.source_title || ""} 等 ${list.length} 条联动`;
+      ? `${first.source_title || first.source_work_id?.slice(0, 8)}${
+          first.target_title ? ` → ${first.target_title}` : tr("（完成后提醒）", " (remind when done)")
+        }`
+      : tr(`${first.source_title || ""} 等 ${list.length} 条联动`, `${first.source_title || ""} & ${list.length} watchers`);
 
   return (
     <div className={`watchers-strip ${compact ? "compact" : ""}`}>
       <div className="watchers-strip-head">
         <button type="button" className="watchers-strip-toggle" onClick={() => setExpanded((v) => !v)}>
-          <span className="watchers-badge">👁 盯盘中 ({list.length})</span>
+          <span className="watchers-badge">{tr(`👁 盯盘中 (${list.length})`, `👁 Watching (${list.length})`)}</span>
           <span className="watchers-summary">{summary}</span>
           <span className="watchers-chev">{expanded ? "▴" : "▾"}</span>
         </button>
@@ -203,9 +211,9 @@ export function WatchersStrip({ watchers = [], onCancelWatcher, compact = false 
             type="button"
             className="btn btn-xs btn-ghost"
             onClick={() => onCancelWatcher(first.id)}
-            title="取消这条后台盯盘"
+            title={tr("取消这条后台盯盘", "Cancel this background watcher")}
           >
-            取消
+            {tr("取消", "Cancel")}
           </button>
         )}
       </div>
@@ -218,11 +226,11 @@ export function WatchersStrip({ watchers = [], onCancelWatcher, compact = false 
                   <strong>{w.source_title || w.source_work_id?.slice(0, 8)}</strong>
                   {w.target_title ? (
                     <>
-                      <span className="muted-sm"> 结束后通知 → </span>
+                      <span className="muted-sm">{tr(" 结束后通知 → ", " finishes → notify ")}</span>
                       <strong>{w.target_title}</strong>
                     </>
                   ) : (
-                    <span className="muted-sm"> 结束后提醒我</span>
+                    <span className="muted-sm">{tr(" 结束后提醒我", " finishes → remind me")}</span>
                   )}
                 </div>
                 {w.prompt && <div className="watcher-row-prompt">{w.prompt}</div>}
@@ -232,9 +240,9 @@ export function WatchersStrip({ watchers = [], onCancelWatcher, compact = false 
                   type="button"
                   className="btn btn-xs btn-ghost"
                   onClick={() => onCancelWatcher(w.id)}
-                  title="取消这条后台盯盘"
+                  title={tr("取消这条后台盯盘", "Cancel this background watcher")}
                 >
-                  取消
+                  {tr("取消", "Cancel")}
                 </button>
               )}
             </div>
@@ -253,6 +261,7 @@ export function AssistantChatTimeline({
   emptyHint,
   undercover = false,
 }) {
+  const { tr } = useI18n();
   const brand = getBrandAssets(undercover);
   const hasAny = (messages && messages.length > 0) || Boolean(streamingMessage) || running;
   if (!hasAny) {
@@ -260,8 +269,14 @@ export function AssistantChatTimeline({
       <div className="chat-bubble assistant">
         {emptyHint ||
           (undercover
-            ? "系统助理已就绪。可发送文本、音频或图片进行分析讨论，或直接查询与调度后台的 agy / Codex 会话。"
-            : `嗨，我是${brand.name}。平时可以随便找我聊天、发音频或图片给我；想查或管后台的 agy / Codex 会话时，直接开口吩咐就行。`)}
+            ? tr(
+                "系统助理已就绪。可发送文本、音频或图片进行分析讨论，或直接查询与调度后台的 agy / Codex 会话。",
+                "System assistant is ready. Send text, audio, or images to discuss, or query and manage background agy / Codex sessions."
+              )
+            : tr(
+                `嗨，我是${brand.name}。平时可以随便找我聊天、发音频或图片给我；想查或管后台的 agy / Codex 会话时，直接开口吩咐就行。`,
+                `Hi, I'm ${brand.name}. Chat with me anytime, send audio or images, or ask me to inspect and manage your background agy / Codex sessions.`
+              ))}
       </div>
     );
   }
@@ -295,8 +310,8 @@ export function AssistantChatTimeline({
               {streamingMessage?.tools?.length > 0 && (
                 <div className="chat-streaming-status">
                   {undercover
-                    ? String(statusDetail || summarizeTools(streamingMessage.tools)).replaceAll(brand.name, "系统")
-                    : statusDetail || summarizeTools(streamingMessage.tools)}
+                    ? String(statusDetail || summarizeTools(streamingMessage.tools, tr)).replaceAll(brand.name, tr("系统", "System"))
+                    : statusDetail || summarizeTools(streamingMessage.tools, tr)}
                 </div>
               )}
               <div className="md-body" dangerouslySetInnerHTML={{ __html: renderMarkdown(streamingMessage.content) }} />
@@ -304,8 +319,8 @@ export function AssistantChatTimeline({
           ) : (
             <div className="chat-streaming-status">
               {undercover
-                ? String(statusDetail || "系统正在处理…").replaceAll(brand.name, "系统")
-                : statusDetail || `${brand.name}正在思考…`}
+                ? String(statusDetail || tr("系统正在处理…", "System processing…")).replaceAll(brand.name, tr("系统", "System"))
+                : statusDetail || tr(`${brand.name}正在思考…`, `${brand.name} is thinking…`)}
             </div>
           )}
         </div>

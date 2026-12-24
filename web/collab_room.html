@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0f1117" />
-  <title>Swarmunity · 协作 Session</title>
+  <title>Swarmunity · Collab Session</title>
   <link rel="icon" type="image/svg+xml" href="../static/assets/swarmunity_avatar.svg" />
   <link rel="stylesheet" href="../static/styles.css?v=7" />
   <style>
@@ -79,7 +79,7 @@
       flex-wrap: wrap;
     }
     .nick-input {
-      width: 124px;
+      width: 120px;
       padding: 5px 9px;
       border-radius: 8px;
       border: 1px solid var(--border);
@@ -228,7 +228,7 @@
     <header class="room-header">
       <div class="room-title-block">
         <div class="room-title-row">
-          <span class="room-badge">👥 协作 Session</span>
+          <span class="room-badge" id="badge-collab">👥 协作 Session</span>
           <h1 class="room-title" id="room-title">加载中…</h1>
           <span class="room-badge soft" id="room-engine"></span>
         </div>
@@ -236,10 +236,11 @@
       </div>
       <div class="room-controls">
         <label style="font-size:12px;color:var(--text-muted);display:flex;align-items:center;gap:6px;">
-          我的署名
+          <span id="lbl-nick">我的署名</span>
           <input id="nick-input" class="nick-input" type="text" maxlength="32" placeholder="你的称呼" />
         </label>
-        <a href="../" class="btn btn-xs btn-ghost" style="text-decoration:none;">← 我的指挥台</a>
+        <button type="button" class="btn btn-xs btn-ghost" id="btn-lang">🌐 EN</button>
+        <a href="../" class="btn btn-xs btn-ghost" id="lnk-back" style="text-decoration:none;">← 我的指挥台</a>
       </div>
     </header>
 
@@ -253,13 +254,22 @@
         <button type="submit" class="btn btn-primary" id="btn-send">发送</button>
       </div>
       <div class="room-hint">
-        <span id="speaker-preview">将以「协作者：」署名发送</span>
+        <span id="speaker-preview">将以「协作者」署名发送</span>
         <span id="room-err" style="color:var(--coral);"></span>
       </div>
     </form>
   </div>
 
   <script>
+    let lang = (() => {
+      try {
+        const s = (localStorage.getItem("zl_lang") || "").toLowerCase();
+        if (s === "en" || s === "zh") return s;
+      } catch (_) {}
+      return (navigator.language || "zh").toLowerCase().startsWith("zh") ? "zh" : "en";
+    })();
+    const T = (zh, en) => (lang === "en" ? en : zh);
+
     const tokenMatch = location.pathname.match(/\/room\/(rm_[a-f0-9]{12,40})\/?$/i);
     const roomToken = tokenMatch ? tokenMatch[1].toLowerCase() : "";
 
@@ -271,21 +281,51 @@
     const nickInput = document.getElementById("nick-input");
     const roomInput = document.getElementById("room-input");
     const btnSend = document.getElementById("btn-send");
+    const btnLang = document.getElementById("btn-lang");
     const speakerPreview = document.getElementById("speaker-preview");
     const roomErr = document.getElementById("room-err");
 
     let visitorNode = "";
     let isRunning = false;
     let lastRenderKey = "";
+    let lastData = null;
     let pollTimer = null;
 
     function currentSpeaker() {
-      return (nickInput.value || "").trim() || visitorNode || "协作者";
+      return (nickInput.value || "").trim() || visitorNode || T("协作者", "Guest");
     }
 
     function refreshSpeakerHint() {
-      speakerPreview.textContent = `将以「${currentSpeaker()}：」署名发送给本协作 Session`;
+      speakerPreview.textContent = T(
+        `将以「${currentSpeaker()}」署名发送给本协作 Session`,
+        `Sending as "${currentSpeaker()}" to this collab session`
+      );
     }
+
+    function applyLanguage() {
+      document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
+      document.title = T("Swarmunity · 协作 Session", "Swarmunity · Collab Session");
+      btnLang.textContent = lang === "en" ? "🌐 中文" : "🌐 EN";
+      document.getElementById("badge-collab").textContent = T("👥 协作 Session", "👥 Collab Session");
+      document.getElementById("lbl-nick").textContent = T("我的署名", "Display Name");
+      document.getElementById("lnk-back").textContent = T("← 我的指挥台", "← My Cockpit");
+      roomInput.placeholder = T("输入你想对本协作 Session 说的话（Ctrl+Enter 发送）…", "Message this collab session (Ctrl+Enter to send)…");
+      btnSend.textContent = T("发送", "Send");
+      if (!lastData) {
+        titleEl.textContent = T("加载中…", "Loading…");
+        subEl.textContent = T("正在连接房主会话…", "Connecting to host session…");
+      } else {
+        lastRenderKey = "";
+        renderState(lastData);
+      }
+      refreshSpeakerHint();
+    }
+
+    btnLang.addEventListener("click", () => {
+      lang = lang === "en" ? "zh" : "en";
+      try { localStorage.setItem("zl_lang", lang); } catch (_) {}
+      applyLanguage();
+    });
 
     try {
       const savedNick = localStorage.getItem("zl_collab_nick");
@@ -303,7 +343,6 @@
         container.textContent = raw;
         return;
       }
-      // Lightweight safe code-fence splitter (100% XSS-safe via textContent)
       const parts = raw.split(/```(?:[a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g);
       for (let i = 0; i < parts.length; i++) {
         if (!parts[i]) continue;
@@ -321,18 +360,22 @@
     }
 
     function renderState(data) {
+      lastData = data;
       visitorNode = data.visitor_node || visitorNode;
       if (!nickInput.value && visitorNode) nickInput.placeholder = visitorNode;
       refreshSpeakerHint();
 
       titleEl.textContent = data.title || data.work_id;
       engineEl.textContent = data.source_type === "codex" ? "Codex" : data.source_type === "opencode" ? "OpenCode" : data.source_type === "kiro" ? "Kiro" : "agy";
-      subEl.textContent = `房主：${data.host_name || data.host_node}（${data.host_node}）· 仅共享当前单个 Session`;
+      subEl.textContent = T(
+        `房主：${data.host_name || data.host_node}（${data.host_node}）· 仅共享当前单个 Session`,
+        `Host: ${data.host_name || data.host_node} (${data.host_node}) · Scoped to this session only`
+      );
 
       isRunning = data.worker_status === "running" || data.state === "running";
       btnSend.disabled = isRunning;
       if (isRunning) {
-        statusBar.textContent = `⚡ ${data.status_detail || "Agent 正在回复中…"}`;
+        statusBar.textContent = `⚡ ${data.status_detail || T("Agent 正在回复中…", "Agent is responding…")}`;
         statusBar.classList.remove("hidden");
       } else if (data.last_error) {
         statusBar.textContent = `⚠ ${data.last_error}`;
@@ -342,7 +385,7 @@
       }
 
       const msgs = Array.isArray(data.messages) ? data.messages : [];
-      const key = `${msgs.length}|${msgs.length ? (msgs[msgs.length - 1].id || "") + ":" + (msgs[msgs.length - 1].text || "").length : ""}|${isRunning}`;
+      const key = `${lang}|${msgs.length}|${msgs.length ? (msgs[msgs.length - 1].id || "") + ":" + (msgs[msgs.length - 1].text || "").length : ""}|${isRunning}`;
       if (key === lastRenderKey) return;
       const nearBottom = msgsEl.scrollHeight - msgsEl.scrollTop - msgsEl.clientHeight < 120;
       lastRenderKey = key;
@@ -353,13 +396,17 @@
           const div = document.createElement("div");
           div.className = "r-mode-divider";
           const st = document.createElement("strong");
-          st.textContent = m.title || "会话模式已切换";
+          st.textContent =
+            m.to_mode === "collab"
+              ? T(m.title || "🔀 已转换为协作 Session", "🔀 Switched to Collaborative Session")
+              : T(m.title || "👤 已转换为普通 Session", "👤 Switched to Solo Session");
           div.appendChild(st);
-          if (m.detail) {
-            const p = document.createElement("span");
-            p.textContent = m.detail;
-            div.appendChild(p);
-          }
+          const p = document.createElement("span");
+          p.textContent =
+            m.to_mode === "collab"
+              ? T(m.detail || "", "Multiple collaborators can participate; messages are attributed to each speaker.")
+              : T(m.detail || "", "Collaboration ended and previous invite links were revoked.");
+          div.appendChild(p);
           msgsEl.appendChild(div);
           continue;
         }
@@ -371,7 +418,7 @@
           head.className = "r-speaker-tag";
           if (role === "user") {
             const st = document.createElement("strong");
-            st.textContent = m.speaker || "协作者";
+            st.textContent = m.speaker || T("协作者", "Guest");
             head.appendChild(st);
           } else {
             head.textContent = "Agent";
@@ -380,7 +427,7 @@
         }
         const bub = document.createElement("div");
         bub.className = "r-bubble";
-        renderBubbleContent(bub, m.text || (m.streaming ? "⚡ 正在思考…" : ""), role === "user");
+        renderBubbleContent(bub, m.text || (m.streaming ? T("⚡ 正在思考…", "⚡ Thinking…") : ""), role === "user");
         wrap.appendChild(bub);
         msgsEl.appendChild(wrap);
       }
@@ -401,21 +448,21 @@
         }
         if (res.status === 410 || res.status === 404) {
           clearTimeout(pollTimer);
-          roomErr.textContent = data.detail || "该协作房间已关闭";
+          roomErr.textContent = data.detail || T("该协作房间已关闭", "This collab room has closed");
           btnSend.disabled = true;
           roomInput.disabled = true;
-          statusBar.textContent = `👤 ${data.detail || "房主已切回普通 Session，协作已结束"}`;
+          statusBar.textContent = `👤 ${data.detail || T("房主已切回普通 Session，协作已结束", "Host switched back to Solo mode")}`;
           statusBar.classList.remove("hidden");
           return;
         }
         if (!res.ok) {
-          roomErr.textContent = data.detail || `连接失败 (HTTP ${res.status})`;
+          roomErr.textContent = data.detail || T(`连接失败 (HTTP ${res.status})`, `Connection error (HTTP ${res.status})`);
         } else {
           roomErr.textContent = "";
           renderState(data);
         }
       } catch (err) {
-        roomErr.textContent = `网络波动：${err.message || "稍后自动重试"}`;
+        roomErr.textContent = T(`网络波动：${err.message || "稍后自动重试"}`, `Network issue: ${err.message || "retrying…"}`);
       }
       pollTimer = setTimeout(pollOnce, isRunning ? 1200 : 2800);
     }
@@ -426,7 +473,7 @@
       if (!text || isRunning || !roomToken) return;
       roomErr.textContent = "";
       btnSend.disabled = true;
-      btnSend.textContent = "发送中…";
+      btnSend.textContent = T("发送中…", "Sending…");
       try {
         const res = await fetch(`../api/room/${encodeURIComponent(roomToken)}/send`, {
           method: "POST",
@@ -435,15 +482,15 @@
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          throw new Error(data.detail || `发送失败 (HTTP ${res.status})`);
+          throw new Error(data.detail || T(`发送失败 (HTTP ${res.status})`, `Send failed (HTTP ${res.status})`));
         }
         roomInput.value = "";
         clearTimeout(pollTimer);
         await pollOnce();
       } catch (err) {
-        roomErr.textContent = err.message || "发送失败";
+        roomErr.textContent = err.message || T("发送失败", "Send failed");
       } finally {
-        btnSend.textContent = "发送";
+        btnSend.textContent = T("发送", "Send");
         btnSend.disabled = isRunning;
       }
     }
@@ -455,6 +502,7 @@
       }
     });
 
+    applyLanguage();
     pollOnce();
   </script>
 </body>

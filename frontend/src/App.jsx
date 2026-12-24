@@ -21,10 +21,12 @@ import { StyleMirrorModal } from "./components/StyleMirrorModal";
 import { UsageModal } from "./components/UsageModal";
 import { VoiceCallOverlay } from "./components/VoiceCallOverlay";
 import { CUSTOM_UI_SDK, CustomUiErrorBanner, CustomUiErrorBoundary, useCustomUi } from "./customUi";
+import { useI18n } from "./i18n";
 import { PluginErrorBoundary, resolvePluginToolbarItems, usePlugins } from "./plugins";
 import { useIsMobile } from "./hooks/useMediaQuery";
 
 export default function App() {
+  const { lang, setLang, tr } = useI18n();
   const isMobile = useIsMobile(768);
   const { mod: customUiMod, loadError: customUiLoadErr, safeMode: customUiSafeMode } = useCustomUi();
   const {
@@ -44,7 +46,7 @@ export default function App() {
   const [connected, setConnected] = useState(false);
   const [remoteMode, setRemoteMode] = useState(false);
   const [healthInfo, setHealthInfo] = useState(null);
-  const [syncText, setSyncText] = useState("连接中…");
+  const [syncText, setSyncText] = useState(() => tr("连接中…", "Connecting…"));
 
   const [theme, setTheme] = useState("dark");
   const [undercover, setUndercover] = useState(() => {

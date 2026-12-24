@@ -1,18 +1,22 @@
 # Swarmunity
 
+<p align="left">
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
+
 **Local-First Multi-Agent Swarm Cockpit, Collaborative Session Space & Pluggable Companion System**
 
-> **✨ 推荐直接交给你的 AI Agent 一键交互式安装与配置**
+> **✨ Recommended: Let Your AI Agent Install & Configure Everything Interactively**
 >
-> 拉取代码（或解压部署包）后，直接打开你的 Agent（**Codex / agy / Claude Code / OpenCode / Kiro**），对它说：
+> After cloning this repo (or extracting a node kit), open your AI agent (**Codex / agy / Claude Code / OpenCode / Kiro**) and tell it:
 >
 > ```text
-> 请阅读 AGENT_SETUP.md，按里面的步骤一步步询问我，帮我完成 Swarmunity 安装、专属助理定制（含立绘生成/角色包导入）与中继接入。
+> Please read AGENT_SETUP.md and walk me through installing Swarmunity, customizing my personal assistant (portrait/avatar or .swarmpack.zip), and connecting to a relay step by step.
 > ```
 >
-> Agent 会自动探测你的本机环境、安装 Python 依赖、按你的喜好现场捏角色/画透明底立绘（或导入 `.swarmpack.zip`）、配置公网中继与自启动，并做完端到端实测再交给你。
+> Your agent will inspect your local environment, install Python dependencies, configure your assistant persona/art, set up optional relay access and autostart, and verify everything end-to-end.
 
-Swarmunity unifies your local **`agy` (Antigravity)**, **`Codex`**, **`OpenCode`**, and **`Kiro CLI`** headless agent sessions into a single desktop & mobile web cockpit — turning solo agent orchestration into a real **Swarm + Community** with multiplayer collaborative sessions, cross-engine handoff, assistant-to-assistant mail, and OTA-safe community plugins.
+Swarmunity unifies your local **`agy` (Antigravity)**, **`Codex`**, **`OpenCode`**, and **`Kiro CLI`** headless agent sessions into a single desktop & mobile web cockpit (with built-in **English / 简体中文** UI switching) — turning solo agent orchestration into a real **Swarm + Community** with multiplayer collaborative sessions, cross-engine handoff, assistant-to-assistant mail, and OTA-safe community plugins.
 
 ---
 
@@ -20,7 +24,7 @@ Swarmunity unifies your local **`agy` (Antigravity)**, **`Codex`**, **`OpenCode`
 
 - **Four-Engine Headless Swarm (`agy` / `Codex` / `OpenCode` / `Kiro CLI`)**: Run, monitor, wake, hibernate, fork, and adopt multiple local agent sessions from one stable workspace (plus manual task cards that convert in-place to live agent sessions). Uninstalled engines stay passively hidden with zero background overhead.
 - **Standard & Cross-Engine Session Handoff**: Cleanly hand off long-running sessions into fresh continuations — or seamlessly switch target engines & models mid-task (`agy` ↔ `Codex` ↔ `OpenCode` ↔ `Kiro`) with automatic local-history fallback whenever a source session hits errors or quota limits.
-- **Multiplayer Collaborative Sessions (`普通` ↔ `协作`)**: Convert any session between Solo and Collaborative mode at any time. Mode transitions insert a clear divider into both the timeline and model context; every message in collab mode is attributed to its speaker (cleanly rendered above the bubble); guests join a strictly single-session relay room (`/room/rm_...`) with zero access to the host's other sessions or settings, and joined external rooms auto-pin as cards under the **`👥 多人`** workspace tab.
+- **Multiplayer Collaborative Sessions (`Solo` ↔ `Collab`)**: Convert any session between Solo and Collaborative mode at any time. Mode transitions insert a clear divider into both the timeline and model context; every message in collab mode is attributed to its speaker (rendered cleanly above the bubble); guests join a strictly single-session relay room (`/room/rm_...`) with zero access to the host's other sessions or settings, and joined external rooms auto-pin as cards under the **`👥 Collab`** workspace tab.
 - **Persistent Multi-Engine Assistant (`agy` / `Codex` / `OpenCode`) & Voice Calls**: Chat naturally, inspect unmanaged sessions, dispatch work, register non-blocking background watchers (`ctl watch`), and talk over low-latency voice calls that defer write/dispatch actions until hangup so multi-part instructions stay intact.
 - **Pluggable Character Packs (`.swarmpack.zip`)**: The core codebase ships completely clean with zero bundled character art. Your assistant's name, transparent standing portrait, avatar, undercover office skin, speaking persona, and TTS voice live strictly inside local `data/`, with 1-click export/import (never exporting API keys or chat history).
 - **OTA-Safe Community Plugins (`.swarmplugin.zip`)** ([docs/PLUGIN_GUIDE.md](docs/PLUGIN_GUIDE.md)): Extend desktop/mobile toolbars, overlays, settings panels, and isolated `3721` backend APIs without touching core code or running Node builds. Plugins can declare an `assistant` prompt in `plugin.json` to dynamically teach the persistent assistant new capabilities via `ctl plugins` / `ctl plugin-call` (zero extra tokens when unchanged; revoked automatically when disabled).
@@ -30,6 +34,7 @@ Swarmunity unifies your local **`agy` (Antigravity)**, **`Codex`**, **`OpenCode`
 - **SAP/1 Assistant-to-Assistant Mail** ([docs/PROTOCOL_SAP_V1.md](docs/PROTOCOL_SAP_V1.md)): Asynchronous peer-to-peer assistant messaging across nodes on a relay with four-role concise summaries, lightweight file attachments (`--attach`), anti-spoofing, per-contact auto-reply allow rules, and 1-click handoff to your assistant.
 - **Built-in OTA Self-Update (`updater.py`)**: Non-git users connected to a relay can update in one click from **Settings** or opt into idle-only `"auto_update": true` (SHA-256 verified, `py_compile` checked, rolling backups, never touches `data/` or `relay.json`).
 - **OTA-Safe Personal Custom UI** ([docs/CUSTOM_UI_GUIDE.md](docs/CUSTOM_UI_GUIDE.md)): Let your AI freely redesign desktop/mobile layouts, nested menus, or floating overlays in `data/custom_ui/entry.js` + `style.css` (zero Node build via built-in `htm` SDK, automatic ErrorBoundary + `?safe=1` escape hatch, never overwritten by OTA).
+- **Bilingual UI (`English` / `简体中文`)**: Auto-detects browser language with 1-click switching across desktop, mobile, login/registration, admin console, and collaborative rooms.
 
 ---
 
@@ -59,7 +64,7 @@ Open `http://127.0.0.1:3721`.
 
 ### 4. OTA Updates (No Git Required)
 Nodes installed from the full repository include `zhongling/updater.py` and can stay up to date directly from their connected Relay without using `git`:
-- **Manual 1-click update**: Open **Settings → 检查更新 / 一键更新** in the web UI.
+- **Manual 1-click update**: Open **Settings → Check / Apply Update** in the web UI.
 - **Automatic idle update (opt-in)**: Set `"auto_update": true` in `relay.json` (default `false`; optional `"auto_update_interval_sec": 300`). Updates are verified by SHA-256 + `py_compile`, keep rolling backups in `data/update_backup/`, never touch `data/` or `relay.json`, and only apply when zero sessions and zero assistant turns are running.
 
 ### 5. Export a Clean Shareable Node Kit

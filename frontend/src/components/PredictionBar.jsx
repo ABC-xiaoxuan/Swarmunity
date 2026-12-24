@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { useI18n } from "../i18n";
 
 export function PredictionBar({
   prediction,
@@ -10,6 +11,7 @@ export function PredictionBar({
   onDismiss,
   onRefresh,
 }) {
+  const { tr } = useI18n();
   const [idx, setIdx] = useState(0);
   const [expanded, setExpanded] = useState(true);
   const barRef = useRef(null);
@@ -45,14 +47,15 @@ export function PredictionBar({
     return (
       <div className={`pred-bar is-loading ${compact ? "compact" : ""}`}>
         <span className="pred-tag">🔮</span>
-        <span className="muted-sm">正在判断是否需要推进…</span>
+        <span className="muted-sm">{tr("正在判断是否需要推进…", "Checking if a follow-up is needed…")}</span>
       </div>
     );
   }
 
   // Calm "Park / Hold" hint — default expanded with full reason, click outside to auto-collapse
   if (isParkReady) {
-    const parkReason = prediction.park_reason || "当前阶段已收口，继续发消息易造成空转";
+    const parkReason =
+      prediction.park_reason || tr("当前阶段已收口，继续发消息易造成空转", "Current phase looks wrapped up; further prompts may spin idle");
     if (!expanded) {
       return (
         <div ref={barRef} className={`pred-bar is-park is-collapsed ${compact ? "compact" : ""}`}>
@@ -61,24 +64,29 @@ export function PredictionBar({
               type="button"
               className="pred-collapsed-trigger"
               onClick={() => setExpanded(true)}
-              title="展开查看休眠建议与操作"
+              title={tr("展开查看休眠建议与操作", "Expand to view hibernate suggestion & actions")}
             >
-              <span className="pred-park-tag">💤 建议先休眠</span>
+              <span className="pred-park-tag">{tr("💤 建议先休眠", "💤 Suggest Hibernate")}</span>
               <span className="pred-collapsed-preview">{parkReason}</span>
             </button>
             <div className="pred-acts">
               {onParkSession && (
-                <button type="button" className="btn btn-xs btn-ghost" onClick={onParkSession} title="先休眠放一放，随时发消息或点唤醒即可回来">
-                  💤 休眠
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={onParkSession}
+                  title={tr("先休眠放一放，随时发消息或点唤醒即可回来", "Hibernate for now; resume anytime by sending a message or clicking Wake")}
+                >
+                  {tr("💤 休眠", "💤 Hibernate")}
                 </button>
               )}
               <button
                 type="button"
                 className="btn btn-xs btn-ghost"
                 onClick={() => setExpanded(true)}
-                title="展开详情"
+                title={tr("展开详情", "Expand details")}
               >
-                展开 ▴
+                {tr("展开 ▴", "Expand ▴")}
               </button>
             </div>
           </div>
@@ -90,27 +98,37 @@ export function PredictionBar({
       <div ref={barRef} className={`pred-bar is-park ${compact ? "compact" : ""}`}>
         <div className="pred-top">
           <div className="pred-meta">
-            <span className="pred-park-tag">💤 建议先休眠</span>
+            <span className="pred-park-tag">{tr("💤 建议先休眠", "💤 Suggest Hibernate")}</span>
           </div>
           <div className="pred-acts">
             {onParkSession && (
-              <button type="button" className="btn btn-xs btn-accent" onClick={onParkSession} title="先休眠放一放，随时发消息或点唤醒即可回来">
-                💤 休眠
+              <button
+                type="button"
+                className="btn btn-xs btn-accent"
+                onClick={onParkSession}
+                title={tr("先休眠放一放，随时发消息或点唤醒即可回来", "Hibernate for now; resume anytime by sending a message or clicking Wake")}
+              >
+                {tr("💤 休眠", "💤 Hibernate")}
               </button>
             )}
-            <button type="button" className="btn btn-xs btn-ghost" onClick={onRefresh} title="重新评估">
+            <button type="button" className="btn btn-xs btn-ghost" onClick={onRefresh} title={tr("重新评估", "Re-evaluate")}>
               ↻
             </button>
             <button
               type="button"
               className="btn btn-xs btn-ghost"
               onClick={() => setExpanded(false)}
-              title="先收起（保留提示，随时可再展开）"
+              title={tr("先收起（保留提示，随时可再展开）", "Collapse for now (stays available to reopen)")}
             >
-              收起 ▾
+              {tr("收起 ▾", "Collapse ▾")}
             </button>
-            <button type="button" className="btn btn-xs btn-ghost pred-dismiss-btn" onClick={onDismiss} title="不再提示本轮建议">
-              忽略
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost pred-dismiss-btn"
+              onClick={onDismiss}
+              title={tr("不再提示本轮建议", "Dismiss this suggestion")}
+            >
+              {tr("忽略", "Dismiss")}
             </button>
           </div>
         </div>
@@ -131,11 +149,11 @@ export function PredictionBar({
             type="button"
             className="pred-collapsed-trigger"
             onClick={() => setExpanded(true)}
-            title="展开查看完整猜测回复"
+            title={tr("展开查看完整猜测回复", "Expand to view full suggested reply")}
           >
-            <span className="pred-tag">🔮 猜你会说</span>
+            <span className="pred-tag">{tr("🔮 猜你会说", "🔮 Suggested Reply")}</span>
             {suggestions.length > 1 && <span className="pred-count-pill">{suggestions.length}</span>}
-            {prediction.based_on_notes && <span className="pred-note-pill">含笔记</span>}
+            {prediction.based_on_notes && <span className="pred-note-pill">{tr("含笔记", "With Notes")}</span>}
             <span className="pred-collapsed-preview">{cur.text}</span>
           </button>
           <div className="pred-acts">
@@ -143,9 +161,9 @@ export function PredictionBar({
               type="button"
               className="btn btn-xs btn-ghost"
               onClick={() => setExpanded(true)}
-              title="展开猜测回复"
+              title={tr("展开猜测回复", "Expand suggested reply")}
             >
-              展开 ▴
+              {tr("展开 ▴", "Expand ▴")}
             </button>
           </div>
         </div>
@@ -157,8 +175,8 @@ export function PredictionBar({
     <div ref={barRef} className={`pred-bar ${compact ? "compact" : ""}`}>
       <div className="pred-top">
         <div className="pred-meta">
-          <span className="pred-tag">🔮 猜你会说</span>
-          {prediction.based_on_notes && <span className="pred-note-pill">含笔记</span>}
+          <span className="pred-tag">{tr("🔮 猜你会说", "🔮 Suggested Reply")}</span>
+          {prediction.based_on_notes && <span className="pred-note-pill">{tr("含笔记", "With Notes")}</span>}
           <span className="muted-sm">{confPct}%</span>
           {cur.reason && !compact && <span className="pred-reason">· {cur.reason}</span>}
         </div>
@@ -168,38 +186,46 @@ export function PredictionBar({
               type="button"
               className="btn btn-xs btn-ghost"
               onClick={() => setIdx((n) => (n + 1) % suggestions.length)}
-              title="切换另一个预判角度"
+              title={tr("切换另一个预判角度", "Switch to another suggestion")}
             >
-              换一条 ({(idx % suggestions.length) + 1}/{suggestions.length})
+              {tr(
+                `换一条 (${(idx % suggestions.length) + 1}/${suggestions.length})`,
+                `Next (${(idx % suggestions.length) + 1}/${suggestions.length})`
+              )}
             </button>
           )}
-          <button type="button" className="btn btn-xs btn-ghost" onClick={onRefresh} title="结合最新笔记重新预判">
+          <button type="button" className="btn btn-xs btn-ghost" onClick={onRefresh} title={tr("结合最新笔记重新预判", "Re-predict with latest notes")}>
             ↻
           </button>
           <button
             type="button"
             className="btn btn-xs btn-ghost"
             onClick={() => setExpanded(false)}
-            title="先收起不挡字（不会删除，随时可再展开）"
+            title={tr("先收起不挡字（不会删除，随时可再展开）", "Collapse without dismissing (can reopen anytime)")}
           >
-            收起 ▾
+            {tr("收起 ▾", "Collapse ▾")}
           </button>
-          <button type="button" className="btn btn-xs btn-ghost pred-dismiss-btn" onClick={onDismiss} title="无视并删除本轮建议">
-            忽略
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost pred-dismiss-btn"
+            onClick={onDismiss}
+            title={tr("无视并删除本轮建议", "Dismiss and clear this suggestion")}
+          >
+            {tr("忽略", "Dismiss")}
           </button>
         </div>
       </div>
 
       <div className="pred-body">
-        <div className="pred-text" onClick={() => onFill(cur.text)} title="点一下填入输入框">
+        <div className="pred-text" onClick={() => onFill(cur.text)} title={tr("点一下填入输入框", "Click to fill into composer")}>
           {cur.text}
         </div>
         <div className="pred-cta">
           <button type="button" className="btn btn-xs btn-accent" onClick={() => onFill(cur.text)}>
-            填入
+            {tr("填入", "Fill")}
           </button>
           <button type="button" className="btn btn-xs btn-primary" onClick={() => onSendDirect(cur.text)}>
-            ⚡ 直接发
+            {tr("⚡ 直接发", "⚡ Send")}
           </button>
         </div>
       </div>
