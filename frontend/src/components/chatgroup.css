@@ -141,7 +141,35 @@
   padding-bottom: calc(20px + env(safe-area-inset-bottom));
 }
 .cg-detail .cg-section { color: var(--text-muted); font-size: 13px; margin-block: 10px; }
-.cg-person { padding-block: 10px; }
+.cg-person { padding-block: 12px; }
+.cg-person + .cg-person { border-top: 1px solid var(--border); }
+.cg-activity { align-items: stretch; gap: 5px; margin: 7px 0 0 45px; }
+.cg-activity .cg-notice { padding: 9px 10px; border-radius: 7px; gap: 4px; font-size: 12px; }
+.cg-activity .cg-notice .btn { align-self: flex-start; margin-top: 3px; }
+.cg-role, .cg-job {
+  color: var(--indigo);
+  background: var(--indigo-bg);
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 12px;
+}
+.cg-job { color: var(--amber); background: var(--amber-bg); border: 1px solid transparent; }
+.cg-job.is-running { color: var(--jade); background: var(--jade-bg); }
+.cg-job:hover { border-color: currentColor; }
+.cg-activity .cg-patrol {
+  padding: 10px;
+  gap: 3px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-card);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.cg-person .cg-patrol strong { font-size: 13px; }
+.cg-patrol .cg-row { justify-content: space-between; margin-bottom: 3px; }
+.cg-patrol .cg-row span { color: var(--indigo); }
+.cg-patrol [role="status"] { color: var(--text); }
+.cg-patrol .btn { align-self: flex-start; margin-block: 4px; }
 .cg-person strong { font-size: 14px; }
 .cg-person .cg-pill { margin-left: 6px; }
 .cg-presence { color: var(--text-muted); font-size: 11px; margin-left: 8px; white-space: nowrap; }
@@ -159,10 +187,58 @@
   background: var(--bg-subtle);
 }
 .cg-source button[aria-pressed="true"] { color: var(--amber); background: var(--amber-bg); border-color: var(--amber-border); }
-.cg-source button[aria-pressed="true"]::after { content: "✓"; float: right; }
+.cg-source button[aria-pressed="true"]::before { content: "✓"; float: right; }
+.cg-source button small { margin-top: 3px; }
 .cg-detach { margin: 6px 0 0 45px; }
 .cg-check { display: flex; align-items: start; gap: 6px; }
-.cg-check input { accent-color: var(--amber); }
+.cg-check input { accent-color: var(--amber); width: 16px; height: 16px; flex: none; margin: 1px 0; }
+.cg-permissions { gap: 4px; border-top: 1px solid var(--border); padding-top: 11px; }
+.cg-permissions .cg-check { font-weight: 600; color: var(--text); }
+.cg-permissions small { margin-left: 22px; }
+.cg-permissions small + label { margin-top: 7px; }
+.cg-policy { scrollbar-gutter: stable; }
+.cg-policy header small { margin-top: 3px; }
+.cg-policy .cg-engines { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.cg-policy .cg-engines button { font-size: 13px; }
+.cg-policy .cg-fields { gap: 11px; }
+.cg-policy .cg-fields small { line-height: 1.6; }
+.cg-app .cg-policy.cg-approval { font-size: 13px; }
+.cg-approval .cg-row > select { width: 46%; min-width: 0; }
+.cg-approval .cg-candidates { margin: 0; }
+.cg-approval .cg-check { align-items: center; }
+.cg-app .cg-approval .cg-fields select { max-width: 100%; }
+.cg-approval code { display: block; margin-top: 5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cg-approval footer .btn-primary { margin-left: auto; }
+.cg-approval-history { max-height: 25dvh; overflow-y: auto; }
+.cg-approval-history > div { border-top: 1px solid var(--border); margin-top: 5px; }
+.cg-approval-history .cg-pill { margin-left: 5px; }
+.cg-approval-history summary { color: var(--indigo); }
+.cg-app .cg-activity .cg-online, .cg-app .cg-approval .cg-online { color: var(--jade); }
+.cg-policy .cg-limits { background: var(--bg-subtle); border-radius: 9px; padding: 12px; gap: 8px; }
+.cg-policy .cg-patrol-settings { gap: 7px; padding: 12px; background: var(--indigo-bg); border-radius: 9px; }
+.cg-policy .cg-patrol-settings .cg-check { color: var(--text); font-weight: 600; }
+.cg-policy .cg-patrol-settings .cg-row { justify-content: space-between; }
+.cg-policy .cg-patrol-settings input[type="number"] { width: 6em; }
+.cg-policy input[type="number"] {
+  display: block;
+  margin-top: 3px;
+  width: 100%;
+  min-width: 0;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  border-radius: 7px;
+  padding: 7px 9px;
+  font: inherit;
+}
+.cg-policy footer {
+  position: sticky;
+  bottom: -20px;
+  background: var(--bg-card);
+  padding-block: 12px 20px;
+  border-top: 1px solid var(--border);
+  margin-bottom: -20px;
+}
 .cg-candidates { max-height: 24dvh; overflow-y: auto; margin-top: 8px; }
 .cg-candidates label { border-bottom: 1px solid var(--border); padding-block: 9px; }
 .cg-candidates input { margin: 2px 3px 0; width: 16px; height: 16px; flex: none; }
@@ -230,6 +306,17 @@
 .cg-delivery.is-done, .cg-delivery.is-running { --accent: var(--jade); }
 .cg-delivery.is-expired, .cg-delivery.is-stopped { --accent: var(--text-muted); }
 .cg-delivery.is-failed { --accent: var(--coral); }
+.cg-delivery .cg-dev { color: var(--coral); background: var(--coral-bg); }
+.cg-dev-check {
+  gap: 7px;
+  border: 1px solid var(--coral-border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  padding: 12px;
+}
+.cg-dev-check strong { font-size: 13px; color: var(--text); }
+.cg-dev-check code, .cg-dev-check .cg-text { white-space: pre-wrap; max-height: 200px; overflow: auto; }
+.cg-dev-check code { display: block; color: var(--text); }
 .cg-status { color: var(--accent, var(--amber)); }
 .cg-latest { align-self: center; color: var(--amber); }
 .cg-compose {
@@ -294,7 +381,11 @@
   .cg-show-panel .cg-conversation { display: none; }
   .cg-message { padding: 10px 12px; gap: 9px; }
   .cg-avatar { width: 30px; height: 30px; }
-  .cg-detach { margin-left: 39px; }
+  .cg-detach, .cg-activity { margin-left: 39px; }
+  .cg-policy footer { bottom: -14px; margin-bottom: -14px; padding-bottom: 14px; }
+  .cg-policy input[type="number"] { font-size: 16px; }
+  .cg-policy .cg-check, .cg-job { min-height: 32px; align-items: center; }
+  .cg-policy .cg-engines button { min-height: 40px; }
   .cg-tools button { padding-block: 7px; }
   .cg-compose { margin: 4px 8px calc(8px + env(safe-area-inset-bottom)); padding: 8px 10px; }
   .cg-app :is(input[type="text"],select,textarea) { font-size: 16px; }

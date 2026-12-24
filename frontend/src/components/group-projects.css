@@ -52,7 +52,7 @@
 .cg-filters { gap: 7px; }
 .cg-filters input { max-width: 330px; }
 .cg-filters select { width: auto; }
-.cg-quick { max-width: 820px; }
+.cg-quick { max-width: 820px; gap: 5px; }
 .cg-board {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -149,7 +149,7 @@
   .cg-project-head select { min-width: 110px; }
   .cg-filters { flex-wrap: wrap; }
   .cg-filters input[type="text"] { min-width: 100px; }
-  .cg-quick { gap: 5px; }
+  .cg-quick .cg-row { gap: 5px; }
   .cg-quick .btn { font-size: 13px; padding-inline: 10px; }
   .cg-filters button, .cg-stats button { min-height: 36px; padding: 6px 9px; }
   .cg-lane h2 { padding-block: 6px 0; }
