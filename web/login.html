@@ -418,7 +418,7 @@
         try { localStorage.setItem("zl_last_node_id", node_id); } catch (_) {}
         if (nextParam === "admin") {
           location.href = "./admin";
-        } else if (/^room\/rm_[a-f0-9]{12,40}$/.test(nextParam)) {
+        } else if (/^room\/(?:rm_[a-f0-9]{12,40}|cg_[a-f0-9]{24})$/.test(nextParam)) {
           location.href = `./${nextParam}`;
         } else {
           location.href = "./";

@@ -2,6 +2,7 @@
 data/
 relay.json
 relay_server.json
+relay_chatgroups.sqlite3*
 release_info.json
 publish.local.json
 AGENTS.local.md
