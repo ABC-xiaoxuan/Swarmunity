@@ -159,20 +159,32 @@ def _upload_to_vps(
 
         extra_relay_cmd = ""
         if also_sync_relay:
+            # Keep the relay, its room ledger, login/admin/collab pages in sync.
+            relay_files = (
+                "zhongling/chatgroup_common.py",
+                "zhongling/chatgroup_projects.py",
+                "zhongling/chatgroup.py",
+                "web/login.html",
+                "web/collab_room.html",
+                "web/relay_admin.html",
+                "zhongling/relay.py",
+            )
             r2 = subprocess.run(
-                ["scp", *ssh_opts, "-P", str(port), str(ROOT / "zhongling" / "relay.py"), f"{user}@{host}:/tmp/relay.py"],
+                ["scp", *ssh_opts, "-P", str(port), *(str(ROOT / p) for p in relay_files), f"{user}@{host}:/tmp/"],
                 capture_output=True,
                 text=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if r2.returncode != 0:
-                raise RuntimeError(f"scp relay.py 失败：{r2.stderr or r2.stdout}")
-            extra_relay_cmd = (
-                "sudo cp /tmp/relay.py /opt/zhongling/zhongling/relay.py\n"
-                "sudo chown root:root /opt/zhongling/zhongling/relay.py\n"
-                "sudo chmod 644 /opt/zhongling/zhongling/relay.py\n"
-                "rm -f /tmp/relay.py\n"
-                "sudo systemctl restart zhongling-relay\n"
-            )
+                raise RuntimeError(f"scp 中继文件失败：{r2.stderr or r2.stdout}")
+            for rel in relay_files:
+                name = Path(rel).name
+                extra_relay_cmd += (
+                    f"sudo install -m 644 /tmp/{name} /opt/zhongling/{rel}\n"
+                    f"if id zhongling >/dev/null 2>&1; then sudo chown zhongling:zhongling /opt/zhongling/{rel}; fi\n"
+                    f"rm -f /tmp/{name}\n"
+                )
+            extra_relay_cmd += "sudo systemctl restart zhongling-relay\n"
 
         remote_bash = f"""set -e
 sudo mkdir -p {releases_dir}
@@ -202,7 +214,7 @@ def main() -> None:
     parser.add_argument("--version", default="", help="版本号（默认 YYYY.MM.DD-HHMM）")
     parser.add_argument("--notes", default="", help="本次更新简述")
     parser.add_argument("--build", action="store_true", help="发布前先执行 npm run build")
-    parser.add_argument("--sync-relay", action="store_true", help="顺带同步 zhongling/relay.py 并重启中继")
+    parser.add_argument("--sync-relay", action="store_true", help="顺带同步中继、群聊模块和登录页并重启中继")
     parser.add_argument("--host", default=os.environ.get("SWARMUNITY_VPS_HOST") or cfg.get("vps_host", ""))
     parser.add_argument("--user", default=os.environ.get("SWARMUNITY_VPS_USER") or cfg.get("vps_user", ""))
     parser.add_argument("--port", type=int, default=int(os.environ.get("SWARMUNITY_VPS_PORT") or cfg.get("vps_port") or 22))

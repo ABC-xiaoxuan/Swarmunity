@@ -33,6 +33,7 @@ from .config import (
     image_ext_for_mime,
     sniff_image_mime,
 )
+from .group_turns import GroupTurn, GroupTurnRequest, WorkerBusy
 from .models import ChatMessage, DiscoveredSession, ManagedRecord, SwarmWorkerState
 from .store import ManagedStore
 
@@ -1064,6 +1065,7 @@ class _WorkerRuntime:
         self._transcript_sig: tuple[int, int] = _transcript_signature(session_id) if self.engine == "agy" else (0, 0)
         self.streaming_message: ChatMessage | None = None
         self._in_prompt_turn: bool = False
+        self.group_turn: GroupTurn | None = None
         self._replaying_history: bool = False
         self._replay_messages: list[ChatMessage] = []
         self._replay_last_user_msg_id: str = ""
@@ -1365,14 +1367,30 @@ class SwarmManager:
             proc.stdin.write(line)
             proc.stdin.flush()
 
-    def _rpc_call(self, method: str, params: dict[str, Any], timeout: float | None = 30.0) -> dict[str, Any]:
+    def _rpc_call(
+        self, method: str, params: dict[str, Any], timeout: float | None = 30.0,
+        *, group_turn: GroupTurn | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             rpc_id = self._next_rpc_id
             self._next_rpc_id += 1
             fut: Future[dict[str, Any]] = Future()
             self._pending_rpc[rpc_id] = fut
         try:
-            self._send_json({"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params})
+            payload = {"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params}
+            if group_turn:
+                # ACP cancellation addresses the session. Synchronize the write
+                # with cancellation so it cannot arrive before the prompt.
+                with self._lock:
+                    worker = self._workers.get(params["sessionId"])
+                    if not worker or worker.group_turn is not group_turn:
+                        raise ValueError("群聊轮次已结束")
+                    if group_turn.state == "cancelled":
+                        return {"stopReason": "cancelled"}
+                    self._send_json(payload)
+                    group_turn.sent = True
+            else:
+                self._send_json(payload)
             return fut.result(timeout=timeout)
         finally:
             with self._lock:
@@ -1460,7 +1478,7 @@ class SwarmManager:
 
             with self._lock:
                 w = self._workers.get(sid)
-                auto_approve = w.auto_approve if w else True
+                auto_approve = (w.auto_approve and not w.group_turn) if w else True
 
             if auto_approve:
                 chosen = self._pick_allow_option(options)
@@ -1754,6 +1772,17 @@ class SwarmManager:
             meta_kiro = (upd.get("_meta") or {}).get("kiro") if isinstance(upd.get("_meta"), dict) else None
             if not isinstance(meta_kiro, dict):
                 meta_kiro = {}
+
+            # Reconnect can replay old messages. Collect only live assistant
+            # chunks after our prompt write and discard pre-tool commentary.
+            group = w.group_turn
+            if group and group.sent and group.state == "running" and not replaying and not meta_kiro.get("replay"):
+                if utype == "tool_call":
+                    group.text = ""
+                elif utype == "agent_message_chunk":
+                    content = upd.get("content")
+                    if isinstance(content, dict) and isinstance(content.get("text"), str):
+                        group.text = (group.text + content["text"])[:32000]
 
             # Receiving a live ACP session/update proves the worker is alive & connected:
             # synchronize connection & recover stale hibernated/error state immediately.
@@ -2319,6 +2348,8 @@ class SwarmManager:
         idea_id: str | None = None,
         auto_approve: bool | None = None,
         images: list[dict[str, str]] | None = None,
+        *,
+        group_turn: GroupTurn | None = None,
     ) -> SwarmWorkerState:
         clean_prompt = (prompt or "").strip()
         ui_images, acp_image_blocks = self._save_uploaded_images(images or [])
@@ -2335,13 +2366,16 @@ class SwarmManager:
             prompt_blocks.append({"type": "text", "text": clean_prompt})
         prompt_blocks.extend(acp_image_blocks)
 
+        if group_turn and (group_turn.engine != self.engine or rec.source_type != group_turn.engine):
+            raise ValueError("群聊授权的引擎已变更")
         with self._lock:
             w = self._workers.get(session_id)
             if w is None:
                 w = _WorkerRuntime(session_id, rec.cwd, rec)
                 self._workers[session_id] = w
-            if w.status == "running":
-                raise ValueError("当前轮次还在执行中，请等它说完或先点「打断」")
+            if w.status in ("running", "waiting_permission") or w.group_turn or (group_turn and w._in_prompt_turn):
+                raise WorkerBusy("当前轮次还在执行中，请等它说完或先点「打断」")
+            w.group_turn = group_turn
             if auto_approve is not None:
                 w.auto_approve = auto_approve
             needs_wake = not (w.connected and self.is_alive())
@@ -2369,19 +2403,20 @@ class SwarmManager:
 
         if idea_id:
             self._store.update_idea(session_id, idea_id, status="sent")
-        self._store.patch_record(
-            session_id,
-            {
-                "mode": mode or w.mode,
-                "model": model or w.model,
-                "auto_approve": w.auto_approve,
-            },
-        )
+        if not group_turn:
+            self._store.patch_record(
+                session_id,
+                {
+                    "mode": mode or w.mode,
+                    "model": model or w.model,
+                    "auto_approve": w.auto_approve,
+                },
+            )
         self._notify(force=True)
 
         threading.Thread(
             target=self._run_prompt_turn,
-            args=(session_id, prompt_blocks, mode, model),
+            args=(session_id, prompt_blocks, mode, model, group_turn),
             daemon=True,
         ).start()
         return st
@@ -2392,6 +2427,7 @@ class SwarmManager:
         prompt_blocks: list[dict[str, Any]],
         mode: str | None,
         model: str | None,
+        group_turn: GroupTurn | None = None,
     ) -> None:
         with self._lock:
             w0 = self._workers.get(session_id)
@@ -2404,12 +2440,16 @@ class SwarmManager:
             if needs_wake:
                 w = self._ensure_worker_connected(session_id)
                 with self._lock:
+                    if w.group_turn is not group_turn:
+                        return
                     w.connected = True
                     w.status = "running"
                     w.last_error = None
                     w.status_detail = "已唤醒，正在思考…"
                 self._notify(force=True)
             if w is None:
+                if group_turn:
+                    group_turn.finish("failed")
                 return
             self._apply_mode_model_if_needed(w, mode, model)
             try:
@@ -2420,8 +2460,13 @@ class SwarmManager:
                         "prompt": prompt_blocks,
                     },
                     timeout=None,
+                    **({"group_turn": group_turn} if group_turn else {}),
                 )
             except Exception as first_exc:
+                # A disconnect may be a lost acknowledgement. Room dispatch
+                # must not retry an externally assigned prompt implicitly.
+                if group_turn:
+                    raise
                 # Auto-recover on cold-start hiccup, stale ACP session ("Session not found"),
                 # or transient network/API EOF before any assistant output has been emitted.
                 with self._lock:
@@ -2461,13 +2506,21 @@ class SwarmManager:
                     )
                 else:
                     raise
-            stop_reason = str(res.get("stopReason") or "end_turn")
+            stop_reason = str(res.get("stopReason") or ("unknown" if group_turn else "end_turn"))
             should_auto_next = False
             alert_title = ""
             alert_reason = ""
 
             with self._lock:
                 w = self._workers.get(session_id)
+                if group_turn:
+                    if not w or w.group_turn is not group_turn:
+                        group_turn.finish("unknown")
+                        return
+                    outcome = {"end_turn": "done", "cancelled": "cancelled"}.get(stop_reason, "failed")
+                    group_turn.finish(outcome, group_turn.text)
+                    w.group_turn = None
+                    w.pending_permission = None
                 if w:
                     w.connected = True
                     w.turn_count += 1
@@ -2515,6 +2568,12 @@ class SwarmManager:
             self._store.revert_ready_ideas_to_draft(session_id)
             with self._lock:
                 w = self._workers.get(session_id)
+                if group_turn:
+                    if not w or w.group_turn is not group_turn:
+                        group_turn.finish("unknown")
+                        return
+                    group_turn.finish("unknown" if group_turn.sent else "failed")
+                    w.group_turn = None
                 if w:
                     if w.streaming_message is not None:
                         w.streaming_message.streaming = False
@@ -2542,6 +2601,23 @@ class SwarmManager:
                 if w_end is not None:
                     w_end._in_prompt_turn = False
 
+    def control_group_turn(self, group: GroupTurn, req: GroupTurnRequest) -> str:
+        if req.op == "steer":
+            return "unsupported"
+        with self._lock:
+            worker = self._workers.get(req.work_id)
+            if not worker or worker.group_turn is not group:
+                return "cancelled"
+            if not group.sent:
+                group.finish("cancelled")
+                return "cancelled"
+            try:
+                self._rpc_notify("session/cancel", {"sessionId": req.work_id})
+            except Exception:
+                return "unknown"
+            group.finish("cancelled")
+            return "cancelled"
+
     def cancel_worker(self, session_id: str) -> bool:
         with self._lock:
             w = self._workers.get(session_id)
@@ -2557,6 +2633,9 @@ class SwarmManager:
             w = self._workers.get(session_id)
             if not w:
                 return False
+            if w.group_turn:
+                w.group_turn.finish("unknown")
+                w.group_turn = None
             was_connected = w.connected
         if was_connected and self.is_alive():
             try:

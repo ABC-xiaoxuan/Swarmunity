@@ -904,6 +904,9 @@ export function DesktopApp({
                 <button type="button" className="btn btn-accent btn-lg" onClick={() => onOpenNewModal("adopt")}>
                   📂 {tr("继续历史对话", "Adopt Existing")}
                 </button>
+                <a className="btn btn-ghost btn-lg" href={appUrl("?chatgroup=")}>
+                  🏛️ {tr("多 Agent 群聊", "Multi-Agent Rooms")}
+                </a>
               </div>
             </section>
           ) : (
@@ -950,6 +953,11 @@ export function DesktopApp({
 
               {/* Project Pills */}
               <div className="project-pills">
+                {activeTab === "collab" && (
+                  <a className="btn btn-accent btn-sm" href={appUrl("?chatgroup=")}>
+                    🏛️ {tr("多 Agent 群聊 · 创建或加入", "Multi-Agent Rooms · Create / Join")}
+                  </a>
+                )}
                 {["__ALL__", ...(snapshot?.projects || [])].map((p) => (
                   <button
                     key={p}

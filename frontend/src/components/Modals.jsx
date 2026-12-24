@@ -2238,6 +2238,20 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
             </div>
           )}
 
+          {!isCollab && item.source_type !== "manual" && (
+            <div className="card-block" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <a className="btn btn-accent btn-sm" style={{ alignSelf: "flex-start" }} href={appUrl(`?chatgroup=#work=${encodeURIComponent(item.work_id)}`)}>
+                🏛️ {tr("将此 Agent 接入多 Agent 群聊", "Attach Agent to Multi-Agent Room")}
+              </a>
+              <p className="muted-sm" style={{ margin: 0 }}>
+                {tr(
+                  "选择房间后单独授权。原会话保持私有，群成员只能看到发到群里的内容。",
+                  "Choose a room and authorize explicitly. Your private transcript stays local; members only see what you publish."
+                )}
+              </p>
+            </div>
+          )}
+
           {isCollab && collabInfo?.relay_error && (
             <div className="muted-sm" style={{ color: "var(--coral)", fontSize: 12 }}>
               ⚠ {collabInfo.relay_error}

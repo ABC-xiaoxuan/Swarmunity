@@ -51,6 +51,7 @@ from .a2a_proto import (
     sanitize_attachment_filename,
 )
 from .config import BASE_DIR, WEB_DIR
+from .chatgroup import ChatgroupStore, TOKEN as GROUP_TOKEN
 
 
 class LoginReq(BaseModel):
@@ -356,6 +357,7 @@ class _RelayState:
         self._load_a2a_attachments()
         self._load_registration_store()
         self._load_collab_rooms()
+        self.chatgroups = ChatgroupStore(self.collab_rooms_path.with_name("relay_chatgroups.sqlite3"))
 
     def _load_a2a_mailbox(self) -> None:
         with self._a2a_lock:
@@ -1833,7 +1835,7 @@ async def login_page(request: Request):
         nxt = (request.query_params.get("next") or "").strip()
         if nxt == "admin":
             return RedirectResponse(url=f"{_url_prefix(request)}/admin", status_code=302)
-        if nxt.startswith("room/") and _ROOM_TOKEN_RE.match(nxt[5:]):
+        if nxt.startswith("room/") and (_ROOM_TOKEN_RE.fullmatch(nxt[5:]) or GROUP_TOKEN.fullmatch(nxt[5:])):
             return RedirectResponse(url=f"{_url_prefix(request)}/{nxt}", status_code=302)
         return RedirectResponse(url=f"{_url_prefix(request)}/", status_code=302)
     login_file = WEB_DIR / "login.html"
@@ -2175,14 +2177,25 @@ async def api_relay_collab_remove_joined(token: str, request: Request):
     return {"ok": True, "removed": removed}
 
 
+@app.post("/relay/chatgroup")
+def relay_chatgroup(body: dict, request: Request):
+    # No browser-supplied author or work_id. Node BFFs authenticate like A2A.
+    return relay_state.chatgroups.execute(_require_a2a_node(request), body)
+
+
 @app.get("/room/{token}")
 async def collab_room_page(token: str, request: Request):
     clean_tok = token.strip().lower()
-    if not _ROOM_TOKEN_RE.match(clean_tok):
+    group = GROUP_TOKEN.fullmatch(clean_tok)
+    if not group and not _ROOM_TOKEN_RE.match(clean_tok):
         raise HTTPException(status_code=404, detail="无效的协作房间链接")
     nid = _get_authed_node(request)
     if not nid:
         return RedirectResponse(url=f"{_url_prefix(request)}/login?next=room/{clean_tok}", status_code=302)
+    if group:
+        # Use the visitor's own node shell and picker. Never proxy to the host's session.
+        await asyncio.to_thread(relay_state.chatgroups.execute, nid, {"op": "state", "room": clean_tok})
+        return RedirectResponse(url=f"{_url_prefix(request)}/?chatgroup={clean_tok}", status_code=302)
     room = relay_state.get_collab_room(clean_tok)
     if room is None:
         return HTMLResponse(

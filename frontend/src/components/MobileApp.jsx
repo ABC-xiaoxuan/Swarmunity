@@ -1411,6 +1411,11 @@ export function MobileApp({
 
       {/* Unified Clean Inbox List (zero duplicate cards!) */}
       <div className="m-inbox-list">
+        {filterTab === "collab" && (
+          <a className="btn btn-accent" style={{ marginBottom: 8, justifyContent: "center" }} href={appUrl("?chatgroup=")}>
+            🏛️ {tr("多 Agent 群聊 · 创建或加入", "Multi-Agent Rooms · Create / Join")}
+          </a>
+        )}
         {visibleExternalCollab.map((rm) => (
               <div
                 key={`m-ext-collab-${rm.token}`}
