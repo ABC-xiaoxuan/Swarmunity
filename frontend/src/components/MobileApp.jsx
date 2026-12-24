@@ -86,8 +86,10 @@ export function MobileApp({
   onOpenHandoff,
   collabMap,
   joinedCollabRooms = [],
+  chatgroupRooms = [],
   onOpenCollab,
   onOpenJoinedCollab,
+  onOpenChatgroupRoom,
   onRemoveJoinedCollab,
   onRemoveManaged,
   onDeletePermanent,
@@ -270,8 +272,8 @@ export function MobileApp({
     const localCollab = visiblePool.filter(
       (i) => !isHibernatedItem(i) && collabMap?.[i.work_id]?.mode === "collab"
     ).length;
-    return localCollab + (joinedCollabRooms || []).length;
-  }, [visiblePool, collabMap, joinedCollabRooms]);
+    return localCollab + (joinedCollabRooms || []).length + (chatgroupRooms || []).length;
+  }, [visiblePool, collabMap, joinedCollabRooms, chatgroupRooms]);
 
   const visibleExternalCollab = useMemo(() => {
     if (filterTab !== "all" && filterTab !== "collab") return [];
@@ -284,6 +286,19 @@ export function MobileApp({
       );
     });
   }, [filterTab, search, joinedCollabRooms]);
+
+  const visibleChatgroupRooms = useMemo(() => {
+    if (filterTab !== "all" && filterTab !== "collab") return [];
+    const q = (search || "").trim().toLowerCase();
+    return (chatgroupRooms || []).filter((rm) => {
+      if (!q) return true;
+      return (
+        String(rm.title || "").toLowerCase().includes(q) ||
+        String(rm.host_node_id || "").toLowerCase().includes(q) ||
+        String(rm.token || "").toLowerCase().includes(q)
+      );
+    });
+  }, [filterTab, search, chatgroupRooms]);
 
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -1411,11 +1426,24 @@ export function MobileApp({
 
       {/* Unified Clean Inbox List (zero duplicate cards!) */}
       <div className="m-inbox-list">
-        {filterTab === "collab" && (
-          <a className="btn btn-accent" style={{ marginBottom: 8, justifyContent: "center" }} href={appUrl("?chatgroup=")}>
-            🏛️ {tr("多 Agent 群聊 · 创建或加入", "Multi-Agent Rooms · Create / Join")}
-          </a>
-        )}
+        {visibleChatgroupRooms.map((rm) => (
+          <div
+            key={`m-chatgroup-${rm.token}`}
+            className="m-inbox-row is-external-collab"
+            onClick={() => onOpenChatgroupRoom?.(rm)}
+          >
+            <div className="m-inbox-top">
+              <span className="m-inbox-title">👥 {rm.title || rm.token}</span>
+            </div>
+            <div className="m-inbox-meta">
+              <span className="m-eng-tag collab">{tr("多人群聊", "Group Room")}</span>
+              <span className="m-proj-name">{tr(`房主：${rm.host_node_id}`, `Host: ${rm.host_node_id}`)}</span>
+            </div>
+            <div className="m-inbox-snip">
+              {tr("多 Agent × 多人群聊室 · 点击直接进入房间", "Multi-Agent group room · Tap to enter")}
+            </div>
+          </div>
+        ))}
         {visibleExternalCollab.map((rm) => (
               <div
                 key={`m-ext-collab-${rm.token}`}
@@ -1447,7 +1475,7 @@ export function MobileApp({
                 </div>
               </div>
             ))}
-        {items.length === 0 && visibleExternalCollab.length === 0 ? (
+        {items.length === 0 && visibleExternalCollab.length === 0 && visibleChatgroupRooms.length === 0 ? (
           <div className="m-empty-box">
             <img src={brand.avatar} alt={brand.name} className="empty-avatar" />
             <h3>{tr(`${brand.name}已就位`, `${brand.name} Ready`)}</h3>
@@ -1456,7 +1484,7 @@ export function MobileApp({
               ✨ {tr("新建对话", "New Session")}
             </button>
           </div>
-        ) : filteredItems.length === 0 && visibleExternalCollab.length === 0 ? (
+        ) : filteredItems.length === 0 && visibleExternalCollab.length === 0 && visibleChatgroupRooms.length === 0 ? (
           <div className="empty-state" style={{ margin: 16 }}>
             {filterTab === "attention" ? tr("✨ 当前没有等待你输入的会话", "✨ No sessions waiting for you") : tr("当前筛选下没有会话", "No sessions match this filter")}
           </div>

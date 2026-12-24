@@ -319,8 +319,8 @@ export default function Chatgroup({ initialRoom }) {
   return (
     <div className="cg-app">
       <div className="cg-top cg-row">
-        <a className="cg-back" href={appUrl(room || initialRoom ? "?chatgroup=" : "/")}>
-          ← {room || initialRoom ? "全部房间" : "指挥台"}
+        <a className="cg-back" href={appUrl("/")}>
+          ← 指挥台
         </a>
         <span className="cg-grow">Swarmunity <b> / 群聊</b></span>
         <span className="cg-node">{room?.node_id || index?.node_id}</span>

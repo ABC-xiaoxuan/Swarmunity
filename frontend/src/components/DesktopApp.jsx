@@ -245,8 +245,10 @@ export function DesktopApp({
   onOpenHandoff,
   collabMap,
   joinedCollabRooms = [],
+  chatgroupRooms = [],
   onOpenCollab,
   onOpenJoinedCollab,
+  onOpenChatgroupRoom,
   onRemoveJoinedCollab,
   onRemoveManaged,
   onDeletePermanent,
@@ -444,8 +446,8 @@ export function DesktopApp({
     const localCollab = visiblePool.filter(
       (i) => !isHibernatedItem(i) && collabMap?.[i.work_id]?.mode === "collab"
     ).length;
-    return localCollab + (joinedCollabRooms || []).length;
-  }, [visiblePool, collabMap, joinedCollabRooms]);
+    return localCollab + (joinedCollabRooms || []).length + (chatgroupRooms || []).length;
+  }, [visiblePool, collabMap, joinedCollabRooms, chatgroupRooms]);
 
   const visibleExternalCollab = useMemo(() => {
     if (!(activeTab === "all" || activeTab === "active" || activeTab === "collab")) return [];
@@ -459,6 +461,20 @@ export function DesktopApp({
       );
     });
   }, [activeTab, selectedProject, search, joinedCollabRooms]);
+
+  const visibleChatgroupRooms = useMemo(() => {
+    if (!(activeTab === "all" || activeTab === "active" || activeTab === "collab")) return [];
+    if (selectedProject !== "__ALL__" && activeTab !== "collab") return [];
+    const q = search.trim().toLowerCase();
+    return (chatgroupRooms || []).filter((rm) => {
+      if (!q) return true;
+      return (
+        String(rm.title || "").toLowerCase().includes(q) ||
+        String(rm.host_node_id || "").toLowerCase().includes(q) ||
+        String(rm.token || "").toLowerCase().includes(q)
+      );
+    });
+  }, [activeTab, selectedProject, search, chatgroupRooms]);
 
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -882,7 +898,7 @@ export function DesktopApp({
             onDeleteItem={onDeleteRadarItem}
           />
 
-          {items.length === 0 ? (
+          {items.length === 0 && joinedCollabRooms.length === 0 && chatgroupRooms.length === 0 ? (
             <section className="empty-hero">
               <img src={brand.avatar} alt={brand.name} className="empty-avatar" />
               <h1>{tr(`${brand.name}已就位`, `${brand.name} Ready`)}</h1>
@@ -904,9 +920,6 @@ export function DesktopApp({
                 <button type="button" className="btn btn-accent btn-lg" onClick={() => onOpenNewModal("adopt")}>
                   📂 {tr("继续历史对话", "Adopt Existing")}
                 </button>
-                <a className="btn btn-ghost btn-lg" href={appUrl("?chatgroup=")}>
-                  🏛️ {tr("多 Agent 群聊", "Multi-Agent Rooms")}
-                </a>
               </div>
             </section>
           ) : (
@@ -953,11 +966,6 @@ export function DesktopApp({
 
               {/* Project Pills */}
               <div className="project-pills">
-                {activeTab === "collab" && (
-                  <a className="btn btn-accent btn-sm" href={appUrl("?chatgroup=")}>
-                    🏛️ {tr("多 Agent 群聊 · 创建或加入", "Multi-Agent Rooms · Create / Join")}
-                  </a>
-                )}
                 {["__ALL__", ...(snapshot?.projects || [])].map((p) => (
                   <button
                     key={p}
@@ -972,6 +980,27 @@ export function DesktopApp({
 
               {/* Stable-Ordered Work Cards Grid */}
               <section className="work-grid">
+                {visibleChatgroupRooms.map((rm) => (
+                  <article
+                    key={`chatgroup-${rm.token}`}
+                    className="work-card is-external-collab"
+                    onClick={() => onOpenChatgroupRoom?.(rm)}
+                  >
+                    <div className="work-card-head">
+                      <div className="card-title-row">
+                        <span className="state-dot running" />
+                        <h3 className="card-title">{rm.title || rm.token}</h3>
+                      </div>
+                    </div>
+                    <div className="card-meta-tags">
+                      <span className="tag-chip collab-chip">👥 {tr("多人群聊", "Group Room")}</span>
+                      <span className="tag-chip">{tr(`房主：${rm.host_node_id}`, `Host: ${rm.host_node_id}`)}</span>
+                    </div>
+                    <div className="card-snippet">
+                      {tr("多 Agent × 多人群聊室 · 点击直接进入房间", "Multi-Agent group room · Click to enter")}
+                    </div>
+                  </article>
+                ))}
                 {visibleExternalCollab.map((rm) => (
                       <article
                         key={`ext-collab-${rm.token}`}
@@ -1013,7 +1042,7 @@ export function DesktopApp({
                         </div>
                       </article>
                     ))}
-                {filteredItems.length === 0 && visibleExternalCollab.length === 0 ? (
+                {filteredItems.length === 0 && visibleExternalCollab.length === 0 && visibleChatgroupRooms.length === 0 ? (
                   <div className="empty-state">{tr("当前筛选下没有会话。", "No sessions match this filter.")}</div>
                 ) : (
                   filteredItems.map((it) => (

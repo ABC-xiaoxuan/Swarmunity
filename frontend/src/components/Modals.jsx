@@ -10,6 +10,7 @@ export function NewSessionModal({
   initialTab = "fresh",
   prefill = null,
   snapshot,
+  chatgroupLocalOnly = false,
   onClose,
   onCreated,
   onOpenExisting,
@@ -54,6 +55,12 @@ export function NewSessionModal({
   const [previewData, setPreviewData] = useState(null);
   const [previewLoading, setPreviewLoading] = useState(false);
 
+  // Multi-agent group room create / join tab
+  const [groupTitle, setGroupTitle] = useState("");
+  const [groupAllowed, setGroupAllowed] = useState("");
+  const [groupJoinLink, setGroupJoinLink] = useState("");
+  const [groupBusy, setGroupBusy] = useState(false);
+
   useEffect(() => {
     if (!open) return;
     setTab(initialTab);
@@ -64,6 +71,10 @@ export function NewSessionModal({
     setProbedOcModels([]);
     setLoadingOcModels(false);
     ocProbedOnceRef.current = false;
+    setGroupTitle("");
+    setGroupAllowed("");
+    setGroupJoinLink("");
+    setGroupBusy(false);
     // Silently preload home dir & recent folders so cwd is optional (never blocks non-technical users)
     api("/api/fs/dirs")
       .then((d) => setDirData((prev) => (prev.current ? prev : d)))
@@ -323,6 +334,9 @@ export function NewSessionModal({
           </button>
           <button type="button" className={`mtab ${tab === "adopt" ? "active" : ""}`} onClick={() => setTab("adopt")}>
             {tr("📂 继续历史对话", "📂 Resume Existing")}
+          </button>
+          <button type="button" className={`mtab ${tab === "group" ? "active" : ""}`} onClick={() => setTab("group")}>
+            {tr("👥 多人群聊", "👥 Group Room")}
           </button>
         </div>
 
@@ -641,6 +655,99 @@ export function NewSessionModal({
               </button>
             </div>
           </form>
+        ) : tab === "group" ? (
+          <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <form
+              style={{ display: "flex", flexDirection: "column", gap: 8 }}
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const name = groupTitle.trim();
+                if (!name || groupBusy) return;
+                setGroupBusy(true);
+                try {
+                  const allowed_nodes = [...new Set(groupAllowed.split(/[,，\s]+/).filter(Boolean))];
+                  const client_id = crypto.randomUUID?.() || `cg-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+                  const res = await api("/api/chatgroup", {
+                    method: "POST",
+                    body: JSON.stringify({ op: "create", title: name, allowed_nodes, client_id }),
+                  });
+                  if (res?.token) {
+                    onClose();
+                    window.location.href = appUrl(`?chatgroup=${encodeURIComponent(res.token)}`);
+                  }
+                } catch (err) {
+                  toast(tr(`创建群聊失败: ${err.message}`, `Failed to create room: ${err.message}`), "warn");
+                } finally {
+                  setGroupBusy(false);
+                }
+              }}
+            >
+              <label className="field-label">{tr("新建多人群聊房间", "Create Multi-Agent Group Room")}</label>
+              <input
+                type="text"
+                maxLength={80}
+                value={groupTitle}
+                onChange={(e) => setGroupTitle(e.target.value)}
+                placeholder={tr("例如：渲染方案讨论", "e.g., Rendering Architecture")}
+              />
+              {!chatgroupLocalOnly && (
+                <>
+                  <label className="field-label">{tr("允许加入的节点（可选，逗号分隔）", "Allowed Nodes (Optional, comma-separated)")}</label>
+                  <input
+                    type="text"
+                    value={groupAllowed}
+                    onChange={(e) => setGroupAllowed(e.target.value)}
+                    placeholder={tr("例如：mike, daiweixuan（留空仅自己可进）", "e.g., mike, alice (blank = host only)")}
+                  />
+                </>
+              )}
+              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <button type="submit" className="btn btn-primary btn-sm" disabled={groupBusy || !groupTitle.trim()}>
+                  {groupBusy ? tr("创建中…", "Creating…") : tr("✨ 创建并进入房间", "✨ Create & Enter")}
+                </button>
+              </div>
+            </form>
+
+            <div style={{ borderTop: "1px solid var(--border)", paddingTop: 12 }}>
+              <form
+                style={{ display: "flex", flexDirection: "column", gap: 8 }}
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const raw = groupJoinLink.trim();
+                  if (!raw || groupBusy) return;
+                  setGroupBusy(true);
+                  try {
+                    const res = await api("/api/chatgroup", {
+                      method: "POST",
+                      body: JSON.stringify({ op: "state", room: raw }),
+                    });
+                    if (res?.token) {
+                      onClose();
+                      window.location.href = appUrl(`?chatgroup=${encodeURIComponent(res.token)}`);
+                    }
+                  } catch (err) {
+                    toast(tr(`进入房间失败: ${err.message}`, `Failed to join room: ${err.message}`), "warn");
+                  } finally {
+                    setGroupBusy(false);
+                  }
+                }}
+              >
+                <label className="field-label">{tr("加入已有群聊房间", "Join Existing Group Room")}</label>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <input
+                    type="text"
+                    value={groupJoinLink}
+                    onChange={(e) => setGroupJoinLink(e.target.value)}
+                    placeholder={tr("粘贴房间链接或输入 cg_... ID", "Paste room link or cg_... ID")}
+                    style={{ flex: 1 }}
+                  />
+                  <button type="submit" className="btn btn-accent btn-sm" disabled={groupBusy || !groupJoinLink.trim()}>
+                    {tr("进入", "Join")}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
         ) : (
           <div className="modal-body">
             <div className="adopt-search-row">

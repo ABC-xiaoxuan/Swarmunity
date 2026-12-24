@@ -95,6 +95,8 @@ export default function App() {
   const handoffTimersRef = useRef({});
   const [collabMap, setCollabMap] = useState({});
   const [joinedCollabRooms, setJoinedCollabRooms] = useState([]);
+  const [chatgroupRooms, setChatgroupRooms] = useState([]);
+  const [chatgroupLocalOnly, setChatgroupLocalOnly] = useState(false);
   const [activeExternalCollab, setActiveExternalCollab] = useState(null);
   const [collabModalItem, setCollabModalItem] = useState(null);
   const [jumpAssistantSeq, setJumpAssistantSeq] = useState(0);
@@ -446,6 +448,15 @@ export default function App() {
           if (Array.isArray(cm?.joined)) setJoinedCollabRooms(cm.joined);
         }
       } catch (_) {}
+
+      api("/api/chatgroup", { method: "POST", body: JSON.stringify({ op: "list" }) })
+        .then((cg) => {
+          if (!cancelled && cg) {
+            if (Array.isArray(cg.rooms)) setChatgroupRooms(cg.rooms);
+            setChatgroupLocalOnly(Boolean(cg.local_only));
+          }
+        })
+        .catch(() => {});
 
       try {
         const ps = await api("/api/style/predictions");
@@ -2094,7 +2105,12 @@ export default function App() {
       ),
     collabMap,
     joinedCollabRooms,
+    chatgroupRooms,
     onOpenCollab: (it) => setCollabModalItem(it || null),
+    onOpenChatgroupRoom: (room) => {
+      if (!room?.token) return;
+      window.location.href = appUrl(`?chatgroup=${encodeURIComponent(room.token)}`);
+    },
     onOpenJoinedCollab: (room) => {
       if (!room?.token) return;
       if (remoteMode) {
@@ -2289,6 +2305,7 @@ export default function App() {
         initialTab={newModal.tab}
         prefill={newModal.prefill}
         snapshot={snapshot}
+        chatgroupLocalOnly={chatgroupLocalOnly}
         onClose={() => setNewModal({ open: false, tab: "fresh", prefill: null })}
         onCreated={async (wid) => {
           const rid = newModal.prefill?.radarItemId;
