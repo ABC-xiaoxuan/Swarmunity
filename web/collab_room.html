@@ -136,11 +136,16 @@
       color: var(--coral);
     }
     .r-speaker-tag {
-      display: inline-block;
-      font-size: 12px;
-      font-weight: 700;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+      padding: 0 4px;
+    }
+    .r-speaker-tag strong {
       color: var(--amber);
-      margin-right: 4px;
+    }
+    .r-msg.user .r-speaker-tag {
+      text-align: right;
     }
     .r-mode-divider {
       align-self: center;
@@ -295,15 +300,6 @@
     function renderBubbleContent(container, text, isUser) {
       const raw = String(text || "");
       if (isUser) {
-        const m = raw.match(/^([^：\n]{1,32})：([\s\S]*)$/);
-        if (m) {
-          const tag = document.createElement("span");
-          tag.className = "r-speaker-tag";
-          tag.textContent = `${m[1]}：`;
-          container.appendChild(tag);
-          container.appendChild(document.createTextNode(m[2]));
-          return;
-        }
         container.textContent = raw;
         return;
       }
@@ -370,6 +366,18 @@
         const role = m.role === "user" ? "user" : m.role === "error" ? "error" : "assistant";
         const wrap = document.createElement("div");
         wrap.className = `r-msg ${role}`;
+        if (role === "user" || role === "assistant") {
+          const head = document.createElement("div");
+          head.className = "r-speaker-tag";
+          if (role === "user") {
+            const st = document.createElement("strong");
+            st.textContent = m.speaker || "协作者";
+            head.appendChild(st);
+          } else {
+            head.textContent = "Agent";
+          }
+          wrap.appendChild(head);
+        }
         const bub = document.createElement("div");
         bub.className = "r-bubble";
         renderBubbleContent(bub, m.text || (m.streaming ? "⚡ 正在思考…" : ""), role === "user");

@@ -43,6 +43,7 @@ _LLM_TRANSITION_RE = re.compile(
     r"^\[Swarmunity 模式切换通知\][\s\S]*?\[/Swarmunity 模式切换通知\]\s*",
     re.MULTILINE,
 )
+_SPEAKER_PREFIX_RE = re.compile(r"^([^：\n]{1,32})：([\s\S]*)$")
 
 
 def _utc_now_iso() -> str:
@@ -522,4 +523,26 @@ class CollabManager:
 
         if tail_cards:
             out.extend(tail_cards)
-        return out
+
+        # Extract `speaker` header field ONLY for user messages sent while in `collab` mode
+        in_collab = False
+        final_out: list[dict[str, Any]] = []
+        for item in out:
+            if not isinstance(item, dict):
+                final_out.append(item)
+                continue
+            if item.get("role") == "mode_switch":
+                in_collab = item.get("to_mode") == "collab"
+                final_out.append(item)
+                continue
+            if in_collab and item.get("role") == "user":
+                raw_txt = str(item.get("text") or "")
+                m = _SPEAKER_PREFIX_RE.match(raw_txt)
+                if m:
+                    item_copy = dict(item)
+                    item_copy["speaker"] = m.group(1).strip()
+                    item_copy["text"] = m.group(2).lstrip()
+                    final_out.append(item_copy)
+                    continue
+            final_out.append(item)
+        return final_out

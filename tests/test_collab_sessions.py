@@ -49,17 +49,20 @@ def test_collab_mode_transitions_prefix_and_timeline(tmp_path: Path):
     assert fmt2 == "swfly：我来补测试"
     assert ids2 == []
 
-    # Timeline splicing inserts mode_switch divider right after m2 and cleans raw LLM preamble from user bubble
+    # Timeline splicing inserts mode_switch divider right after m2, moves speaker to header field, and preserves solo text
     raw_msgs = [
-        {"id": "m1", "role": "user", "text": "初始任务"},
+        {"id": "m1", "role": "user", "text": "注意：初始任务"},
         {"id": "m2", "role": "assistant", "text": "好的"},
         {"id": "m3", "role": "user", "text": fmt1},
         {"id": "m4", "role": "assistant", "text": "收到戴玮轩的建议"},
     ]
     spliced = mgr.inject_transitions_into_messages(wid, raw_msgs)
     assert [m["role"] for m in spliced] == ["user", "assistant", "mode_switch", "user", "assistant"]
+    assert "speaker" not in spliced[0]
+    assert spliced[0]["text"] == "注意：初始任务"
     assert spliced[2]["title"] == MODE_TO_COLLAB_TITLE
-    assert spliced[3]["text"] == "戴玮轩：先看一下接口"
+    assert spliced[3]["speaker"] == "戴玮轩"
+    assert spliced[3]["text"] == "先看一下接口"
 
     # Switch back to solo -> clears room token, appends solo transition, next prompt has no speaker prefix
     rec2 = mgr.set_mode(

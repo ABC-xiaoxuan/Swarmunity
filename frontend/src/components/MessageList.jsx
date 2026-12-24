@@ -201,10 +201,14 @@ export function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
 
   if (msg.role === "user") {
     const imgs = msg.images || [];
+    const speakerLabel = msg.speaker ? String(msg.speaker) : "你";
     return (
       <div className="msg-row user">
         <div className="msg-role-head">
-          <span>你 · {fmtRelative(msg.created_at)}</span>
+          <span>
+            {msg.speaker ? <strong style={{ color: "var(--amber)" }}>{speakerLabel}</strong> : speakerLabel} ·{" "}
+            {fmtRelative(msg.created_at)}
+          </span>
         </div>
         <div className="msg-bubble-user">
           {imgs.length > 0 && (
