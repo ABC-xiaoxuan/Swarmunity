@@ -2344,13 +2344,22 @@ export default function App() {
         availableModels={snapshot?.available_models || []}
         onApplyChatState={applyChatState}
         onRefreshAfterCall={() => {
-          [1800, 3800, 7000].forEach((ms) => {
-            setTimeout(() => {
-              api("/api/chat").then((d) => applyChatState(d)).catch(() => {});
+          let polls = 0;
+          const tick = async () => {
+            polls += 1;
+            try {
+              const d = await api("/api/chat");
+              applyChatState(d);
               refreshWatchers();
               api("/api/snapshot").then((s) => applySnapshot(s, false)).catch(() => {});
-            }, ms);
-          });
+              if (d?.voice_summarizing && polls < 60) {
+                setTimeout(tick, 2000);
+              }
+            } catch (_) {
+              if (polls < 10) setTimeout(tick, 2500);
+            }
+          };
+          setTimeout(tick, 1200);
         }}
         toast={toast}
       />

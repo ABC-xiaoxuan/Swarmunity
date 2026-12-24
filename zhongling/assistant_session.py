@@ -335,6 +335,8 @@ class AssistantSessionManager:
         self._voice_call_turns: list[dict[str, Any]] = []
         self._voice_summarizing: bool = False
         self._voice_summary_buf: str = ""
+        self._voice_summary_tools: list[dict[str, Any]] = []
+        self._voice_summary_msg_id: str = ""
         self._voice_turn_seq: int = 0
 
         self._running: bool = False
@@ -846,6 +848,23 @@ class AssistantSessionManager:
                         txt = content.get("text") if isinstance(content, dict) else str(content)
                         if txt:
                             self._voice_summary_buf += txt
+                    elif utype in ("tool_call", "tool_call_update"):
+                        tc_id = str(upd.get("toolCallId") or upd.get("id") or uuid.uuid4().hex[:6])
+                        title = str(upd.get("title") or upd.get("name") or "")
+                        status = str(upd.get("status") or ("in_progress" if utype == "tool_call" else ""))
+                        ex = next((t for t in self._voice_summary_tools if t["id"] == tc_id), None)
+                        if ex:
+                            if title:
+                                ex["title"] = title
+                            if status:
+                                ex["status"] = status
+                        else:
+                            self._voice_summary_tools.append({"id": tc_id, "title": title or "tool", "status": status or "in_progress"})
+                        if self._voice_summary_msg_id:
+                            for m in self._messages:
+                                if m.get("id") == self._voice_summary_msg_id:
+                                    m["tools"] = [dict(t) for t in self._voice_summary_tools]
+                                    break
                     return
                 if utype == "agent_message_chunk":
                     content = upd.get("content") or {}
@@ -1222,10 +1241,11 @@ class AssistantSessionManager:
         brand_name = self._get_brand_name()
         guide = (
             "[ZHONGLING_VOICE_CALL]\n"
-            f"你是「{brand_name}」，正在和用户实时语音聊天（大概率在开车）。\n"
+            f"你是「{brand_name}」，正在和用户实时语音聊天（大概率在开车或边走边说，话太长时用户常常会分 2~3 段说完、甚至中途补充或修改要求）。\n"
             "1. 回复必须像真人打电话：自然松弛、口语简短（1~2句，20~55字为佳），绝不用播音腔、Markdown、编号、括号注释或代码块。\n"
             "2. 用户的语音已直接作为音频传给你，直接听并直接开口回复——闲聊时绝不要调任何工具！\n"
-            f"3. 只有当用户明确要求查/控后台 session 时，才在 `{BASE_DIR}` 运行 `python -m zhongling.ctl <status|send|watch|...>`，查完用 1~2 句口语报结果。\n"
+            "3. **通话中严禁抢跑派活（核心铁律）**：凡涉及安排工作或任何写/外发操作（包括 `ctl create` 新建会话、`ctl send` 发指令、`ctl a2a-send` 发站内信、`ctl watch` 挂盯盘、`wake/hibernate/cancel/remove/delete/handoff`、写文件或改配置），**通话过程中一律不要立刻执行！** 你只需认真听、记清每一段细节与补充，用简短口语确认「记下了，还有什么补充？挂完电话我一起安排」，**等用户挂断整通电话后，系统会给你一个统一的收尾指令，由你合并整通电话的全部内容一次性准确执行**（唯一破例：除非用户明确催促「别等挂电话，现在立刻先发」）。\n"
+            f"4. 只有当用户在通话中明确询问**即时只读状态**（如现在有几个在跑、某封信说了啥）时，才在 `{BASE_DIR}` 运行只读 `python -m zhongling.ctl <status|messages|a2a-inbox|...>` 查完用 1~2 句口语报结果。\n"
             f"{recent_ctx}\n"
             f"{persona_block}"
         ).strip()
@@ -1460,7 +1480,7 @@ class AssistantSessionManager:
                     boot_txt, _ = self._build_voice_bootstrap_prefix()
                     parts.append(boot_txt)
                 else:
-                    parts.append("[语音通话：口语简短回1~2句，像熟人打电话，不用Markdown或列表；闲聊不调工具。]")
+                    parts.append("[语音通话：口语简短回1~2句，像熟人打电话，不用Markdown或列表；闲聊不调工具；凡涉及建会话/发消息/发站内信/派活等写操作，通话中一律先记下来确认，等挂断电话后再统一安排！]")
                 parts.append(clean_msg)
 
                 def _on_vdelta(delta: str) -> None:
@@ -1536,7 +1556,7 @@ class AssistantSessionManager:
                     boot_txt, _ = self._build_voice_bootstrap_prefix()
                     parts.append(boot_txt)
                 else:
-                    parts.append("[语音通话：口语简短回1~2句，像熟人打电话，不用Markdown或列表；闲聊不调工具。]")
+                    parts.append("[语音通话：口语简短回1~2句，像熟人打电话，不用Markdown或列表；闲聊不调工具；凡涉及建会话/发消息/发站内信/派活等写操作，通话中一律先记下来确认，等挂断电话后再统一安排！]")
                 parts.append(clean_msg)
 
                 def _on_ovdelta(delta: str) -> None:
@@ -1611,7 +1631,7 @@ class AssistantSessionManager:
                 boot_txt, persona_ver = self._build_voice_bootstrap_prefix()
                 parts.append(boot_txt)
             else:
-                parts.append("[语音通话：口语简短回1~2句，像熟人打电话，不用Markdown或列表；闲聊不调工具。]")
+                parts.append("[语音通话：口语简短回1~2句，像熟人打电话，不用Markdown或列表；闲聊不调工具；凡涉及建会话/发消息/发站内信/派活等写操作，通话中一律先记下来确认，等挂断电话后再统一安排！]")
 
             if clean_msg:
                 parts.append(clean_msg)
@@ -1688,7 +1708,7 @@ class AssistantSessionManager:
                     self._voice_connected = False
 
     def end_voice_call(self, model: str | None = None) -> dict[str, Any]:
-        """End current voice call and summarize the entire call into ONE clean paragraph in main chat."""
+        """End current voice call, then dispatch all deferred tasks from the complete call and summarize into main chat."""
         with self._lock:
             turns = list(self._voice_call_turns)
             is_run = self._voice_running
@@ -1697,18 +1717,23 @@ class AssistantSessionManager:
             self._voice_streaming_message = None
         if is_run:
             self.cancel_voice()
-        if not turns:
+        if not turns and not is_run:
             return {"ok": True, "summarizing": False, "turns": 0}
 
-        turn_count = len(turns)
+        turn_count = max(len(turns), 1)
         placeholder_id = f"vsum-{uuid.uuid4().hex[:8]}"
         with self._lock:
+            self._voice_summarizing = True
+            self._voice_summary_buf = ""
+            self._voice_summary_tools = []
+            self._voice_summary_msg_id = placeholder_id
             self._messages.append(
                 {
                     "id": placeholder_id,
                     "role": "assistant",
                     "voice_summary": True,
-                    "content": f"📞 **语音通话小结**（共 {turn_count} 轮）\n\n正在整理刚才的通话内容…",
+                    "content": f"📞 **语音通话收尾中**（共 {turn_count} 轮）\n\n正在汇总整通电话的全部内容并统一安排刚才交代的工作…",
+                    "tools": [],
                     "created_at": _utc_now_iso(),
                 }
             )
@@ -1716,7 +1741,7 @@ class AssistantSessionManager:
 
         threading.Thread(
             target=self._summarize_voice_call_worker,
-            args=(turns, placeholder_id, model),
+            args=(turns, placeholder_id, model, turn_count),
             name="zl-voice-summary",
             daemon=True,
         ).start()
@@ -1727,11 +1752,30 @@ class AssistantSessionManager:
         turns: list[dict[str, Any]],
         placeholder_id: str,
         model: str | None,
+        turn_count: int = 0,
     ) -> None:
         summary_text = ""
+        summary_tools: list[dict[str, Any]] = []
+        eff_turns = max(turn_count, len(turns), 1)
+
+        def _record_summary_tool(tc_id: str, title: str, st: str) -> None:
+            with self._lock:
+                ex = next((t for t in self._voice_summary_tools if t["id"] == tc_id), None)
+                if ex:
+                    if title:
+                        ex["title"] = title
+                    if st:
+                        ex["status"] = st
+                else:
+                    self._voice_summary_tools.append({"id": tc_id, "title": title or "tool", "status": st or "in_progress"})
+                for m in self._messages:
+                    if m.get("id") == placeholder_id:
+                        m["tools"] = [dict(t) for t in self._voice_summary_tools]
+                        break
+
         try:
             # Wait briefly if a cancelled voice turn is winding down
-            deadline = time.monotonic() + 3.0
+            deadline = time.monotonic() + 4.0
             while time.monotonic() < deadline:
                 with self._lock:
                     if not self._voice_running:
@@ -1739,9 +1783,13 @@ class AssistantSessionManager:
                 time.sleep(0.08)
 
             prompt = (
-                "刚才这通语音已经挂断。请用**一段自然连贯的话**（60~150字，不要用标题、项目符号、编号列表或代码块），"
-                "客观简洁地总结我们这通电话聊了什么、你帮用户查询或转达/操作了哪些后台任务以及结果，方便用户之后在文字聊天里一目了然地回看。"
-                "不要调用任何工具，直接输出那一段总结。"
+                "刚才这通语音已经挂断。现在整通电话的所有轮次、补充细节与中途修正都已完整说完：\n"
+                f"1. **先统一安排刚才交代的全部工作**：请把整通电话前后几段话的要求完整整合在一起。"
+                f"如果用户在电话里交代了需要安排的任务（例如新建会话 `ctl create`、给现有会话发指令 `ctl send`、发站内信 `ctl a2a-send`、挂盯盘 `ctl watch`、改状态/建草稿等），"
+                f"请现在立即在 `{BASE_DIR}` 运行 `python -m zhongling.ctl ...` 一次性准确执行落实（同一目标的所有分片要求合并成一条完整清晰的指令，绝不拆碎重复建卡，也不要重复执行通话中已经明确做过的只读查询）。"
+                f"如果整通电话只是纯闲聊或只做过查询、没有任何待派工作，则不要调用任何工具。\n"
+                "2. **再输出清晰收尾小结**：全部工作落实完后，用**一段自然连贯的话**（80~200字，不要用标题或代码块），"
+                "简洁客观地总结这通电话聊了什么、你刚刚实际安排执行了哪些后台工作与结果（附关键 work_id 或发送结果），方便用户在文字聊天里一目了然地回看。"
             )
             eff = self.get_effective_engine()
             if eff == "codex":
@@ -1750,7 +1798,12 @@ class AssistantSessionManager:
                     vtid = self._codex_voice_thread_id
                     cmodel = self._codex_model
                 if vtid:
-                    text_out, _ = cc.run_turn(vtid, prompt, model=cmodel or None)
+                    text_out, _ = cc.run_turn(
+                        vtid,
+                        prompt,
+                        model=cmodel or None,
+                        on_tool_update=_record_summary_tool,
+                    )
                     summary_text = (text_out or "").strip()
             elif eff == "opencode":
                 oc = self._get_opencode_client()
@@ -1758,36 +1811,43 @@ class AssistantSessionManager:
                     ovsid = self._opencode_voice_session_id
                     omodel = self._opencode_model
                 if ovsid:
-                    text_out, _ = oc.run_turn(ovsid, [{"type": "text", "text": prompt}], model=omodel or None)
+                    text_out, _ = oc.run_turn(
+                        ovsid,
+                        [{"type": "text", "text": prompt}],
+                        model=omodel or None,
+                        on_tool_update=_record_summary_tool,
+                    )
                     summary_text = (text_out or "").strip()
             else:
                 sid = self._ensure_voice_session_ready(model=model)
                 with self._lock:
-                    self._voice_summarizing = True
                     self._voice_summary_buf = ""
-                try:
-                    self._rpc_call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]}, timeout=25.0)
-                finally:
-                    with self._lock:
-                        summary_text = self._voice_summary_buf.strip()
-                        self._voice_summarizing = False
-                        self._voice_summary_buf = ""
+                self._rpc_call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]}, timeout=180.0)
+                with self._lock:
+                    summary_text = self._voice_summary_buf.strip()
         except Exception:
+            pass
+        finally:
             with self._lock:
+                summary_tools = [dict(t) for t in self._voice_summary_tools]
                 self._voice_summarizing = False
                 self._voice_summary_buf = ""
+                self._voice_summary_tools = []
+                self._voice_summary_msg_id = ""
 
         if not summary_text:
             # Graceful fallback summary from collected assistant replies
             replies = [str(t.get("assistant") or "").strip() for t in turns if str(t.get("assistant") or "").strip()]
             summary_text = " ".join(replies[-3:])[:220] or "已完成本次语音通话。"
 
-        final_content = f"📞 **语音通话小结**（共 {len(turns)} 轮）\n\n{summary_text}"
+        final_content = f"📞 **语音通话小结**（共 {eff_turns} 轮）\n\n{summary_text}"
         with self._lock:
             updated = False
             for m in self._messages:
                 if m.get("id") == placeholder_id:
                     m["content"] = final_content
+                    if summary_tools:
+                        m["tools"] = summary_tools
                     updated = True
                     break
             if not updated:
@@ -1797,6 +1857,7 @@ class AssistantSessionManager:
                         "role": "assistant",
                         "voice_summary": True,
                         "content": final_content,
+                        "tools": summary_tools,
                         "created_at": _utc_now_iso(),
                     }
                 )
@@ -1826,6 +1887,7 @@ class AssistantSessionManager:
             return {
                 "messages": msgs,
                 "running": self._running,
+                "voice_summarizing": self._voice_summarizing,
                 "status_detail": self._status_detail,
                 "last_error": self._last_error,
                 "streaming_message": stream_msg,
@@ -1965,7 +2027,7 @@ class AssistantSessionManager:
                 parts.append(ctx_blk)
 
         if voice_mode and not include_bootstrap:
-            parts.append("[语音通话：口语简短回1~2句，像熟人打电话，不用Markdown或列表；闲聊不调工具。]")
+            parts.append("[语音通话：口语简短回1~2句，像熟人打电话，不用Markdown或列表；闲聊不调工具；凡涉及建会话/发消息/发站内信/派活等写操作，通话中一律先记下来确认，等挂断电话后再统一安排！]")
 
         acp_media_blocks: list[dict[str, Any]] = []
         audio_notes: list[str] = []
