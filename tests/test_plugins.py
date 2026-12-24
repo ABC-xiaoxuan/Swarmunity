@@ -208,6 +208,54 @@ class PluginManagerTests(unittest.TestCase):
                 self.assertEqual(r_del.status_code, 200)
                 self.assertEqual(r_del.json()["plugins"], [])
 
+    def test_plugin_assistant_prompt_and_dynamic_delta(self) -> None:
+        from zhongling.assistant_session import AssistantSessionManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = PluginManager(plugins_dir=Path(tmp) / "plugins", data_dir=Path(tmp) / "data")
+            zbytes = _make_plugin_zip(
+                {
+                    "plugin.json": json.dumps(
+                        {
+                            "id": "smart-tool",
+                            "name": "Smart Tool",
+                            "version": "1.0.0",
+                            "assistant": {
+                                "summary": "执行某个快捷动作",
+                                "prompt": "运行 python -m zhongling.ctl plugin-call smart-tool POST /run",
+                            },
+                        }
+                    )
+                }
+            )
+            mgr.import_zip(zbytes)
+            block, fp = mgr.build_assistant_plugins_prompt()
+            self.assertIn("smart-tool", block)
+            self.assertIn("plugin-call smart-tool POST /run", block)
+            self.assertTrue(len(fp) == 16)
+
+            amgr = AssistantSessionManager(
+                daemon_url_fn=lambda: "http://127.0.0.1:3722",
+                plugin_mgr=mgr,
+                state_file=Path(tmp) / "asst_state.json",
+            )
+            # First time: delta is injected
+            delta1, fp1 = amgr._build_plugins_delta_if_changed("")
+            self.assertIn("已启用的社区插件助理能力已更新", delta1)
+            self.assertIn("smart-tool", delta1)
+            self.assertEqual(fp1, fp)
+
+            # Unchanged fingerprint: zero extra tokens!
+            delta2, fp2 = amgr._build_plugins_delta_if_changed(fp1)
+            self.assertEqual(delta2, "")
+            self.assertEqual(fp2, fp1)
+
+            # Disabling plugin clears prompt & emits revoke notice
+            mgr.set_enabled("smart-tool", False)
+            delta3, fp3 = amgr._build_plugins_delta_if_changed(fp2)
+            self.assertIn("已清空", delta3)
+            self.assertEqual(fp3, "")
+
 
 if __name__ == "__main__":
     unittest.main()

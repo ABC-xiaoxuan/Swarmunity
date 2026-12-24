@@ -99,14 +99,11 @@ _CAPABILITY_DELTAS: dict[int, str] = {
         "- **红线**：严禁替主人自动触发 handoff！仅在主人明确要求对某会话做交接，或巡检发现超长会话并征得主人同意后再执行。\n"
     ),
     10: (
-        "[Swarmunity IM 文件直发能力（v10，微信 / 飞书 / QQ）]\n"
-        "- 当用户让你把本机某个文件发到微信、企业微信、飞书或 QQ（例如「把这个 PDF 发我微信」「把刚生成的图发给我」）时，直接运行：\n"
-        "  `python -m zhongling.ctl send-file \"<本地文件绝对路径>\" [--channel wecom|wechat_pc|feishu|qq_onebot] [--to \"<对象>\"] [--caption \"<附言>\"]`\n"
-        "- 通道选择规则：\n"
-        "  · **发给用户自己微信（默认，推荐）**：省略 `--channel` 或用 `--channel wecom`（走企业微信→个人微信插件，**电脑锁屏也能收、零封号**，单文件 ≤ 20MB）。\n"
-        "  · **单文件 >20MB 或用户明确要求发给微信里特定好友/群**：用 `--channel wechat_pc --to \"<好友或群名>\"`（仅电脑未锁屏可用，受白名单保护）。\n"
-        "  · **发到飞书或 QQ**：用 `--channel feishu` 或 `--channel qq_onebot`；不确定哪些通道已配好时可先查 `python -m zhongling.ctl im-status`。\n"
-        f"- 若用户要求「让某个后台会话做完后直接把产物发我微信」，可以在给该会话的指令里附带上在 `{BASE_DIR}` 下执行 `python -m zhongling.ctl send-file \"<路径>\"` 的说明，或挂 `ctl watch` 等跑完后由你发。\n"
+        "[Swarmunity 插件助理能力通道（v10）]\n"
+        "- 已安装并启用的社区插件可以通过 `plugin.json` 的 `assistant` 字段向你动态注入专属能力，你可以用以下通用命令查询或调用任意已启用插件的后端接口：\n"
+        "  · 查看已安装插件与助理能力：`python -m zhongling.ctl plugins`\n"
+        "  · 调用插件接口：`python -m zhongling.ctl plugin-call <plugin_id> <GET|POST|PUT|PATCH|DELETE> <path> [--json '<JSON>' | --data-file '<路径>']`\n"
+        "- 当用户启用、更新或停用带助理能力的插件时，系统会自动把最新插件使用说明同步给你（无需重启或清记忆）；仅在用户明确提出相关需求时才调用对应插件。\n"
     ),
 }
 
@@ -276,12 +273,14 @@ class AssistantSessionManager:
         daemon_url_fn: Callable[[], str],
         persona_mgr: Any = None,
         brand_mgr: Any = None,
+        plugin_mgr: Any = None,
         state_file: Path | None = None,
     ) -> None:
         ensure_data_dirs()
         self._daemon_url_fn = daemon_url_fn
         self._persona_mgr = persona_mgr
         self._brand_mgr = brand_mgr
+        self._plugin_mgr = plugin_mgr
         self._state_file = state_file or ASSISTANT_STATE_FILE
 
         self._lock = threading.RLock()
@@ -317,6 +316,10 @@ class AssistantSessionManager:
         self._injected_persona_ver: int = -1
         self._injected_cap_ver: int = 0
         self._codex_cap_ver: int = 0
+        self._injected_plugins_fp: str = ""
+        self._codex_plugins_fp: str = ""
+        self._opencode_plugins_fp: str = ""
+        self._staged_plugins_fp: str = ""
         self._applied_model: str | None = None
 
         # Dedicated lightweight fast ACP session for low-latency voice calls (ephemeral per-turn; summarized on hang-up!)
@@ -371,6 +374,7 @@ class AssistantSessionManager:
                 self._bootstrapped = bool(raw.get("bootstrapped", False))
                 self._injected_persona_ver = int(raw.get("injected_persona_ver", -1))
                 self._injected_cap_ver = int(raw.get("injected_cap_ver", 1 if self._bootstrapped else 0))
+                self._injected_plugins_fp = str(raw.get("injected_plugins_fp") or "")
                 eng = str(raw.get("engine_pref") or "auto").strip().lower()
                 self._engine_pref = eng if eng in ("auto", "agy", "codex", "opencode") else "auto"
                 self._codex_model = str(raw.get("codex_model") or "").strip()
@@ -378,11 +382,13 @@ class AssistantSessionManager:
                 self._codex_bootstrapped = bool(raw.get("codex_bootstrapped", False))
                 self._codex_persona_ver = int(raw.get("codex_persona_ver", -1))
                 self._codex_cap_ver = int(raw.get("codex_cap_ver", 1 if self._codex_bootstrapped else 0))
+                self._codex_plugins_fp = str(raw.get("codex_plugins_fp") or "")
                 self._opencode_model = str(raw.get("opencode_model") or "").strip()
                 self._opencode_session_id = str(raw.get("opencode_session_id") or "")
                 self._opencode_bootstrapped = bool(raw.get("opencode_bootstrapped", False))
                 self._opencode_persona_ver = int(raw.get("opencode_persona_ver", -1))
                 self._opencode_cap_ver = int(raw.get("opencode_cap_ver", 1 if self._opencode_bootstrapped else 0))
+                self._opencode_plugins_fp = str(raw.get("opencode_plugins_fp") or "")
                 for old_id in raw.get("known_internal_ids") or []:
                     if isinstance(old_id, str) and old_id.strip():
                         self._known_internal_ids.add(old_id.strip())
@@ -468,17 +474,20 @@ class AssistantSessionManager:
                 "bootstrapped": self._bootstrapped,
                 "injected_persona_ver": self._injected_persona_ver,
                 "injected_cap_ver": self._injected_cap_ver,
+                "injected_plugins_fp": self._injected_plugins_fp,
                 "engine_pref": self._engine_pref,
                 "codex_model": self._codex_model,
                 "codex_thread_id": self._codex_thread_id,
                 "codex_bootstrapped": self._codex_bootstrapped,
                 "codex_persona_ver": self._codex_persona_ver,
                 "codex_cap_ver": self._codex_cap_ver,
+                "codex_plugins_fp": self._codex_plugins_fp,
                 "opencode_model": self._opencode_model,
                 "opencode_session_id": self._opencode_session_id,
                 "opencode_bootstrapped": self._opencode_bootstrapped,
                 "opencode_persona_ver": self._opencode_persona_ver,
                 "opencode_cap_ver": self._opencode_cap_ver,
+                "opencode_plugins_fp": self._opencode_plugins_fp,
                 "known_internal_ids": sorted(self._known_internal_ids)[-120:],
                 "used_tokens": self._used_tokens,
                 "context_size": self._context_size,
@@ -1002,6 +1011,7 @@ class AssistantSessionManager:
             self._connected = True
             self._bootstrapped = False
             self._injected_persona_ver = -1
+            self._injected_plugins_fp = ""
             self._applied_model = None
             self._save_disk_locked()
         self._register_internal_id(new_sid)
@@ -1273,6 +1283,7 @@ class AssistantSessionManager:
                 pass
 
         brand_name = self._get_brand_name()
+        plugins_block, plugins_fp = self._get_enabled_plugins_prompt()
         guide = f"""[ZHONGLING_ASSISTANT_BOOTSTRAP]
 你是「{brand_name}」，用户的常驻个人聊天搭档兼多 Agent 指挥助理。
 你拥有完整的多轮长期记忆，可以像 Gemini Chat 一样陪用户聊任何话题（聊音乐、听用户自己做的歌、聊灵感、随口吐槽），同时也拥有按需操控本机全部 agy / Codex 会话的能力。
@@ -1300,11 +1311,12 @@ class AssistantSessionManager:
    - `python -m zhongling.ctl brand` / `brand-set --name "<新名字>" [--undercover-name "<卧底名>"]` / `brand-image --slot portrait|avatar|undercover_portrait|undercover_avatar --file "<图片路径>" [--auto-avatar] [--no-remove-bg]` / `brand-reset` ：自定义助理名称、立绘（自动抠透明底）、头像与卧底皮肤（**仅在用户明确要求更换形象或改名时才调用，平时严禁擅自修改现有形象与人格！**）
    - `python -m zhongling.ctl assistant-engine [auto|agy|codex|opencode] [--codex-model "<模型>"] [--opencode-model "<模型>"]` ：查询或切换本助理底层引擎与模型
    - `python -m zhongling.ctl a2a-inbox [--sync]` / `a2a-peers` / `a2a-contacts` / `a2a-send --to <节点> --summary "<一句话摘要>" --body "<给对方助理的清晰正文>" [--kind request|reply|notify]` / `a2a-contact-mode <联系人> manual|auto_readonly|blocked [--allow-rule "<自动放行标准>"]` ：「站内信 / 外联邮件」（SAP/1 纯助理对助理通信，界面入口在顶部 `✉️` 按钮；全程以本机助理身份与对方助理平等务实对接，不假装主人、不写客套公文，收到来信由你用自然口吻向主人转述）。**当你新开或转派其他托管会话（`ctl create`/`ctl send`）去处理并回复站内信时，普通会话并不知道站内信或 `zhongling.ctl` 位置，务必在给它的首条指令里附上源码目录 `{BASE_DIR}`（或 `PYTHONPATH={BASE_DIR}`）及完整的 `python -m zhongling.ctl a2a-send ...` 命令模板！**
-   - `python -m zhongling.ctl send-file "<本地文件绝对路径>" [--channel wecom|wechat_pc|feishu|qq_onebot] [--to "<对象>"] [--caption "<附言>"]` / `im-status` ：把本机文件直接发送到用户的微信（默认 `wecom` 企业微信→个人微信插件，锁屏可用 ≤20MB；大文件或指定微信好友/群用 `wechat_pc`）、飞书或 QQ（通过 `im-file-sender` 插件）。
+   - `python -m zhongling.ctl plugins` / `plugin-call <plugin_id> <GET|POST|PUT|PATCH|DELETE> <path> [--json '<JSON>' | --data-file '<路径>']` ：查看已安装社区插件并调用已启用插件的后端能力（仅在用户明确提出对应插件需求时调用）。
 4. **严禁在本助理会话里调用内置 `schedule` 工具或 `sleep` 循环盯盘**（那会卡住当前聊天轮次导致用户输入框被锁死在停止按钮！需要「等某个 session 跑完再通知另一个/提醒我」时，一律用上面的 `python -m zhongling.ctl watch ...`，挂完立刻结束本轮回复）。
 5. 严禁修改项目源码文件或杀掉 `3722` 进程；只做聊天、听音频、查状态或通过 `zhongling.ctl` 操作。
-{chr(10) + persona_block if persona_block else ""}
+{chr(10) + persona_block if persona_block else ""}{chr(10) + "[已启用的社区插件助理能力]" + chr(10) + plugins_block if plugins_block else ""}
 [/ZHONGLING_ASSISTANT_BOOTSTRAP]"""
+        self._staged_plugins_fp = plugins_fp
         return guide, persona_ver
 
     def _build_persona_delta_if_changed(self, current_ver: int | None = None) -> tuple[str, int]:
@@ -1333,6 +1345,25 @@ class AssistantSessionManager:
         if not chunks:
             return "", ASSISTANT_CAP_VERSION
         return "\n".join(chunks), ASSISTANT_CAP_VERSION
+
+    def _get_enabled_plugins_prompt(self) -> tuple[str, str]:
+        pmgr = getattr(self, "_plugin_mgr", None)
+        if pmgr is None:
+            return "", ""
+        try:
+            return pmgr.build_assistant_plugins_prompt()
+        except Exception:
+            return "", ""
+
+    def _build_plugins_delta_if_changed(self, current_fp: str) -> tuple[str, str]:
+        if getattr(self, "_plugin_mgr", None) is None:
+            return "", current_fp
+        block, fp = self._get_enabled_plugins_prompt()
+        if fp == current_fp:
+            return "", fp
+        if block:
+            return f"[已启用的社区插件助理能力已更新，请按以下说明按需调用]\n{block}\n", fp
+        return "[已启用的社区插件助理能力已清空，先前插件能力均已停用]\n", ""
 
     def _queue_context_event_locked(self, text: str) -> None:
         clean = str(text or "").strip()
@@ -2031,6 +2062,10 @@ class AssistantSessionManager:
                 cap_txt, _ = self._build_capability_delta_if_changed(getattr(self, "_injected_cap_ver", ASSISTANT_CAP_VERSION))
                 if cap_txt:
                     parts.append(cap_txt)
+                plug_txt, new_plugins_fp = self._build_plugins_delta_if_changed(getattr(self, "_injected_plugins_fp", ""))
+                self._staged_plugins_fp = new_plugins_fp
+                if plug_txt:
+                    parts.append(plug_txt)
 
         if not voice_mode and context_events:
             ctx_blk = self._format_pending_context_block(context_events)
@@ -2115,6 +2150,7 @@ class AssistantSessionManager:
             if is_new:
                 self._codex_bootstrapped = False
                 self._codex_persona_ver = -1
+                self._codex_plugins_fp = ""
             self._save_disk_locked()
         self._register_internal_id(tid)
 
@@ -2130,6 +2166,10 @@ class AssistantSessionManager:
             cap_txt, _ = self._build_capability_delta_if_changed(self._codex_cap_ver)
             if cap_txt:
                 parts.append(cap_txt)
+            plug_txt, new_plugins_fp = self._build_plugins_delta_if_changed(self._codex_plugins_fp)
+            self._staged_plugins_fp = new_plugins_fp
+            if plug_txt:
+                parts.append(plug_txt)
 
         if pending_ctx:
             ctx_blk = self._format_pending_context_block(pending_ctx)
@@ -2186,6 +2226,7 @@ class AssistantSessionManager:
             self._codex_bootstrapped = True
             self._codex_persona_ver = persona_ver
             self._codex_cap_ver = ASSISTANT_CAP_VERSION
+            self._codex_plugins_fp = self._staged_plugins_fp
             if pending_ctx:
                 self._pending_context_events = self._pending_context_events[len(pending_ctx) :]
             self._active_turn_sid = ""
@@ -2231,6 +2272,10 @@ class AssistantSessionManager:
             cap_txt, _ = self._build_capability_delta_if_changed(self._opencode_cap_ver)
             if cap_txt:
                 parts.append(cap_txt)
+            plug_txt, new_plugins_fp = self._build_plugins_delta_if_changed(self._opencode_plugins_fp)
+            self._staged_plugins_fp = new_plugins_fp
+            if plug_txt:
+                parts.append(plug_txt)
 
         if context_events:
             ctx_blk = self._format_pending_context_block(context_events)
@@ -2301,6 +2346,7 @@ class AssistantSessionManager:
             if is_new:
                 self._opencode_bootstrapped = False
                 self._opencode_persona_ver = -1
+                self._opencode_plugins_fp = ""
             self._save_disk_locked()
         self._register_internal_id(sid)
 
@@ -2418,6 +2464,7 @@ class AssistantSessionManager:
             self._opencode_bootstrapped = True
             self._opencode_persona_ver = persona_ver
             self._opencode_cap_ver = ASSISTANT_CAP_VERSION
+            self._opencode_plugins_fp = self._staged_plugins_fp
             if pending_ctx:
                 self._pending_context_events = self._pending_context_events[len(pending_ctx) :]
             self._active_turn_sid = ""
@@ -2509,6 +2556,7 @@ class AssistantSessionManager:
                     self._bootstrapped = True
                     self._injected_persona_ver = persona_ver
                     self._injected_cap_ver = ASSISTANT_CAP_VERSION
+                    self._injected_plugins_fp = self._staged_plugins_fp
                     if pending_ctx:
                         self._pending_context_events = self._pending_context_events[len(pending_ctx) :]
                 self._active_turn_sid = ""
@@ -2638,17 +2686,20 @@ class AssistantSessionManager:
             self._bootstrapped = False
             self._injected_persona_ver = -1
             self._injected_cap_ver = 0
+            self._injected_plugins_fp = ""
             self._applied_model = None
             self._codex_thread_id = ""
             self._codex_bootstrapped = False
             self._codex_persona_ver = -1
             self._codex_cap_ver = 0
+            self._codex_plugins_fp = ""
             self._codex_voice_thread_id = ""
             self._codex_voice_bootstrapped = False
             self._opencode_session_id = ""
             self._opencode_bootstrapped = False
             self._opencode_persona_ver = -1
             self._opencode_cap_ver = 0
+            self._opencode_plugins_fp = ""
             self._opencode_voice_session_id = ""
             self._opencode_voice_bootstrapped = False
             self._voice_session_id = ""

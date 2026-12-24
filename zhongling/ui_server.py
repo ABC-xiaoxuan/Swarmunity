@@ -732,6 +732,7 @@ async def lifespan(_app: FastAPI):
         daemon_url_fn=_get_daemon_url,
         persona_mgr=persona_mgr,
         brand_mgr=brand_mgr,
+        plugin_mgr=plugin_mgr,
     )
     style_mgr = StyleMemoryManager(
         daemon_url_fn=_get_daemon_url,

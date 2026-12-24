@@ -20,6 +20,7 @@ Isolation & safety guarantees:
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -92,6 +93,17 @@ def _parse_manifest_dict(raw: dict[str, Any], fallback_id: str = "") -> dict[str
     else:
         be_entry = ""
 
+    asst_raw = raw.get("assistant")
+    if isinstance(asst_raw, dict):
+        asst_summary = str(asst_raw.get("summary") or "").strip()[:160]
+        asst_prompt = str(asst_raw.get("prompt") or "").strip()[:1600]
+    elif isinstance(asst_raw, str):
+        asst_summary = ""
+        asst_prompt = asst_raw.strip()[:1600]
+    else:
+        asst_summary = ""
+        asst_prompt = ""
+
     return {
         "id": pid,
         "name": name,
@@ -102,6 +114,8 @@ def _parse_manifest_dict(raw: dict[str, Any], fallback_id: str = "") -> dict[str
         "frontend_entry": fe_entry,
         "frontend_style": fe_style,
         "backend_entry": be_entry,
+        "assistant_summary": asst_summary,
+        "assistant_prompt": asst_prompt,
     }
 
 
@@ -331,7 +345,30 @@ class PluginManager:
             "backend_prefix": f"/api/plugin-api/{pid}" if rec.get("has_backend") else "",
             "backend_loaded": pid in self._backend_apps,
             "backend_error": self._backend_errors.get(pid, ""),
+            "has_assistant": bool(rec.get("assistant_prompt")),
+            "assistant_summary": rec.get("assistant_summary") or "",
         }
+
+    def build_assistant_plugins_prompt(self) -> tuple[str, str]:
+        """Collect enabled plugins' assistant capability prompts and a deterministic fingerprint."""
+        with self._lock:
+            sections: list[str] = []
+            for pid in sorted(self._records.keys()):
+                rec = self._records[pid]
+                if not rec.get("enabled") or rec.get("manifest_error"):
+                    continue
+                prompt = str(rec.get("assistant_prompt") or "").strip()
+                if not prompt:
+                    continue
+                name = str(rec.get("name") or pid)
+                summary = str(rec.get("assistant_summary") or "").strip()
+                header = f"### 插件 `{pid}`（{name}）" + (f" — {summary}" if summary else "")
+                sections.append(f"{header}\n{prompt}")
+            if not sections:
+                return "", ""
+            block = "\n\n".join(sections)
+            fp = hashlib.sha256(block.encode("utf-8")).hexdigest()[:16]
+            return block, fp
 
     def list_plugins(self) -> list[dict[str, Any]]:
         with self._lock:

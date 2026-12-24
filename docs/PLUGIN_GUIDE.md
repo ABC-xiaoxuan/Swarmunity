@@ -41,12 +41,18 @@ token-receipt/                 # 打包成 token-receipt-1.0.0.swarmplugin.zip
   },
   "backend": {
     "entry": "backend.py"
+  },
+  "assistant": {
+    "summary": "一句话概述本插件赋予常驻助理的能力",
+    "prompt": "当用户提出相关需求时，运行 python -m zhongling.ctl plugin-call token-receipt GET /summary ..."
   }
 }
 ```
 
 - `id`：必填，全局唯一标识符，仅允许小写字母、数字、`-`、`_`（1~48 字符，以字母或数字开头）。
-- `frontend` / `backend` 均为可选：纯前端插件无需写 `backend`；如果省略 `frontend.entry` / `style` / `backend`，加载器也会自动探测约定路径 `frontend/entry.js`、`entry.js`、`frontend/style.css`、`style.css`、`backend.py`。
+- `frontend` / `backend` / `assistant` 均为可选：
+  - 纯前端插件无需写 `backend`；省略入口路径时也会自动探测 `frontend/entry.js`、`entry.js`、`frontend/style.css`、`style.css`、`backend.py`。
+  - 若声明 `assistant.prompt`（最多 1600 字），插件启用后系统会**自动把该段能力说明增量同步给常驻助理**（无需重启、不清空记忆；停用或卸载后也会自动撤销），助理可直接通过通用命令 `python -m zhongling.ctl plugins` 与 `python -m zhongling.ctl plugin-call <plugin_id> <METHOD> <path> [--json '<JSON>']` 调用插件后端。
 
 ---
 
