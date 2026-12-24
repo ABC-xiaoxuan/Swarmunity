@@ -94,9 +94,9 @@ _CAPABILITY_DELTAS: dict[int, str] = {
         "- 无需 Node 构建，支持 `sdk.html`（htm 模板）直接复用官方 `MessageList` / `DefaultDesktop` / `DefaultMobile` 及全部 `sharedProps` 动作；报错会自动回落官方界面，URL 加 `?safe=1` 可随时强制回退。\n"
     ),
     9: (
-        "[Swarmunity 标准会话交接 Handoff 能力（v9）]\n"
-        "- 新增 `python -m zhongling.ctl handoff <work_id> [--next \"下一步重点\"] [--title \"新标题\"] [--wait]`：由旧会话亲自按标准 5 节模板落盘 `data/handoffs/*.md`（吃原 KV cache、高保真），随后自动开新会话继承目录/项目/引擎/模型/备忘/未发草稿，并自动归档休眠旧会话。\n"
-        "- **红线**：严禁替主人自动触发 handoff！仅在主人明确要求对某会话做交接，或巡检发现超长会话并征得主人同意后再执行。\n"
+        "[Swarmunity 标准会话交接与跨引擎接力 Handoff 能力（v9）]\n"
+        "- 新增 `python -m zhongling.ctl handoff <work_id> [--engine agy|codex|opencode] [--model <model_id>] [--direct-fallback] [--next \"下一步重点\"] [--title \"新标题\"] [--wait]`：默认由旧会话亲自按标准 5 节模板落盘 `data/handoffs/*.md`（吃原 KV cache、高保真），随后自动开新会话继承目录/项目/备忘/未发草稿，并自动归档休眠旧会话；支持跨引擎（agy / Codex / OpenCode）一键换引擎接棒，当旧会话报错或额度耗尽（或传入 `--direct-fallback`）时会自动基于本地历史提取上下文兜底交接。\n"
+        "- **红线**：严禁替主人自动触发 handoff！仅在主人明确要求对某会话做交接/换引擎，或巡检发现超长会话/异常会话并征得主人同意后再执行。\n"
     ),
     10: (
         "[Swarmunity 插件助理能力通道（v10）]\n"

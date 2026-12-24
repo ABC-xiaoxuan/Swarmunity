@@ -181,14 +181,18 @@ def _cmd_create(args: argparse.Namespace) -> None:
 def _cmd_handoff(args: argparse.Namespace) -> None:
     snap = _req("GET", "/api/snapshot")
     wid = _resolve_work_id(args.work_id, snap.get("items") or [])
+    body: dict[str, Any] = {
+        "next_focus": args.next or "",
+        "new_title": args.title or "",
+        "hibernate_old": not bool(args.no_hibernate),
+        "target_engine": args.engine or "",
+        "target_model": args.model or "",
+        "direct_fallback": bool(args.direct_fallback),
+    }
     res = _req(
         "POST",
         f"/api/managed/{wid}/handoff",
-        {
-            "next_focus": args.next or "",
-            "new_title": args.title or "",
-            "hibernate_old": not bool(args.no_hibernate),
-        },
+        body,
         timeout=30.0,
     )
     job = res.get("job") or {}
@@ -631,6 +635,9 @@ def main() -> None:
     ho.add_argument("work_id")
     ho.add_argument("--next", default="", help="交代给新会话的下一步重点")
     ho.add_argument("--title", default="", help="新会话标题（留空沿用原标题）")
+    ho.add_argument("--engine", default="", choices=["", "agy", "codex", "opencode"], help="目标接棒引擎（留空沿用原引擎）")
+    ho.add_argument("--model", default="", help="目标引擎指定模型（跨引擎留空则走目标引擎默认模型）")
+    ho.add_argument("--direct-fallback", action="store_true", help="跳过旧会话总结，直接基于本地历史提取生成交接文档")
     ho.add_argument("--no-hibernate", action="store_true", help="交接后不自动休眠旧会话")
     ho.add_argument("--wait", action="store_true", help="同步等待交接完成并输出新会话 work_id")
     ho.add_argument("--timeout", type=float, default=300.0)

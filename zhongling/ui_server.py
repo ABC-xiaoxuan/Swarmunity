@@ -86,6 +86,9 @@ class HandoffStartReq(BaseModel):
     next_focus: str = ""
     new_title: str = ""
     hibernate_old: bool = True
+    target_engine: str = ""
+    target_model: str = ""
+    direct_fallback: bool = False
 
 
 class PluginToggleReq(BaseModel):
@@ -1277,6 +1280,9 @@ async def ui_start_handoff(work_id: str, body: HandoffStartReq | None = None):
             next_focus=req.next_focus,
             new_title=req.new_title,
             hibernate_old=req.hibernate_old,
+            target_engine=req.target_engine,
+            target_model=req.target_model,
+            direct_fallback=req.direct_fallback,
         )
         return {"ok": True, "job": job}
     except KeyError as exc:

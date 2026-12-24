@@ -10,6 +10,7 @@ import {
   getHandoffSuggestion,
   isAgentSource,
   isHibernatedItem,
+  pickAlternativeEngine,
   readImageFileToPending,
   sortStableItems,
 } from "../api";
@@ -42,7 +43,7 @@ function mascotSpeechFromCounts(counts, agentAttnCount, undercover = false) {
   return "☕ 当前所有对话都稳着呢，有新想法点我聊聊～";
 }
 
-function WorkCard({ it, onOpen, onWake, onConvertManualToAgent, onOpenHandoff, handoffJob }) {
+function WorkCard({ it, snapshot, onOpen, onWake, onConvertManualToAgent, onOpenHandoff, handoffJob }) {
   const ideas = it.memory?.ideas || [];
   const queuedIdeas = ideas.filter((i) => i.status === "ready");
   const draftIdeas = ideas.filter((i) => i.status === "draft");
@@ -104,6 +105,23 @@ function WorkCard({ it, onOpen, onWake, onConvertManualToAgent, onOpenHandoff, h
       {jobRunning ? (
         <div className="card-handoff-hint is-running" onClick={(e) => e.stopPropagation()}>
           <span>⏳ {handoffJob.phase_label || "正在执行标准交接…"}</span>
+        </div>
+      ) : it.source_type !== "manual" && (it.state === "error" || it.worker?.status === "error") ? (
+        <div
+          className="card-handoff-hint is-error"
+          role="button"
+          tabIndex={0}
+          title="原会话异常或额度耗尽，点击一键换其他引擎接力（自动本地历史兜底）"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenHandoff?.(it, {
+              targetEngine: pickAlternativeEngine(it.source_type, snapshot),
+              directFallback: true,
+            });
+          }}
+        >
+          <span>⚠️ 会话报错 / 额度受限</span>
+          <span className="card-handoff-cta">换其他引擎接力 →</span>
         </div>
       ) : handoffHint ? (
         <div
@@ -905,6 +923,7 @@ export function DesktopApp({
                     <WorkCard
                       key={it.work_id}
                       it={it}
+                      snapshot={snapshot}
                       onOpen={onSelectWork}
                       onWake={onWake}
                       onConvertManualToAgent={onConvertManualToAgent}
@@ -1049,6 +1068,24 @@ export function DesktopApp({
                   title="保留完整对话上下文，分支出一个独立并行对话（Fork，不干扰当前对话）"
                 >
                   {forkingWorkId === selectedItem.work_id ? "🔀 分支中…" : "🔀 分支新聊"}
+                </button>
+              )}
+              {selectedItem.source_type !== "manual" && (
+                <button
+                  type="button"
+                  className={`btn btn-sm ${
+                    selectedItem.state === "error" || w?.status === "error" ? "btn-handoff-suggest" : "btn-ghost"
+                  }`}
+                  disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
+                  onClick={() =>
+                    onOpenHandoff?.(selectedItem, {
+                      targetEngine: pickAlternativeEngine(selectedItem.source_type, snapshot),
+                      directFallback: selectedItem.state === "error" || w?.status === "error",
+                    })
+                  }
+                  title="跨引擎切换接力：无损切换到 agy / Codex / OpenCode 继续当前对话（报错或额度耗尽自动本地历史兜底）"
+                >
+                  🔀 切换引擎
                 </button>
               )}
               {selectedItem.source_type !== "manual" && (
@@ -1245,12 +1282,33 @@ export function DesktopApp({
                     if (e.dataTransfer?.files?.length) await handleAttachFiles(e.dataTransfer.files);
                   }}
                 >
-                  {w && (w.status === "running" || w.status === "waiting_permission" || w.status === "error") && (
-                    <div className={`composer-live-status ${w.status === "error" ? "error" : ""}`}>
-                      {w.status === "error" ? "✗" : w.status === "waiting_permission" ? "🔐" : "⚡"}{" "}
-                      {w.status_detail || w.last_error || w.status}
-                    </div>
-                  )}
+                  {(selectedItem.state === "error" ||
+                    (w && (w.status === "running" || w.status === "waiting_permission" || w.status === "error"))) && (() => {
+                    const isErr = selectedItem.state === "error" || w?.status === "error";
+                    return (
+                      <div className={`composer-live-status ${isErr ? "error has-action" : ""}`}>
+                        <span className="composer-live-status-text">
+                          {isErr ? "✗" : w?.status === "waiting_permission" ? "🔐" : "⚡"}{" "}
+                          {w?.status_detail || w?.last_error || (isErr ? "当前会话异常或额度受限" : w?.status)}
+                        </span>
+                        {isErr && (
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-primary"
+                            disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
+                            onClick={() =>
+                              onOpenHandoff?.(selectedItem, {
+                                targetEngine: pickAlternativeEngine(selectedItem.source_type, snapshot),
+                                directFallback: true,
+                              })
+                            }
+                          >
+                            🔀 换其他引擎接力
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {!isSelectedRunning && (
                     <PredictionBar

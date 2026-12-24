@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   api,
   appUrl,
+  engineDisplayName,
   getBrandAssets,
   getBrowserNotificationPermission,
   getHandoffSuggestion,
@@ -85,7 +86,7 @@ export default function App() {
     }
   });
   const [forkingWorkId, setForkingWorkId] = useState(null);
-  const [handoffModalItem, setHandoffModalItem] = useState(null);
+  const [handoffModalState, setHandoffModalState] = useState(null);
   const [handoffJobs, setHandoffJobs] = useState({});
   const handoffTimersRef = useRef({});
   const [jumpAssistantSeq, setJumpAssistantSeq] = useState(0);
@@ -645,8 +646,8 @@ export default function App() {
           setStyleOpen(false);
         } else if (settingsOpen) {
           setSettingsOpen(false);
-        } else if (handoffModalItem) {
-          setHandoffModalItem(null);
+        } else if (handoffModalState) {
+          setHandoffModalState(null);
         } else if (manualOpen) {
           setManualOpen(false);
         } else if (newModal.open) {
@@ -669,7 +670,7 @@ export default function App() {
           usageOpen ||
           styleOpen ||
           settingsOpen ||
-          Boolean(handoffModalItem) ||
+          Boolean(handoffModalState) ||
           manualOpen ||
           newModal.open ||
           chatOpen ||
@@ -692,7 +693,7 @@ export default function App() {
     usageOpen,
     styleOpen,
     settingsOpen,
-    handoffModalItem,
+    handoffModalState,
     manualOpen,
     newModal.open,
     chatOpen,
@@ -1258,7 +1259,14 @@ export default function App() {
             if (selectedWorkIdRef.current === workId && job.new_work_id) {
               await handleSelectWork(job.new_work_id);
             }
-            toast(`✨ 交接完成！已开启新会话「${job.new_title || "新对话"}」`, "", {
+            const srcEng = String(job.source_engine || "").toLowerCase();
+            const tgtEng = String(job.target_engine || "").toLowerCase();
+            const isCross = Boolean(srcEng && tgtEng && srcEng !== tgtEng);
+            const fbSuffix = job.fallback_used ? "（本地历史兜底）" : "";
+            const doneMsg = isCross
+              ? `✓ 已从 ${engineDisplayName(srcEng)} 切换至 ${engineDisplayName(tgtEng)} 接棒${fbSuffix}`
+              : `✨ 交接完成！已开启新会话「${job.new_title || "新对话"}」${fbSuffix}`;
+            toast(doneMsg, "", {
               duration: 7000,
               onClick: job.new_work_id ? () => handleSelectWork(job.new_work_id) : undefined,
             });
@@ -1274,7 +1282,16 @@ export default function App() {
     [toast]
   );
 
-  const handleStartHandoff = async (item, { nextFocus = "", hibernateOld = true } = {}) => {
+  const handleStartHandoff = async (
+    item,
+    {
+      nextFocus = "",
+      hibernateOld = true,
+      targetEngine = "",
+      targetModel = "",
+      directFallback = false,
+    } = {}
+  ) => {
     if (!item?.work_id) return;
     try {
       const res = await api(`/api/managed/${encodeURIComponent(item.work_id)}/handoff`, {
@@ -1282,15 +1299,28 @@ export default function App() {
         body: JSON.stringify({
           next_focus: nextFocus,
           hibernate_old: hibernateOld,
+          target_engine: targetEngine,
+          target_model: targetModel,
+          direct_fallback: Boolean(directFallback),
         }),
       });
       const job = res?.job;
-      setHandoffModalItem(null);
+      setHandoffModalState(null);
       if (job?.job_id) {
         setHandoffJobs((prev) => ({ ...prev, [item.work_id]: job }));
         pollHandoffJob(item.work_id, job.job_id);
       }
-      toast(`🔁 已启动标准交接：正在请「${item.title}」整理交接文档…`, "", { duration: 5000 });
+      const srcEng = String(item.source_type || "agy").toLowerCase();
+      const tgtEng = String(targetEngine || srcEng).toLowerCase();
+      if (tgtEng !== srcEng) {
+        toast(
+          `🔀 已启动跨引擎切换：正从 ${engineDisplayName(srcEng)} 切至 ${engineDisplayName(tgtEng)} 接棒…`,
+          "",
+          { duration: 5000 }
+        );
+      } else {
+        toast(`🔁 已启动标准交接：正在请「${item.title}」整理交接文档…`, "", { duration: 5000 });
+      }
     } catch (err) {
       toast(`启动交接失败: ${err.message}`, "warn");
     }
@@ -2031,7 +2061,16 @@ export default function App() {
     forkingWorkId,
     onForkManaged: handleForkManaged,
     handoffJobs,
-    onOpenHandoff: (it) => setHandoffModalItem(it),
+    onOpenHandoff: (it, opts = {}) =>
+      setHandoffModalState(
+        it
+          ? {
+              item: it,
+              targetEngine: opts?.targetEngine || "",
+              directFallback: Boolean(opts?.directFallback),
+            }
+          : null
+      ),
     onRemoveManaged: handleRemoveManaged,
     onDeletePermanent: handleDeletePermanent,
     onResolvePermission: handleResolvePermission,
@@ -2141,11 +2180,17 @@ export default function App() {
         })}
 
       <HandoffModal
-        open={Boolean(handoffModalItem)}
-        item={handoffModalItem}
-        suggestion={handoffModalItem ? getHandoffSuggestion(handoffModalItem) : null}
-        activeJob={handoffModalItem ? handoffJobs[handoffModalItem.work_id] : null}
-        onClose={() => setHandoffModalItem(null)}
+        open={Boolean(handoffModalState?.item)}
+        item={handoffModalState?.item || null}
+        initialTargetEngine={handoffModalState?.targetEngine || ""}
+        initialDirectFallback={Boolean(handoffModalState?.directFallback)}
+        snapshot={snapshot}
+        opencodeModels={mergedOpenCodeModels}
+        opencodeModelsLoading={opencodeModelsLoading}
+        onRefreshOpenCodeModels={refreshOpenCodeModels}
+        suggestion={handoffModalState?.item ? getHandoffSuggestion(handoffModalState.item) : null}
+        activeJob={handoffModalState?.item ? handoffJobs[handoffModalState.item.work_id] : null}
+        onClose={() => setHandoffModalState(null)}
         onStart={handleStartHandoff}
       />
 

@@ -9,6 +9,7 @@ import {
   getHandoffSuggestion,
   isAgentSource,
   isHibernatedItem,
+  pickAlternativeEngine,
   readImageFileToPending,
   sortStableItems,
 } from "../api";
@@ -436,6 +437,20 @@ export function MobileApp({
               <button type="button" className="btn btn-xs btn-danger" onClick={() => onCancel(selectedItem.work_id)}>
                 ⏹
               </button>
+            ) : selectedItem.state === "error" || w?.status === "error" ? (
+              <button
+                type="button"
+                className="btn btn-xs btn-primary"
+                disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
+                onClick={() =>
+                  onOpenHandoff?.(selectedItem, {
+                    targetEngine: pickAlternativeEngine(selectedItem.source_type, snapshot),
+                    directFallback: true,
+                  })
+                }
+              >
+                🔀 换引擎
+              </button>
             ) : null}
             <button
               type="button"
@@ -451,6 +466,28 @@ export function MobileApp({
             </button>
           </div>
         </header>
+
+        {/* Error state quick cross-engine handoff bar */}
+        {selectedItem.source_type !== "manual" && (selectedItem.state === "error" || w?.status === "error") && (
+          <div className="m-error-handoff-bar">
+            <span className="m-error-handoff-text">
+              ✗ {w?.last_error || w?.status_detail || "当前会话异常或额度受限"}
+            </span>
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
+              onClick={() =>
+                onOpenHandoff?.(selectedItem, {
+                  targetEngine: pickAlternativeEngine(selectedItem.source_type, snapshot),
+                  directFallback: true,
+                })
+              }
+            >
+              🔀 换其他引擎接力
+            </button>
+          </div>
+        )}
 
         {/* Slim 1-line collapsible memo strip (only shown when a memo is saved) */}
         {sessionDetail && sessionDetail.recap_source === "memory" && sessionDetail.recap_one_line && (
@@ -862,6 +899,24 @@ export function MobileApp({
                           }}
                         >
                           {forkingWorkId === selectedItem.work_id ? "🔀 正在分支…" : "🔀 分支新聊 (Fork)"}
+                        </button>
+                      )}
+                      {selectedItem.source_type !== "manual" && (
+                        <button
+                          type="button"
+                          className={`btn ${
+                            selectedItem.state === "error" || w?.status === "error" ? "btn-handoff-suggest" : "btn-ghost"
+                          }`}
+                          disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
+                          onClick={() => {
+                            setShowMoreSheet(false);
+                            onOpenHandoff?.(selectedItem, {
+                              targetEngine: pickAlternativeEngine(selectedItem.source_type, snapshot),
+                              directFallback: selectedItem.state === "error" || w?.status === "error",
+                            });
+                          }}
+                        >
+                          🔀 切换引擎接力
                         </button>
                       )}
                       {selectedItem.source_type !== "manual" && (
@@ -1377,6 +1432,20 @@ export function MobileApp({
                     <div className="m-handoff-hint is-running" onClick={(e) => e.stopPropagation()}>
                       ⏳ {hJob.phase_label || "正在交接…"}
                     </div>
+                  ) : it.source_type !== "manual" && (it.state === "error" || it.worker?.status === "error") ? (
+                    <button
+                      type="button"
+                      className="m-handoff-hint is-error"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenHandoff?.(it, {
+                          targetEngine: pickAlternativeEngine(it.source_type, snapshot),
+                          directFallback: true,
+                        });
+                      }}
+                    >
+                      ⚠️ 会话异常 · 换其他引擎接力 →
+                    </button>
                   ) : handoffHint ? (
                     <button
                       type="button"

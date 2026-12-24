@@ -92,6 +92,25 @@ export function isAgentSource(it) {
   return Boolean(it && (it.source_type === "agy" || it.source_type === "codex" || it.source_type === "opencode"));
 }
 
+export function engineDisplayName(engine) {
+  const e = String(engine || "").trim().toLowerCase();
+  if (e === "codex") return "Codex";
+  if (e === "opencode") return "OpenCode";
+  return "agy";
+}
+
+export function pickAlternativeEngine(sourceEngine, snap = null) {
+  const src = String(sourceEngine || "agy").trim().toLowerCase();
+  const candidates = ["agy", "codex", "opencode"].filter((e) => e !== src);
+  const aliveMap = {
+    agy: Boolean(snap?.acp_alive),
+    codex: Boolean(snap?.codex_alive),
+    opencode: Boolean(snap?.opencode_alive),
+  };
+  const livePick = candidates.find((e) => aliveMap[e]);
+  return livePick || candidates[0] || "agy";
+}
+
 /** Unified "放一放 / 已休眠" predicate: merges hibernated + paused/archived/done into one concept. */
 export function isHibernatedItem(it) {
   if (!it) return false;

@@ -1718,30 +1718,84 @@ export function SettingsModal({
   );
 }
 
-export function HandoffModal({ open, item, suggestion, activeJob, onClose, onStart }) {
+export function HandoffModal({
+  open,
+  item,
+  initialTargetEngine = "",
+  initialDirectFallback = false,
+  snapshot = null,
+  opencodeModels = [],
+  opencodeModelsLoading = false,
+  onRefreshOpenCodeModels,
+  suggestion,
+  activeJob,
+  onClose,
+  onStart,
+}) {
   const [nextFocus, setNextFocus] = useState("");
   const [hibernateOld, setHibernateOld] = useState(true);
+  const [targetEngine, setTargetEngine] = useState("");
+  const [targetModel, setTargetModel] = useState("");
+  const [directFallback, setDirectFallback] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const backdrop = useBackdropClose(onClose);
 
+  const sourceEngine = String(item?.source_type || "agy").toLowerCase();
+  const isErrorState = Boolean(item && (item.state === "error" || item.worker?.status === "error"));
+
   useEffect(() => {
-    if (!open) return;
+    if (!open || !item) return;
     setNextFocus("");
     setHibernateOld(true);
+    setTargetEngine(initialTargetEngine || "");
+    setTargetModel("");
+    setDirectFallback(Boolean(initialDirectFallback || item.state === "error" || item.worker?.status === "error"));
     setSubmitting(false);
-  }, [open, item?.work_id]);
+  }, [open, item?.work_id, initialTargetEngine, initialDirectFallback]);
+
+  const effectiveEngine = targetEngine || sourceEngine;
+  const ocModels = opencodeModels.length > 0 ? opencodeModels : snapshot?.opencode_models || [];
+
+  useEffect(() => {
+    if (!open || effectiveEngine !== "opencode") return;
+    if (ocModels.length === 0 && !opencodeModelsLoading) {
+      onRefreshOpenCodeModels?.(false);
+    }
+  }, [open, effectiveEngine, ocModels.length, opencodeModelsLoading, onRefreshOpenCodeModels]);
 
   if (!open || !item) return null;
 
   const isRunning = item.state === "running" || item.worker?.status === "running";
   const jobRunning = activeJob?.status === "running";
+  const isCrossEngine = effectiveEngine !== sourceEngine;
+
+  const engineLabel = (eng) => (eng === "codex" ? "Codex" : eng === "opencode" ? "OpenCode" : "agy");
+  const engineOptions = [
+    { value: "", label: `保持原引擎 (${engineLabel(sourceEngine)})` },
+    { value: "agy", label: "🐝 agy" },
+    { value: "codex", label: "⚡ Codex" },
+    { value: "opencode", label: "🧩 OpenCode" },
+  ];
+
+  const availableTargetModels =
+    effectiveEngine === "opencode"
+      ? ocModels
+      : effectiveEngine === "codex"
+      ? snapshot?.codex_models || []
+      : snapshot?.available_models || [];
 
   async function handleSubmit(e) {
     e?.preventDefault?.();
     if (submitting || isRunning || jobRunning) return;
     setSubmitting(true);
     try {
-      await onStart(item, { nextFocus: nextFocus.trim(), hibernateOld });
+      await onStart(item, {
+        nextFocus: nextFocus.trim(),
+        hibernateOld,
+        targetEngine: targetEngine === sourceEngine ? "" : targetEngine,
+        targetModel: targetModel.trim(),
+        directFallback,
+      });
     } finally {
       setSubmitting(false);
     }
@@ -1751,7 +1805,7 @@ export function HandoffModal({ open, item, suggestion, activeJob, onClose, onSta
     <div className="modal-backdrop" {...backdrop}>
       <div className="modal">
         <div className="modal-head">
-          <h3>🔁 标准交接开新（Handoff）</h3>
+          <h3>{isCrossEngine ? "🔀 跨引擎切换接力（Handoff）" : "🔁 标准交接开新（Handoff）"}</h3>
           <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
             ✕
           </button>
@@ -1760,11 +1814,13 @@ export function HandoffModal({ open, item, suggestion, activeJob, onClose, onSta
           <div className="card-block subtle" style={{ fontSize: 12.5, lineHeight: 1.55 }}>
             <div>
               <strong>当前会话</strong>：{item.title}
-              {item.project ? ` · ${item.project}` : ""}（{item.message_count || 0} 条消息
+              {item.project ? ` · ${item.project}` : ""} · <strong>{engineLabel(sourceEngine)}</strong>（{item.message_count || 0} 条消息
               {suggestion?.short ? ` · ${suggestion.short}` : ""}）
             </div>
             <div className="muted-sm" style={{ marginTop: 4 }}>
-              标准流程：① 由旧会话自己按 5 节模板落盘高保真交接文档 → ② 自动开新会话继承目录/引擎/备忘与未发草稿 → ③ 旧会话归档休眠，避免同名混淆。
+              {isCrossEngine
+                ? `将从 ${engineLabel(sourceEngine)} 无损交接至 ${engineLabel(effectiveEngine)} 接棒，自动清洗不兼容模型并继承目录、备忘与未发草稿。`
+                : "标准流程：① 由旧会话自己按 5 节模板落盘高保真交接文档 → ② 自动开新会话继承目录/引擎/备忘与未发草稿 → ③ 旧会话归档休眠，避免同名混淆。"}
             </div>
           </div>
 
@@ -1774,11 +1830,76 @@ export function HandoffModal({ open, item, suggestion, activeJob, onClose, onSta
             </div>
           )}
 
+          {isErrorState && (
+            <div className="card-block" style={{ borderColor: "var(--coral-border)", background: "var(--coral-bg)", fontSize: 12.5 }}>
+              ⚠️ 原会话当前处于异常/报错状态{item.worker?.last_error ? `（${String(item.worker.last_error).slice(0, 90)}）` : ""}，将自动改用本地历史兜底提取上下文，无需旧引擎响应即可切换接力。
+            </div>
+          )}
+
           {jobRunning && (
             <div className="card-block" style={{ borderColor: "var(--amber-border)", background: "var(--amber-bg)", fontSize: 12.5 }}>
               ⏳ {activeJob.phase_label || "正在执行交接中…"}
             </div>
           )}
+
+          <label className="field-label">目标接棒引擎</label>
+          <div className="handoff-engine-grid">
+            {engineOptions.map((opt) => {
+              const selected = targetEngine === opt.value;
+              const isCurrentSame = opt.value && opt.value === sourceEngine;
+              return (
+                <button
+                  key={opt.value || "keep"}
+                  type="button"
+                  className={`handoff-engine-btn ${selected ? "active" : ""}`}
+                  onClick={() => {
+                    const nextVal = opt.value === sourceEngine ? "" : opt.value;
+                    if (nextVal !== targetEngine) {
+                      setTargetEngine(nextVal);
+                      setTargetModel("");
+                    }
+                  }}
+                >
+                  <span>{opt.label}</span>
+                  {isCurrentSame && <span className="muted-sm">（当前）</span>}
+                </button>
+              );
+            })}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 4 }}>
+            <label className="field-label" style={{ margin: 0 }}>
+              目标模型（{engineLabel(effectiveEngine)}，留空走默认）
+            </label>
+            {effectiveEngine === "opencode" && (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                disabled={opencodeModelsLoading}
+                onClick={() => onRefreshOpenCodeModels?.(true)}
+                title="重新探测本机 OpenCode 可用模型"
+              >
+                {opencodeModelsLoading ? "探测中…" : "↻ 刷新模型"}
+              </button>
+            )}
+          </div>
+          <select value={targetModel} onChange={(e) => setTargetModel(e.target.value)}>
+            <option value="">
+              {effectiveEngine === "opencode" && opencodeModelsLoading && availableTargetModels.length === 0
+                ? "正在探测 OpenCode 模型…"
+                : isCrossEngine
+                ? `默认（使用 ${engineLabel(effectiveEngine)} 默认模型）`
+                : "默认（沿用原模型 / 引擎默认）"}
+            </option>
+            {targetModel && !availableTargetModels.some((m) => m.id === targetModel) && (
+              <option value={targetModel}>{targetModel}</option>
+            )}
+            {availableTargetModels.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name}
+              </option>
+            ))}
+          </select>
 
           <label className="field-label">交代给新会话的下一步重点（可选）</label>
           <textarea
@@ -1792,8 +1913,20 @@ export function HandoffModal({ open, item, suggestion, activeJob, onClose, onSta
                 handleSubmit(e);
               }
             }}
-            placeholder="例如：先和 Codex 商量防滑方案，改完重跑对比片再汇报（留空则让新会话读完交接文档后先跟你确认计划）…"
+            placeholder="例如：继续完成刚才未改完的单元测试，跑通后汇报结果（留空则让新会话读完交接文档后先跟你确认计划）…"
           />
+
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--text-soft)", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={directFallback}
+              onChange={(e) => setDirectFallback(e.target.checked)}
+            />
+            直接基于本地历史兜底交接（跳过旧会话总结，适合额度耗尽 / 报错或快速切换）
+          </label>
+          <div className="muted-sm" style={{ marginTop: -4, fontSize: 11.5 }}>
+            提示：即使不勾选，若原会话异常、报错或额度耗尽，系统也会自动改用本地历史兜底交接。
+          </div>
 
           <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--text-soft)", cursor: "pointer" }}>
             <input
@@ -1813,7 +1946,11 @@ export function HandoffModal({ open, item, suggestion, activeJob, onClose, onSta
               className="btn btn-primary"
               disabled={submitting || isRunning || jobRunning}
             >
-              {submitting ? "启动中…" : "🔁 开始标准交接"}
+              {submitting
+                ? "启动中…"
+                : isCrossEngine
+                ? `🔀 切换至 ${engineLabel(effectiveEngine)} 接棒`
+                : "🔁 开始标准交接"}
             </button>
           </div>
         </form>

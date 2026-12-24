@@ -1101,6 +1101,19 @@ select:focus {
   background: var(--amber-bg);
   color: var(--amber);
 }
+.card-handoff-hint.is-error {
+  border-color: var(--coral-border);
+  background: var(--coral-bg);
+  color: var(--coral);
+}
+.card-handoff-hint.is-error:hover {
+  border-color: var(--coral);
+  background: var(--coral-bg);
+  color: var(--coral);
+}
+.card-handoff-hint.is-error .card-handoff-cta {
+  color: var(--coral);
+}
 .card-handoff-cta {
   font-weight: 600;
   color: var(--amber);
@@ -1992,6 +2005,64 @@ select:focus {
   background: var(--coral-bg);
   border-color: var(--coral-border);
   color: var(--coral);
+}
+.composer-live-status.has-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.composer-live-status-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.handoff-engine-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.handoff-engine-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-2, var(--panel));
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.handoff-engine-btn:hover {
+  border-color: var(--accent, var(--amber));
+}
+.handoff-engine-btn.active {
+  border-color: var(--accent, var(--jade));
+  background: var(--jade-bg);
+  color: var(--jade);
+  font-weight: 600;
+}
+.m-error-handoff-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--coral-bg);
+  border-bottom: 1px solid var(--coral-border);
+  color: var(--coral);
+  font-size: 12px;
+}
+.m-error-handoff-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .composer-ideas-bar {
   display: flex;
@@ -2902,6 +2973,11 @@ select:focus {
   background: var(--amber-bg);
   color: var(--amber);
   cursor: default;
+}
+.m-handoff-hint.is-error {
+  border-color: var(--coral-border);
+  background: var(--coral-bg);
+  color: var(--coral);
 }
 .m-wake-mini {
   flex-shrink: 0;
