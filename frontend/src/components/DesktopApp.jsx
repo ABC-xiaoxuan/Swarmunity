@@ -880,6 +880,7 @@ export function DesktopApp({
                 现在还是空的，直接开始一个新对话，或者接着之前的历史对话聊吧。
               </p>
               <div className="empty-hero-actions">
+                <a className="btn btn-accent btn-lg" href={appUrl("?chatgroup=")}># 进入群聊</a>
                 <button type="button" className="btn btn-primary btn-lg" onClick={() => onOpenNewModal("fresh")}>
                   ✨ 新建对话
                 </button>
@@ -932,6 +933,9 @@ export function DesktopApp({
 
               {/* Project Pills */}
               <div className="project-pills">
+                {activeTab === "collab" && (
+                  <a className="btn btn-primary btn-sm" href={appUrl("?chatgroup=")}># 多 Agent 群聊 · 创建或加入</a>
+                )}
                 {["__ALL__", ...(snapshot?.projects || [])].map((p) => (
                   <button
                     key={p}

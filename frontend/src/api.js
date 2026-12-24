@@ -83,7 +83,9 @@ export async function api(url, options = {}) {
       const err = await res.json();
       if (err.detail) msg = err.detail;
     } catch (_) {}
-    throw new Error(msg);
+    const error = new Error(msg);
+    error.status = res.status;
+    throw error;
   }
   return res.json();
 }

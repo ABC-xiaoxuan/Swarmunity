@@ -2058,6 +2058,15 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
             </div>
           )}
 
+          {!isCollab && item.source_type !== "manual" && (
+            <div className="card-block">
+              <a className="btn btn-accent btn-sm" href={appUrl(`?chatgroup=#work=${encodeURIComponent(item.work_id)}`)}>
+                # 将此 Agent 接入群聊
+              </a>
+              <p className="muted-sm">选择房间后单独授权。原会话保持私有，群成员只能看到发到群里的内容。</p>
+            </div>
+          )}
+
           {isCollab && collabInfo?.relay_error && (
             <div className="muted-sm" style={{ color: "var(--coral)", fontSize: 12 }}>
               ⚠ {collabInfo.relay_error}

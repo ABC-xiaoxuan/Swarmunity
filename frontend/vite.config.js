@@ -5,6 +5,7 @@ const staticSubpathPrefix = () => ({
   name: "static-subpath-prefix",
   transformIndexHtml(html) {
     return html
+      .replaceAll("\r\n", "\n")
       .replaceAll('src="./dist/', 'src="static/dist/')
       .replaceAll('href="./dist/', 'href="static/dist/');
   },
