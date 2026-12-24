@@ -1965,11 +1965,13 @@ class AssistantSessionManager:
             self._queue_context_event_locked(final_content)
             self._save_disk_locked()
 
-    def get_state(self) -> dict[str, Any]:
+    def get_state(self, include_messages: bool = True) -> dict[str, Any]:
         eng_cfg = self.get_engine_config()
         eff = eng_cfg["effective_engine"]
         with self._lock:
-            msgs = [dict(m) for m in self._messages]
+            msg_count = len(self._messages)
+            last_msg_id = str(self._messages[-1].get("id") or "") if self._messages else ""
+            msgs = [dict(m) for m in self._messages] if include_messages else None
             stream_msg = dict(self._streaming_message) if self._streaming_message is not None else None
             is_conn = (
                 bool(self._codex_client and self._codex_client.is_alive())
@@ -1985,8 +1987,9 @@ class AssistantSessionManager:
                 if eff == "opencode"
                 else self._session_id
             )
-            return {
-                "messages": msgs,
+            res: dict[str, Any] = {
+                "message_count": msg_count,
+                "last_message_id": last_msg_id,
                 "running": self._running,
                 "voice_summarizing": self._voice_summarizing,
                 "status_detail": self._status_detail,
@@ -2002,6 +2005,9 @@ class AssistantSessionManager:
                 "opencode_model": eng_cfg["opencode_model"],
                 "available_engines": eng_cfg["available_engines"],
             }
+            if msgs is not None:
+                res["messages"] = msgs
+            return res
 
     def send_message(
         self,

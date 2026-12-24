@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   api,
+  apiConditional,
   appUrl,
   engineDisplayName,
   getBrandAssets,
@@ -138,6 +139,11 @@ export default function App() {
   const lastFetchedCountRef = useRef(-1);
   const lastSnapCountRef = useRef(-1);
   const latestSnapRef = useRef(null);
+  const a2aEtagRef = useRef("");
+  const radarEtagRef = useRef("");
+  const predEtagRef = useRef("");
+  const chatStreamEtagRef = useRef("");
+  const lastChatMsgCountRef = useRef(-1);
   const lastStreamResyncRef = useRef(0);
   const lastWatchersSigRef = useRef("");
   const lastA2ASigRef = useRef("");
@@ -545,12 +551,14 @@ export default function App() {
     };
   }, [applySnapshot, fetchSessionMessages, toast]);
 
-  // Poll radar state fast while Codex patrol is running (2s), slow when idle (30s)
+  // Poll radar state fast while Codex patrol is running (2s), slow when idle (30s); ETag/304 + pause when hidden
   useEffect(() => {
     const ms = radar?.scanning ? 2000 : 30000;
     const timer = setInterval(async () => {
+      if (document.hidden && !radar?.scanning) return;
       try {
-        const rd = await api("/api/radar");
+        const { notModified, data: rd } = await apiConditional("/api/radar", radarEtagRef);
+        if (notModified || !rd) return;
         const newPending = rd?.counts?.pending || 0;
         if (wasScanningRef.current && !rd?.scanning) {
           if (rd?.last_error) {
@@ -577,11 +585,12 @@ export default function App() {
     return () => clearInterval(timer);
   }, [radar?.scanning, toast]);
 
-  // Poll pre-computed silent predictions (every 4s while predicting/learning or mirror open, 12s idle)
+  // Poll pre-computed silent predictions (ETag/304 + pause when hidden)
   useEffect(() => {
     const fast = styleOpen || Boolean(predictionsState?.learning) || (predictionsState?.predicting_ids || []).length > 0;
     const ms = fast ? 3500 : 12000;
     const timer = setInterval(async () => {
+      if (document.hidden && !styleOpen) return;
       try {
         if (styleOpen) {
           const full = await api("/api/style");
@@ -594,7 +603,8 @@ export default function App() {
             profile_version: full.profile?.version || 0,
           });
         } else {
-          const ps = await api("/api/style/predictions");
+          const { notModified, data: ps } = await apiConditional("/api/style/predictions", predEtagRef);
+          if (notModified || !ps) return;
           const sig = JSON.stringify(ps);
           if (sig !== lastPredSigRef.current) {
             lastPredSigRef.current = sig;
@@ -752,6 +762,7 @@ export default function App() {
   const applyChatState = useCallback((data) => {
     if (!data) return;
     if (Array.isArray(data.messages)) {
+      lastChatMsgCountRef.current = data.messages.length;
       const last = data.messages[data.messages.length - 1];
       const sig = `${data.messages.length}:${last?.id || ""}:${String(last?.content || "").length}`;
       if (sig !== lastChatMsgsSigRef.current) {
@@ -912,18 +923,31 @@ export default function App() {
     return () => clearInterval(timer);
   }, [watchers.length, applyChatState, applySnapshot]);
 
-  // Live streaming poll ONLY while Zhongling Assistant is actively generating (faster 220ms during voice calls; slow 2.5s when background timer-sleeping or drawer closed!)
+  // Live streaming poll ONLY while Zhongling Assistant is actively generating:
+  // Uses lightweight ?stream_only=1 + ETag/304 (1 KB or 0 B instead of 116 KB full history!) and fetches full history ONCE on completion.
   useEffect(() => {
     if (!chatBusy) return;
     let alive = true;
+    chatStreamEtagRef.current = "";
     const isTimerSleeping = String(chatStatusDetail || "").includes("定时等待");
-    const intervalMs = voiceCallOpen ? 220 : !isTimerSleeping && (chatOpen || isMobile) ? 450 : 2500;
-    const timer = setInterval(async () => {
+    const intervalMs = voiceCallOpen ? 300 : !isTimerSleeping && (chatOpen || isMobile) ? 650 : 2500;
+    const poll = async () => {
+      if (document.hidden && !voiceCallOpen) return;
       try {
-        const data = await api("/api/chat");
-        if (!alive) return;
+        const { notModified, data } = await apiConditional("/api/chat?stream_only=1", chatStreamEtagRef);
+        if (!alive || notModified || !data) return;
         const wasRunning = prevChatBusyRef.current;
+        const countChanged =
+          typeof data.message_count === "number" &&
+          lastChatMsgCountRef.current >= 0 &&
+          data.message_count !== lastChatMsgCountRef.current;
         applyChatState(data);
+        if ((wasRunning && !data.running) || countChanged) {
+          try {
+            const full = await api("/api/chat");
+            if (alive) applyChatState(full);
+          } catch (_) {}
+        }
         if (wasRunning && !data.running) {
           // Assistant may have executed ctl watch / brand-set / brand-image / assistant-engine; refresh smoothly
           refreshWatchers();
@@ -934,10 +958,16 @@ export default function App() {
           } catch (_) {}
         }
       } catch (_) {}
-    }, intervalMs);
+    };
+    const timer = setInterval(poll, intervalMs);
+    const onVis = () => {
+      if (!document.hidden) poll();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       alive = false;
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [chatBusy, voiceCallOpen, chatOpen, isMobile, chatStatusDetail, applyChatState, applySnapshot, refreshWatchers, refreshBrandAndEngine]);
 
@@ -952,9 +982,12 @@ export default function App() {
     } catch (_) {}
   };
 
-  const refreshA2A = useCallback(async () => {
+  const refreshA2A = useCallback(async (force = false) => {
+    if (!force && document.hidden && !a2aOpen) return;
     try {
-      const data = await api("/api/a2a/state");
+      if (force) a2aEtagRef.current = "";
+      const { notModified, data } = await apiConditional("/api/a2a/state", a2aEtagRef);
+      if (notModified || !data) return;
       const threads = Array.isArray(data?.threads) ? data.threads : [];
       const newlyArrived = [];
       if (seenA2AInIdsRef.current === null) {
@@ -1009,12 +1042,19 @@ export default function App() {
         setA2AState(data);
       }
     } catch (_) {}
-  }, [toast, openA2AThread]);
+  }, [a2aOpen, toast, openA2AThread]);
 
   useEffect(() => {
-    refreshA2A();
-    const timer = setInterval(refreshA2A, a2aOpen ? 5000 : 10000);
-    return () => clearInterval(timer);
+    refreshA2A(false);
+    const timer = setInterval(() => refreshA2A(false), a2aOpen ? 6000 : 12000);
+    const onVis = () => {
+      if (!document.hidden) refreshA2A(false);
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [a2aOpen, refreshA2A]);
 
   const loadChatHistory = async () => {

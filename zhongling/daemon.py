@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import signal
@@ -184,6 +185,10 @@ class DaemonRuntime:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.subscribers: set[asyncio.Queue[str]] = set()
         self.recent_alerts: list[dict[str, Any]] = []
+        self._last_broadcast_mono: float = 0.0
+        self._last_broadcast_digest: str = ""
+        self._broadcast_timer: asyncio.TimerHandle | None = None
+        self._broadcast_coalesce_sec: float = 0.45
         self.swarm = SwarmManager(
             self.store,
             on_update=self.schedule_broadcast,
@@ -470,13 +475,35 @@ class DaemonRuntime:
                 self._restore_pending = []
                 self.save_awake_snapshot(force=True)
 
-    def broadcast_now(self) -> DashboardSnapshot:
+    def _snapshot_dedup_digest(self, dump: dict[str, Any]) -> str:
+        """Hash meaningful snapshot fields (ignoring volatile generated_at / wait_sec) to skip redundant SSE frames."""
+        cleaned = dict(dump)
+        cleaned.pop("generated_at", None)
+        items = cleaned.get("items")
+        if isinstance(items, list):
+            cleaned["items"] = [{k: v for k, v in it.items() if k != "wait_sec"} for it in items]
+        raw = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    def broadcast_now(self, *, force: bool = True) -> DashboardSnapshot:
+        if self._broadcast_timer is not None:
+            try:
+                self._broadcast_timer.cancel()
+            except Exception:
+                pass
+            self._broadcast_timer = None
         if not self.shutting_down and not self._restoring_awake:
             self.save_awake_snapshot()
         snap = self.build_snapshot()
         if not self.subscribers:
             return snap
-        payload = json.dumps(snap.model_dump(), ensure_ascii=False)
+        dump = snap.model_dump()
+        digest = self._snapshot_dedup_digest(dump)
+        if not force and digest == self._last_broadcast_digest:
+            return snap
+        self._last_broadcast_digest = digest
+        self._last_broadcast_mono = time.monotonic()
+        payload = json.dumps(dump, ensure_ascii=False, separators=(",", ":"))
         dead: list[asyncio.Queue[str]] = []
         for q in list(self.subscribers):
             try:
@@ -492,9 +519,23 @@ class DaemonRuntime:
             self.subscribers.discard(q)
         return snap
 
+    def _schedule_broadcast_on_loop(self) -> None:
+        if self._broadcast_timer is not None:
+            return
+        elapsed = time.monotonic() - self._last_broadcast_mono
+        delay = max(0.0, self._broadcast_coalesce_sec - elapsed)
+        if delay <= 0.01:
+            self.broadcast_now(force=False)
+        elif self.loop and self.loop.is_running():
+            def _fire() -> None:
+                self._broadcast_timer = None
+                self.broadcast_now(force=False)
+
+            self._broadcast_timer = self.loop.call_later(delay, _fire)
+
     def schedule_broadcast(self) -> None:
         if self.loop and self.loop.is_running():
-            self.loop.call_soon_threadsafe(self.broadcast_now)
+            self.loop.call_soon_threadsafe(self._schedule_broadcast_on_loop)
 
     async def start(self) -> None:
         self.loop = asyncio.get_running_loop()
@@ -608,7 +649,7 @@ async def sse_events(request: Request):
     async def gen():
         try:
             snap = daemon_runtime.build_snapshot()
-            yield f"event: snapshot\ndata: {json.dumps(snap.model_dump(), ensure_ascii=False)}\n\n"
+            yield f"event: snapshot\ndata: {json.dumps(snap.model_dump(), ensure_ascii=False, separators=(',', ':'))}\n\n"
             while True:
                 if await request.is_disconnected():
                     break

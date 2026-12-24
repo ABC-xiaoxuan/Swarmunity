@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import mimetypes
 import os
@@ -1578,10 +1579,21 @@ async def ui_discover_sessions(limit: int = 60, engine: str = "all"):
     return {"sessions": filtered}
 
 
+def _etag_json_response(request: Request, payload: Any) -> Response:
+    """Return compact JSON with weak ETag, replying 304 Not Modified (0 bytes) when unchanged."""
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    etag = f'W/"{hashlib.sha256(raw).hexdigest()[:20]}"'
+    inm = (request.headers.get("if-none-match") or "").strip()
+    if inm == etag or etag in [p.strip() for p in inm.split(",") if p.strip()]:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+    return Response(content=raw, media_type="application/json", headers={"ETag": etag, "Cache-Control": "no-cache"})
+
+
 @app.get("/api/chat")
-async def ui_get_chat():
+async def ui_get_chat(request: Request, stream_only: bool = False):
     assert assistant_mgr is not None
-    return assistant_mgr.get_state()
+    state = assistant_mgr.get_state(include_messages=not stream_only)
+    return _etag_json_response(request, state)
 
 
 @app.get("/api/chat/config")
@@ -1979,9 +1991,9 @@ async def ui_post_briefing(body: DistillReq | None = None):
 
 
 @app.get("/api/radar")
-async def get_radar():
+async def get_radar(request: Request):
     assert radar_mgr is not None
-    return radar_mgr.get_snapshot()
+    return _etag_json_response(request, radar_mgr.get_snapshot())
 
 
 @app.patch("/api/radar/config")
@@ -2036,9 +2048,9 @@ async def get_style_snapshot():
 
 
 @app.get("/api/style/predictions")
-async def get_style_predictions():
+async def get_style_predictions(request: Request):
     assert style_mgr is not None
-    return style_mgr.get_predictions_map()
+    return _etag_json_response(request, style_mgr.get_predictions_map())
 
 
 @app.post("/api/style/predict/{work_id}")
@@ -2436,9 +2448,10 @@ async def api_a2a_inbound(request: Request):
 
 
 @app.get("/api/a2a/state")
-async def api_a2a_state():
+async def api_a2a_state(request: Request):
     assert a2a_mgr is not None
-    return await asyncio.to_thread(a2a_mgr.get_state)
+    state = await asyncio.to_thread(a2a_mgr.get_state)
+    return _etag_json_response(request, state)
 
 
 @app.get("/api/a2a/peers")

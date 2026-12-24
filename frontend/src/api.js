@@ -115,6 +115,34 @@ export async function api(url, options = {}) {
   return res.json();
 }
 
+export async function apiConditional(url, etagRef) {
+  const headers = {};
+  if (etagRef?.current) {
+    headers["If-None-Match"] = etagRef.current;
+  }
+  const res = await fetch(appUrl(url), { headers, cache: "no-store" });
+  if (res.status === 401) {
+    window.location.href = appUrl("login");
+    throw new Error(tr("登录已失效，正在跳转验证页…", "Session expired, redirecting to login…"));
+  }
+  if (res.status === 304) {
+    return { notModified: true, data: null };
+  }
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const err = await res.json();
+      if (err.detail) msg = err.detail;
+    } catch (_) {}
+    const error = new Error(msg);
+    error.status = res.status;
+    throw error;
+  }
+  const nextEtag = res.headers.get("etag");
+  if (etagRef && nextEtag) etagRef.current = nextEtag;
+  return { notModified: false, data: await res.json() };
+}
+
 export function isAgentSource(it) {
   return Boolean(
     it && (it.source_type === "agy" || it.source_type === "codex" || it.source_type === "opencode" || it.source_type === "kiro")
