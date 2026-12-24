@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import os
 import re
@@ -50,18 +51,57 @@ def isolate(root):
     return nodes
 
 
-def fake_engine(wid, delay):
+class FakeAssistant:
+    """An isolated stand-in, never resolve a user's actual Codex executable."""
+    available = True
+
+    def __init__(self):
+        self.turns = {}
+
+    async def turn(self, cmd):
+        key = cmd["turn_key"]
+        if cmd["op"] == "start":
+            judge = re.search(r'"review":"([0-9a-f]{32})"', cmd["prompt"])
+            if cmd["work_id"].startswith("review-") and judge:
+                # A deterministic reviewer for the disposable nodes only.
+                data = json.loads(cmd["prompt"].splitlines()[-1])
+                decision = "manual" if "人工" in data["request"] else "approve"
+                verdict = json.dumps(dict(review=judge[1], decision=decision))
+                self.turns[key] = dict(state="done", text=verdict, revision=cmd["revision"])
+                return {"state": "running"}
+            marker = re.search(r'"publish":"([0-9a-f]{32})"', cmd["prompt"])
+            msg = json.loads(cmd["prompt"].splitlines()[-1])
+            text = "模拟助理已收件，请确认两组计时数据的采样间隔。"
+            if msg.get("trigger") == "coordination":
+                text = f"统筹建议 · 目前有 {len(msg['tasks'])} 项未完成，请先补充设备的时间分辨率。"
+            if msg.get("trigger") == "patrol":
+                text = f"巡检建议 · 有 {len(msg['focus_task_ids'])} 项待跟进，请核对受阻事项与待验收结果。"
+            if marker:
+                text = json.dumps({"publish": marker[1], "text": text}, ensure_ascii=False)
+            self.turns[key] = dict(state="done", text=text, revision=cmd["revision"])
+            return {"state": "running"}
+        if cmd["op"] == "cancel":
+            self.turns.pop(key, None)
+        if cmd["op"] == "steer":
+            return {"state": "unsupported"}
+        return self.turns.get(key, {"state": "unknown"})
+
+
+def fake_engine(wid, delay, workspace):
     engine = FastAPI()
     turns = {}
 
     @engine.get("/daemon/health")
     async def health():
-        return {"chatgroup_turns": 1}
+        return {"chatgroup_turns": 1, "chatgroup_development": 1, "chatgroup_vision": 1}
 
     @engine.get("/api/snapshot")
     async def snapshot():
-        return {"items": [dict(work_id=wid, source_type="codex", title=f"模拟会话 · {wid}")]}
+        return {"items": [dict(work_id=wid, source_type="codex", title=f"模拟会话 · {wid}",
+                               cwd=workspace, mode="auto")]}
 
+    @engine.post("/internal/chatgroup-vision")
+    @engine.post("/internal/chatgroup-development")
     @engine.post("/internal/chatgroup-turn")
     async def turn(cmd: dict):
         if cmd["work_id"] != wid:
@@ -72,8 +112,17 @@ def fake_engine(wid, delay):
             if op == "steer" and current["state"] != "running":
                 return {"state": "unsupported"}
             request = json.loads(cmd["prompt"].rsplit("\n", 1)[-1])["current_request"]
+            if cmd.get("images"):
+                from zhongling.chatgroup_media import validate_images
+                validate_images(cmd["images"])
+                request = f"模拟引擎收到 {len(cmd['images'])} 张图片。"
+            if cmd.get("development"):
+                assert cmd["expected_cwd"] == workspace
+                request = "模拟开发验证完毕，未执行实际命令或修改文件。"
+            marker = re.search(r'"publish":"([0-9a-f]{32})"', cmd["prompt"])
             current = turns[key] = dict(state="running", revision=cmd["revision"],
-                                        until=time.monotonic() + delay, request=request)
+                                        until=time.monotonic() + delay, request=request,
+                                        visual=bool(cmd.get("images")), marker=marker[1] if marker else "")
             if op == "steer":
                 return {"state": "steered"}
         if not current:
@@ -85,6 +134,10 @@ def fake_engine(wid, delay):
         result = dict(state=current["state"], revision=current["revision"])
         if current["state"] == "done":
             result["text"] = f"模拟草稿 · {wid} · 第 {current['revision']} 版\n已按最新要求复核：{current['request'][:500]}"
+            if current["marker"]:
+                text = current["request"] if current["visual"] else "建议先换算为秒，再比较精度。"
+                result["text"] = json.dumps(dict(publish=current["marker"], text=text),
+                                            ensure_ascii=False)
         return result
 
     return engine, snapshot
@@ -98,7 +151,9 @@ async def node_app(root, node, relay_url, stack, delay):
     name = node["node_id"]
     directory = root / name
     directory.mkdir()
-    engine, snapshot = fake_engine("work-" + name[-1], delay)
+    # Development grants exclude the application tree, even for the dry-run UI.
+    workspace = stack.enter_context(tempfile.TemporaryDirectory(prefix="demo-project-"))
+    engine, snapshot = fake_engine("work-" + name[-1], delay, str(Path(workspace).resolve()))
     # All BFF calls terminate inside this process, even for unexpected hosts.
     internal = await stack.enter_async_context(httpx.AsyncClient(
         transport=httpx.ASGITransport(app=engine), trust_env=False,
@@ -106,7 +161,7 @@ async def node_app(root, node, relay_url, stack, delay):
     ))
     collab = CollabManager(state_file=directory / "solo.json", relay_cfg_path=root / "disabled.json")
     config = dict(node_id=name, enabled=True, relay_url=relay_url, secret=node["tunnel_secret"])
-    worker = ChatgroupNode(config, directory, internal, ENGINE_URL, collab)
+    worker = ChatgroupNode(config, directory, internal, ENGINE_URL, collab, assistant=FakeAssistant())
 
     @asynccontextmanager
     async def lifespan(app):
@@ -180,7 +235,7 @@ async def ctl(client, *args):
     )
     out, err = await proc.communicate()
     if proc.returncode:
-        raise RuntimeError(err.decode("utf8", "replace"))
+        raise RuntimeError((err or out).decode("utf8", "replace")[:512])
     return json.loads(out)
 
 
@@ -237,9 +292,110 @@ async def smoke(a, b, room):
     await ctl(a, "task", room, item["id"], "--revision", str(delivered["revision"]), "--status", "done")
     final = await call(b, "state", room)
     assert len(final["deliveries"]) == 3 and next(s for s in final["space"] if s["id"] == item["id"])["done"]
+    manual = await ctl(a, "assistant", room, "--name", "记录员")
+    mid = next(m["id"] for m in manual["members"] if m.get("role") == "assistant")
+    await ctl(b, "say", room, "请确认是否收到", "--to", mid)
+    assert len((await ctl(a, "inbox", room))["jobs"]) == 1
+    upgraded = await ctl(a, "policy", room, mid, "--revision", "0", "--engine", "codex",
+                         "--listen", "coordinate", "--trust-remote", "--auto-publish",
+                         "--cost-cents", "5", "--budget-cents", "5")
+    old = upgraded["deliveries"][-1]
+    assert old["state"] == "approval" and old["target"] == mid
+    await ctl(a, "control", room, old["id"], "approve", "--revision", str(old["revision"]))
+    await wait_for(b, "已发布")
+    await ctl(b, "policy", room, agents["node-b"], "--engine", "codex", "--revision", "0",
+              "--listen", "follow", "--topic", "采样", "--auto-publish", "--allow-development")
+    await ctl(b, "say", room, "采样间隔怎么比较？")
+    for _ in range(60):
+        final = await call(b, "state", room)
+        if len(final["deliveries"]) == 6 and final["deliveries"][-1]["state"] == "done":
+            break
+        await asyncio.sleep(.25)
+    assert [d["turn"] for d in final["deliveries"] if d.get("proactive")] == [1, 2]
+    assert final["messages"][-1]["text"].startswith("统筹建议")
+    updated = await ctl(a, "space", room, "task", "模拟开发测试", "--to", agents["node-b"])
+    task = updated["space"][-1]
+    pending = await ctl(a, "dispatch", room, task["id"], "--revision", str(task["revision"]), "--development")
+    assert pending["deliveries"][-1]["state"] == "approval" and "local_cwd" not in str(pending)
+    dev = (await ctl(b, "status", room, "--workspaces"))["deliveries"][-1]
+    await ctl(b, "control", room, dev["id"], "approve", "--revision", str(dev["revision"]),
+              "--approve-workspace", dev["local_cwd"])
+    review = await wait_for(b, "等待主人发布")
+    assert review["development"] and "模拟开发验证" in review["draft"]
+    assert "模拟开发验证" not in str(await call(a, "state", room))
+    await ctl(b, "publish", room, review["id"], "已复核模拟结果", "--revision", str(review["revision"]))
+    # The paths below are local to the test. Only names and bytes cross nodes.
+    with tempfile.TemporaryDirectory(dir=Path(os.environ["ZHONGLING_DATA_DIR"]).parent) as tmp:
+        image = Path(tmp) / "sample.png"
+        image.write_bytes(base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGNkYPjPAAZMEIqBgQEAESsBA37ueu4AAAAASUVORK5CYII="))
+        copy = image.with_name("received.png")
+        args = ("say", room, "核对附图", "--file", str(image), "--to", agents["node-a"], "--client-id", "visual")
+        sent = await ctl(b, *args)
+        second = await ctl(b, *args)
+        assert sent["deliveries"][-1]["id"] == second["deliveries"][-1]["id"]
+        attachment = sent["messages"][-1]["attachments"][0]
+        assert "data" not in attachment and tmp not in str(sent)
+        await ctl(a, "download", room, attachment["id"], "--output", str(copy))
+        assert image.read_bytes() == copy.read_bytes()
+        review = await wait_for(a, "等待主人发布")
+        assert "模拟引擎收到 1 张图片" in review["draft"] and "已向引擎提交" in review["media_status"]
+        await ctl(a, "publish", room, review["id"], "图片已收", "--revision", str(review["revision"]))
+        await ctl(b, "remove-file", room, attachment["id"], "--confirm")
+        assert (await call(a, "state", room))["messages"][-2]["removed_attachments"] == 1
+    await ctl(a, "policy", room, mid, "--revision", "1", "--engine", "codex")
+    await ctl(a, "approvals", room, mid, "--revision", "0", "--policy-revision", "2",
+              "--source", "h_node-b", "--requests", "auto", "--results", "assistant", "--limit", "2")
+    await ctl(b, "say", room, "请说明两个单位之间的关系。", "--to", mid)
+    delegated = await wait_for(b, "已发布")
+    assert delegated["approved_via"] == "auto" and delegated["published_via"] == "assistant"
+    assert "approval_note" not in delegated
+    local = await ctl(a, "status", room)
+    cfg = next(m for m in local["members"] if m["id"] == mid)["approvals"]
+    assert cfg["used"] == 2 and [e["outcome"] for e in cfg["log"]] == ["approved", "approved"]
+    await ctl(a, "approvals", room, mid, "--revision", "1", "--policy-revision", "2", "--revoke")
+    await ctl(a, "leave", room, mid)
     await ctl(a, "leave", room, agents["node-a"])
     state = await call(b, "detach", room, member=agents["node-b"])
     assert not any(m["active"] for m in state["members"] if m["kind"] == "agent")
+
+
+async def patrol_smoke(a, b, room):
+    """Let real node heartbeats advance a one-minute timer, with no UI or API traffic."""
+    state = await ctl(a, "assistant", room, "--name", "巡检员", "--mode", "codex")
+    mid = next(m["id"] for m in state["members"] if m.get("role") == "assistant")
+    target = next(m["id"] for m in state["members"] if m["kind"] == "agent" and m["node_id"] == "node-b")
+    await ctl(b, "policy", room, target, "--revision", "0", "--engine", "codex",
+              "--accept-dispatch", "--auto-publish")
+    armed = await ctl(a, "policy", room, mid, "--revision", "0", "--engine", "codex",
+                      "--listen", "coordinate", "--patrol-minutes", "1", "--cooldown", "10",
+                      "--trust-remote", "--auto-publish", "--auto-dispatch")
+    assert not armed["deliveries"]
+    schedule = next(m["activity"]["patrol"] for m in armed["members"] if m["id"] == mid)
+    assert not schedule["last_at"]
+    print("等待真实的 1 分钟巡检周期。期间不打开浏览器，也不请求群状态。", flush=True)
+    await asyncio.sleep(70)
+    final = await call(a, "state", room)
+    job, = final["deliveries"]
+    assert job["dispatched_by"] == mid and job["target"] == target and job["state"] == "done"
+    assert not job.get("development") and not job.get("proactive")
+    card = next(item for item in final["space"] if item["id"] == job["task_id"])
+    assert card["status"] == "review"
+    saved = next(m["activity"]["patrol"] for m in final["members"] if m["id"] == mid)
+    assert saved["last_at"] >= schedule["next_at"]
+    await asyncio.sleep(max(0, saved["last_at"] + 11 - time.time()))
+    for _ in range(2):
+        await ctl(a, "patrol", room, mid, "--revision", "1", "--client-id", "same-patrol")
+    for _ in range(30):
+        final = await call(b, "state", room)
+        if final["deliveries"][-1]["state"] == "done":
+            break
+        await asyncio.sleep(.25)
+    first, second = final["deliveries"]
+    assert first["id"] == job["id"]
+    assert second.get("patrol") and second["state"] == "done" and second["target"] == mid
+    assert final["messages"][-1]["text"].startswith("巡检建议")
+    print("PASS scheduled dispatch without a browser, manual patrol receipt, reviewed board result")
 
 
 async def seed_project(a, room, source):
@@ -274,7 +430,7 @@ async def run(root, port, verify=None, delay=18):
             except OSError as exc:
                 raise SystemExit(f"无法绑定演示端口，请尝试 --port 0 ({exc})") from None
             bound = sock.getsockname()[1]
-            if bound in (3721, 3722):
+            if bound in (3721, 3722, 13721, 13722):
                 raise ValueError("禁止使用正式服务端口")
             url = f"http://{HOST}:{bound}"
             if i == 0:
@@ -311,12 +467,16 @@ def start(port=0, verify=None, delay=18):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=18731, help="first of two ports, 0 for dynamic ports")
-    parser.add_argument("--smoke", action="store_true", help="exercise both nodes over HTTP and exit")
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--smoke", action="store_true", help="exercise both nodes over HTTP and exit")
+    checks.add_argument("--patrol-smoke", action="store_true", help="test a real one-minute coordinator timer")
     args = parser.parse_args()
-    if not 0 <= args.port < 65535 or args.port in (3720, 3721, 3722):
-        parser.error("请选择两个可用的连续端口，避开 3721 和 3722")
+    if not 0 <= args.port < 65535 or args.port in (3720, 3721, 3722, 13720, 13721, 13722):
+        parser.error("请选择两个可用的连续端口，避开 3721、3722、13721 和 13722")
     try:
-        if args.smoke:
+        if args.patrol_smoke:
+            start(args.port, patrol_smoke, delay=1)
+        elif args.smoke:
             start(args.port, smoke, delay=1)
         else:
             start(args.port)
