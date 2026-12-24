@@ -264,6 +264,25 @@ export function MobileApp({
     [visiblePool]
   );
 
+  const collabCount = useMemo(() => {
+    const localCollab = visiblePool.filter(
+      (i) => !isHibernatedItem(i) && collabMap?.[i.work_id]?.mode === "collab"
+    ).length;
+    return localCollab + (joinedCollabRooms || []).length;
+  }, [visiblePool, collabMap, joinedCollabRooms]);
+
+  const visibleExternalCollab = useMemo(() => {
+    if (filterTab !== "all" && filterTab !== "collab") return [];
+    const q = (search || "").trim().toLowerCase();
+    return (joinedCollabRooms || []).filter((rm) => {
+      if (!q) return true;
+      return (
+        String(rm.title || "").toLowerCase().includes(q) ||
+        String(rm.host_node_id || "").toLowerCase().includes(q)
+      );
+    });
+  }, [filterTab, search, joinedCollabRooms]);
+
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = visiblePool.filter((it) => {
@@ -271,6 +290,7 @@ export function MobileApp({
       if (filterTab === "attention" && (it.source_type === "manual" || hibernated || !it.needs_attention)) return false;
       if (filterTab === "all" && hibernated) return false;
       if (filterTab === "running" && it.state !== "running") return false;
+      if (filterTab === "collab" && collabMap?.[it.work_id]?.mode !== "collab") return false;
       if (filterTab === "hibernated" && !hibernated) return false;
       if (filterTab === "ideas" && !(it.memory?.ideas || []).some((x) => x.status === "draft" || x.status === "ready")) {
         return false;
@@ -285,7 +305,7 @@ export function MobileApp({
       return true;
     });
     return sortStableItems(list);
-  }, [visiblePool, filterTab, search]);
+  }, [visiblePool, filterTab, search, collabMap]);
 
   const handleAttachFiles = async (fileList) => {
     const arr = Array.from(fileList || []);
@@ -1352,6 +1372,7 @@ export function MobileApp({
           ["attention", `🔔 待处理${visibleAttnCount ? ` (${visibleAttnCount})` : ""}`],
           ["all", `活跃 (${activeCount})`],
           ["running", `⚡ 运行中${counts.running ? ` (${counts.running})` : ""}`],
+          ["collab", `👥 多人${collabCount ? ` (${collabCount})` : ""}`],
           ["ideas", "💡 有草稿"],
           ["hibernated", `💤 已休眠${hibernatedCount ? ` (${hibernatedCount})` : ""}`],
         ].map(([key, label]) => (
@@ -1379,17 +1400,7 @@ export function MobileApp({
 
       {/* Unified Clean Inbox List (zero duplicate cards!) */}
       <div className="m-inbox-list">
-        {filterTab === "all" &&
-          (joinedCollabRooms || [])
-            .filter((rm) => {
-              const q = (search || "").trim().toLowerCase();
-              if (!q) return true;
-              return (
-                String(rm.title || "").toLowerCase().includes(q) ||
-                String(rm.host_node_id || "").toLowerCase().includes(q)
-              );
-            })
-            .map((rm) => (
+        {visibleExternalCollab.map((rm) => (
               <div
                 key={`m-ext-collab-${rm.token}`}
                 className="m-inbox-row is-external-collab"
@@ -1420,7 +1431,7 @@ export function MobileApp({
                 </div>
               </div>
             ))}
-        {items.length === 0 && (joinedCollabRooms || []).length === 0 ? (
+        {items.length === 0 && visibleExternalCollab.length === 0 ? (
           <div className="m-empty-box">
             <img src={brand.avatar} alt={brand.name} className="empty-avatar" />
             <h3>{brand.name}已就位</h3>
@@ -1429,7 +1440,7 @@ export function MobileApp({
               ✨ 新建对话
             </button>
           </div>
-        ) : filteredItems.length === 0 ? (
+        ) : filteredItems.length === 0 && visibleExternalCollab.length === 0 ? (
           <div className="empty-state" style={{ margin: 16 }}>
             {filterTab === "attention" ? "✨ 当前没有等待你输入的会话" : "当前筛选下没有会话"}
           </div>

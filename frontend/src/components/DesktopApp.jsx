@@ -437,6 +437,26 @@ export function DesktopApp({
     [visiblePool]
   );
 
+  const collabItemsCount = useMemo(() => {
+    const localCollab = visiblePool.filter(
+      (i) => !isHibernatedItem(i) && collabMap?.[i.work_id]?.mode === "collab"
+    ).length;
+    return localCollab + (joinedCollabRooms || []).length;
+  }, [visiblePool, collabMap, joinedCollabRooms]);
+
+  const visibleExternalCollab = useMemo(() => {
+    if (!(activeTab === "all" || activeTab === "active" || activeTab === "collab")) return [];
+    if (selectedProject !== "__ALL__" && activeTab !== "collab") return [];
+    const q = search.trim().toLowerCase();
+    return (joinedCollabRooms || []).filter((rm) => {
+      if (!q) return true;
+      return (
+        String(rm.title || "").toLowerCase().includes(q) ||
+        String(rm.host_node_id || "").toLowerCase().includes(q)
+      );
+    });
+  }, [activeTab, selectedProject, search, joinedCollabRooms]);
+
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = visiblePool.filter((it) => {
@@ -444,6 +464,7 @@ export function DesktopApp({
       if (activeTab === "active" && hibernated) return false;
       if (activeTab === "attention" && (it.source_type === "manual" || hibernated || !it.needs_attention)) return false;
       if (activeTab === "running" && it.state !== "running") return false;
+      if (activeTab === "collab" && collabMap?.[it.work_id]?.mode !== "collab") return false;
       if (activeTab === "hibernated" && !hibernated) return false;
       if (activeTab === "ideas" && !(it.memory?.ideas || []).some((x) => x.status === "draft" || x.status === "ready")) return false;
       if (selectedProject !== "__ALL__" && it.project !== selectedProject) return false;
@@ -457,7 +478,7 @@ export function DesktopApp({
       return true;
     });
     return sortStableItems(list);
-  }, [visiblePool, activeTab, selectedProject, search]);
+  }, [visiblePool, activeTab, selectedProject, search, collabMap]);
 
   const handleAttachFiles = async (fileList) => {
     const arr = Array.from(fileList || []);
@@ -876,6 +897,7 @@ export function DesktopApp({
                     ["active", `全部活跃 (${activeItemsCount})`],
                     ["attention", `🔔 等你输入 (${attnItems.length})`, attnItems.length > 0 ? "tab-warn" : ""],
                     ["running", `⚡ 运行中 (${counts.running ?? 0})`],
+                    ["collab", `👥 多人 (${collabItemsCount})`],
                     ["ideas", "💡 有草稿"],
                     ["hibernated", `💤 已休眠 (${hibernatedItemsCount})`],
                   ].map(([k, lbl, extraCls]) => (
@@ -924,18 +946,7 @@ export function DesktopApp({
 
               {/* Stable-Ordered Work Cards Grid */}
               <section className="work-grid">
-                {(activeTab === "all" || activeTab === "active") &&
-                  selectedProject === "__ALL__" &&
-                  (joinedCollabRooms || [])
-                    .filter((rm) => {
-                      const q = (search || "").trim().toLowerCase();
-                      if (!q) return true;
-                      return (
-                        String(rm.title || "").toLowerCase().includes(q) ||
-                        String(rm.host_node_id || "").toLowerCase().includes(q)
-                      );
-                    })
-                    .map((rm) => (
+                {visibleExternalCollab.map((rm) => (
                       <article
                         key={`ext-collab-${rm.token}`}
                         className={`work-card is-external-collab ${rm.active ? "" : "is-closed"}`}
@@ -976,7 +987,7 @@ export function DesktopApp({
                         </div>
                       </article>
                     ))}
-                {filteredItems.length === 0 && (joinedCollabRooms || []).length === 0 ? (
+                {filteredItems.length === 0 && visibleExternalCollab.length === 0 ? (
                   <div className="empty-state">当前筛选下没有会话。</div>
                 ) : (
                   filteredItems.map((it) => (
