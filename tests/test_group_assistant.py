@@ -1,6 +1,7 @@
 """No real assistant, process, credentials or network in these tests."""
 
 import asyncio
+import base64
 from pathlib import Path
 import subprocess
 import threading
@@ -144,6 +145,35 @@ def test_ephemeral_isolation_exact_result_and_busy(fixture):
     asyncio.run(check())
 
 
+@pytest.mark.parametrize("outcome", ["done", "failed", "cancelled"])
+def test_visual_inputs_are_per_attempt_temporary_files(fixture, outcome):
+    f = fixture
+    data = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGNkYPjPAAZMEIqBgQEAESsBA37ueu4AAAAASUVORK5CYII="
+    images = [dict(name=name, mime_type="image/png", data=data) for name in ("original.png", "other.png")]
+
+    async def check():
+        params = dict(cmd(), images=images)
+        assert (await f.seat.turn(params))["state"] == "running"
+        p = await started(f)
+        paths = [Path(p.argv[i + 1]) for i, arg in enumerate(p.argv) if arg == "--image"]
+        assert len(set(paths)) == 2 and all(path.parent == p.output.parent for path in paths)
+        assert all(path.read_bytes() == base64.b64decode(data) for path in paths)
+        assert not any(img["name"] in str(p.argv) for img in images)
+        assert p.empty and data not in str(p.argv) and p.input.decode() == cmd()["prompt"]
+        assert (await f.seat.turn(params))["state"] == "running"
+        assert (await f.seat.turn(dict(cmd(key="busy"), images=images)))["state"] == "busy"
+        if outcome == "cancelled":
+            await f.seat.turn(cmd("cancel"))
+        else:
+            p.returncode = int(outcome == "failed")
+            p.release.set()
+            await f.seat._task
+        assert (await f.seat.turn(cmd("status")))["state"] == outcome
+        assert not list(f.root.iterdir()) and len(f.processes) == 1
+
+    asyncio.run(check())
+
+
 def test_cancel_tracks_only_its_process_and_close_reaps_current(fixture):
     f = fixture
 
@@ -193,9 +223,30 @@ def test_unavailable_failure_and_uncertain_outcome(fixture, error):
         await f.seat._task
         state = "failed" if error == "incompatible" else "unknown"
         assert await f.seat.turn(cmd()) == {"state": state, "revision": 3}
+        assert f.seat.failure_code("assistant", "first") == error
         assert len(f.processes) == 1
         assert f.seat.available == (error == "timeout")
         assert proc.killed == (error == "timeout")
         assert not list(f.root.iterdir())
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(("stderr", "code"), [
+    (b"Unauthorized. PRIVATE credentials", "login"),
+    (b"Rate limit exceeded. PRIVATE", "quota"),
+    (b"PRIVATE log", "failed"),
+])
+def test_failure_codes_never_echo_process_diagnostics(fixture, stderr, code):
+    async def check():
+        await fixture.seat.turn(cmd())
+        proc = await started(fixture)
+        proc.returncode = 1
+        proc.stderr = stderr
+        proc.release.set()
+        await fixture.seat._task
+        assert fixture.seat.failure_code("assistant", "first") == code
+        assert await fixture.seat.turn(cmd("status")) == {"state": "failed", "revision": 3}
+        assert fixture.seat.available
 
     asyncio.run(check())

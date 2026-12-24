@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import sys
 import tempfile
 from pathlib import Path
@@ -21,6 +22,17 @@ sys.path.insert(0, str(ROOT))
 from zhongling.chatgroup import ChatgroupStore, uid  # noqa: E402
 
 ORIGIN = "https://chatgroup.invalid"
+# 64x64 black canvas, no audio track. Recorded once with Chrome MediaRecorder
+# to keep the drop/preview test independent of headless rendering and timing.
+WEBM = (
+    "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQRChYECGFOAZwEAAAAAAAGZEU2bdLlNu4tTq4QVSalmU6yB"
+    "bk27i1OrhBZUrmtTrIGTTbuLU6uEH0O2dVOsgdRNu4xTq4QcU7trU6yCAYfsrgAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmoCrXsYMPQkBEiYREQuAATYCGQ2hyb21lV0GGQ2hyb21lFlSu"
+    "a7yuuteBAXPFhxIrCXtvd3aDgQFV7oEBhoVWX1ZQOOCdsIFAuoFAU8CBAVWwkFWxgQFVuYEBVbqBAVW7gQEfQ7Z1"
+    "AQAAAAAAAKfngQCjqoEAAIDwAgCdASpAAEAAAAcIhYWImYSIASQQADOB4hMAVZEHuYD+/6tQgKOWgQClANEBAAAQ"
+    "CSAAwADCwX+gAER0AKOWgQE+ANEBAAAQCSAAwADCwX+gAER0AKOWgQHZANEBAAAQCSAAwADCwX+gAER0AKOWgQJy"
+    "ANEBAAAQCSAAwADCwX+gAER0AKOWgQMLANEBAAAQCSAAwADCwX+gAER0ABxTu2uNu4uzgQC3hveBAfGB1A=="
+)
 
 
 def check(browser, assets, screenshots, mobile):
@@ -77,6 +89,7 @@ def check(browser, assets, screenshots, mobile):
                 cmd.update(member=uid("a"), engine="codex")
             data = store.execute("node-a", cmd)
             if "token" in data:
+                data.update(node_autonomy_version=1, node_patrol_version=1, node_media_version=1)
                 data["share_url"] = ORIGIN + prefix + "room/" + token
                 for d in data["deliveries"]:
                     if d["state"] == "review" and d["target"] == local:
@@ -116,10 +129,52 @@ def check(browser, assets, screenshots, mobile):
             event("ack", event=action, delivery=current, revision=2)
         click("审核并交接")
         page.get_by_label("公开结果").fill("复核完成，请比对后续图像。")
+        page.get_by_label("选择发布附件").set_input_files(dict(
+            name="review.txt", mimeType="text/plain", buffer=b"public answer"))
         page.get_by_label("交接对象").select_option(peer)
         click("发布并交接一次")
         expect(page.locator(".cg-delivery.is-review")).to_have_count(0)
-        assert last("publish")["targets"] == [peer]
+        assert last("media_publish")["targets"] == [peer]
+        assert last("media_publish")["attachments"][0]["name"] == "review.txt"
+        click("预览 review.txt")
+        expect(page.get_by_role("dialog", name="附件预览")).to_contain_text("public answer")
+        click("关闭预览")
+        page.get_by_label("选择群聊附件").set_input_files(dict(
+            name="only.txt", mimeType="text/plain", buffer=b"sample"))
+        click("发送")
+        expect(page.get_by_role("button", name="下载 only.txt")).to_be_visible()
+        assert last("media_send")["text"] == "" and last("media_send")["targets"] == []
+        page.once("dialog", lambda dialog: dialog.accept())
+        click("移除附件 only.txt")
+        expect(page.get_by_text("已移除 1 个附件")).to_be_visible()
+        # Exercise clipboard and drop handlers with files created entirely in
+        # this disposable fixture. Do not access the system clipboard or camera.
+        screenshot = page.locator(".cg-compose").screenshot()
+        composer.evaluate("""(el, data) => {
+            const files = new DataTransfer();
+            files.items.add(new File([Uint8Array.from(atob(data), c => c.charCodeAt(0))],
+                                     "pasted.png", {type:"image/png"}));
+            el.dispatchEvent(new ClipboardEvent("paste", {clipboardData:files, bubbles:true, cancelable:true}));
+        }""", base64.b64encode(screenshot).decode())
+        expect(page.get_by_text("仅在群内分享，@ 选中 Agent 才会指派")).to_be_visible()
+        click("移除 pasted.png")
+        composer.evaluate("""(el, data) => {
+            const files = new DataTransfer();
+            files.items.add(new File([Uint8Array.from(atob(data), c => c.charCodeAt(0))],
+                                     "sample.webm", {type:"video/webm"}));
+            el.dispatchEvent(new DragEvent("drop", {dataTransfer:files, bubbles:true, cancelable:true}));
+        }""", WEBM)
+        expect(page.get_by_role("button", name="移除 sample.webm")).to_be_visible()
+        pdf = page.pdf()
+        page.get_by_label("选择群聊附件").set_input_files(dict(
+            name="note.pdf", mimeType="application/pdf", buffer=pdf))
+        click("发送")
+        click("播放 sample.webm")
+        page.wait_for_function("document.querySelector('dialog video')?.videoWidth === 64", timeout=5000)
+        click("关闭预览")
+        with page.expect_download() as download:
+            click("下载 note.pdf")
+        assert download.value.path().read_bytes() == pdf
         composer.fill("@分析师 普通文本")
         click("发送")
         expect(composer).to_have_value("")
@@ -262,7 +317,7 @@ def check_pair(browser, urls, room, peer, local_ctl, screenshots):
     desktop.get_by_label("公开结果").fill("换算值 1.250 秒，麻烦复核。")
     desktop.get_by_label("交接对象").select_option(peer)
     click(desktop, "发布并交接一次")
-    click(phone, "审核并交接")
+    click(phone, "审核草稿")
     assert phone.get_by_label("交接对象").count() == 0
     assert "1.250 秒" in phone.get_by_label("公开结果").input_value()
     phone.get_by_label("公开结果").fill("复核通过。")
@@ -274,7 +329,7 @@ def check_pair(browser, urls, room, peer, local_ctl, screenshots):
     # Add a third, pull-only participant without giving it a private work_id.
     click(desktop, "＋ 接入本机 Agent")
     click(desktop, "本机助理（隔离 Codex）")
-    desktop.get_by_text("需先在本机配置 Codex", exact=False).wait_for()
+    desktop.get_by_label("允许外部请求自动执行").wait_for()
     click(desktop, "本机助理（ctl 认领）")
     desktop.get_by_label("群内公开名称").fill("记录员")
     desktop.get_by_label("公开专长").fill("归纳, 单位核验")
@@ -325,6 +380,8 @@ def check_pair(browser, urls, room, peer, local_ctl, screenshots):
         assert page.locator(".cg-projects").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
     shot(desktop, "board")
     shot(phone, "board-mobile")
+    # Capture only this synthetic demo board as an image-sharing fixture.
+    board_png = phone.locator(".cg-projects").screenshot()
     click(phone, "我负责")
     assert phone.locator(".cg-work-card").count() == 2
     click(phone, "讨论")
@@ -344,6 +401,132 @@ def check_pair(browser, urls, room, peer, local_ctl, screenshots):
     click(phone, "项目")
     phone.get_by_text("完成 2 / 6", exact=True).wait_for()
     assert not any(t["status"] == "review" for t in local_ctl("board", room)["tasks"] if t["target"] == peer)
+
+    # Give the existing pull-only seat explicit permission. Set the automatic
+    # budget to a single estimated turn so the next task cannot start a chain.
+    click(desktop, "成员 5")
+    click(desktop, "开启自动收件")
+    editor = desktop.get_by_role("dialog", name="房间授权")
+    editor.get_by_label("讨论模式").select_option("coordinate")
+    editor.get_by_label("每次预估费用（分）").fill("5")
+    editor.get_by_label("每小时预算（分）").fill("5")
+    editor.get_by_label("允许外部请求自动执行").check()
+    editor.get_by_label("自动发布结构化结果").check()
+    shot(desktop, "coordinator")
+    click(desktop, "保存授权")
+    editor.wait_for(state="hidden")
+    click(phone, "成员 5")
+    click(phone, "房间授权")
+    editor = phone.get_by_role("dialog", name="房间授权")
+    editor.get_by_label("讨论模式").select_option("follow")
+    editor.get_by_label("关注关键词").fill("采样")
+    editor.get_by_label("自动发布结构化结果").check()
+    editor.get_by_label("接收统筹自动派单").check()
+    editor.get_by_label("允许申请开发任务").check()
+    assert editor.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    shot(phone, "permissions-mobile")
+    click(phone, "保存授权")
+    editor.wait_for(state="hidden")
+    click(phone, "讨论")
+    composer.fill("采样间隔应该如何比较？")
+    click(phone, "发送")
+    for page in (phone, desktop):
+        page.get_by_text("统筹建议 ·", exact=False).first.wait_for()
+    shot(desktop, "follow")
+    shot(phone, "follow-mobile")
+    state = local_ctl("space", room, "task", "模拟开发验证", "--to", peer)
+    assert len(state["deliveries"]) == 8 and state["deliveries"][-1]["target"] == seat
+    click(desktop, "项目")
+    desktop.get_by_label("项目筛选").select_option(label="未归类")
+    click(desktop, "模拟开发验证")
+    click(desktop, "派发给 Agent")
+    desktop.get_by_label("申请开发任务", exact=True).check()
+    click(desktop, "确认申请开发")
+    click(phone, "检查开发请求")
+    approve = phone.get_by_role("button", name="批准本次开发")
+    expect(approve).to_be_enabled()
+    approve.scroll_into_view_if_needed()
+    assert "demo-project-" not in desktop.locator("body").inner_text()
+    shot(phone, "approval-mobile")
+    approve.click()
+    click(phone, "审核任务草稿")
+    assert "模拟开发验证完毕" in phone.get_by_label("公开结果").input_value()
+    phone.get_by_label("公开结果").fill("已核对开发草稿。")
+    click(phone, "发布到群聊")
+    desktop.get_by_role("dialog").get_by_text("已核对开发草稿。", exact=True).wait_for()
+    click(desktop, "验收完成")
+    desktop.get_by_text("完成 1 / 1", exact=True).wait_for()
+    click(desktop, "成员 5")
+    click(desktop, "房间授权")
+    editor = desktop.get_by_role("dialog", name="房间授权")
+    editor.get_by_label("开启周期巡检").check()
+    expect(editor.get_by_label("巡检间隔（分钟）")).to_have_value("15")
+    editor.get_by_label("允许统筹自动派单").check()
+    editor.get_by_label("发言间隔（秒）").fill("10")
+    editor.get_by_label("每小时预算（分）").fill("10")
+    shot(desktop, "patrol-policy")
+    click(desktop, "保存授权")
+    editor.wait_for(state="hidden")
+    local_ctl("space", room, "task", "检查下一组计时样本", "--to", peer)
+    click(desktop, "立即巡检")
+    expect(desktop.locator(".cg-patrol [role=status]")).to_contain_text("派发 1 项讨论任务")
+    for page in (phone, desktop):
+        page.get_by_text("统筹派单 · 记录员", exact=True).last.wait_for()
+    shot(desktop, "patrol")
+    shot(phone, "patrol-mobile")
+    click(desktop, "立即巡检")
+    expect(desktop.locator(".cg-patrol [role=status]")).to_contain_text("余额不足")
+    expect(desktop.locator(".cg-delivery").filter(has_text="统筹派单 · 记录员")).to_contain_text("已发布", timeout=18000)
+    # Send a board screenshot and a CSV together. Only the image may reach the engine.
+    composer.fill("@分析")
+    phone.get_by_role("option", name="node-b").click()
+    composer.fill("请核对看板上的计时任务。")
+    phone.get_by_label("选择群聊附件").set_input_files([
+        dict(name="计时看板.png", mimeType="image/png", buffer=board_png),
+        dict(name="样本.csv", mimeType="text/csv", buffer=b"sample,ms\nA,1250\n"),
+    ])
+    shot(phone, "attachments")
+    click(phone, "发送并指派")
+    for page in (desktop, phone):
+        page.locator(".cg-media-thumbnail img").last.wait_for()
+        page.get_by_text("已向引擎提交 1 张图片", exact=False).wait_for()
+        assert page.locator(".cg-feed").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    click(desktop, "查看原图 计时看板.png")
+    expect(desktop.get_by_role("dialog", name="附件预览").locator("img")).to_be_visible()
+    shot(desktop, "photo")
+    click(desktop, "关闭预览")
+    click(desktop, "预览 样本.csv")
+    expect(desktop.get_by_role("dialog", name="附件预览")).to_contain_text("A,1250")
+    click(desktop, "关闭预览")
+    with desktop.expect_download() as download:
+        click(desktop, "下载 计时看板.png")
+    assert download.value.path().read_bytes() == board_png
+    desktop.get_by_text("模拟引擎收到 1 张图片。", exact=True).last.wait_for()
+    shot(desktop, "media")
+    shot(phone, "media-mobile")
+    # The node-a managed agent still uses manual review. Allow a separate
+    # isolated reviewer to release just one new answer requested by node-b.
+    account = desktop.locator(".cg-person").filter(has_text="分析师").filter(has_text="node-a")
+    account.get_by_role("button", name="审批设置").click()
+    modal = desktop.get_by_role("dialog", name="审批设置")
+    modal.get_by_label("公开结果", exact=True).select_option("assistant")
+    modal.get_by_label("允许来源 node-b", exact=True).check()
+    modal.get_by_label("审批额度（次）").fill("1")
+    click(desktop, "保存审批设置")
+    modal.wait_for(state="hidden")
+    composer.fill("@分析")
+    phone.get_by_role("option", name="node-a").click()
+    composer.fill("请给出统一计时单位的建议")
+    click(phone, "发送并指派")
+    desktop.get_by_text("本机审批 · 助理已审核发布", exact=True).wait_for(timeout=30000)
+    expect(phone.locator(".cg-delivery").last).to_contain_text("已发布")
+    assert "本机审批" not in phone.locator(".cg-delivery").last.inner_text()
+    account.get_by_role("button", name="审批设置").click()
+    modal.locator("summary").click()
+    expect(modal).to_contain_text("审批额度已用完")
+    shot(desktop, "approvals")
+    click(desktop, "收回审批")
+    modal.wait_for(state="hidden")
     assert not errors, errors
 
 
@@ -382,10 +565,15 @@ if __name__ == "__main__":
 
             await asyncio.to_thread(run_browser, args, (urls, token, peer, local_ctl))
             final = await demo_chatgroup.ctl(a, "status", token)
-            assert [d["state"] for d in final["deliveries"]] == ["done"] * 6
+            assert [d["state"] for d in final["deliveries"]] == ["done"] * 12
+            assert [d["turn"] for d in final["deliveries"] if d.get("proactive")] == [1, 2]
+            assert final["deliveries"][-4]["development"]
+            assert final["deliveries"][-3]["dispatched_by"] and final["deliveries"][-3]["target"] == peer
+            assert final["deliveries"][-2]["vision_submitted"] and final["deliveries"][-2]["attachment_count"] == 2
+            assert final["deliveries"][-1]["published_via"] == "assistant"
             assert final["rounds"][0]["state"] == "done"
             assert "本机待审内容" not in str(final)
-            print("PASS loopback desktop, mobile, assistant inbox, two-node review and project acceptance with ctl")
+            print("PASS desktop/mobile, inbox upgrade, review, development, patrol, budget, media and delegated approval")
 
         demo_chatgroup.start(verify=verify, delay=6)
     else:

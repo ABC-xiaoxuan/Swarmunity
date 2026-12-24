@@ -33,7 +33,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .codex_backend import CodexSwarmBackend
-from .group_turns import GroupTurnRequest, GroupTurns
+from .group_turns import GroupTurnRequest, GroupTurns, local_turn_transport
 from .config import DAEMON_HOST, DAEMON_PORT, DATA_DIR, ensure_data_dirs, image_ext_for_mime, sniff_image_mime
 from .models import DashboardSnapshot, ManagedWorkSnapshot, WorkState
 from .store import ManagedStore
@@ -419,6 +419,8 @@ async def daemon_health():
         "shutting_down": bool(daemon_runtime.shutting_down),
         "role": "swarm_daemon",
         "chatgroup_turns": 1,
+        "chatgroup_development": 1,
+        "chatgroup_vision": 1,
         "pid": os.getpid(),
         "started_at": daemon_runtime.started_at,
         "acp_alive": daemon_runtime.swarm.is_alive(),
@@ -916,9 +918,23 @@ async def get_uploaded_image(filename: str):
     return FileResponse(str(p))
 
 
+@app.post("/internal/chatgroup-vision")
+@app.post("/internal/chatgroup-development")
 @app.post("/internal/chatgroup-turn")
-async def chatgroup_turn(body: GroupTurnRequest):
+async def chatgroup_turn(body: GroupTurnRequest, request: Request):
     # Outside /api and /daemon so the generic UI proxy cannot forward it.
+    if not request.client or not local_turn_transport(request.client.host, request.headers):
+        raise HTTPException(403, "群聊轮次仅接受本机节点直连")
+    # An older daemon ignores new JSON fields on the ordinary turn endpoint.
+    # Keep workspace and visual starts on distinct routes so a downgraded
+    # daemon cannot silently submit a different text-only prompt.
+    development = request.url.path == "/internal/chatgroup-development"
+    if development != body.development or (development and body.op != "start"):
+        raise HTTPException(409, "开发任务与轮次类型不符")
+    if (request.url.path == "/internal/chatgroup-vision") != bool(body.images):
+        raise HTTPException(409, "图片与轮次类型不符")
+    if body.op == "start" and daemon_runtime.shutting_down:
+        return {"state": "busy"}
     return await asyncio.to_thread(daemon_runtime.group_turns.request, daemon_runtime, body)
 
 
@@ -1019,6 +1035,9 @@ async def patch_memory(work_id: str, body: MemoryPatchReq):
                     w.model = body.model
                 if body.mode is not None:
                     w.mode = body.mode
+    if rec.source_type == "codex" and {"cwd", "mode", "user_stage"}.intersection(patch):
+        if not await asyncio.to_thread(daemon_runtime.codex.recheck_development, work_id):
+            raise HTTPException(409, "会话已更新，尚未确认群聊开发任务停止")
     if body.user_stage in ("paused", "archived", "done") and rec.source_type != "manual":
         backend = daemon_runtime.backend_for(work_id)
         with backend._lock:

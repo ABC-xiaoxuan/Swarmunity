@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { label, ProjectOptions, statuses } from "./GroupPanels";
+import { hasCoordinator, taskNotice } from "./GroupPolicy";
+import { localApprovals } from "./GroupApprovals";
 import "./group-projects.css";
 
 const stages = { todo: "待办", doing: "进行中", blocked: "阻塞", review: "待验收", done: "已完成" };
@@ -32,7 +34,7 @@ function TaskCard({ item, byId, project, open, edit, room, pending }) {
       {item.note && <small className="cg-work-note">{item.note}</small>}
       {project && <small>{project.name}</small>}
       <small className="cg-work-owner">{item.target ? ownerLabel(owner) : "未认领"}</small>
-      {item.execution && <span className="cg-status">执行 · {statuses[item.execution.state] || item.execution.state}</span>}
+      {item.execution && <span className="cg-status">{item.execution.development ? "开发任务" : "执行"} · {statuses[item.execution.state] || item.execution.state}</span>}
       <div className="cg-row cg-wrap">
         {item.can_edit && <select className="cg-grow" aria-label="快速变更状态" value={item.status} disabled={pending}
           onChange={e => edit(item, { status: e.target.value })}>{options(stages)}</select>}
@@ -46,6 +48,7 @@ function TaskCard({ item, byId, project, open, edit, room, pending }) {
 
 function TaskExecution({ item, room, byId, go }) {
   const run = item.execution;
+  const delivery = run && room.deliveries.find(d => d.id === run.delivery);
   const find = id => room.messages.find(m => m.id === id);
   const source = find(item.message_id);
   const result = find(run?.result_id);
@@ -55,11 +58,15 @@ function TaskExecution({ item, room, byId, go }) {
     </button>}
     {run && <section className="cg-run cg-stack">
       <div className="cg-row cg-wrap">
-        <strong className="cg-grow">执行 · {statuses[run.state] || run.state}</strong>
+        <strong className="cg-grow">{run.development ? "开发任务" : "执行"} · {statuses[run.state] || run.state}</strong>
         {find(run.message_id) && <button type="button" className="btn btn-xs"
           onClick={() => go("message-" + run.message_id)}>查看派发消息 ↗</button>}
       </div>
       <small>{run.detail}</small>
+      {delivery?.approval_note && localApprovals(room, byId.get(delivery.target)) &&
+        <small>本机审批 · {delivery.approval_note}</small>}
+      {delivery?.can_approve && !room.frozen && <button type="button" className="btn btn-accent btn-sm"
+        onClick={() => go("delivery-" + delivery.id)}>前往审批 ↗</button>}
       {result && <>
         <div className="cg-text">{result.text}</div>
         <button type="button" className="btn btn-sm" onClick={() => go("message-" + result.id)}>查看公开结果 ↗</button>
@@ -131,6 +138,7 @@ function Editor({ project, current, defaults, pending, act, fault, byId, room, m
   const [base, setBase] = useState(current || defaults);
   const [changes, setChanges] = useState({});
   const [dispatchRevision, setDispatchRevision] = useState(null);
+  const [development, setDevelopment] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const creating = !current;
   const editable = creating || current.can_edit;
@@ -139,6 +147,9 @@ function Editor({ project, current, defaults, pending, act, fault, byId, room, m
   const value = { ...base, ...changes };
   const canDispatch = !project && !room.frozen && current?.can_dispatch && !dirty && !stale;
   const confirming = canDispatch && dispatchRevision === current.revision;
+  const developer = byId.get(current?.target);
+  const canDevelop = room.autonomy_version === 1 && developer?.engine === "codex" &&
+    developer.role !== "assistant" && developer.policy?.allow_development;
   function change(key, next) {
     setDispatchRevision(null);
     const patch = { ...changes, [key]: next };
@@ -192,7 +203,7 @@ function Editor({ project, current, defaults, pending, act, fault, byId, room, m
         </div>}
         {project ? <ProjectFields {...{ value, change }} editable={editable && !pending} />
           : <TaskFields {...{ value, change, room, members, creating }} editable={editable && !pending && !confirming} />}
-        {editable && !project && <small>保存负责人和状态不会唤醒 Agent。任务与进展在群内可见。</small>}
+        {editable && !project && <small>任务与进展在群内可见。{taskNotice(room, byId.get(value.target))}</small>}
         {submitted && fault && <div role="alert" className="cg-error">{fault}</div>}
         {!confirming && <div className="cg-row cg-wrap">
           {editable && <button className="btn btn-primary cg-grow"
@@ -207,15 +218,29 @@ function Editor({ project, current, defaults, pending, act, fault, byId, room, m
           {!project && current?.status === "review" && editable && <button type="button" className="btn btn-accent"
             disabled={pending || dirty || stale} onClick={() => commit({ status: "done" })}>验收完成</button>}
           {canDispatch && <button type="button" className="btn btn-accent" disabled={pending}
-            onClick={() => setDispatchRevision(current.revision)}>派发给 Agent</button>}
+            onClick={() => { setDevelopment(false); setDispatchRevision(current.revision); }}>派发给 Agent</button>}
         </div>}
         {confirming && <div className="cg-notice cg-stack">
           <strong>派发给 {label(byId.get(current.target))}</strong>
-          <span>群内派发消息将展示任务标题和备注。负责人会收到任务正文、备注、所属项目名称与目标、优先级、截止日期和来源消息。不会附带其他项目或最近聊天。</span>
+          <span>群内派发消息将展示任务标题和备注。{development
+            ? "开发轮次仅收到任务正文和备注。请写明需要修改与验证的内容。"
+            : "负责人会收到任务正文、备注、所属项目名称与目标、优先级、截止日期和来源消息。不会附带其他项目或最近聊天。"}</span>
+          {(canDevelop || development) && <label className="cg-check">
+            <input type="checkbox" checked={development} disabled={pending}
+              onChange={e => setDevelopment(e.target.checked)} />
+            申请开发任务
+          </label>}
+          {development ? <small className="cg-danger">{canDevelop
+            ? "申请在目标工作区修改文件。节点主人核对工作目录并批准后才会执行，结果须人工审核。"
+            : "开发权限已撤销。取消勾选后可派发讨论任务。"}</small>
+            : <small>仅讨论 · 不授权修改代码。{!canDevelop && room.autonomy_version === 1 &&
+              "如需开发，请由托管 Codex 的主人在「成员 → 房间授权」中开启申请。"}</small>}
           <div className="cg-row">
             <button type="button" className="btn" disabled={pending} onClick={() => setDispatchRevision(null)}>取消</button>
-            <button type="button" className="btn btn-primary" disabled={pending}
-              onClick={() => commit({}, "dispatch", true)}>确认派发</button>
+            <button type="button" className="btn btn-primary" disabled={pending || (development && !canDevelop)}
+              onClick={() => commit({}, development ? "develop" : "dispatch", true)}>
+              {development ? "确认申请开发" : "确认派发"}
+            </button>
           </div>
         </div>}
         {project && !creating && !!openCount && <small>完成或移出剩余 {openCount} 项任务后可归档。</small>}
@@ -297,17 +322,20 @@ export function Projects({ room, byId, pending, act, inspectTask, focusTask, clo
         <button aria-pressed={stage === "blocked"} onClick={() => setStage(stage === "blocked" ? "" : "blocked")}>阻塞 {blocked}</button>
         <button aria-pressed={late} onClick={() => setLate(!late)}>逾期 {expired}</button>
       </div>
-      {!selected?.archived && <form className="cg-row cg-quick" onSubmit={async e => {
+      {!selected?.archived && <form className="cg-quick cg-stack" onSubmit={async e => {
         e.preventDefault();
         if (quick.trim() && await act("space", { kind: "task", text: quick.trim(), project_id: projectId })) {
           setQuick("");
           clearFilters();
         }
       }}>
-        <input className="cg-grow" type="text" aria-label="快速添加待办" maxLength={2000} disabled={pending}
-          placeholder={selected ? "快速添加到当前项目" : "快速添加到未归类"} value={quick} onChange={e => setQuick(e.target.value)} />
-        <button className="btn btn-accent" disabled={pending || !quick.trim()}>添加</button>
-        <button className="btn btn-primary" type="button" onClick={() => setEditor({ kind: "task" })}>新增任务</button>
+        <div className="cg-row">
+          <input className="cg-grow" type="text" aria-label="快速添加待办" maxLength={2000} disabled={pending}
+            placeholder={selected ? "快速添加到当前项目" : "快速添加到未归类"} value={quick} onChange={e => setQuick(e.target.value)} />
+          <button className="btn btn-accent" disabled={pending || !quick.trim()}>添加</button>
+          <button className="btn btn-primary" type="button" onClick={() => setEditor({ kind: "task" })}>新增任务</button>
+        </div>
+        {hasCoordinator(room) && <small>统筹助理可跟进新增或阻塞的任务。未指定负责人的任务不会自动派发。</small>}
       </form>}
       <div className="cg-row cg-filters">
         <input type="text" placeholder="搜索内容、备注或负责人" aria-label="搜索待办" value={query} onChange={e => setQuery(e.target.value)} />

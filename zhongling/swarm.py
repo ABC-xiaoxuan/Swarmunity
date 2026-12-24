@@ -2352,8 +2352,8 @@ class SwarmManager:
         group_turn: GroupTurn | None = None,
     ) -> SwarmWorkerState:
         clean_prompt = (prompt or "").strip()
-        ui_images, acp_image_blocks = self._save_uploaded_images(images or [])
-        if not clean_prompt and not acp_image_blocks:
+        ui_images, acp_image_blocks = ([], []) if group_turn else self._save_uploaded_images(images or [])
+        if not clean_prompt and not (acp_image_blocks or (group_turn and images)):
             raise ValueError("请输入文字或粘贴至少一张图片")
 
         rec = self._store.get(session_id)
@@ -2364,7 +2364,6 @@ class SwarmManager:
         prompt_blocks: list[dict[str, Any]] = []
         if clean_prompt:
             prompt_blocks.append({"type": "text", "text": clean_prompt})
-        prompt_blocks.extend(acp_image_blocks)
 
         if group_turn and (group_turn.engine != self.engine or rec.source_type != group_turn.engine):
             raise ValueError("群聊授权的引擎已变更")
@@ -2375,6 +2374,15 @@ class SwarmManager:
                 self._workers[session_id] = w
             if w.status in ("running", "waiting_permission") or w.group_turn or (group_turn and w._in_prompt_turn):
                 raise WorkerBusy("当前轮次还在执行中，请等它说完或先点「打断」")
+            # Busy attempts are retried. Persist only once the worker accepts
+            # this validated batch and never submit a partial visual prompt.
+            if group_turn and images:
+                if self.engine != "agy" or any("url" in image for image in images):
+                    raise ValueError("仅 agy 可接收本轮上传的群聊图片")
+                ui_images, acp_image_blocks = self._save_uploaded_images(images)
+                if len(acp_image_blocks) != len(images):
+                    raise ValueError("群聊图片未能完整保存")
+            prompt_blocks.extend(acp_image_blocks)
             w.group_turn = group_turn
             if auto_approve is not None:
                 w.auto_approve = auto_approve

@@ -1,34 +1,83 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Avatar, agentSource, label, statuses } from "./GroupPanels";
 import { roundLabels } from "./GroupRounds";
+import { unfinished } from "./GroupPolicy";
+import { localApprovals } from "./GroupApprovals";
+import { MediaList, MediaPicker, MediaSelection, useAttachments } from "./GroupMedia";
 
-function Delivery({ d, byId, members, act, pending, room }) {
+function DevelopmentApproval({ d, byId, act, pending, close }) {
+  // Pin the path shown on open. A refresh cannot silently approve a different workspace.
+  const [cwd] = useState(d.local_cwd);
+  return (
+    <section className="cg-dev-check cg-stack">
+      <strong>本次开发授权 · {label(byId.get(d.director))} 提出</strong>
+      <div>本机工作目录（仅自己可见）<code dir="ltr">{cwd || "不可用"}</code></div>
+      <div className="cg-text">当前要求 · {d.instruction}</div>
+      {d.task_brief?.note && <div className="cg-text">任务备注 · {d.task_brief.note}</div>}
+      <span className="cg-danger">{!cwd ? "无法核实工作目录。请检查本机会话与守护进程。"
+        : cwd !== d.local_cwd ? "工作目录已变更，请关闭后重新检查。"
+        : "同意后 Codex 可在此工作区运行命令和修改文件。停止不会撤销已写入的内容，纠偏或恢复后需重新批准。结果仅交由你审核。"}</span>
+      <div className="cg-row cg-wrap">
+        <button className="btn btn-sm" onClick={close} disabled={pending}>取消</button>
+        <button className="btn btn-danger btn-sm" disabled={pending || !cwd || cwd !== d.local_cwd}
+          onClick={() => act("control", { delivery: d.id, revision: d.revision, action: "approve",
+            development: true, expected_cwd: cwd })}>批准本次开发</button>
+      </div>
+    </section>
+  );
+}
+
+function Delivery({ d, byId, members, act, pending, room, openPolicy, jumpTo }) {
   const [mode, setMode] = useState("");
   const [steer, setSteer] = useState("");
   const [draft, setDraft] = useState(null);
   const [target, setTarget] = useState("");
   const current = { delivery: d.id, revision: d.revision };
   const agent = byId.get(d.target);
-  const finished = ["done", "expired", "stopped", "failed"].includes(d.state);
+  const finished = !unfinished(d);
   const review = !room.frozen && d.state === "review" && d.draft != null && agent?.node_id === room.node_id;
+  const media = useAttachments(room.media_version === 1 && review && mode === "review", pending);
   const result = draft ?? d.draft ?? "";
   const options = members.filter(m => m.kind === "agent" && m.id !== d.target);
-  const canPass = !d.round_id && !d.task_id && !d.hop && !!options.length;
+  const patrol = room.patrol_version === 1 && d.patrol;
+  const dispatcher = room.patrol_version === 1 && d.dispatched_by;
+  const canPass = !d.round_id && !d.task_id && !d.proactive && !d.hop && !patrol && !dispatcher && !!options.length;
   const control = action => act("control", { ...current, action, ...(action === "steer" ? { text: steer.trim() } : {}) });
   return (
     <div className={"cg-delivery cg-stack is-" + d.state} id={"delivery-" + d.id}>
       <div className="cg-row cg-wrap">
         <b className="cg-status">{statuses[d.state] || d.state}</b>
         {d.round_id && <span className="cg-pill">{d.phase === "summary" ? "会审汇总" : "独立答复"}</span>}
+        {d.development && <span className="cg-pill cg-dev">开发任务</span>}
+        {patrol && !dispatcher && <span className="cg-pill">巡检建议</span>}
+        {dispatcher && <span className="cg-pill cg-bot">统筹派单 · {byId.get(dispatcher)?.name || "已退出成员"}</span>}
+        {d.proactive && !patrol && !dispatcher && <button className="cg-pill" onClick={() => jumpTo("message-" + d.root_message_id)}>
+          {d.coordinator ? "统筹" : "主动跟进"} {d.turn}/{d.max_turns} ↗
+        </button>}
+        {!!d.hop && !d.proactive && !patrol && !dispatcher && <span className="cg-pill">任务交接</span>}
         <span>{label(agent)} · v{d.revision}</span>
-        <span>{d.detail}</span>
+        {!finished && d.expires && <time>{time(d.expires)} 到期</time>}
+      </div>
+      <div className="cg-row cg-wrap">
+        {d.detail !== statuses[d.state] && <span>{d.detail}</span>}
+        {room.media_version === 1 && d.media_status && <span>{d.media_status}</span>}
+        {d.approval_note && localApprovals(room, agent) && <span className="cg-status">本机审批 · {d.approval_note}</span>}
+        {!finished && agent?.availability === "away" && <span className="cg-danger">目标节点暂无心跳</span>}
+        {d.state === "review" && agent?.node_id === room.node_id && d.draft == null &&
+          <span className="cg-danger">这台设备没有对应的草稿，请联系目标节点核对。</span>}
       </div>
       {!finished && <>
         {d.revision > 1 && <div className="cg-text">当前指令 · {d.instruction}</div>}
         <div className="cg-row cg-wrap">
-          {!room.frozen && d.can_approve && <button className="btn btn-primary btn-xs" disabled={pending} onClick={() => control("approve")}>允许本次执行</button>}
+          {!room.frozen && d.can_approve && (!d.development
+            ? <button className="btn btn-primary btn-xs" disabled={pending} onClick={() => control("approve")}>允许本次执行</button>
+            : mode !== "develop" && <button className="btn btn-accent btn-xs" disabled={pending}
+              onClick={() => setMode("develop")}>检查开发请求</button>)}
+          {!room.frozen && d.state === "inbox" && room.autonomy_version === 1 && agent?.node_id === room.node_id &&
+            <button className="btn btn-accent btn-xs" onClick={() => openPolicy(agent.id, true)}>开启自动收件</button>}
           {review && <button className="btn btn-accent btn-xs" onClick={() => setMode(mode === "review" ? "" : "review")}>
-            {mode === "review" ? "收起草稿" : d.round_id ? "审核会审草稿" : d.task_id ? "审核任务草稿" : "审核并交接"}
+            {mode === "review" ? "收起草稿" : d.round_id ? "审核会审草稿" : d.task_id ? "审核任务草稿"
+              : canPass ? "审核并交接" : "审核草稿"}
           </button>}
           {!room.frozen && d.can_control && <>
             {d.state !== "paused" && <button className="btn btn-xs" onClick={() => setMode(mode === "steer" ? "" : "steer")}>
@@ -41,26 +90,31 @@ function Delivery({ d, byId, members, act, pending, room }) {
           </>}
           {d.can_control && <button className="btn btn-danger btn-xs" disabled={pending} onClick={() => control("stop")}>停止</button>}
         </div>
+        {!room.frozen && mode === "develop" && d.can_approve && d.development &&
+          <DevelopmentApproval {...{ act, pending, d, byId }} close={() => setMode("")} />}
         {!room.frozen && mode === "steer" && d.can_control && <form className="cg-stack" onSubmit={e => { e.preventDefault(); control("steer"); }}>
           <textarea aria-label="纠偏指令" placeholder="写清完整的新方向，房间内可见" value={steer} disabled={pending}
             onChange={e => setSteer(e.target.value)} rows={3} maxLength={4000}/>
-          <small>提交后旧结果作废。优先实时纠偏，无法实时接收时以投递状态为准。</small>
+          <small>提交后旧结果作废。{d.development ? "本次授权会失效，新方向需目标节点重新批准。" :
+            "优先实时纠偏，无法实时接收时以投递状态为准。"}</small>
           <button className="btn btn-primary btn-sm" disabled={pending || !steer.trim()}>提交纠偏</button>
         </form>}
-        {mode === "review" && review && <form className="cg-stack" onSubmit={e => {
+        {mode === "review" && review && <form className="cg-stack" {...media.events} onSubmit={e => {
           e.preventDefault();
-          act("publish", { ...current, text: result.trim(), targets: canPass && target ? [target] : [] });
+          media.submit(act, "publish", { ...current, text: result.trim(), targets: canPass && target ? [target] : [] });
         }}>
           <label>本机草稿 · 发布前请移除私聊、源码和敏感信息
-            <textarea aria-label="公开结果" value={result} onChange={e => setDraft(e.target.value)} rows={5} disabled={pending}/>
+            <textarea aria-label="公开结果" value={result} onChange={e => setDraft(e.target.value)} rows={5} disabled={media.busy}/>
           </label>
-          {canPass && <select aria-label="交接对象" value={target} onChange={e => setTarget(e.target.value)}>
+          <MediaSelection media={media} />
+          <MediaPicker media={media} review />
+          {canPass && <select aria-label="交接对象" value={target} disabled={media.busy} onChange={e => setTarget(e.target.value)}>
             <option value="">只发布结果</option>
             {options.map(m => <option value={m.id} key={m.id}>交接给 {label(m)}</option>)}
           </select>}
           {result.trim().length > 4000 && <span className="cg-danger">请精简至 4000 字以内</span>}
           <button className="btn btn-primary btn-sm"
-            disabled={pending || !result.trim() || result.trim().length > 4000 || (!!target && !options.some(m => m.id === target))}>
+            disabled={media.busy || (!result.trim() && !media.files.length) || result.trim().length > 4000 || (!!target && !options.some(m => m.id === target))}>
             {target ? "发布并交接一次" : "发布到群聊"}
           </button>
         </form>}
@@ -81,6 +135,7 @@ function mentionAtCursor(input) {
 
 function Composer({ room, byId, members, act, pending, mention, reference, setReference, sent }) {
   const input = useRef(null);
+  const media = useAttachments(room.media_version === 1, pending);
   const [text, setText] = useState("");
   const [targets, setTargets] = useState([]);
   const [menu, setMenu] = useState(null);
@@ -88,6 +143,11 @@ function Composer({ room, byId, members, act, pending, mention, reference, setRe
   const reply = reference?.type === "reply_to" && reference.message.author;
   const selected = [...new Set(reply ? [...targets, reply] : targets)];
   const bots = selected.filter(id => byId.get(id)?.kind === "agent");
+  const manual = bots.filter(id => byId.get(id).engine === "inbox").length;
+  const following = !room.frozen && !selected.length && !reference &&
+    members.some(m => ["coordinate", "follow"].includes(m.policy?.listen));
+  const onlyPatrol = following && room.patrol_version === 1 && !members.some(m =>
+    m.policy?.listen === "follow" || (m.policy?.listen === "coordinate" && !m.policy.patrol_minutes));
   const blocked = room.frozen && bots.length > 0;
   const valid = !blocked && selected.every(id => members.some(m => m.id === id)) && selected.length <= 16;
   const options = menu ? members.filter(m => !(room.frozen && m.kind === "agent") && !selected.includes(m.id) &&
@@ -119,9 +179,9 @@ function Composer({ room, byId, members, act, pending, mention, reference, setRe
 
   async function send(e) {
     e.preventDefault();
-    if (!text.trim() || pending || !valid) return;
+    if ((!text.trim() && !media.files.length) || media.busy || !valid) return;
     const ref = reference ? { [reference.type]: reference.message.id } : {};
-    if (await act("send", { targets: selected, text: text.trim(), ...ref })) {
+    if (await media.submit(act, "send", { targets: selected, text: text.trim(), ...ref })) {
       setText("");
       setTargets([]);
       setReference(null);
@@ -149,7 +209,7 @@ function Composer({ room, byId, members, act, pending, mention, reference, setRe
     }
   }
   return (
-    <form className="cg-compose" onSubmit={send}>
+    <form className="cg-compose" {...media.events} onSubmit={send}>
       {!!options.length && (
         <div className="cg-options" role="listbox" aria-label="提及成员">
           {options.map((member, idx) => <button key={member.id} id={"cg-opt-" + idx}
@@ -172,22 +232,26 @@ function Composer({ room, byId, members, act, pending, mention, reference, setRe
           if (reply === id) setReference(null);
         }}>@{label(byId.get(id))} ×</button>)}
       </div>}
-      <textarea ref={input} aria-label="群消息" placeholder="输入 @ 按名称或专长找成员" rows={2} maxLength={4000} value={text}
+      <MediaSelection media={media} />
+      <textarea ref={input} aria-label="群消息" placeholder={media.enabled ? "输入 @ 找成员，也可粘贴图片或拖入文件" : "输入 @ 按名称或专长找成员"} rows={2} maxLength={4000} value={text}
         aria-autocomplete="list" aria-activedescendant={options[active] ? "cg-opt-" + active : undefined}
-        readOnly={pending} onKeyDown={keyDown} onClick={() => showMenu(null)}
+        readOnly={media.busy} onKeyDown={keyDown} onClick={() => showMenu(null)}
         onChange={e => {
           setText(e.target.value);
           showMenu(e.nativeEvent.inputType === "insertFromPaste" ? null : mentionAtCursor(e.target));
         }}/>
-      <div className="cg-row">
+      <div className="cg-row cg-send-tools">
         <button type="button" className="btn btn-sm" aria-label="选择成员" onClick={() => {
           showMenu(menu ? null : { query: "" });
           input.current?.focus();
         }}>@</button>
+        <MediaPicker media={media} />
         <small className="cg-grow">{blocked ? "移除 Agent 后可发送普通消息" : !valid ? "请移除已退出的成员，最多提及 16 人" : bots.length
-          ? "将唤醒 " + bots.length + " 位 Agent"
-          : menu && !options.length ? "没有匹配成员" : "普通发言不唤醒 Agent"}</small>
-        <button className="btn btn-primary" disabled={pending || !valid || !text.trim()}>{bots.length ? "发送并指派" : "发送"}</button>
+          ? "指派给 " + bots.length + " 位 Agent" + (manual ? " · " + manual + " 位需手动取件" : "")
+          : menu && !options.length ? "没有匹配成员" : media.files.length ? "仅在群内分享，@ 选中 Agent 才会指派"
+          : onlyPatrol ? "普通发言待巡检跟进，@ 可直接指派"
+          : following ? "已有成员关注讨论，普通发言可触发回应" : "普通发言不唤醒 Agent"}</small>
+        <button className="btn btn-primary" disabled={media.busy || !valid || (!text.trim() && !media.files.length)}>{bots.length ? "发送并指派" : "发送"}</button>
       </div>
     </form>
   );
@@ -254,6 +318,7 @@ export function Conversation(props) {
                   <span className={"cg-pill" + (bot ? " cg-bot" : "")}>{bot ? agentSource(author)
                     : author?.id === room.me ? "我" : author?.node_id === room.host_node_id ? "房主" : "人类"}</span>
                   {msg.control === "steer" && <b className="cg-status">纠偏</b>}
+                  {msg.control === "coordinate" && <button className="cg-pill" onClick={() => inspectTask(msg.item)}>统筹任务 ↗</button>}
                   {task && <button className="cg-pill" onClick={() => inspectTask(task.id)}>
                     {msg.id === task.execution.result_id ? "任务结果" : "任务派发"} ↗
                   </button>}
@@ -269,6 +334,12 @@ export function Conversation(props) {
                   {msg.targets.map(id => <span className="cg-pill" key={id}>@{label(byId.get(id))}</span>)}
                 </div>}
                 <div className="cg-text">{msg.text}</div>
+                {room.media_version === 1 && !!msg.attachments?.length &&
+                  <MediaList token={room.token} files={msg.attachments} pending={pending}
+                    remove={room.node_id && (author?.node_id === room.node_id || room.host_node_id === room.node_id)
+                      ? id => act("media_remove", { attachment: id }) : null} />}
+                {room.media_version === 1 && !!msg.removed_attachments && <small>已移除 {msg.removed_attachments} 个附件</small>}
+                {msg.follow_reason && !deliveries.get(msg.id)?.some(d => d.proactive) && <small>{msg.follow_reason}</small>}
                 <div className="cg-tools">
                   {author?.active !== false && !(bot && room.frozen) &&
                     <button onClick={() => setReference({ type: "reply_to", message: msg })}>回复</button>}

@@ -14,7 +14,10 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
+from . import chatgroup_media as media
 from .chatgroup_common import TERMINAL, field, require, uid
+from .chatgroup_patrol import Patrol
+from .chatgroup_policy import Discussion, normalize_policy
 from .chatgroup_projects import ProjectBoard
 
 TOKEN = re.compile(r"cg_[0-9a-f]{24}")
@@ -22,6 +25,8 @@ ENGINES = {"codex", "agy", "kiro", "opencode"}
 LIVE = {"running", "steering"}
 QUEUED = "排队中，等待所属节点接收"
 PENDING = "外部请求，等待 Agent 主人确认"
+DEVELOPMENT = "开发任务，等待所属节点主人确认本次工作区写入"
+UPGRADED = "旧收件箱任务，等待主人逐条确认是否运行"
 DEFAULT_TTL = 3600
 MAX_PENDING = 80
 ROUND_END = {"done", "stopped", "expired"}
@@ -44,13 +49,17 @@ def _public(room):
 
 
 def _change(d, state, detail):
+    if state not in ("review", "done"):
+        d.pop("vision_submitted", None)
     d.update(state=state, detail=detail)
 
 
 def _retire(room, member_id):
     room["members"][member_id]["active"] = False
+    room.get("patrol_schedule", {}).pop(member_id, None)
     for d in room["deliveries"]:
-        if d["state"] not in TERMINAL and member_id in (d["target"], d["sender"], d["director"]):
+        if d["state"] not in TERMINAL and member_id in (
+                d["target"], d["sender"], d["director"], d.get("root_author")):
             d["revision"] += 1
             _change(d, "stopped", "成员退出或授权已撤销，投递已作废")
 
@@ -75,6 +84,7 @@ def _trim(room):
     room["deliveries"] = [d for i, d in enumerate(deliveries)
                           if i >= len(deliveries) - 180 or d["state"] not in TERMINAL or d.get("round_id") in retained]
     needed = {d["message_id"] for d in room["deliveries"]}
+    needed.update(d["root_message_id"] for d in room["deliveries"] if d.get("proactive"))
     needed.update(d["result_id"] for d in room["deliveries"] if d.get("result_id"))
     needed.update(s["message_id"] for s in room["space"] if s["message_id"])
     for item in room["space"]:
@@ -100,6 +110,8 @@ class Room:
         self.freeze_revision = room.get("freeze_revision", 0)
         self.seen = {}
         self.board = ProjectBoard(self)
+        self.discussion = Discussion(self)
+        self.patrol = Patrol(self)
 
     def join(self):
         if self.members.get(self.me, {}).get("active"):
@@ -117,7 +129,16 @@ class Room:
         return self.members[d["target"]]["node_id"] == self.node
 
     def can_control(self, d):
-        return self.host or self.owns(d) or self.members[d["sender"]]["node_id"] == self.node
+        return (self.host or self.owns(d) or self.members[d["sender"]]["node_id"] == self.node
+                or d.get("root_author") == self.me)
+
+    def queue_full(self):
+        return sum(d["state"] not in TERMINAL for d in self.room["deliveries"]) >= MAX_PENDING
+
+    def member_view(self, member):
+        if member["kind"] != "agent":
+            return member
+        return {"policy_revision": 0, "policy": {}, **member}
 
     def state(self):
         members = []
@@ -127,29 +148,40 @@ class Room:
                 continue
             seen = self.seen.get(m["id"])
             availability = "unknown" if not seen else ("online" if self.now - seen <= 30 else "away")
-            members.append({**m, "availability": availability, "last_seen": seen})
+            members.append({**self.member_view(m), "availability": availability, "last_seen": seen,
+                            "activity": self.discussion.activity(m)})
         return {
-            **_public(self.room), "node_id": self.node, "me": self.me,
+            **_public(self.room), "node_id": self.node, "me": self.me, "autonomy_version": 1, "patrol_version": 1,
+            "media_version": 1, "approval_version": 1,
             "frozen": self.frozen, "freeze_revision": self.freeze_revision,
             "allowed_nodes": self.room["allowed_nodes"] if self.host else [],
             "members": members, "messages": self.room["messages"],
             "rounds": [self.round_view(r) for r in self.rounds],
             "projects": [self.board.project_view(p) for p in self.board.projects],
             "space": [self.board.task_view(s) for s in self.room["space"]],
-            "deliveries": [{**d, "can_control": self.can_control(d),
+            "deliveries": [{**d, **media.status(d), "can_control": self.can_control(d),
                             "can_approve": self.owns(d) and d["state"] == "approval"}
                            for d in self.room["deliveries"]],
         }
 
-    def poll(self, inbox=False):
+    def poll(self, inbox=False, approvals=False):
         """Background workers only need the context when composing a prompt."""
         states = ("inbox",) if inbox else ("queued", "running", "steering", "review", "inbox")
+        if approvals and not inbox:
+            states += ("approval",)
         jobs = [d for d in self.room["deliveries"] if self.owns(d) and d["state"] in states]
-        view = dict(title=self.room["title"], members=list(self.members.values()), deliveries=jobs)
+        view = dict(title=self.room["title"], autonomy_version=1,
+                    members=[self.member_view(m) for m in self.members.values()], deliveries=jobs)
+        if approvals:
+            view.update(approval_version=1, frozen=self.frozen, freeze_revision=self.freeze_revision)
         compose = jobs if inbox else [d for d in jobs if d["state"] in ("queued", "steering")]
         if compose:
             messages = self.room["messages"]
             prompts = {d["message_id"] for d in compose}
+            prompts.update(d["root_message_id"] for d in compose if d.get("proactive"))
+            for d in compose:
+                if d.get("coordinator"):
+                    d.update(self.discussion.brief(d.get("patrol_tasks", {})))
             requested = {d.get("round_id") for d in compose}
             view["rounds"] = [self.round_view(r) for r in self.rounds if r["id"] in requested]
             for r in view["rounds"]:
@@ -174,15 +206,22 @@ class Room:
 
     def needs_approval(self, d):
         target = self.members[d["target"]]
+        if d.get("development"):
+            return True
         if target["engine"] == "inbox":
             return False
         explicit_owner = d["director"] == "h_" + target["node_id"]
-        guarded = target.get("role") == "assistant" or target["engine"] != "codex"
+        guarded = target["engine"] != "codex" or (
+            target.get("role") == "assistant" and not target.get("policy", {}).get("trust_remote"))
         return guarded and (not explicit_owner or d.get("phase") == "summary")
 
     def enqueue(self, d, approved=False):
-        if self.members[d["target"]]["engine"] == "inbox":
-            _change(d, "inbox", "等待本机助理通过 ctl 取件并提交草稿")
+        if d.get("development"):
+            _change(d, "approval", DEVELOPMENT)
+        elif d.get("manual_upgrade"):
+            _change(d, "approval", UPGRADED)
+        elif self.members[d["target"]]["engine"] == "inbox":
+            _change(d, "inbox", "手动收件，不会自动回复，等待本机助理通过 ctl 取件并提交草稿")
         elif not approved and self.needs_approval(d):
             _change(d, "approval", PENDING)
         else:
@@ -197,9 +236,13 @@ class Room:
                 d["instruction"] = "汇总已发布意见，列出共识、分歧、证据缺口及下一步建议。"
         self.enqueue(d)
         self.room["deliveries"].append(d)
+        return d
 
-    def post(self, body, result):
-        text = field(body.get("text"), 4000)
+    def post(self, body, result, *, coordinator=None, attachments=None):
+        text = body.get("text", "")
+        if attachments and isinstance(text, str) and not text.strip():
+            text = f"分享了 {len(attachments)} 个附件"
+        text = field(text, 4000)
         targets = identifiers(body.get("targets", []))
         author, reply, quote, hop = self.me, "", "", 0
         if result:
@@ -208,6 +251,7 @@ class Room:
             require(d["state"] == "review", "尚无可发布的结果", 409)
             require(not targets or not d.get("round_id"), "会审投递不可额外交接")
             require(not targets or not d.get("task_id"), "项目任务只能向原任务交付结果")
+            require(not targets or not d.get("proactive"), "主动跟进不能额外交接")
             author, reply, hop = d["target"], d["message_id"], d["hop"] + 1
             require(not targets or (hop == 1 and len(targets) == 1 and author not in targets),
                     "仅允许向另一名 Agent 交接一次")
@@ -234,11 +278,27 @@ class Room:
         require(pending + len(agents) <= MAX_PENDING, "群待办已满，请先处理已有投递", 409)
         msg = dict(id=uid("m"), author=author, text=text, targets=targets,
                    reply_to=reply, quote=quote, ts=self.now)
+        if attachments:
+            msg["attachments"] = attachments
+        if coordinator:
+            # Only the patrol scheduler can set this argument. Never attribute
+            # a background dispatch to a human, even on the same node.
+            msg.update(author=coordinator["id"], control="dispatch")
         self.room["messages"].append(msg)
         if result:
             d["result_id"] = msg["id"]
         for key in agents:
-            self.assign(msg, key, hop)
+            assigned = self.assign(msg, key, hop)
+            if attachments:
+                media.assign(assigned, attachments, self.members[key]["engine"])
+        if attachments:
+            # No automatic listeners or inferred handoffs for media. Only a
+            # typed target, reply or reviewed handoff can receive these bytes.
+            return
+        if result and d.get("proactive"):
+            self.discussion.follow(msg, d)
+        elif not result and author == self.me and not (targets or quote or reply):
+            self.discussion.follow(msg)
 
     def start_round(self, body):
         # The roster, time budget and common brief are fixed before any worker wakes up.
@@ -334,12 +394,24 @@ class Room:
         require(self.can_control(d), "仅房主、指派人或 Agent 主人可控制该投递", 403)
         state, action = d["state"], body.get("action")
         d["revision"] += 1  # Fences all callbacks from earlier turns, even on pause.
+        d.pop("approved_revision", None)
         if action == "stop":
             _change(d, "stopped", "投递已作废，旧结果不会发布，引擎可能仍在结束中")
         elif action == "pause" and state not in ("paused", "approval"):
             _change(d, "paused", "已冻结投递，引擎可能仍在结束中，恢复时将重新派单")
         elif action == "approve" and state == "approval":
             require(self.owns(d), "仅 Agent 主人可确认执行", 403)
+            d.pop("approved_via", None)
+            if d["revision"] == 2 and not d.get("manual_upgrade"):
+                d["initial_approval"] = True
+            if d.get("development"):
+                require(body.get("development") is True, "请明确确认本次开发权限", 409)
+                require(self.member(d["target"]).get("policy", {}).get("allow_development"),
+                        "此成员未获开发授权", 403)
+                d["approved_revision"] = d["revision"]
+            else:
+                require(not body.get("development"), "讨论投递不能转换为开发任务")
+                d.pop("manual_upgrade", None)
             _change(d, "queued", QUEUED)
         elif action == "resume" and state == "paused":
             # A pause must never turn an unapproved external request into an approved one.
@@ -347,6 +419,11 @@ class Room:
         elif action == "steer" and state != "paused":
             text = field(body.get("text"), 4000)
             d.update(instruction=text, director=self.me)
+            if d.get("proactive"):
+                # A correction replaces the original topic. Do not recruit a
+                # new speaker from the old keywords when this answer arrives.
+                d["max_turns"] = d["turn"]
+                self._message(d["message_id"])["follow_reason"] = "人类已纠偏，本轮回复后结束主动讨论"
             self.room["messages"].append(dict(id=uid("m"), author=self.me, text=text,
                 targets=[d["target"]], reply_to=d["message_id"], quote="", ts=self.now,
                 control="steer", delivery=d["id"]))
@@ -356,13 +433,60 @@ class Room:
                 self.enqueue(d)
         else:
             raise HTTPException(409, "当前状态不支持该操作")
-        if not d.get("round_id"):
+        if not d.get("round_id") and not d.get("proactive"):
             d["expires"] = self.now + DEFAULT_TTL
+
+    def delegate(self, body):
+        """Only the owning node can commit a decision for this exact version.
+
+        Review prompts, local rules, reviewer output and workspace stay off relay.
+        The one-time approval can be returned to manual before the worker claims it.
+        """
+        d = self._delivery(body)
+        require(self.owns(d), "仅所属节点可提交审批", 403)
+        stage, mode = body.get("stage"), body.get("mode")
+        if stage == "withdraw":
+            require(d["state"] in ("queued", "running") and d.get("approved_via"), "此审批已失效", 409)
+            d["revision"] += 1
+            d.pop("approved_via")
+            d.pop("approved_revision", None)
+            _change(d, "approval", "原审批已失效，等待主人确认")
+            return
+        require(mode in ("auto", "assistant") and body.get("freeze_revision") == self.freeze_revision
+                and body.get("policy_revision") == self.member(d["target"]).get("policy_revision", 0),
+                "审批授权已变化", 409)
+        require(not any(d.get(k) for k in ("attachment_count", "manual_upgrade", "proactive", "dispatched_by", "round_id"))
+                and d["sender"] == d["director"], "需主人亲自处理", 409)
+        if stage == "results":
+            require(not d.get("development") and (d["revision"] == 1 or
+                    (d["revision"] == 2 and d.get("initial_approval"))), "结果需人工审核", 409)
+            self.post(dict(delivery=d["id"], revision=d["revision"], text=body.get("text")), result=True)
+            d["published_via"] = mode
+        else:
+            require(stage == ("development" if d.get("development") else "requests")
+                    and d["revision"] == 1 and d["state"] == "approval", "请求需人工审批", 409)
+            if d.get("development"):
+                require(d["sender"] == self.me, "开发任务须由本机主人派发", 403)
+            self.control(dict(delivery=d["id"], revision=d["revision"], action="approve",
+                              development=bool(d.get("development"))))
+            d["approved_via"] = mode
 
     def acknowledge(self, body):
         d = self._delivery(body)
         require(self.owns(d), "仅所属节点可以回执", 403)
         event, state = body.get("event"), d["state"]
+        if event == "claim" and d.get("approved_via"):
+            require(body.get("approval_version") == 1, "节点须核实本机审批记录", 409)
+        if event == "claim" and d.get("attachment_count"):
+            require(body.get("media_version") == 1, "请先更新节点以接收群聊附件", 409)
+        if event == "claim" and (d.get("patrol") or d.get("dispatched_by")):
+            require(body.get("patrol_version") == 1, "请先更新节点以接收巡检任务", 409)
+        if d.get("development"):
+            if event == "claim":
+                require(body.get("development") is True, "请更新本机节点后再领取开发任务", 409)
+            require(d.get("approved_revision") == d["revision"] and
+                    self.member(d["target"]).get("policy", {}).get("allow_development"),
+                    "本次开发请求尚未获得主人确认", 409)
         if event == "claim" and state == "queued":
             require(not any(other["state"] in LIVE and other["target"] == d["target"]
                             for other in self.room["deliveries"]), "已有投递处理中", 409)
@@ -381,6 +505,8 @@ class Room:
         elif event == "requeue" and state == "steering":
             _change(d, "queued", "无法实时纠偏，等待旧轮次结束后重新派单")
         elif event == "review" and state in ("running", "inbox"):
+            if d.get("image_ids") and state == "running":
+                d["vision_submitted"] = True
             _change(d, "review", "结果仅本机可见，等待主人发布")
         elif event == "failed" and state in LIVE:
             _change(d, "failed", "执行失败或轮次状态不明，未自动重发")
@@ -399,20 +525,73 @@ class Room:
         # Keep approvals distinct so a subsequent resume cannot bypass consent.
         if self.frozen:
             for d in self.room["deliveries"]:
-                if d["state"] in TERMINAL or d["state"] == "paused":
+                if d["state"] in TERMINAL or (d["state"] == "paused" and not (
+                        d.get("proactive") or d.get("dispatched_by"))):
                     continue
                 d["revision"] += 1
-                if d["state"] != "approval":
+                d.pop("approved_revision", None)
+                if d.get("proactive") or d.get("dispatched_by"):
+                    _change(d, "stopped", "房主暂停派单，主动讨论已结束")
+                elif d["state"] != "approval":
                     _change(d, "paused", "房主已冻结派单，原轮次作废，解除后需逐项恢复")
 
-    def apply(self, op, body):
+    def policy(self, body):
+        m = self.member(body.get("member"))
+        require(m["kind"] == "agent" and m["node_id"] == self.node, "仅所属节点可以调整成员授权", 403)
+        rev = body.get("revision")
+        require(type(rev) is int and rev == m.get("policy_revision", 0), "成员授权已更新，请刷新", 409)
+        assistant = m.get("role") == "assistant"
+        engine = body.get("engine", m["engine"])
+        require(engine in ("inbox", "codex") if assistant else engine == m["engine"], "不支持切换此引擎")
+        auto = body.get("auto_publish", m["auto_publish"])
+        require(type(auto) is bool and not (engine == "inbox" and auto), "手动收件不支持自动发布")
+        policy = normalize_policy(body.get("policy"), engine, assistant)
+        pending = [d for d in self.room["deliveries"] if m["id"] in (d["target"], d.get("dispatched_by"))
+                   and d["state"] not in TERMINAL]
+        if engine == "inbox" and m["engine"] != engine:
+            require(not pending, "请先处理或停止未完成投递，再切回手动收件", 409)
+        was_trusted = m.get("policy", {}).get("trust_remote")
+        upgrading = m["engine"] == "inbox" and engine == "codex"
+        m.update(policy=policy, policy_revision=rev + 1, engine=engine, auto_publish=auto)
+        self.patrol.configure(m)
+        for d in pending:
+            if d.get("dispatched_by"):
+                d["revision"] += 1
+                _change(d, "stopped", "统筹或接收方授权已改变，本次自动派单已停止")
+            elif d.get("proactive"):
+                d["revision"] += 1
+                _change(d, "stopped", "主动跟进策略已改变，本次跟进已结束")
+            elif d.get("development"):
+                d["revision"] += 1
+                d.pop("approved_revision", None)
+                if not policy["allow_development"]:
+                    _change(d, "stopped", "开发权限已收回，旧结果作废")
+                else:
+                    _change(d, "approval", DEVELOPMENT)
+            elif upgrading:
+                # Include previously paused inbox entries. Neither a later
+                # "resume" nor a remote steer can substitute for confirmation.
+                d["manual_upgrade"] = True
+                if d["state"] != "review":
+                    d["revision"] += 1
+                    _change(d, "approval", UPGRADED)
+            elif (was_trusted and not policy["trust_remote"] and self.needs_approval(d)
+                  and d["state"] not in ("review", "approval")):
+                d["revision"] += 1
+                _change(d, "approval", PENDING)
+
+    def apply(self, op, body, *, attachments=None):
         if self.frozen:
-            allowed = op in ("freeze", "detach", "access", "space", "toggle", "send",
+            allowed = op in ("freeze", "detach", "access", "space", "toggle", "send", "media_remove",
                              "project", "project_edit", "task")
             stopping = op in ("control", "round_control") and body.get("action") == "stop"
             require(allowed or stopping, "房主已暂停全群派单", 409)
         if op == "freeze":
             self.freeze(body)
+        elif op == "policy":
+            self.policy(body)
+        elif op == "patrol":
+            self.patrol.run(body.get("member"), body.get("revision"), manual=True)
         elif op == "access":
             require(self.host, "只有房主可以修改授权", 403)
             allowed = identifiers(body.get("allowed_nodes"), 64)
@@ -429,8 +608,15 @@ class Room:
             m = dict(id=key, name=field(body.get("name"), 32, "公开别名"), kind="agent",
                      node_id=self.node, engine=body["engine"], active=True,
                      auto_publish=body.get("auto_publish") is True)
+            v2 = type(body.get("autonomy_version")) is int and body["autonomy_version"] == 1
+            if "policy" in body:
+                require(v2, "启用策略前请更新节点", 409)
+                m["policy"] = normalize_policy(body["policy"], m["engine"], is_assistant)
+                require(not m["policy"].get("patrol_minutes") and not m["policy"].get("accept_dispatch"),
+                        "请先接入成员，再单独开启巡检或接收自动派单")
             if is_assistant:
-                require(not m["auto_publish"], "助理结果需主人审核")
+                require(not m["auto_publish"] or (v2 and m["engine"] == "codex"),
+                        "仅新版隔离 Codex 助理可开启自动发布")
                 require(not any(other["active"] and other["node_id"] == self.node and
                                 other.get("role") == "assistant" and other["id"] != key
                                 for other in self.members.values()), "本节点在该群已有一位助理", 409)
@@ -447,13 +633,17 @@ class Room:
                     "仅所属节点可以移除 Agent", 403)
             _retire(self.room, m["id"])
         elif op in ("send", "publish"):
-            self.post(body, op == "publish")
+            self.post(body, op == "publish", attachments=attachments)
+        elif op == "media_remove":
+            media.remove(self.room, self, field(body.get("attachment"), 48, "附件 ID"))
         elif op == "round":
             self.start_round(body)
         elif op == "round_control":
             self.control_round(body)
         elif op == "control":
             self.control(body)
+        elif op == "delegate":
+            self.delegate(body)
         elif op == "ack":
             self.acknowledge(body)
         elif op == "space":
@@ -470,6 +660,8 @@ class Room:
             if kind == "task":
                 self.board.create_task(item, body)
             self.room["space"].append(item)
+            if kind == "task":
+                self.discussion.task_event(item)
         elif op in ("project", "project_edit"):
             self.board.project(body, creating=op == "project")
         elif op in ("toggle", "task", "dispatch"):
@@ -491,9 +683,28 @@ class ChatgroupStore:
             db.execute("CREATE TABLE IF NOT EXISTS receipts(room TEXT, node TEXT, op TEXT, key TEXT, PRIMARY KEY(room,node,op,key))")
             db.execute("CREATE TABLE IF NOT EXISTS creations(node TEXT, key TEXT, token TEXT, PRIMARY KEY(node,key))")
             db.execute("CREATE TABLE IF NOT EXISTS presence(room TEXT, member TEXT, seen INTEGER, PRIMARY KEY(room,member))")
+            media.create_table(db)
+            op = body.get("op")
+            files = []
+            if op in media.MEDIA_OPS:
+                # Decode and thumbnail outside the write transaction. Check the
+                # ACL first, and check it again below against the locked version.
+                token = body.get("room")
+                require(isinstance(token, str) and TOKEN.fullmatch(token), "群 ID 无效")
+                acl = db.execute("SELECT host,acl FROM rooms WHERE token=?", (token,)).fetchone()
+                require(acl, "群不存在或已关闭", 410)
+                require(node == acl[0] or node in json.loads(acl[1]), "当前节点未获该群授权", 403)
+                files = media.prepare(body.get("attachments"))
+                op = "send" if op == "media_send" else "publish"
+            else:
+                require("attachments" not in body, "请使用群聊附件发送入口")
             db.execute("BEGIN IMMEDIATE")
             now = int(time.time())
-            op = body.get("op")
+            # Use a distinct wire operation so older relays reject the request
+            # instead of silently dropping the development flag on dispatch.
+            if op == "develop":
+                op = "dispatch"
+                body = dict(body, development=True)
             if op == "list":
                 rows = db.execute("SELECT token,host,title,acl FROM rooms ORDER BY rowid DESC")
                 return {"node_id": node, "rooms": [
@@ -520,36 +731,53 @@ class ChatgroupStore:
                 require(row, "群不存在或已关闭", 410)
                 data = json.loads(row[0])
             room = Room(data, node, now)
+            if op == "media_get":
+                return media.read(db, data, body)
+            prior = media.ids(data)
+            if op not in ("poll", "inbox"):
+                room.seen = dict(db.execute("SELECT member,seen FROM presence WHERE room=?", (token,)))
             changed = room.join() | _expire(data, now)
             if changed:
                 room.board.reconcile()
             if op == "poll":
-                for mid in identifiers(body.get("members", []), 500):
+                present = identifiers(body.get("members", []), 500)
+                for mid in present:
                     m = room.members.get(mid)
                     if m and m["active"] and m["node_id"] == node and m["kind"] == "agent":
                         db.execute("INSERT INTO presence VALUES(?,?,?) ON CONFLICT(room,member) "
                                    "DO UPDATE SET seen=excluded.seen WHERE excluded.seen >= seen+10",
                                    (token, mid, now))
+                mid, revision = body.get("patrol_member"), body.get("patrol_revision")
+                if mid in present and room.patrol.due(mid, revision):
+                    room.seen = dict(db.execute("SELECT member,seen FROM presence WHERE room=?", (token,)))
+                    room.patrol.run(mid, revision, manual=False)
+                    changed = True
             if op not in ("create", "state", "poll", "inbox"):
                 fresh = True
-                if op in ("send", "publish", "space", "toggle", "round", "project", "project_edit", "task", "dispatch"):
+                if (op in ("send", "publish", "space", "toggle", "round", "project", "project_edit", "task", "dispatch")
+                        or op in ("patrol", "media_remove") or (op == "policy" and "client_id" in body)):
                     key = body.get("client_id")
                     require(isinstance(key, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,96}", key),
                             "缺少有效的 client_id")
                     fresh = db.execute("INSERT OR IGNORE INTO receipts VALUES(?,?,?,?)",
                                        (token, node, op, key)).rowcount
                 if fresh:
-                    room.apply(op, body)
+                    room.apply(op, body, attachments=[meta for meta, _, _ in files])
+                    if files:
+                        media.write(db, token, files)
                     changed = True
             # A blocked round can outlive all its active deliveries.
             if changed or any(r["deadline"] <= now and r["state"] not in ROUND_END for r in room.rounds):
                 room.reconcile_rounds()
                 room.board.reconcile()
+                room.patrol.cancel_obsolete()
                 _trim(data)
+                if prior:
+                    db.executemany("DELETE FROM room_media WHERE room=? AND id=?",
+                                   [(token, fid) for fid in prior - media.ids(data)])
                 db.execute("INSERT OR REPLACE INTO rooms VALUES(?,?,?,?,?)",
                            (token, data["host_node_id"], data["title"], json.dumps(data["allowed_nodes"]),
                             json.dumps(data, ensure_ascii=False, separators=(",", ":"))))
             if op in ("poll", "inbox"):
-                return room.poll(inbox=op == "inbox")
-            room.seen = dict(db.execute("SELECT member,seen FROM presence WHERE room=?", (token,)))
+                return room.poll(inbox=op == "inbox", approvals=body.get("approval_version") == 1)
             return room.state()

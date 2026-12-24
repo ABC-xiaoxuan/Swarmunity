@@ -3,12 +3,18 @@ import { api, appUrl } from "../api";
 import { useIsMobile } from "../hooks/useMediaQuery";
 import { Conversation } from "./GroupConversation";
 import { Members, Space } from "./GroupPanels";
+import { MemberPolicy } from "./GroupPolicy";
 import { Rounds } from "./GroupRounds";
 import { Projects } from "./GroupProjects";
 import "./chatgroup.css";
 
-function request(op, payload, signal) {
-  return api("/api/chatgroup", { method: "POST", body: JSON.stringify({ ...payload, op }), signal });
+async function request(op, payload, signal) {
+  const state = await api("/api/chatgroup", { method: "POST", body: JSON.stringify({ ...payload, op }), signal });
+  if (state?.media_version && state.node_media_version !== 1) state.media_version = 0;
+  // Older local servers can forward capabilities advertised only by the relay.
+  if (state?.autonomy_version && state.node_autonomy_version !== 1) return { ...state, autonomy_version: 0, patrol_version: 0 };
+  if (state?.patrol_version && state.node_patrol_version !== 1) return { ...state, patrol_version: 0 };
+  return state;
 }
 
 function InputNodes({ value, setValue }) {
@@ -76,10 +82,10 @@ function FreezeControl({ room, act, pending }) {
     <section className="cg-box cg-stack cg-freeze">
       <h2>全群派单</h2>
       {room.frozen ? <>
-        <small>解除后可发起新任务。旧任务需逐项恢复或批准，已过期的任务无法恢复。</small>
+        <small>解除后可发起新任务。主动讨论不会续接，其他任务需逐项恢复或批准，过期后无法恢复。</small>
         <button className="btn btn-accent" disabled={pending} onClick={() => change(false)}>解除暂停</button>
       </> : confirm ? <>
-        <small className="cg-danger">当前执行和待审核结果将作废，未完成的任务会暂停，待批准的任务保持待批准。时限继续计算，解除后需逐项恢复。</small>
+        <small className="cg-danger">当前执行和待审核结果将作废，主动讨论结束，其他任务会暂停或保持待批准。时限继续计算，解除后需逐项恢复。</small>
         <div className="cg-row">
           <button className="btn btn-sm" disabled={pending} onClick={() => setConfirm(false)}>取消</button>
           <button className="btn btn-danger btn-sm cg-grow" disabled={pending} onClick={() => change(true)}>确认暂停派单</button>
@@ -139,12 +145,14 @@ function Room({ room, work, act, pending, disconnected, fault }) {
   const [mention, setMention] = useState(null);
   const [task, setTask] = useState(null);
   const [focusTask, setFocusTask] = useState(null);
+  const [policy, setPolicy] = useState(null);
   const members = room.members.filter(m => m.active !== false);
   const byId = new Map(room.members.map(m => [m.id, m]));
+  const editing = members.find(m => m.id === policy?.id && m.kind === "agent" && m.node_id === room.node_id);
   const openTasks = room.space.filter(s => s.kind === "task" && !s.done).length;
   const activeRounds = room.rounds?.filter(r => ["gathering", "synthesizing", "blocked"].includes(r.state)).length;
   const inbox = room.deliveries.filter(d => byId.get(d.target)?.node_id === room.node_id &&
-    (d.can_approve || (d.state === "review" && d.draft != null)));
+    (d.can_approve || d.state === "inbox" || (d.state === "review" && d.draft != null)));
   const tabs = [
     ["members", "成员 " + members.length],
     ["rounds", "会审" + (activeRounds ? " " + activeRounds : "")],
@@ -157,7 +165,7 @@ function Room({ room, work, act, pending, disconnected, fault }) {
     setFocusTask({ id });
     setPanel("projects");
   }
-  const actions = { act, pending, room, byId, members, inspectTask };
+  const actions = { act, pending, room, byId, members, inspectTask, openPolicy: (id, automate = false) => setPolicy({ id, automate }) };
   function jumpTo(id, nextPanel = "") {
     if (mobile || nextPanel || panel === "projects") setPanel(nextPanel);
     requestAnimationFrame(() => {
@@ -194,7 +202,7 @@ function Room({ room, work, act, pending, disconnected, fault }) {
       }} />
       <aside className="cg-detail">
         <div hidden={activeTab !== "members"}>
-          <Members {...actions} work={work} onMention={id => {
+          <Members {...actions} jumpTo={jumpTo} work={work} fault={fault} onMention={id => {
             setMention({ id });
             setPanel("");
           }} />
@@ -208,6 +216,9 @@ function Room({ room, work, act, pending, disconnected, fault }) {
         {activeTab === "invite" && <Invite key={JSON.stringify(room.allowed_nodes)} {...actions} />}
       </aside>
       <Projects {...actions} focusTask={focusTask} jumpTo={jumpTo} close={() => setPanel("")} fault={fault} />
+      {editing && room.autonomy_version === 1 &&
+        <MemberPolicy key={editing.id} member={editing} automate={policy.automate}
+          {...{ room, pending, act, fault }} close={() => setPolicy(null)} />}
     </main>
   );
 }
@@ -222,6 +233,7 @@ export default function Chatgroup({ initialRoom }) {
   const busy = useRef(false);
   const generation = useRef(0);
   const retry = useRef(new Map());
+  const mediaRetries = useRef(new WeakMap());
 
   // Preserve the same idempotency key after a lost response. Never silently resend a user action.
   async function act(op, payload = {}) {
@@ -232,17 +244,23 @@ export default function Chatgroup({ initialRoom }) {
     setFault("");
     const data = { room: room?.token, ...payload };
     let key;
-    if (["send", "space", "toggle", "publish", "create", "round", "project", "project_edit", "task", "dispatch"].includes(op)) {
-      key = JSON.stringify([op, data]);
-      data.client_id = retry.current.get(key) || crypto.randomUUID?.() || Date.now() + "-" + Math.random().toString(36).slice(2);
-      retry.current.set(key, data.client_id);
+    let receipts = retry.current;
+    if (["send", "space", "toggle", "publish", "create", "round", "project", "project_edit", "task", "dispatch", "develop",
+      "policy", "patrol", "media_send", "media_publish", "media_remove"].includes(op)) {
+      if (data.attachments) {
+        receipts = mediaRetries.current.get(data.attachments) || new Map();
+        mediaRetries.current.set(data.attachments, receipts);
+      }
+      key = JSON.stringify([op, { ...data, attachments: undefined }]);
+      data.client_id = receipts.get(key) || crypto.randomUUID?.() || Date.now() + "-" + Math.random().toString(36).slice(2);
+      receipts.set(key, data.client_id);
     }
     try {
       const result = await request(op, data);
       if (op === "list") setIndex(result);
       else setRoom(result);
       setOffline("");
-      retry.current.delete(key);
+      receipts.delete(key);
       return result;
     } catch (e) {
       setFault(e.message);

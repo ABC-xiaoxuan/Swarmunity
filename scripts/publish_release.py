@@ -162,6 +162,9 @@ def _upload_to_vps(
             # Keep the relay, its room ledger, login/admin/collab pages in sync.
             relay_files = (
                 "zhongling/chatgroup_common.py",
+                "zhongling/chatgroup_media.py",
+                "zhongling/chatgroup_policy.py",
+                "zhongling/chatgroup_patrol.py",
                 "zhongling/chatgroup_projects.py",
                 "zhongling/chatgroup.py",
                 "web/login.html",

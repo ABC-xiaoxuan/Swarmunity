@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from fastapi import HTTPException
+from pydantic import ValidationError
 
 from zhongling import codex_backend, swarm
-from zhongling.group_turns import GroupTurnRequest, GroupTurns, WorkerBusy
+from zhongling.group_turns import GroupTurn, GroupTurnRequest, GroupTurns, WorkerBusy
 from zhongling.models import ChatMessage, ManagedRecord
 
 
@@ -45,9 +50,9 @@ class Harness:
 
         monkeypatch.setattr(module, "threading", SimpleNamespace(Thread=enqueue))
 
-    def call(self, op, key="attempt", prompt="task", revision=1, wid="work", expected_engine=""):
+    def call(self, op, key="attempt", prompt="task", revision=1, wid="work", expected_engine="", **extra):
         return self.turns.request(self, GroupTurnRequest(
-            work_id=wid, op=op, turn_key=key, prompt=prompt, revision=revision, expected_engine=expected_engine,
+            work_id=wid, op=op, turn_key=key, prompt=prompt, revision=revision, expected_engine=expected_engine, **extra,
         ))
 
     def run(self):
@@ -57,6 +62,96 @@ class Harness:
         self.backend._handle_notification(method, {
             "threadId": "work", "turnId": tid, "turn": {"id": tid, "status": "completed"}, **data,
         })
+
+
+PNG = dict(name="room.png", mime_type="image/png",
+           data="iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGNkYPjPAAZMEIqBgQEAESsBA37ueu4AAAAASUVORK5CYII=")
+
+
+@pytest.mark.parametrize("changes", [
+    {"op": "steer"}, {"op": "status"}, {"op": "cancel"}, {"development": True},
+    {"expected_engine": ""}, {"expected_engine": "kiro"}, {"expected_engine": "opencode"},
+    {"images": []}, {"images": [PNG] * 5}, {"images": [dict(PNG, url="/api/uploads/private.png")]},
+    {"images": [dict(PNG, path="private.png")]}, {"images": [dict(PNG, data="https://example.invalid/file")]},
+    {"images": [dict(PNG, mime_type="image/gif")]},
+    {"url": "/api/uploads/private.png"},
+])
+def test_vision_only_accepts_inline_images_on_supported_discussion_starts(changes):
+    params = dict(work_id="work", op="start", turn_key="k", expected_engine="codex", images=[PNG])
+    with pytest.raises(ValidationError):
+        GroupTurnRequest(**{**params, **changes})
+
+
+def test_vision_start_requires_dedicated_internal_route(monkeypatch):
+    from zhongling import daemon
+
+    calls = Mock(return_value={"state": "running"})
+    monkeypatch.setattr(daemon, "daemon_runtime", SimpleNamespace(
+        shutting_down=False, group_turns=SimpleNamespace(request=calls),
+    ))
+
+    def post(route, **fields):
+        req = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"), headers={"content-type": "application/json"},
+                              url=SimpleNamespace(path="/internal/chatgroup-" + route))
+        body = GroupTurnRequest(work_id="work", op="start", turn_key="k", expected_engine="codex", **fields)
+        return asyncio.run(daemon.chatgroup_turn(body, req))
+
+    for route, fields in (("vision", {}), ("turn", {"images": [PNG]}), ("development", {"images": [PNG]})):
+        with pytest.raises(HTTPException) as exc:
+            post(route, **fields)
+        assert exc.value.status_code == 409
+    calls.assert_not_called()
+    assert post("vision", images=[PNG]) == {"state": "running"}
+    calls.assert_called_once()
+
+
+@pytest.mark.parametrize("engine,module", [("codex", codex_backend), ("agy", swarm)])
+def test_vision_persist_once_only_after_acceptance_and_deliver_native_blocks(monkeypatch, tmp_path, engine, module):
+    monkeypatch.setattr(module, "DATA_DIR", tmp_path)
+    h = Harness(monkeypatch, engine)
+    images = [PNG, dict(PNG, name="second.png")]
+    upload = tmp_path / "uploads"
+
+    def start():
+        return h.call("start", expected_engine=engine, images=images)["state"]
+
+    h.worker.status = "running"
+    assert start() == start() == "busy" and not upload.exists()
+    h.worker.status = "idle"
+    assert start() == start() == "running" and len(h.jobs) == 1
+    files = set(upload.iterdir())
+    assert len(files) == 2 and all(p.read_bytes() == base64.b64decode(PNG["data"]) for p in files)
+    rpc = h.backend._rpc_call = Mock(side_effect=TimeoutError())
+    h.run()
+    rpc.assert_called_once()
+    params = rpc.call_args.args[1]
+    if engine == "codex":
+        assert {Path(b["path"]) for b in params["input"] if b["type"] == "localImage"} == files
+    else:
+        assert params["prompt"][1:] == [{"type": "image", "mimeType": "image/png", "data": PNG["data"]}] * 2
+    assert start() in ("failed", "unknown") and not h.jobs
+    assert set(upload.iterdir()) == files
+
+
+@pytest.mark.parametrize("engine", ["codex", "agy"])
+def test_managed_group_prompt_never_resolves_an_existing_private_image(monkeypatch, engine):
+    h = Harness(monkeypatch, engine)
+    save = h.backend._save_uploaded_images = Mock(side_effect=AssertionError("private uploads must not be read"))
+    with pytest.raises(ValueError):
+        h.backend.send_prompt("work", "task", images=[{"url": "/api/uploads/private.png"}],
+                              group_turn=GroupTurn(1, engine, h.backend))
+    save.assert_not_called()
+    assert not h.jobs and h.worker.status == "idle"
+
+
+@pytest.mark.parametrize("engine", ["codex", "agy"])
+def test_vision_partial_upload_does_not_submit_text_only_or_retry(monkeypatch, engine):
+    h = Harness(monkeypatch, engine)
+    save = h.backend._save_uploaded_images = Mock(return_value=([], []))
+    for _ in range(2):
+        assert h.call("start", expected_engine=engine, images=[PNG])["state"] == "failed"
+    save.assert_called_once()
+    assert not h.jobs and h.worker.status == "idle"
 
 
 def test_claim_once_and_never_correlate_by_last_message(monkeypatch):
