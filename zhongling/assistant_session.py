@@ -349,6 +349,7 @@ class AssistantSessionManager:
         # Multi-engine configuration: "auto" (prefers agy -> codex -> opencode) | "agy" | "codex" | "opencode"
         self._engine_pref: str = "auto"
         self._codex_model: str = ""
+        self._codex_effort: str = ""
         self._codex_client: AssistantCodexClient | None = None
         self._codex_thread_id: str = ""
         self._codex_bootstrapped: bool = False
@@ -433,6 +434,7 @@ class AssistantSessionManager:
                 eng = str(raw.get("engine_pref") or "auto").strip().lower()
                 self._engine_pref = eng if eng in ("auto", "agy", "codex", "opencode") else "auto"
                 self._codex_model = str(raw.get("codex_model") or "").strip()
+                self._codex_effort = str(raw.get("codex_effort") or "").strip()
                 self._codex_thread_id = str(raw.get("codex_thread_id") or "")
                 self._codex_bootstrapped = bool(raw.get("codex_bootstrapped", False))
                 self._codex_persona_ver = int(raw.get("codex_persona_ver", -1))
@@ -532,6 +534,7 @@ class AssistantSessionManager:
                 "injected_plugins_fp": self._injected_plugins_fp,
                 "engine_pref": self._engine_pref,
                 "codex_model": self._codex_model,
+                "codex_effort": self._codex_effort,
                 "codex_thread_id": self._codex_thread_id,
                 "codex_bootstrapped": self._codex_bootstrapped,
                 "codex_persona_ver": self._codex_persona_ver,
@@ -704,6 +707,7 @@ class AssistantSessionManager:
                 "engine": self._engine_pref,
                 "effective_engine": eff,
                 "codex_model": self._codex_model,
+                "codex_effort": self._codex_effort,
                 "opencode_model": self._opencode_model,
                 "available_engines": avail,
             }
@@ -712,6 +716,7 @@ class AssistantSessionManager:
         self,
         engine: str | None = None,
         codex_model: str | None = None,
+        codex_effort: str | None = None,
         opencode_model: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
@@ -722,6 +727,8 @@ class AssistantSessionManager:
                 self._engine_pref = e
             if codex_model is not None:
                 self._codex_model = str(codex_model).strip()
+            if codex_effort is not None:
+                self._codex_effort = str(codex_effort).strip()
             if opencode_model is not None:
                 self._opencode_model = str(opencode_model).strip()
             self._save_disk_locked()
@@ -1569,6 +1576,7 @@ class AssistantSessionManager:
                 with self._lock:
                     existing = self._codex_voice_thread_id
                     cmodel = self._codex_model
+                    ceffort = self._codex_effort
                     need_boot = not self._codex_voice_bootstrapped
                 tid, is_new = cc.ensure_thread(existing_tid=existing, model=cmodel or None)
                 if is_new:
@@ -1606,6 +1614,7 @@ class AssistantSessionManager:
                     tid,
                     "\n\n".join(parts),
                     model=cmodel or None,
+                    reasoning_effort=ceffort or None,
                     on_text_delta=_on_vdelta,
                     on_tool_update=_on_vtool,
                 )
@@ -1898,11 +1907,13 @@ class AssistantSessionManager:
                 with self._lock:
                     vtid = self._codex_voice_thread_id
                     cmodel = self._codex_model
+                    ceffort = self._codex_effort
                 if vtid:
                     text_out, _ = cc.run_turn(
                         vtid,
                         prompt,
                         model=cmodel or None,
+                        reasoning_effort=ceffort or None,
                         on_tool_update=_record_summary_tool,
                     )
                     summary_text = (text_out or "").strip()
@@ -2001,8 +2012,9 @@ class AssistantSessionManager:
                 "context_size": self._context_size,
                 "engine": eng_cfg["engine"],
                 "effective_engine": eff,
-                "codex_model": eng_cfg["codex_model"],
-                "opencode_model": eng_cfg["opencode_model"],
+                "codex_model": eng_cfg.get("codex_model", ""),
+                "codex_effort": eng_cfg.get("codex_effort", ""),
+                "opencode_model": eng_cfg.get("opencode_model", ""),
                 "available_engines": eng_cfg["available_engines"],
             }
             if msgs is not None:
@@ -2202,6 +2214,7 @@ class AssistantSessionManager:
         with self._lock:
             existing_tid = self._codex_thread_id
             cmodel = self._codex_model
+            ceffort = self._codex_effort
             need_boot = not self._codex_bootstrapped
             pending_ctx = [] if voice_mode else list(self._pending_context_events)
             self._active_turn_engine = "codex"
@@ -2284,6 +2297,7 @@ class AssistantSessionManager:
             "\n\n".join(parts),
             image_paths=img_paths,
             model=cmodel or None,
+            reasoning_effort=ceffort or None,
             on_text_delta=_on_delta,
             on_tool_update=_on_tool,
         )

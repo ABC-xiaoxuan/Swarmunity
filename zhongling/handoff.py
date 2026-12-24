@@ -881,6 +881,7 @@ class HandoffManager:
         wait_timeout: float = 300.0,
         target_engine: str = "",
         target_model: str = "",
+        target_effort: str = "",
         direct_fallback: bool = False,
     ) -> dict[str, Any]:
         wid = str(work_id or "").strip()
@@ -943,6 +944,7 @@ class HandoffManager:
             "source_engine": source_type,
             "target_engine": resolved_target_engine,
             "target_model": resolved_model or "",
+            "target_effort": str(target_effort or "").strip() if resolved_target_engine == "codex" else "",
             "direct_fallback": bool(direct_fallback),
             "fallback_used": False,
             "fallback_reason": "",
@@ -975,6 +977,7 @@ class HandoffManager:
                 float(wait_timeout),
                 resolved_target_engine,
                 str(target_model or "").strip(),
+                str(target_effort or "").strip(),
                 bool(direct_fallback),
             ),
             name=f"handoff-{job_id}",
@@ -993,6 +996,7 @@ class HandoffManager:
         wait_timeout: float,
         target_engine: str,
         requested_target_model: str,
+        requested_target_effort: str,
         direct_fallback: bool,
     ) -> None:
         wid = str(initial_item.get("work_id") or "")
@@ -1178,18 +1182,25 @@ class HandoffManager:
                     target_engine=target_engine,
                     fallback_used=fallback_used,
                 )
+                resolved_effort = (
+                    requested_target_effort
+                    or (str(initial_item.get("reasoning_effort") or worker_meta.get("reasoning_effort") or memory_meta.get("reasoning_effort") or "").strip() if source_engine == "codex" else "")
+                ) if target_engine == "codex" else ""
+                new_payload: dict[str, Any] = {
+                    "engine": target_engine,
+                    "cwd": cwd,
+                    "title": successor_title,
+                    "project": project,
+                    "model": model,
+                    "mode": mode,
+                    "prompt": starter_prompt,
+                    "auto_approve": auto_approve,
+                }
+                if resolved_effort:
+                    new_payload["reasoning_effort"] = resolved_effort
                 nr = client.post(
                     f"{self._base_url()}/api/managed/new",
-                    json={
-                        "engine": target_engine,
-                        "cwd": cwd,
-                        "title": successor_title,
-                        "project": project,
-                        "model": model,
-                        "mode": mode,
-                        "prompt": starter_prompt,
-                        "auto_approve": auto_approve,
-                    },
+                    json=new_payload,
                     timeout=60.0,
                 )
                 if nr.status_code >= 400:

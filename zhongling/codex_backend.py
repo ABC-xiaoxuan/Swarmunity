@@ -33,10 +33,12 @@ from .models import ChatMessage, DiscoveredSession, ManagedRecord, SwarmWorkerSt
 from .store import ManagedStore
 
 
-DEFAULT_CODEX_MODELS: list[dict[str, str]] = [
-    {"id": "gpt-6.1-sol", "name": "GPT-6.1-Sol"},
-    {"id": "gpt-6.3-astra", "name": "GPT-6.3 Astra"},
-    {"id": "gpt-5.2", "name": "GPT-5.2"},
+DEFAULT_CODEX_EFFORTS: list[str] = ["low", "medium", "high", "xhigh"]
+
+DEFAULT_CODEX_MODELS: list[dict[str, Any]] = [
+    {"id": "gpt-6.3-astra", "name": "GPT-6.3 Astra", "efforts": list(DEFAULT_CODEX_EFFORTS), "default_effort": "medium"},
+    {"id": "gpt-6.1-sol", "name": "GPT-6.1-Sol", "efforts": list(DEFAULT_CODEX_EFFORTS), "default_effort": "medium"},
+    {"id": "gpt-5.2", "name": "GPT-5.2", "efforts": list(DEFAULT_CODEX_EFFORTS), "default_effort": "medium"},
 ]
 
 DEFAULT_CODEX_MODES: list[dict[str, str]] = [
@@ -387,6 +389,7 @@ class _CodexWorkerRuntime:
         self.status_detail: str = "已休眠（发消息或点「⚡ 唤醒」自动热连接）"
         self.mode: str = rec.mode or "auto"
         self.model: str = rec.model or ""
+        self.reasoning_effort: str | None = (rec.reasoning_effort or "").strip() or None
         self.auto_approve: bool = rec.auto_approve
         self.auto_title: str = rec.title or ""
         self.last_active_at: str = rec.updated_at or _utc_now_iso()
@@ -400,7 +403,7 @@ class _CodexWorkerRuntime:
         self.streaming_message: ChatMessage | None = None
         self.history_loaded: bool = False
 
-    def to_state(self, models: list[dict[str, str]], modes: list[dict[str, str]]) -> SwarmWorkerState:
+    def to_state(self, models: list[dict[str, Any]], modes: list[dict[str, str]]) -> SwarmWorkerState:
         return SwarmWorkerState(
             session_id=self.session_id,
             engine="codex",
@@ -410,6 +413,7 @@ class _CodexWorkerRuntime:
             status_detail=self.status_detail,
             mode=self.mode,
             model=self.model,
+            reasoning_effort=self.reasoning_effort,
             auto_approve=self.auto_approve,
             auto_title=self.auto_title,
             last_active_at=self.last_active_at,
@@ -445,7 +449,7 @@ class CodexSwarmBackend:
         self._workers: dict[str, _CodexWorkerRuntime] = {}
         self._development: dict[str, _Development] = {}
         self._initialized = False
-        self._available_models: list[dict[str, str]] = list(DEFAULT_CODEX_MODELS)
+        self._available_models: list[dict[str, Any]] = list(DEFAULT_CODEX_MODELS)
         self._available_modes: list[dict[str, str]] = list(DEFAULT_CODEX_MODES)
         self._last_stderr: list[str] = []
         self._last_notify_ts = 0.0
@@ -465,7 +469,7 @@ class CodexSwarmBackend:
                 return self._proc.pid
             return None
 
-    def get_catalog(self) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    def get_catalog(self) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
         with self._lock:
             return list(self._available_models), list(self._available_modes)
 
@@ -525,18 +529,31 @@ class CodexSwarmBackend:
             with self._lock:
                 self._initialized = True
 
-            # Fetch real Codex model catalog once
+            # Fetch real Codex model catalog once (including supportedReasoningEfforts)
             try:
                 mres = self._rpc_call("model/list", {"limit": 50}, timeout=10.0)
                 raw_models = mres.get("data") or []
-                parsed = [
-                    {
+                parsed: list[dict[str, Any]] = []
+                for m in raw_models:
+                    if not (isinstance(m, dict) and m.get("id") and not m.get("hidden")):
+                        continue
+                    efforts = [
+                        str(e.get("reasoningEffort") or "").strip()
+                        for e in (m.get("supportedReasoningEfforts") or [])
+                        if isinstance(e, dict) and str(e.get("reasoningEffort") or "").strip()
+                    ]
+                    entry: dict[str, Any] = {
                         "id": str(m.get("id") or ""),
                         "name": str(m.get("displayName") or m.get("id") or ""),
                     }
-                    for m in raw_models
-                    if isinstance(m, dict) and m.get("id") and not m.get("hidden")
-                ]
+                    if efforts:
+                        entry["efforts"] = efforts
+                    def_eff = str(m.get("defaultReasoningEffort") or "").strip()
+                    if def_eff:
+                        entry["default_effort"] = def_eff
+                    if m.get("isDefault"):
+                        entry["is_default"] = True
+                    parsed.append(entry)
                 if parsed:
                     with self._lock:
                         self._available_models = parsed
@@ -1148,6 +1165,7 @@ class CodexSwarmBackend:
         mode: str = "auto",
         model: str = "",
         auto_approve: bool = True,
+        reasoning_effort: str | None = None,
     ) -> ManagedRecord:
         run_cwd = cwd.strip() if cwd.strip() else str(Path.home())
         if not Path(run_cwd).is_dir():
@@ -1168,6 +1186,7 @@ class CodexSwarmBackend:
         if not tid:
             raise RuntimeError("Codex thread/start 未返回 thread.id")
 
+        clean_effort = (reasoning_effort or "").strip() or None
         rec = self._store.register_managed(
             work_id=tid,
             cwd=run_cwd,
@@ -1175,6 +1194,7 @@ class CodexSwarmBackend:
             project=project.strip(),
             mode=mode or "auto",
             model=model.strip() or str(res.get("model") or ""),
+            reasoning_effort=clean_effort,
             auto_approve=auto_approve,
             source_type="codex",
         )
@@ -1190,7 +1210,14 @@ class CodexSwarmBackend:
         self._notify(force=True)
 
         if initial_prompt.strip():
-            self.send_prompt(tid, initial_prompt.strip(), mode=mode, model=model, auto_approve=auto_approve)
+            self.send_prompt(
+                tid,
+                initial_prompt.strip(),
+                mode=mode,
+                model=model,
+                auto_approve=auto_approve,
+                reasoning_effort=clean_effort,
+            )
         return self._store.get(tid) or rec
 
     def adopt_existing_managed(
@@ -1378,6 +1405,7 @@ class CodexSwarmBackend:
         auto_approve: bool | None = None,
         images: list[dict[str, str]] | None = None,
         *,
+        reasoning_effort: str | None = None,
         group_turn: GroupTurn | None = None,
     ) -> SwarmWorkerState:
         clean_prompt = (prompt or "").strip()
@@ -1420,6 +1448,9 @@ class CodexSwarmBackend:
                 w.mode = mode
             if model is not None and model.strip():
                 w.model = model.strip()
+            if reasoning_effort is not None:
+                w.reasoning_effort = reasoning_effort.strip() or None
+            eff_effort = w.reasoning_effort
             needs_wake = not (w.connected and self.is_alive())
             w.status = "running"
             w.status_detail = "正在唤醒休眠 Codex Worker…" if needs_wake else "Codex 正在思考…"
@@ -1451,6 +1482,7 @@ class CodexSwarmBackend:
                 {
                     "mode": w.mode,
                     "model": w.model,
+                    "reasoning_effort": w.reasoning_effort or "",
                     "auto_approve": w.auto_approve,
                 },
             )
@@ -1458,7 +1490,7 @@ class CodexSwarmBackend:
 
         threading.Thread(
             target=self._run_turn_start,
-            args=(session_id, input_blocks, w.mode, w.model, w.auto_approve, group_turn),
+            args=(session_id, input_blocks, w.mode, w.model, w.auto_approve, group_turn, eff_effort),
             daemon=True,
         ).start()
         return st
@@ -1471,6 +1503,7 @@ class CodexSwarmBackend:
         model: str,
         auto_approve: bool,
         group_turn: GroupTurn | None = None,
+        reasoning_effort: str | None = None,
     ) -> None:
         try:
             with self._lock:
@@ -1497,6 +1530,8 @@ class CodexSwarmBackend:
             }
             if model and model.strip():
                 params["model"] = model.strip()
+            if not group_turn and reasoning_effort and reasoning_effort.strip():
+                params["effort"] = reasoning_effort.strip()
             if w.cwd and Path(w.cwd).is_dir():
                 params["cwd"] = w.cwd
 

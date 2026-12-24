@@ -4,6 +4,7 @@ import {
   appUrl,
   fmtRelative,
   getBrandAssets,
+  getCodexEfforts,
   getEngineModels,
   getEngineModes,
   getHandoffSuggestion,
@@ -386,6 +387,10 @@ export function MobileApp({
           images: pendingImages.map((i) => ({ mime_type: i.mime_type, data: i.base64 || "", url: i.url || "", name: i.name })),
           model: selectedItem.model || null,
           mode: selectedItem.mode || "auto",
+          reasoning_effort:
+            selectedItem.source_type === "codex"
+              ? selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null
+              : null,
           idea_id: null,
           auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
         });
@@ -696,6 +701,10 @@ export function MobileApp({
                               })),
                               model: selectedItem.model || null,
                               mode: selectedItem.mode || "auto",
+                              reasoning_effort:
+                                selectedItem.source_type === "codex"
+                                  ? selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null
+                                  : null,
                               idea_id: q.id,
                               auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
                             });
@@ -780,7 +789,7 @@ export function MobileApp({
                   </select>
                 </div>
                 <div className="m-opt-row">
-                  <span>模式</span>
+                  <span>{tr("模式", "Mode")}</span>
                   <select
                     value={selectedItem.mode || "auto"}
                     onChange={(e) => onPatchMemory(selectedItem.work_id, { mode: e.target.value })}
@@ -792,6 +801,29 @@ export function MobileApp({
                     ))}
                   </select>
                 </div>
+                {selectedItem.source_type === "codex" && (() => {
+                  const curEff = selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? "";
+                  const efforts = getCodexEfforts(snapshot, selectedItem.model || "");
+                  return (
+                    <div className="m-opt-row">
+                      <span>{tr("推理强度", "Effort")}</span>
+                      <select
+                        value={curEff}
+                        onChange={(e) => onPatchMemory(selectedItem.work_id, { reasoning_effort: e.target.value })}
+                      >
+                        <option value="">{tr("默认", "Default")}</option>
+                        {curEff && !efforts.some((ef) => ef.id === curEff) && (
+                          <option value={curEff}>{curEff}</option>
+                        )}
+                        {efforts.map((ef) => (
+                          <option key={ef.id} value={ef.id}>
+                            {ef.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  );
+                })()}
                 <div className="m-opt-checks">
                   <label className="inline-check">
                     <input

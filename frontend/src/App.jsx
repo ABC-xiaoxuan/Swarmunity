@@ -113,6 +113,7 @@ export default function App() {
     engine: "auto",
     effective_engine: "agy",
     codex_model: "",
+    codex_effort: "",
     opencode_model: "",
     available_engines: { agy: true, codex: true, opencode: false },
   });
@@ -1360,6 +1361,7 @@ export default function App() {
       hibernateOld = true,
       targetEngine = "",
       targetModel = "",
+      targetEffort = "",
       directFallback = false,
     } = {}
   ) => {
@@ -1372,6 +1374,7 @@ export default function App() {
           hibernate_old: hibernateOld,
           target_engine: targetEngine,
           target_model: targetModel,
+          target_effort: targetEffort,
           direct_fallback: Boolean(directFallback),
         }),
       });

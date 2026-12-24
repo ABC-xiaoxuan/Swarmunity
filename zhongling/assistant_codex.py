@@ -287,6 +287,8 @@ class AssistantCodexClient:
         }
         if model and model.strip():
             params["model"] = model.strip()
+        if reasoning_effort and reasoning_effort.strip():
+            params["effort"] = reasoning_effort.strip()
         res = self._rpc_call("thread/start", params, timeout=25.0)
         th = res.get("thread") or {}
         tid = str(th.get("id") or res.get("threadId") or "")
@@ -300,6 +302,7 @@ class AssistantCodexClient:
         prompt_text: str,
         image_paths: list[str] | None = None,
         model: str | None = None,
+        reasoning_effort: str | None = None,
         on_text_delta: Callable[[str], None] | None = None,
         on_tool_update: Callable[[str, str, str], None] | None = None,
     ) -> tuple[str, str]:
@@ -333,6 +336,8 @@ class AssistantCodexClient:
         }
         if model and model.strip():
             params["model"] = model.strip()
+        if reasoning_effort and reasoning_effort.strip():
+            params["effort"] = reasoning_effort.strip()
 
         try:
             res = self._rpc_call("turn/start", params, timeout=30.0)

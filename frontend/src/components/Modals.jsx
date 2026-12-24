@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { api, appUrl, engineDisplayName, fmtRelative, getBrandAssets, getEngineModels, getEngineModes, hasKiroSupport } from "../api";
+import { api, appUrl, engineDisplayName, fmtRelative, getBrandAssets, getCodexEfforts, getEngineModels, getEngineModes, hasKiroSupport } from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useI18n } from "../i18n";
 import { PluginErrorBoundary } from "../plugins";
@@ -26,6 +26,7 @@ export function NewSessionModal({
   const [project, setProject] = useState("");
   const [model, setModel] = useState("");
   const [mode, setMode] = useState("auto");
+  const [effort, setEffort] = useState("");
   const [prompt, setPrompt] = useState("");
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -90,6 +91,7 @@ export function NewSessionModal({
       setTitle("");
       setProject("");
       setPrompt("");
+      setEffort("");
       setShowAdvanced(false);
     }
   }, [open, initialTab, prefill]);
@@ -183,6 +185,7 @@ export function NewSessionModal({
           project: project.trim(),
           model: model || null,
           mode,
+          reasoning_effort: engine === "codex" && effort ? effort : null,
           prompt: cleanPrompt || null,
           auto_approve: true,
         }),
@@ -629,6 +632,20 @@ export function NewSessionModal({
                     </select>
                   </div>
                 </div>
+
+                {engine === "codex" && (
+                  <div>
+                    <label className="field-label">{tr("推理强度 (Effort)", "Reasoning Effort")}</label>
+                    <select value={effort} onChange={(e) => setEffort(e.target.value)}>
+                      <option value="">{tr("默认（跟随 Codex 设置）", "Default (Codex config)")}</option>
+                      {getCodexEfforts(snapshot, model).map((ef) => (
+                        <option key={ef.id} value={ef.id}>
+                          {ef.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
 
                 <div>
                   <label className="field-label">{tr("分组标签（可选）", "Project Group (Optional)")}</label>
@@ -1453,6 +1470,18 @@ export function SettingsModal({
                   </option>
                 ))}
               </select>
+              <label className="field-label" style={{ marginTop: 8 }}>{tr("Codex 助理推理强度 (Effort)", "Codex Assistant Reasoning Effort")}</label>
+              <select
+                value={assistantEngineCfg?.codex_effort || ""}
+                onChange={(e) => onChangeAssistantEngine?.({ codex_effort: e.target.value })}
+              >
+                <option value="">{tr("默认（跟随 Codex 设置）", "Default (Follow Codex settings)")}</option>
+                {getCodexEfforts(snapshot, assistantEngineCfg?.codex_model || "").map((ef) => (
+                  <option key={ef.id} value={ef.id}>
+                    {ef.name}
+                  </option>
+                ))}
+              </select>
             </>
           ) : effEng === "opencode" ? (
             <>
@@ -2001,6 +2030,7 @@ export function HandoffModal({
   const [hibernateOld, setHibernateOld] = useState(true);
   const [targetEngine, setTargetEngine] = useState("");
   const [targetModel, setTargetModel] = useState("");
+  const [targetEffort, setTargetEffort] = useState("");
   const [directFallback, setDirectFallback] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const backdrop = useBackdropClose(onClose);
@@ -2014,6 +2044,11 @@ export function HandoffModal({
     setHibernateOld(true);
     setTargetEngine(initialTargetEngine || "");
     setTargetModel("");
+    setTargetEffort(
+      (initialTargetEngine || sourceEngine) === "codex"
+        ? item.reasoning_effort || item.memory?.reasoning_effort || ""
+        : ""
+    );
     setDirectFallback(Boolean(initialDirectFallback || item.state === "error" || item.worker?.status === "error"));
     setSubmitting(false);
   }, [open, item?.work_id, initialTargetEngine, initialDirectFallback]);
@@ -2063,6 +2098,7 @@ export function HandoffModal({
         hibernateOld,
         targetEngine: targetEngine === sourceEngine ? "" : targetEngine,
         targetModel: targetModel.trim(),
+        targetEffort: effectiveEngine === "codex" ? targetEffort.trim() : "",
         directFallback,
       });
     } finally {
@@ -2147,6 +2183,7 @@ export function HandoffModal({
                     if (nextVal !== targetEngine) {
                       setTargetEngine(nextVal);
                       setTargetModel("");
+                      setTargetEffort("");
                     }
                   }}
                 >
@@ -2190,6 +2227,25 @@ export function HandoffModal({
               </option>
             ))}
           </select>
+
+          {effectiveEngine === "codex" && (
+            <>
+              <label className="field-label" style={{ marginTop: 4 }}>
+                {tr("目标推理强度（Codex Effort，留空走默认）", "Target Reasoning Effort (Codex, blank = default)")}
+              </label>
+              <select value={targetEffort} onChange={(e) => setTargetEffort(e.target.value)}>
+                <option value="">{tr("默认（跟随原会话 / Codex 默认）", "Default (keep original / Codex default)")}</option>
+                {targetEffort && !getCodexEfforts(snapshot, targetModel).some((ef) => ef.id === targetEffort) && (
+                  <option value={targetEffort}>{targetEffort}</option>
+                )}
+                {getCodexEfforts(snapshot, targetModel).map((ef) => (
+                  <option key={ef.id} value={ef.id}>
+                    {ef.name}
+                  </option>
+                ))}
+              </select>
+            </>
+          )}
 
           <label className="field-label">{tr("交代给新会话的下一步重点（可选）", "Next Focus for the New Session (Optional)")}</label>
           <textarea

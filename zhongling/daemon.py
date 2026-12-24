@@ -67,6 +67,7 @@ class NewManagedReq(BaseModel):
     project: str = ""
     model: str | None = None
     mode: str = "auto"
+    reasoning_effort: str | None = None
     prompt: str | None = None
     auto_approve: bool = True
 
@@ -104,6 +105,7 @@ class SendPromptReq(BaseModel):
     images: list[ImageInput] = Field(default_factory=list)
     model: str | None = None
     mode: str | None = None
+    reasoning_effort: str | None = None
     idea_id: str | None = None
     auto_approve: bool | None = None
 
@@ -114,6 +116,7 @@ class MemoryPatchReq(BaseModel):
     cwd: str | None = None
     model: str | None = None
     mode: str | None = None
+    reasoning_effort: str | None = None
     user_stage: str | None = None
     priority: str | None = None
     auto_approve: bool | None = None
@@ -315,6 +318,7 @@ class DaemonRuntime:
                     waiting_seconds=wait_sec,
                     model=(w.model if w and w.model else rec.model),
                     mode=(w.mode if w and w.mode else rec.mode),
+                    reasoning_effort=(w.reasoning_effort if w and w.reasoning_effort is not None else rec.reasoning_effort),
                     connected=bool(w and w.connected),
                     created_at=rec.created_at,
                     updated_at=updated_at,
@@ -783,6 +787,7 @@ async def create_managed_new(body: NewManagedReq):
                 body.mode,
                 body.model or "",
                 body.auto_approve,
+                body.reasoning_effort,
             )
         elif body.engine == "opencode":
             rec = await asyncio.to_thread(
@@ -1114,16 +1119,29 @@ async def send_managed_prompt(work_id: str, body: SendPromptReq):
     try:
         img_dicts = [i.model_dump() for i in body.images]
         backend = daemon_runtime.backend_for(work_id)
-        st = await asyncio.to_thread(
-            backend.send_prompt,
-            work_id,
-            body.prompt,
-            body.mode,
-            body.model,
-            body.idea_id,
-            body.auto_approve,
-            img_dicts,
-        )
+        if backend is daemon_runtime.codex:
+            st = await asyncio.to_thread(
+                daemon_runtime.codex.send_prompt,
+                work_id,
+                body.prompt,
+                body.mode,
+                body.model,
+                body.idea_id,
+                body.auto_approve,
+                img_dicts,
+                reasoning_effort=body.reasoning_effort,
+            )
+        else:
+            st = await asyncio.to_thread(
+                backend.send_prompt,
+                work_id,
+                body.prompt,
+                body.mode,
+                body.model,
+                body.idea_id,
+                body.auto_approve,
+                img_dicts,
+            )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
@@ -1206,6 +1224,8 @@ async def patch_memory(work_id: str, body: MemoryPatchReq):
                     w.model = body.model
                 if body.mode is not None:
                     w.mode = body.mode
+                if body.reasoning_effort is not None and hasattr(w, "reasoning_effort"):
+                    w.reasoning_effort = body.reasoning_effort.strip() or None
     if rec.source_type == "codex" and {"cwd", "mode", "user_stage"}.intersection(patch):
         if not await asyncio.to_thread(daemon_runtime.codex.recheck_development, work_id):
             raise HTTPException(409, "会话已更新，尚未确认群聊开发任务停止")

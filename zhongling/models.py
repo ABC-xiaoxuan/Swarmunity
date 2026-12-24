@@ -50,6 +50,7 @@ class ManagedRecord(BaseModel):
     cwd: str = ""
     model: str | None = None
     mode: str = "auto"
+    reasoning_effort: str | None = None
     user_stage: UserStage = "active"
     priority: Literal["high", "normal", "low"] = "normal"
     auto_approve: bool = True
@@ -77,7 +78,8 @@ class SwarmWorkerState(BaseModel):
     auto_queue_ideas: bool = False
     model: str | None = None
     mode: str = "auto"
-    available_models: list[dict[str, str]] = Field(default_factory=list)
+    reasoning_effort: str | None = None
+    available_models: list[dict[str, Any]] = Field(default_factory=list)
     available_modes: list[dict[str, str]] = Field(default_factory=list)
     auto_title: str = ""
     turn_count: int = 0
@@ -103,6 +105,7 @@ class ManagedWorkSnapshot(BaseModel):
     waiting_seconds: int = 0
     model: str | None = None
     mode: str = "auto"
+    reasoning_effort: str | None = None
     connected: bool = False
     created_at: str = ""
     updated_at: str = ""
@@ -126,7 +129,7 @@ class DashboardSnapshot(BaseModel):
     kiro_available: bool = False
     available_models: list[dict[str, str]] = Field(default_factory=list)
     available_modes: list[dict[str, str]] = Field(default_factory=list)
-    codex_models: list[dict[str, str]] = Field(default_factory=list)
+    codex_models: list[dict[str, Any]] = Field(default_factory=list)
     codex_modes: list[dict[str, str]] = Field(default_factory=list)
     opencode_models: list[dict[str, str]] = Field(default_factory=list)
     opencode_modes: list[dict[str, str]] = Field(default_factory=list)

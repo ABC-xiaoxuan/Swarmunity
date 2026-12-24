@@ -184,6 +184,7 @@ class ManagedStore:
         project: str = "",
         model: str | None = None,
         mode: str = "auto",
+        reasoning_effort: str | None = None,
         auto_approve: bool = True,
         source_type: str = "agy",
     ) -> ManagedRecord:
@@ -201,6 +202,8 @@ class ManagedStore:
                     existing.model = model
                 if mode:
                     existing.mode = mode
+                if reasoning_effort is not None:
+                    existing.reasoning_effort = reasoning_effort.strip() or None
                 existing.updated_at = now
                 self._save_record(existing)
                 if cwd:
@@ -215,6 +218,7 @@ class ManagedStore:
                 cwd=cwd.strip(),
                 model=model,
                 mode=mode or "auto",
+                reasoning_effort=(reasoning_effort.strip() or None) if isinstance(reasoning_effort, str) else None,
                 auto_approve=auto_approve,
                 created_at=now,
                 updated_at=now,
@@ -247,6 +251,7 @@ class ManagedStore:
                 "cwd",
                 "model",
                 "mode",
+                "reasoning_effort",
                 "user_stage",
                 "priority",
                 "auto_approve",
@@ -261,7 +266,10 @@ class ManagedStore:
             }
             for k, v in patch.items():
                 if k in allowed and v is not None:
-                    data[k] = v
+                    if k == "reasoning_effort" and isinstance(v, str):
+                        data[k] = v.strip() or None
+                    else:
+                        data[k] = v
             data["updated_at"] = _utc_now_iso()
             updated = ManagedRecord.model_validate(data)
             self._records[work_id] = updated

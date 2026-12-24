@@ -92,6 +92,7 @@ class HandoffStartReq(BaseModel):
     hibernate_old: bool = True
     target_engine: str = ""
     target_model: str = ""
+    target_effort: str = ""
     direct_fallback: bool = False
 
 
@@ -155,6 +156,7 @@ class WatcherCreateReq(BaseModel):
 class ChatConfigPatchReq(BaseModel):
     engine: str | None = None
     codex_model: str | None = None
+    codex_effort: str | None = None
     opencode_model: str | None = None
 
 
@@ -1521,15 +1523,20 @@ async def ui_start_handoff(work_id: str, body: HandoffStartReq | None = None):
     assert handoff_mgr is not None
     req = body or HandoffStartReq()
     try:
+        handoff_kwargs: dict[str, Any] = {
+            "next_focus": req.next_focus,
+            "new_title": req.new_title,
+            "hibernate_old": req.hibernate_old,
+            "target_engine": req.target_engine,
+            "target_model": req.target_model,
+            "direct_fallback": req.direct_fallback,
+        }
+        if req.target_effort:
+            handoff_kwargs["target_effort"] = req.target_effort
         job = await asyncio.to_thread(
             handoff_mgr.start_handoff,
             work_id,
-            next_focus=req.next_focus,
-            new_title=req.new_title,
-            hibernate_old=req.hibernate_old,
-            target_engine=req.target_engine,
-            target_model=req.target_model,
-            direct_fallback=req.direct_fallback,
+            **handoff_kwargs,
         )
         return {"ok": True, "job": job}
     except KeyError as exc:
@@ -1609,6 +1616,7 @@ async def ui_patch_chat_config(body: ChatConfigPatchReq):
         return assistant_mgr.set_engine_config(
             engine=body.engine,
             codex_model=body.codex_model,
+            codex_effort=body.codex_effort,
             opencode_model=body.opencode_model,
         )
     except ValueError as exc:

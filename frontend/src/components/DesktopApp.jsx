@@ -5,6 +5,7 @@ import {
   fmtDuration,
   fmtRelative,
   getBrandAssets,
+  getCodexEfforts,
   getEngineModels,
   getEngineModes,
   getHandoffSuggestion,
@@ -579,6 +580,10 @@ export function DesktopApp({
           images: pendingImages.map((i) => ({ mime_type: i.mime_type, data: i.base64 || "", url: i.url || "", name: i.name })),
           model: selectedItem.model || null,
           mode: selectedItem.mode || "auto",
+          reasoning_effort:
+            selectedItem.source_type === "codex"
+              ? selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null
+              : null,
           idea_id: null,
           auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
         });
@@ -1505,6 +1510,10 @@ export function DesktopApp({
                                     })),
                                     model: selectedItem.model || null,
                                     mode: selectedItem.mode || "auto",
+                                    reasoning_effort:
+                                      selectedItem.source_type === "codex"
+                                        ? selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null
+                                        : null,
                                     idea_id: q.id,
                                     auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
                                   });
@@ -1629,6 +1638,27 @@ export function DesktopApp({
                           </option>
                         ))}
                       </select>
+                      {eng === "codex" && (() => {
+                        const curEff = selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? "";
+                        const efforts = getCodexEfforts(snapshot, selectedItem.model || "");
+                        return (
+                          <select
+                            value={curEff}
+                            onChange={(e) => onPatchMemory(selectedItem.work_id, { reasoning_effort: e.target.value })}
+                            title={tr("Codex 推理强度 (Effort)", "Codex Reasoning Effort")}
+                          >
+                            <option value="">{tr("思考：默认", "Effort: Default")}</option>
+                            {curEff && !efforts.some((ef) => ef.id === curEff) && (
+                              <option value={curEff}>{curEff}</option>
+                            )}
+                            {efforts.map((ef) => (
+                              <option key={ef.id} value={ef.id}>
+                                {tr(`思考：${ef.name}`, `Effort: ${ef.name}`)}
+                              </option>
+                            ))}
+                          </select>
+                        );
+                      })()}
                       <label className="inline-check">
                         <input
                           type="checkbox"
@@ -1726,19 +1756,34 @@ export function DesktopApp({
                     <option value="opencode">🧩 OpenCode</option>
                   </select>
                   {assistantEngineCfg?.effective_engine === "codex" ? (
-                    <select
-                      className="mini-model-select"
-                      value={assistantEngineCfg?.codex_model || ""}
-                      onChange={(e) => onChangeAssistantEngine?.({ codex_model: e.target.value })}
-                      title="Codex 助理所用模型"
-                    >
-                      <option value="">默认（跟随 Codex）</option>
-                      {(snapshot?.codex_models || []).map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.name}
-                        </option>
-                      ))}
-                    </select>
+                    <>
+                      <select
+                        className="mini-model-select"
+                        value={assistantEngineCfg?.codex_model || ""}
+                        onChange={(e) => onChangeAssistantEngine?.({ codex_model: e.target.value })}
+                        title={tr("Codex 助理所用模型", "Codex Assistant Model")}
+                      >
+                        <option value="">{tr("默认（跟随 Codex）", "Default (Codex)")}</option>
+                        {(snapshot?.codex_models || []).map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        className="mini-model-select"
+                        value={assistantEngineCfg?.codex_effort || ""}
+                        onChange={(e) => onChangeAssistantEngine?.({ codex_effort: e.target.value })}
+                        title={tr("Codex 助理推理强度", "Codex Assistant Effort")}
+                      >
+                        <option value="">{tr("思考：默认", "Effort: Default")}</option>
+                        {getCodexEfforts(snapshot, assistantEngineCfg?.codex_model || "").map((ef) => (
+                          <option key={ef.id} value={ef.id}>
+                            {tr(`思考：${ef.name}`, `Effort: ${ef.name}`)}
+                          </option>
+                        ))}
+                      </select>
+                    </>
                   ) : assistantEngineCfg?.effective_engine === "opencode" ? (
                     <>
                       <select

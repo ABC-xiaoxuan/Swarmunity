@@ -414,6 +414,8 @@ def _cmd_assistant_engine(args: argparse.Namespace) -> None:
         patch["engine"] = args.engine
     if getattr(args, "codex_model", None) is not None:
         patch["codex_model"] = args.codex_model
+    if getattr(args, "codex_effort", None) is not None:
+        patch["codex_effort"] = args.codex_effort
     if getattr(args, "opencode_model", None) is not None:
         patch["opencode_model"] = args.opencode_model
     if patch:
@@ -1252,6 +1254,7 @@ def main() -> None:
     ae = sub.add_parser("assistant-engine")
     ae.add_argument("engine", nargs="?", choices=["auto", "agy", "codex", "opencode"], default=None)
     ae.add_argument("--codex-model", dest="codex_model", default=None)
+    ae.add_argument("--codex-effort", dest="codex_effort", default=None)
     ae.add_argument("--opencode-model", dest="opencode_model", default=None)
     ae.set_defaults(func=_cmd_assistant_engine)
 

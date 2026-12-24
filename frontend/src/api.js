@@ -187,6 +187,38 @@ export function isHibernatedItem(it) {
   return it.state === "hibernated" || stage !== "active";
 }
 
+const CODEX_EFFORT_LABELS = {
+  low: ["低 (Low)", "Low"],
+  medium: ["中 (Medium)", "Medium"],
+  high: ["高 (High)", "High"],
+  xhigh: ["超高 (XHigh)", "XHigh"],
+  max: ["极限 (Max)", "Max"],
+  ultra: ["超级 (Ultra)", "Ultra"],
+  persistent: ["持久 (Persistent)", "Persistent"],
+};
+
+export function getCodexEfforts(snap, modelId = "") {
+  const models = Array.isArray(snap?.codex_models) ? snap.codex_models : [];
+  const wanted = String(modelId || "").trim();
+  const matched =
+    (wanted && models.find((m) => m?.id === wanted)) ||
+    models.find((m) => m?.is_default) ||
+    models[0] ||
+    null;
+  const raw =
+    Array.isArray(matched?.efforts) && matched.efforts.length > 0
+      ? matched.efforts
+      : ["low", "medium", "high", "xhigh"];
+  return raw.map((id) => {
+    const key = String(id || "").trim();
+    const pair = CODEX_EFFORT_LABELS[key.toLowerCase()];
+    return {
+      id: key,
+      name: pair ? tr(pair[0], pair[1]) : key,
+    };
+  });
+}
+
 export function getEngineModels(snap, engine) {
   if (!snap) return [];
   if (engine === "codex") return snap.codex_models || [];
