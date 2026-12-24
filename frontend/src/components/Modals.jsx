@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { api, appUrl, fmtRelative, getBrandAssets, getEngineModels, getEngineModes } from "../api";
+import { api, appUrl, engineDisplayName, fmtRelative, getBrandAssets, getEngineModels, getEngineModes, hasKiroSupport } from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { PluginErrorBoundary } from "../plugins";
 import { SingleMessage } from "./MessageList";
@@ -181,6 +181,8 @@ export function NewSessionModal({
           ? "⚡ Codex 新对话已就绪"
           : engine === "opencode"
           ? "🧩 OpenCode 新对话已就绪"
+          : engine === "kiro"
+          ? "👻 Kiro 新对话已就绪"
           : "🐝 新对话已创建"
       );
     } catch (err) {
@@ -491,7 +493,7 @@ export function NewSessionModal({
             >
               <span>{showAdvanced ? "▾ 收起更多设置" : "▸ 更多设置"}</span>
               <span className="muted-sm">
-                {engine === "codex" ? "Codex" : engine === "opencode" ? "OpenCode" : "agy"} · {model || "默认模型"} · {(modes.find((m) => m.id === mode)?.name || mode)}
+                {engineDisplayName(engine)} · {model || "默认模型"} · {(modes.find((m) => m.id === mode)?.name || mode)}
               </span>
             </button>
 
@@ -532,6 +534,19 @@ export function NewSessionModal({
                   >
                     🧩 OpenCode
                   </button>
+                  {hasKiroSupport(snapshot) && (
+                    <button
+                      type="button"
+                      className={`engine-opt ${engine === "kiro" ? "active" : ""}`}
+                      onClick={() => {
+                        setEngine("kiro");
+                        setModel("");
+                        setMode("vibe");
+                      }}
+                    >
+                      👻 Kiro
+                    </button>
+                  )}
                 </div>
 
                 <div className="two-col">
@@ -555,7 +570,7 @@ export function NewSessionModal({
                       <option value="">
                         {engine === "opencode" && loadingOcModels && models.length === 0
                           ? "正在探测 OpenCode 模型…"
-                          : `默认（跟随 ${engine === "codex" ? "Codex" : engine === "opencode" ? "OpenCode" : "agy"} 设置）`}
+                          : `默认（跟随 ${engineDisplayName(engine)} 设置）`}
                       </option>
                       {models.map((m) => (
                         <option key={m.id} value={m.id}>
@@ -606,6 +621,7 @@ export function NewSessionModal({
                 <option value="agy">🐝 agy</option>
                 <option value="codex">⚡ Codex</option>
                 <option value="opencode">🧩 OpenCode</option>
+                {hasKiroSupport(snapshot) && <option value="kiro">👻 Kiro</option>}
               </select>
               <button type="button" className="btn btn-sm btn-ghost" onClick={() => loadDiscovered(discEngine)}>
                 ↻
@@ -625,8 +641,8 @@ export function NewSessionModal({
                     <div key={s.session_id} className="discover-row">
                       <div className="discover-info">
                         <div className="discover-title">
-                          <span className={`tag-chip ${sEng === "codex" ? "engine-codex" : sEng === "opencode" ? "engine-opencode" : "engine-agy"}`}>
-                            {sEng === "codex" ? "⚡ Codex" : sEng === "opencode" ? "🧩 OpenCode" : "🐝 agy"}
+                          <span className={`tag-chip ${sEng === "codex" ? "engine-codex" : sEng === "opencode" ? "engine-opencode" : sEng === "kiro" ? "engine-kiro" : "engine-agy"}`}>
+                            {sEng === "codex" ? "⚡ Codex" : sEng === "opencode" ? "🧩 OpenCode" : sEng === "kiro" ? "👻 Kiro" : "🐝 agy"}
                           </span>
                           {s.is_subagent ? <span className="tag-chip">🤖 子Agent</span> : null}
                           <span>{s.title}</span>
@@ -726,8 +742,8 @@ export function NewSessionModal({
               ) : (
                 <>
                   <div className="card-meta-tags">
-                    <span className={`tag-chip ${previewData.engine === "codex" ? "engine-codex" : previewData.engine === "opencode" ? "engine-opencode" : "engine-agy"}`}>
-                      {previewData.engine === "codex" ? "⚡ Codex" : previewData.engine === "opencode" ? "🧩 OpenCode" : "🐝 agy"}
+                    <span className={`tag-chip ${previewData.engine === "codex" ? "engine-codex" : previewData.engine === "opencode" ? "engine-opencode" : previewData.engine === "kiro" ? "engine-kiro" : "engine-agy"}`}>
+                      {previewData.engine === "codex" ? "⚡ Codex" : previewData.engine === "opencode" ? "🧩 OpenCode" : previewData.engine === "kiro" ? "👻 Kiro" : "🐝 agy"}
                     </span>
                     {previewData.is_subagent ? <span className="tag-chip">🤖 子Agent</span> : null}
                     <span className="tag-chip">{previewData.project || "未归类"}</span>
@@ -1769,16 +1785,21 @@ export function HandoffModal({
   const jobRunning = activeJob?.status === "running";
   const isCrossEngine = effectiveEngine !== sourceEngine;
 
-  const engineLabel = (eng) => (eng === "codex" ? "Codex" : eng === "opencode" ? "OpenCode" : "agy");
+  const engineLabel = (eng) => engineDisplayName(eng);
   const engineOptions = [
     { value: "agy", label: "🐝 agy" },
     { value: "codex", label: "⚡ Codex" },
     { value: "opencode", label: "🧩 OpenCode" },
   ];
+  if (hasKiroSupport(snapshot) || sourceEngine === "kiro") {
+    engineOptions.push({ value: "kiro", label: "👻 Kiro" });
+  }
 
   const availableTargetModels =
     effectiveEngine === "opencode"
       ? ocModels
+      : effectiveEngine === "kiro"
+      ? snapshot?.kiro_models || []
       : effectiveEngine === "codex"
       ? snapshot?.codex_models || []
       : snapshot?.available_models || [];

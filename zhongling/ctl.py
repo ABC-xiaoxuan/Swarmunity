@@ -94,7 +94,8 @@ def _cmd_status(_args: argparse.Namespace) -> None:
 
 
 def _cmd_unmanaged(args: argparse.Namespace) -> None:
-    data = _req("GET", f"/api/discover/sessions?limit={int(args.limit)}&engine=all")
+    eng = getattr(args, "engine", "all") or "all"
+    data = _req("GET", f"/api/discover/sessions?limit={int(args.limit)}&engine={eng}")
     sessions = [s for s in (data.get("sessions") or []) if not s.get("already_managed")]
     compact = [
         {
@@ -605,11 +606,12 @@ def main() -> None:
 
     u = sub.add_parser("unmanaged")
     u.add_argument("--limit", type=int, default=25)
+    u.add_argument("--engine", default="all", choices=["all", "agy", "codex", "opencode", "kiro"])
     u.set_defaults(func=_cmd_unmanaged)
 
     pv = sub.add_parser("preview")
     pv.add_argument("session_id")
-    pv.add_argument("--engine", default="")
+    pv.add_argument("--engine", default="", choices=["", "agy", "codex", "opencode", "kiro"])
     pv.add_argument("--limit", type=int, default=20)
     pv.set_defaults(func=_cmd_preview)
 
@@ -625,7 +627,7 @@ def main() -> None:
 
     cr = sub.add_parser("create")
     cr.add_argument("--cwd", required=True)
-    cr.add_argument("--engine", default="agy")
+    cr.add_argument("--engine", default="agy", choices=["agy", "codex", "opencode", "kiro"])
     cr.add_argument("--title", default="")
     cr.add_argument("--project", default="")
     cr.add_argument("--prompt", default="")
@@ -635,7 +637,7 @@ def main() -> None:
     ho.add_argument("work_id")
     ho.add_argument("--next", default="", help="交代给新会话的下一步重点")
     ho.add_argument("--title", default="", help="新会话标题（留空沿用原标题）")
-    ho.add_argument("--engine", default="", choices=["", "agy", "codex", "opencode"], help="目标接棒引擎（留空沿用原引擎）")
+    ho.add_argument("--engine", default="", choices=["", "agy", "codex", "opencode", "kiro"], help="目标接棒引擎（留空沿用原引擎）")
     ho.add_argument("--model", default="", help="目标引擎指定模型（跨引擎留空则走目标引擎默认模型）")
     ho.add_argument("--direct-fallback", action="store_true", help="跳过旧会话总结，直接基于本地历史提取生成交接文档")
     ho.add_argument("--no-hibernate", action="store_true", help="交接后不自动休眠旧会话")
@@ -646,7 +648,7 @@ def main() -> None:
     for act in ("adopt", "fork"):
         af = sub.add_parser(act)
         af.add_argument("session_id")
-        af.add_argument("--engine", default="agy")
+        af.add_argument("--engine", default="agy", choices=["agy", "codex", "opencode", "kiro"])
         af.add_argument("--cwd", default="")
         af.add_argument("--title", default="")
         af.add_argument("--project", default="")
@@ -656,7 +658,7 @@ def main() -> None:
 
     dl = sub.add_parser("delete")
     dl.add_argument("session_id")
-    dl.add_argument("--engine", default="")
+    dl.add_argument("--engine", default="", choices=["", "agy", "codex", "opencode", "kiro"])
     dl.set_defaults(func=_cmd_delete)
 
     id_p = sub.add_parser("idea")

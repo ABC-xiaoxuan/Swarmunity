@@ -307,6 +307,7 @@ export default function App() {
       if (snap.acp_alive) parts.push(`agy(${snap.acp_pid})`);
       if (snap.codex_alive) parts.push(`Codex(${snap.codex_pid})`);
       if (snap.opencode_alive) parts.push(`OpenCode(${snap.opencode_pid})`);
+      if (snap.kiro_alive) parts.push(`Kiro(${snap.kiro_pid})`);
       setSyncText(
         parts.length
           ? `Swarm [${parts.join(" + ")}] · ${new Date(snap.generated_at).toLocaleTimeString()}`

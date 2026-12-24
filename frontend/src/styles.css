@@ -2020,7 +2020,7 @@ select:focus {
 }
 .handoff-engine-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
   gap: 8px;
 }
 .handoff-engine-btn {
@@ -7065,6 +7065,26 @@ select:focus {
 .m-eng-tag.opencode {
   color: #c6b3ff;
   background: rgba(131, 91, 221, 0.12);
+}
+
+.tag-chip.engine-kiro {
+  border-color: rgba(144, 70, 255, 0.4);
+  color: #d6bcff;
+  background: rgba(144, 70, 255, 0.14);
+}
+[data-theme="light"] .tag-chip.engine-kiro {
+  border-color: rgba(124, 58, 237, 0.35);
+  color: #6d28d9;
+  background: rgba(124, 58, 237, 0.1);
+}
+
+.m-eng-tag.kiro {
+  color: #d6bcff;
+  background: rgba(144, 70, 255, 0.14);
+}
+[data-theme="light"] .m-eng-tag.kiro {
+  color: #6d28d9;
+  background: rgba(124, 58, 237, 0.1);
 }
 
 /* =========================================================================

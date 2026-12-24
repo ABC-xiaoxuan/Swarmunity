@@ -209,7 +209,7 @@ class ManagedStore:
 
             rec = ManagedRecord(
                 work_id=work_id,
-                source_type=source_type if source_type in ("agy", "codex", "opencode", "manual") else "agy",
+                source_type=source_type if source_type in ("agy", "codex", "opencode", "kiro", "manual") else "agy",
                 title=title.strip() or f"会话 {work_id[:8]}",
                 project=project.strip() or _project_from_cwd(cwd),
                 cwd=cwd.strip(),

@@ -195,6 +195,56 @@ def _build_opencode_acp_command(exe: str, windows: bool | None = None) -> list[s
     return _build_opencode_cli_command(exe, "acp", windows=windows)
 
 
+def find_kiro_exe() -> str | None:
+    """Locate local kiro-cli binary across PATH and common install directories."""
+    for candidate in ("kiro-cli.exe", "kiro-cli", "kiro-cli.cmd", "kiro-cli.bat"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    user_home = Path.home()
+    if os.name == "nt":
+        local_app_data = Path(os.environ.get("LOCALAPPDATA", ""))
+        app_data = Path(os.environ.get("APPDATA", ""))
+        for candidate in (
+            user_home / ".local" / "bin" / "kiro-cli.exe",
+            user_home / ".kiro" / "bin" / "kiro-cli.exe",
+            local_app_data / "Programs" / "kiro-cli" / "kiro-cli.exe",
+            local_app_data / "kiro" / "bin" / "kiro-cli.exe",
+            app_data / "npm" / "kiro-cli.cmd",
+        ):
+            if candidate.is_file():
+                return str(candidate)
+    else:
+        for candidate in (
+            user_home / ".local" / "bin" / "kiro-cli",
+            user_home / ".kiro" / "bin" / "kiro-cli",
+            Path("/opt/homebrew/bin/kiro-cli"),
+            Path("/usr/local/bin/kiro-cli"),
+        ):
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+_find_kiro_exe = find_kiro_exe
+
+
+def _build_kiro_acp_command(exe: str, windows: bool | None = None) -> list[str]:
+    return _build_opencode_cli_command(exe, "acp", windows=windows)
+
+
+def _kiro_models_cache_path(cache_path: Path | None = None) -> Path:
+    return cache_path if cache_path is not None else (DATA_DIR / "kiro_models_cache.json")
+
+
+def load_kiro_models_cache(cache_path: Path | None = None) -> list[dict[str, str]]:
+    return load_opencode_models_cache(cache_path=_kiro_models_cache_path(cache_path))
+
+
+def save_kiro_models_cache(models: list[dict[str, str]], cache_path: Path | None = None) -> None:
+    save_opencode_models_cache(models, cache_path=_kiro_models_cache_path(cache_path))
+
+
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _OPENCODE_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._:@/+=-]+$")
 
@@ -990,7 +1040,7 @@ def discover_existing_sessions(
 class _WorkerRuntime:
     def __init__(self, session_id: str, cwd: str, rec: ManagedRecord) -> None:
         self.session_id = session_id
-        self.engine = rec.source_type if rec.source_type in ("agy", "opencode") else "agy"
+        self.engine = rec.source_type if rec.source_type in ("agy", "opencode", "kiro") else "agy"
         self.cwd = cwd
         self.connected = False
         self.status: str = "hibernated"  # idle | running | waiting_permission | error | hibernated
@@ -1010,10 +1060,13 @@ class _WorkerRuntime:
         self.live_plan: list[dict[str, Any]] = []
         self.pending_permission: dict[str, Any] | None = None
         # Conversation messages shown like a real chat session!
-        self.messages: list[ChatMessage] = load_messages_from_transcript(session_id)
-        self._transcript_sig: tuple[int, int] = _transcript_signature(session_id)
+        self.messages: list[ChatMessage] = load_messages_from_transcript(session_id) if self.engine == "agy" else []
+        self._transcript_sig: tuple[int, int] = _transcript_signature(session_id) if self.engine == "agy" else (0, 0)
         self.streaming_message: ChatMessage | None = None
         self._in_prompt_turn: bool = False
+        self._replaying_history: bool = False
+        self._replay_messages: list[ChatMessage] = []
+        self._replay_last_user_msg_id: str = ""
         # Track applied mode/model so we NEVER redundantly block on set_mode/set_model
         self._applied_mode: str | None = None
         self._applied_model: str | None = None
@@ -1054,7 +1107,7 @@ class SwarmManager:
         on_alert: Callable[[str, str, str, str], None] | None = None,
         engine: str = "agy",
     ) -> None:
-        self.engine = "opencode" if engine == "opencode" else "agy"
+        self.engine = engine if engine in ("agy", "opencode", "kiro") else "agy"
         self._store = store
         self._on_update = on_update
         self._on_alert = on_alert
@@ -1072,6 +1125,14 @@ class SwarmManager:
             self._available_modes: list[dict[str, str]] = [
                 {"id": "build", "name": "Build"},
                 {"id": "plan", "name": "Plan"},
+            ]
+        elif self.engine == "kiro":
+            self._available_models = []
+            self._available_modes = [
+                {"id": "vibe", "name": "Default"},
+                {"id": "spec", "name": "Spec"},
+                {"id": "plan", "name": "Plan"},
+                {"id": "autonomous", "name": "Autonomous"},
             ]
         else:
             self._available_models = list(DEFAULT_AVAILABLE_MODELS)
@@ -1115,7 +1176,12 @@ class SwarmManager:
             return False
         try:
             proc = psutil.Process(pid)
-            allowed_names = ("opencode.exe", "opencode") if self.engine == "opencode" else ("agy.exe", "agy")
+            if self.engine == "opencode":
+                allowed_names = ("opencode.exe", "opencode")
+            elif self.engine == "kiro":
+                allowed_names = ("kiro-cli.exe", "kiro-cli")
+            else:
+                allowed_names = ("agy.exe", "agy")
             if (proc.name() or "").lower() not in allowed_names:
                 return False
             proc.terminate()
@@ -1140,6 +1206,8 @@ class SwarmManager:
 
     def _sync_transcript_if_disconnected_locked(self, w: _WorkerRuntime) -> None:
         """Refresh hibernated/disconnected worker messages when transcript.jsonl advances on disk."""
+        if self.engine != "agy":
+            return
         if w.connected and self.is_alive():
             return
         if w.status == "running" or w._in_prompt_turn:
@@ -1155,7 +1223,7 @@ class SwarmManager:
         with self._lock:
             w = self._workers.get(session_id)
             if w is None:
-                return load_messages_from_transcript(session_id)
+                return load_messages_from_transcript(session_id) if self.engine == "agy" else []
             self._sync_transcript_if_disconnected_locked(w)
             msgs = [m.model_copy(deep=True) for m in w.messages]
             if w.streaming_message is not None:
@@ -1223,6 +1291,11 @@ class SwarmManager:
             if not exe:
                 raise RuntimeError("本机未检测到 OpenCode CLI，请确认 opencode 已加入 PATH")
             cmd = _build_opencode_acp_command(exe)
+        elif self.engine == "kiro":
+            exe = find_kiro_exe()
+            if not exe:
+                raise RuntimeError("本机未检测到 Kiro CLI，请确认 kiro-cli 已安装并加入 PATH")
+            cmd = _build_kiro_acp_command(exe)
         else:
             agy = _find_agy_exe()
             cmd = [
@@ -1376,6 +1449,8 @@ class SwarmManager:
 
         if method == "session/update":
             self._handle_session_update(msg.get("params") or {})
+        elif method == "_kiro.dev/metadata":
+            self._handle_kiro_metadata(msg.get("params") or {})
 
     def _handle_server_request(self, rpc_id: Any, method: str, params: dict[str, Any]) -> None:
         if method == "session/request_permission":
@@ -1459,40 +1534,159 @@ class SwarmManager:
         self._notify(force=True)
         return True
 
+    def _apply_kiro_context_usage_locked(self, w: _WorkerRuntime, usage: dict[str, Any]) -> bool:
+        if not isinstance(usage, dict):
+            return False
+        changed = False
+        raw_used = usage.get("usedTokens") if "usedTokens" in usage else usage.get("used")
+        raw_size = usage.get("contextSize") if "contextSize" in usage else usage.get("size")
+        if raw_used is not None:
+            try:
+                val = int(raw_used)
+                if val >= 0 and val != w.used_tokens:
+                    w.used_tokens = val
+                    changed = True
+            except (TypeError, ValueError):
+                pass
+        if raw_size is not None:
+            try:
+                val = int(raw_size)
+                if val > 0 and val != w.context_size:
+                    w.context_size = val
+                    changed = True
+            except (TypeError, ValueError):
+                pass
+
+        pct_raw = usage.get("contextUsagePercentage")
+        if pct_raw is None:
+            pct_raw = usage.get("usagePercentage")
+        pct: float | None = None
+        if pct_raw is not None:
+            try:
+                pct = max(0.0, min(100.0, float(pct_raw)))
+            except (TypeError, ValueError):
+                pct = None
+
+        breakdown = usage.get("breakdown")
+        breakdown_tokens = 0
+        if isinstance(breakdown, dict):
+            for part in breakdown.values():
+                if isinstance(part, dict) and part.get("tokens") is not None:
+                    try:
+                        breakdown_tokens += max(0, int(part.get("tokens") or 0))
+                    except (TypeError, ValueError):
+                        pass
+
+        if raw_used is None and breakdown_tokens > 0:
+            if breakdown_tokens != w.used_tokens:
+                w.used_tokens = breakdown_tokens
+                changed = True
+            if raw_size is None and pct and pct > 0:
+                est_ctx = max(breakdown_tokens, int(round(breakdown_tokens / (pct / 100.0))))
+                if est_ctx != w.context_size:
+                    w.context_size = est_ctx
+                    changed = True
+        elif raw_used is None and pct is not None and pct > 0:
+            ctx = w.context_size if w.context_size > 0 else 200_000
+            used_est = int(round(ctx * pct / 100.0))
+            if ctx != w.context_size:
+                w.context_size = ctx
+                changed = True
+            if used_est != w.used_tokens:
+                w.used_tokens = used_est
+                changed = True
+        return changed
+
+    def _handle_kiro_metadata(self, params: dict[str, Any]) -> None:
+        sid = str(params.get("sessionId") or "")
+        if not sid:
+            return
+        changed = False
+        with self._lock:
+            w = self._workers.get(sid)
+            if w is None:
+                return
+            changed = self._apply_kiro_context_usage_locked(w, params)
+            nested = params.get("contextUsage")
+            if isinstance(nested, dict):
+                changed = self._apply_kiro_context_usage_locked(w, nested) or changed
+        if changed:
+            self._notify(force=False)
+
+    def _apply_config_options_locked(self, w: _WorkerRuntime, config_options: Any) -> bool:
+        if not isinstance(config_options, list):
+            return False
+        changed = False
+        for config in config_options:
+            if not isinstance(config, dict):
+                continue
+            config_id = str(config.get("id") or "")
+            category = str(config.get("category") or "")
+            options = config.get("options") or []
+            parsed: list[dict[str, str]] = []
+            for option in options:
+                if not isinstance(option, dict):
+                    continue
+                value = str(option.get("value") or "")
+                if value:
+                    parsed.append({"id": value, "name": str(option.get("name") or value)})
+            if (config_id == "model" or category == "model") and parsed:
+                if parsed != w.available_models or parsed != self._available_models:
+                    changed = True
+                w.available_models = parsed
+                self._available_models = parsed
+                if self.engine == "opencode":
+                    save_opencode_models_cache(
+                        parsed,
+                        cache_path=getattr(self, "_models_cache_path", None),
+                    )
+                elif self.engine == "kiro":
+                    save_kiro_models_cache(
+                        parsed,
+                        cache_path=getattr(self, "_models_cache_path", None),
+                    )
+                current = config.get("currentValue")
+                if current:
+                    cur_s = str(current)
+                    w._applied_model = cur_s
+                    if not w.model or self.engine == "opencode":
+                        w.model = cur_s
+            elif (config_id in ("mode", "agent") or category == "mode") and parsed:
+                if parsed != w.available_modes or parsed != self._available_modes:
+                    changed = True
+                w.available_modes = parsed
+                self._available_modes = parsed
+                current = config.get("currentValue")
+                if current:
+                    cur_s = str(current)
+                    w._applied_mode = cur_s
+                    if not w.mode or w.mode == "auto" or self.engine == "opencode":
+                        w.mode = cur_s
+        return changed
+
     def _capture_session_meta(self, w: _WorkerRuntime, res: dict[str, Any]) -> None:
-        if self.engine == "opencode":
-            config_options = res.get("configOptions") or []
-            if isinstance(config_options, list):
-                for config in config_options:
-                    if not isinstance(config, dict):
-                        continue
-                    config_id = str(config.get("id") or "")
-                    options = config.get("options") or []
-                    parsed: list[dict[str, str]] = []
-                    for option in options:
-                        if not isinstance(option, dict):
-                            continue
-                        value = str(option.get("value") or "")
-                        if value:
-                            parsed.append({"id": value, "name": str(option.get("name") or value)})
-                    if config_id == "model" and parsed:
-                        w.available_models = parsed
-                        self._available_models = parsed
-                        save_opencode_models_cache(
-                            parsed,
+        if self.engine in ("opencode", "kiro"):
+            self._apply_config_options_locked(w, res.get("configOptions") or [])
+            models = (res.get("models") or {}).get("availableModels") or []
+            if models:
+                parsed_models = [
+                    {"id": str(m.get("modelId") or ""), "name": str(m.get("name") or m.get("modelId") or "")}
+                    for m in models
+                    if isinstance(m, dict) and m.get("modelId")
+                ]
+                if parsed_models:
+                    w.available_models = parsed_models
+                    self._available_models = parsed_models
+                    if self.engine == "kiro":
+                        save_kiro_models_cache(
+                            parsed_models,
                             cache_path=getattr(self, "_models_cache_path", None),
                         )
-                        current = config.get("currentValue")
-                        if current:
-                            w.model = str(current)
-                            w._applied_model = str(current)
-                    elif config_id in ("mode", "agent") and parsed:
-                        w.available_modes = parsed
-                        self._available_modes = parsed
-                        current = config.get("currentValue")
-                        if current:
-                            w.mode = str(current)
-                            w._applied_mode = str(current)
+                    cur_m = (res.get("models") or {}).get("currentModelId")
+                    if cur_m:
+                        w._applied_model = str(cur_m)
+                        if not w.model:
+                            w.model = str(cur_m)
             modes = res.get("modes") or {}
             if isinstance(modes, dict) and modes.get("availableModes"):
                 w.available_modes = [
@@ -1502,7 +1696,16 @@ class SwarmManager:
                 ]
                 self._available_modes = list(w.available_modes)
                 if modes.get("currentModeId"):
-                    w._applied_mode = str(modes["currentModeId"])
+                    cur_mode = str(modes["currentModeId"])
+                    w._applied_mode = cur_mode
+                    if not w.mode or w.mode == "auto":
+                        w.mode = cur_mode
+            if self.engine == "kiro":
+                meta = res.get("_meta") or {}
+                if isinstance(meta, dict):
+                    ctx_usage = meta.get("contextUsage")
+                    if isinstance(ctx_usage, dict):
+                        self._apply_kiro_context_usage_locked(w, ctx_usage)
             return
 
         models = (res.get("models") or {}).get("availableModels") or []
@@ -1547,9 +1750,14 @@ class SwarmManager:
                 return
             now = _utc_now_iso()
             w.last_active_at = now
+            replaying = bool(getattr(w, "_replaying_history", False))
+            meta_kiro = (upd.get("_meta") or {}).get("kiro") if isinstance(upd.get("_meta"), dict) else None
+            if not isinstance(meta_kiro, dict):
+                meta_kiro = {}
+
             # Receiving a live ACP session/update proves the worker is alive & connected:
             # synchronize connection & recover stale hibernated/error state immediately.
-            if self.is_alive():
+            if self.is_alive() and not replaying:
                 if not w.connected:
                     w.connected = True
                     should_force = True
@@ -1569,14 +1777,57 @@ class SwarmManager:
                     w.last_error = None
                     should_force = True
 
-            if utype == "session_info_update":
+            if utype == "config_option_update":
+                if self._apply_config_options_locked(w, upd.get("configOptions") or []):
+                    should_force = True
+            elif utype == "user_message_chunk":
+                content = upd.get("content") or {}
+                txt = content.get("text") if isinstance(content, dict) else str(content)
+                if txt and (replaying or meta_kiro.get("replay") or self.engine in ("kiro", "opencode")):
+                    target_list = w._replay_messages if replaying else w.messages
+                    if w.streaming_message is not None:
+                        w.streaming_message.streaming = False
+                        if w.streaming_message.text or w.streaming_message.tools:
+                            target_list.append(w.streaming_message)
+                        w.streaming_message = None
+                    msg_id = str(meta_kiro.get("messageId") or "")
+                    ts_val = str(meta_kiro.get("timestamp") or now)
+                    if (
+                        target_list
+                        and target_list[-1].role == "user"
+                        and msg_id
+                        and msg_id == getattr(w, "_replay_last_user_msg_id", "")
+                    ):
+                        target_list[-1].text += txt
+                    else:
+                        target_list.append(
+                            ChatMessage(
+                                id=f"u-{msg_id[:8]}" if msg_id else f"u-{uuid.uuid4().hex[:8]}",
+                                role="user",
+                                text=txt,
+                                created_at=ts_val,
+                            )
+                        )
+                        w._replay_last_user_msg_id = msg_id
+            elif utype == "session_info_update":
                 title = str(upd.get("title") or "").strip()
-                if title:
+                if title and title.lower() != "new session":
                     w.auto_title = title
                     rec = self._store.get(sid)
                     if rec and (not rec.title or rec.title.startswith("会话 ") or rec.title == "新会话"):
                         self._store.patch_record(sid, {"title": title})
                         should_force = True
+                if meta_kiro:
+                    ctx_usage = meta_kiro.get("contextUsage")
+                    if isinstance(ctx_usage, dict):
+                        self._apply_kiro_context_usage_locked(w, ctx_usage)
+                    elif meta_kiro.get("kind") == "context_usage":
+                        self._apply_kiro_context_usage_locked(w, meta_kiro)
+                    if replaying and meta_kiro.get("kind") == "turn_end" and w.streaming_message is not None:
+                        w.streaming_message.streaming = False
+                        if w.streaming_message.text or w.streaming_message.tools:
+                            w._replay_messages.append(w.streaming_message)
+                        w.streaming_message = None
             elif utype == "usage_update":
                 if "used" in upd:
                     w.used_tokens = int(upd.get("used") or 0)
@@ -1591,11 +1842,12 @@ class SwarmManager:
                             id=f"msg-{uuid.uuid4().hex[:8]}",
                             role="assistant",
                             text="",
-                            created_at=now,
-                            streaming=True,
+                            created_at=str(meta_kiro.get("timestamp") or now),
+                            streaming=not replaying,
                         )
                     w.streaming_message.text += txt
-                    w.status_detail = "正在流式回复中…"
+                    if not replaying:
+                        w.status_detail = "正在流式回复中…"
             elif utype == "agent_thought_chunk":
                 content = upd.get("content") or {}
                 txt = content.get("text") if isinstance(content, dict) else str(content)
@@ -1605,19 +1857,20 @@ class SwarmManager:
                             id=f"msg-{uuid.uuid4().hex[:8]}",
                             role="assistant",
                             text="",
-                            created_at=now,
-                            streaming=True,
+                            created_at=str(meta_kiro.get("timestamp") or now),
+                            streaming=not replaying,
                         )
                     w.streaming_message.thinking += txt
-                    w.status_detail = "正在思考中…"
+                    if not replaying:
+                        w.status_detail = "正在思考中…"
             elif utype in ("tool_call", "tool_call_update"):
                 if w.streaming_message is None:
                     w.streaming_message = ChatMessage(
                         id=f"msg-{uuid.uuid4().hex[:8]}",
                         role="assistant",
                         text="",
-                        created_at=now,
-                        streaming=True,
+                        created_at=str(meta_kiro.get("timestamp") or now),
+                        streaming=not replaying,
                     )
                 elif utype == "tool_call" and w.streaming_message.text.strip():
                     # Move pre-tool narration into progress_logs so final report stays clean!
@@ -1636,8 +1889,9 @@ class SwarmManager:
                     w.streaming_message.tools.append(
                         {"id": tc_id, "title": title or "tool", "status": status or "in_progress"}
                     )
-                w.status_detail = f"执行工具：{title or 'tool'}"
-                should_force = True
+                if not replaying:
+                    w.status_detail = f"执行工具：{title or 'tool'}"
+                    should_force = True
             elif utype == "plan":
                 entries = upd.get("entries") or []
                 if isinstance(entries, list):
@@ -1685,6 +1939,56 @@ class SwarmManager:
                     pass
             return
 
+        if self.engine == "kiro":
+            kiro_mode = mode
+            available_mode_ids = {entry["id"] for entry in w.available_modes}
+            if kiro_mode in ("auto", "accept-edits", "default"):
+                if not available_mode_ids or "vibe" in available_mode_ids:
+                    kiro_mode = "vibe"
+            elif kiro_mode == "read-only" and (not available_mode_ids or "plan" in available_mode_ids):
+                kiro_mode = "plan"
+
+            if kiro_mode and kiro_mode != w._applied_mode and (not available_mode_ids or kiro_mode in available_mode_ids):
+                try:
+                    self._rpc_call("session/set_mode", {"sessionId": w.session_id, "modeId": kiro_mode}, timeout=5.0)
+                    w._applied_mode = kiro_mode
+                    w.mode = kiro_mode
+                except Exception:
+                    try:
+                        self._rpc_call(
+                            "session/set_config_option",
+                            {"sessionId": w.session_id, "configId": "mode", "value": kiro_mode},
+                            timeout=5.0,
+                        )
+                        w._applied_mode = kiro_mode
+                        w.mode = kiro_mode
+                    except Exception:
+                        pass
+
+            target_model = model or w.model
+            valid_models = {entry["id"] for entry in w.available_models}
+            if target_model and target_model != w._applied_model and (not valid_models or target_model in valid_models):
+                try:
+                    self._rpc_call(
+                        "session/set_config_option",
+                        {"sessionId": w.session_id, "configId": "model", "value": target_model},
+                        timeout=5.0,
+                    )
+                    w._applied_model = target_model
+                    w.model = target_model
+                except Exception:
+                    try:
+                        self._rpc_call(
+                            "session/set_model",
+                            {"sessionId": w.session_id, "modelId": target_model},
+                            timeout=5.0,
+                        )
+                        w._applied_model = target_model
+                        w.model = target_model
+                    except Exception:
+                        pass
+            return
+
         valid_modes = {m["id"] for m in w.available_modes}
         valid_models = {m["id"] for m in w.available_models}
 
@@ -1716,7 +2020,7 @@ class SwarmManager:
         auto_approve: bool = True,
     ) -> ManagedRecord:
         run_cwd = cwd.strip() if cwd.strip() else str(Path.home())
-        if self.engine == "opencode" and run_cwd and Path(run_cwd).is_dir():
+        if self.engine in ("opencode", "kiro") and run_cwd and Path(run_cwd).is_dir():
             run_cwd = str(Path(run_cwd).resolve())
         if not Path(run_cwd).is_dir():
             raise ValueError(f"工作目录不存在：{run_cwd}")
@@ -1768,7 +2072,7 @@ class SwarmManager:
             self._store.log_journal(f"[Swarm] 已关闭外部旧终端 PID {release_pid}，准备接管 {session_id[:8]}")
 
         run_cwd = cwd.strip() if (cwd and Path(cwd.strip()).is_dir()) else str(Path.home())
-        if self.engine == "opencode":
+        if self.engine in ("opencode", "kiro"):
             run_cwd = str(Path(run_cwd).resolve())
         self.ensure_started()
 
@@ -1822,7 +2126,7 @@ class SwarmManager:
     ) -> ManagedRecord:
         """Fork an existing session via ACP `session/fork` without disturbing any running external terminal."""
         run_cwd = cwd.strip() if (cwd and Path(cwd.strip()).is_dir()) else str(Path.home())
-        if self.engine == "opencode":
+        if self.engine in ("opencode", "kiro"):
             run_cwd = str(Path(run_cwd).resolve())
         self.ensure_started()
 
@@ -1847,7 +2151,7 @@ class SwarmManager:
         )
         w = _WorkerRuntime(new_sid, run_cwd, rec)
         if not w.messages:
-            if self.engine == "opencode":
+            if self.engine in ("opencode", "kiro"):
                 with self._lock:
                     parent_w = self._workers.get(session_id)
                     if parent_w and parent_w.messages:
@@ -2514,3 +2818,267 @@ class OpenCodeSwarmBackend(SwarmManager):
         removed = self._store.remove_managed(sid)
         self._notify(force=True)
         return {"deleted": True, "session_id": sid, "managed_removed": removed, "result": result}
+
+
+class KiroSwarmBackend(SwarmManager):
+    """ACP-backed Kiro CLI sessions, reusing the shared SwarmManager worker & streaming lifecycle."""
+
+    def __init__(
+        self,
+        store: ManagedStore,
+        on_update: Callable[[], None] | None = None,
+        on_alert: Callable[[str, str, str, str], None] | None = None,
+        *,
+        cache_path: Path | None = None,
+    ) -> None:
+        super().__init__(store, on_update=on_update, on_alert=on_alert, engine="kiro")
+        self._models_cache_path = cache_path
+        cached = load_kiro_models_cache(self._models_cache_path)
+        if cached:
+            self._available_models = cached
+
+    def is_available(self) -> bool:
+        """Non-blocking passive probe: returns False cleanly when kiro-cli is not installed."""
+        return bool(find_kiro_exe())
+
+    def _begin_history_replay(self, session_id: str) -> None:
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is not None:
+                w._replaying_history = True
+                w._replay_messages = []
+                w._replay_last_user_msg_id = ""
+                w.streaming_message = None
+
+    def _finish_history_replay(self, session_id: str) -> list[ChatMessage]:
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is None:
+                return []
+            if w.streaming_message is not None:
+                w.streaming_message.streaming = False
+                if w.streaming_message.text or w.streaming_message.tools:
+                    w._replay_messages.append(w.streaming_message)
+                w.streaming_message = None
+            w._replaying_history = False
+            replayed = list(w._replay_messages)
+            w._replay_messages = []
+            w._replay_last_user_msg_id = ""
+            if replayed:
+                w.messages = replayed
+            return list(w.messages)
+
+    def _resume_session_rpc(self, session_id: str, run_cwd: str) -> dict[str, Any]:
+        """Kiro v3 uses standard ACP `session/load` (with history replay); falls back to `session/resume`."""
+        last_err: Exception | None = None
+        for method in ("session/load", "session/resume"):
+            self._begin_history_replay(session_id)
+            try:
+                res = self._rpc_call(
+                    method,
+                    {"sessionId": session_id, "cwd": run_cwd, "mcpServers": []},
+                    timeout=45.0,
+                )
+                self._finish_history_replay(session_id)
+                return res
+            except Exception as exc:
+                self._finish_history_replay(session_id)
+                last_err = exc
+        raise RuntimeError(f"恢复 Kiro 会话失败：{last_err}")
+
+    def adopt_existing_managed(
+        self,
+        session_id: str,
+        cwd: str = "",
+        title: str = "",
+        project: str = "",
+        auto_approve: bool = True,
+        mode: str = "auto",
+        release_pid: int | None = None,
+    ) -> ManagedRecord:
+        if release_pid:
+            self.terminate_external_pid(release_pid)
+            self._store.log_journal(f"[Swarm] 已关闭外部旧终端 PID {release_pid}，准备接管 {session_id[:8]}")
+
+        run_cwd = cwd.strip() if (cwd and Path(cwd.strip()).is_dir()) else str(Path.home())
+        run_cwd = str(Path(run_cwd).resolve())
+        self.ensure_started()
+
+        temp_rec = ManagedRecord(
+            work_id=session_id,
+            source_type="kiro",
+            title=title or session_id[:8],
+            cwd=run_cwd,
+            project=project,
+            mode=mode,
+            auto_approve=auto_approve,
+        )
+        w = _WorkerRuntime(session_id, run_cwd, temp_rec)
+        with self._lock:
+            self._workers[session_id] = w
+
+        try:
+            res = self._resume_session_rpc(session_id, run_cwd)
+        except Exception:
+            with self._lock:
+                self._workers.pop(session_id, None)
+            raise
+
+        meta = res.get("_meta") if isinstance(res, dict) else None
+        meta_title = str(meta.get("title") or "").strip() if isinstance(meta, dict) else ""
+        final_title = title.strip() or (meta_title if meta_title.lower() != "new session" else "") or session_id[:8]
+
+        rec = self._store.register_managed(
+            work_id=session_id,
+            cwd=run_cwd,
+            title=final_title,
+            project=project,
+            mode=mode,
+            auto_approve=auto_approve,
+            source_type="kiro",
+        )
+        with self._lock:
+            w.connected = True
+            w.status = "idle"
+            w.status_detail = "已接管并热连接，可以直接继续聊"
+            self._capture_session_meta(w, res)
+
+        self._apply_mode_model_if_needed(w, mode, rec.model)
+        self._store.log_journal(f"[Swarm] 接管 Kiro 历史会话 {session_id[:8]} ({run_cwd})")
+        self._notify(force=True)
+        return self._store.get(session_id) or rec
+
+    def discover_sessions(
+        self,
+        managed_ids: set[str] | None = None,
+        limit: int = 60,
+        hidden_ids: set[str] | None = None,
+    ) -> list[DiscoveredSession]:
+        if not self.is_available():
+            return []
+        managed = managed_ids or set()
+        hidden = hidden_ids or set()
+        try:
+            self.ensure_started()
+            result = self._rpc_call("session/list", {}, timeout=20.0)
+        except Exception:
+            return []
+
+        found: list[DiscoveredSession] = []
+        for raw in result.get("sessions") or []:
+            if not isinstance(raw, dict):
+                continue
+            sid = str(raw.get("sessionId") or raw.get("id") or "").strip()
+            if not sid or sid in hidden:
+                continue
+            cwd = str(raw.get("cwd") or raw.get("directory") or "")
+            updated = raw.get("updatedAt") or raw.get("updated_at") or ""
+            if isinstance(updated, (int, float)):
+                updated = _ts_to_iso(float(updated) / 1000 if updated > 1e12 else float(updated))
+            raw_title = str(raw.get("title") or "").strip()
+            found.append(
+                DiscoveredSession(
+                    session_id=sid,
+                    engine="kiro",
+                    title=raw_title if (raw_title and raw_title.lower() != "new session") else sid[:12],
+                    project=Path(cwd).name if cwd else "",
+                    cwd=cwd,
+                    updated_at=str(updated),
+                    is_subagent=bool(raw.get("parentID") or raw.get("parentId")),
+                    already_managed=sid in managed,
+                )
+            )
+            if len(found) >= max(1, int(limit)):
+                break
+        return found
+
+    list_unmanaged_sessions = discover_sessions
+
+    def preview_session(self, session_id: str, limit: int = 30) -> dict[str, Any]:
+        rec = self._store.get(session_id)
+        temporary_worker = False
+        if rec is not None and rec.source_type != "kiro":
+            raise FileNotFoundError(f"Kiro session not found: {session_id}")
+        if rec is None:
+            if not self.is_available():
+                raise FileNotFoundError(f"Kiro CLI not available for session: {session_id}")
+            self.ensure_started()
+            result = self._rpc_call("session/list", {}, timeout=20.0)
+            details = next(
+                (
+                    item
+                    for item in result.get("sessions") or []
+                    if isinstance(item, dict)
+                    and str(item.get("sessionId") or item.get("id") or "") == session_id
+                ),
+                None,
+            )
+            if details is None:
+                raise FileNotFoundError(f"Kiro session not found: {session_id}")
+            cwd = str(details.get("cwd") or details.get("directory") or Path.home())
+            if Path(cwd).is_dir():
+                cwd = str(Path(cwd).resolve())
+            rec = ManagedRecord(
+                work_id=session_id,
+                source_type="kiro",
+                title=str(details.get("title") or session_id[:12]),
+                cwd=cwd,
+                project=Path(cwd).name if cwd else "",
+            )
+            with self._lock:
+                worker = _WorkerRuntime(session_id, cwd, rec)
+                worker.connected = True
+                self._workers[session_id] = worker
+                temporary_worker = True
+            self._begin_history_replay(session_id)
+            try:
+                self._rpc_call(
+                    "session/load",
+                    {"sessionId": session_id, "cwd": cwd, "mcpServers": []},
+                    timeout=30.0,
+                )
+                messages = self._finish_history_replay(session_id)
+            finally:
+                try:
+                    self._rpc_call("session/close", {"sessionId": session_id}, timeout=8.0)
+                except Exception:
+                    pass
+                with self._lock:
+                    self._workers.pop(session_id, None)
+        else:
+            messages = self.get_messages(session_id)
+            if not messages and self.is_available():
+                try:
+                    self._ensure_worker_connected(session_id)
+                    messages = self.get_messages(session_id)
+                except Exception:
+                    pass
+        tail = messages[-max(1, int(limit or 30)):]
+        preview_data = {
+            "session_id": session_id,
+            "engine": "kiro",
+            "title": rec.title,
+            "project": rec.project,
+            "cwd": rec.cwd,
+            "messages": [message.model_dump() for message in tail],
+            "message_count": len(messages),
+            "preview": next((m.text[:240] for m in reversed(messages) if m.text), ""),
+        }
+        if temporary_worker:
+            preview_data["already_managed"] = False
+        return preview_data
+
+    def delete_session_permanently(self, session_id: str) -> dict[str, Any]:
+        sid = session_id.strip()
+        if not sid or "/" in sid or "\\" in sid or ".." in sid:
+            raise ValueError("invalid session_id")
+        self.remove_worker(sid)
+        result: dict[str, Any] = {}
+        if self.is_available():
+            self.ensure_started()
+            result = self._rpc_call("session/delete", {"sessionId": sid}, timeout=20.0)
+        removed = self._store.remove_managed(sid)
+        self._notify(force=True)
+        return {"deleted": True, "session_id": sid, "managed_removed": removed, "result": result}
+
+    delete_session = delete_session_permanently
