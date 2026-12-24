@@ -1074,31 +1074,16 @@ export function DesktopApp({
                 <button
                   type="button"
                   className={`btn btn-sm ${
-                    selectedItem.state === "error" || w?.status === "error" ? "btn-handoff-suggest" : "btn-ghost"
-                  }`}
-                  disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
-                  onClick={() =>
-                    onOpenHandoff?.(selectedItem, {
-                      targetEngine: pickAlternativeEngine(selectedItem.source_type, snapshot),
-                      directFallback: selectedItem.state === "error" || w?.status === "error",
-                    })
-                  }
-                  title="跨引擎切换接力：无损切换到 agy / Codex / OpenCode 继续当前对话（报错或额度耗尽自动本地历史兜底）"
-                >
-                  🔀 切换引擎
-                </button>
-              )}
-              {selectedItem.source_type !== "manual" && (
-                <button
-                  type="button"
-                  className={`btn btn-sm ${
-                    handoffJobs?.[selectedItem.work_id]?.status === "running" || getHandoffSuggestion(selectedItem)
+                    handoffJobs?.[selectedItem.work_id]?.status === "running" ||
+                    selectedItem.state === "error" ||
+                    w?.status === "error" ||
+                    getHandoffSuggestion(selectedItem)
                       ? "btn-handoff-suggest"
                       : "btn-ghost"
                   }`}
                   disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
                   onClick={() => onOpenHandoff?.(selectedItem)}
-                  title="标准交接开新（Handoff）：由旧会话落盘交接文档并自动开干净新会话继承目录与草稿"
+                  title="标准交接开新（Handoff）：同引擎开新或切换至 agy / Codex / OpenCode 接力，继承目录与草稿（报错自动本地兜底）"
                 >
                   {handoffJobs?.[selectedItem.work_id]?.status === "running"
                     ? "⏳ 交接中…"

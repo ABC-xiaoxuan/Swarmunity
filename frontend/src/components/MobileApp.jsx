@@ -437,20 +437,6 @@ export function MobileApp({
               <button type="button" className="btn btn-xs btn-danger" onClick={() => onCancel(selectedItem.work_id)}>
                 ⏹
               </button>
-            ) : selectedItem.state === "error" || w?.status === "error" ? (
-              <button
-                type="button"
-                className="btn btn-xs btn-primary"
-                disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
-                onClick={() =>
-                  onOpenHandoff?.(selectedItem, {
-                    targetEngine: pickAlternativeEngine(selectedItem.source_type, snapshot),
-                    directFallback: true,
-                  })
-                }
-              >
-                🔀 换引擎
-              </button>
             ) : null}
             <button
               type="button"
@@ -905,24 +891,12 @@ export function MobileApp({
                         <button
                           type="button"
                           className={`btn ${
-                            selectedItem.state === "error" || w?.status === "error" ? "btn-handoff-suggest" : "btn-ghost"
+                            selectedItem.state === "error" ||
+                            w?.status === "error" ||
+                            getHandoffSuggestion(selectedItem)
+                              ? "btn-handoff-suggest"
+                              : "btn-ghost"
                           }`}
-                          disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
-                          onClick={() => {
-                            setShowMoreSheet(false);
-                            onOpenHandoff?.(selectedItem, {
-                              targetEngine: pickAlternativeEngine(selectedItem.source_type, snapshot),
-                              directFallback: selectedItem.state === "error" || w?.status === "error",
-                            });
-                          }}
-                        >
-                          🔀 切换引擎接力
-                        </button>
-                      )}
-                      {selectedItem.source_type !== "manual" && (
-                        <button
-                          type="button"
-                          className={`btn ${getHandoffSuggestion(selectedItem) ? "btn-handoff-suggest" : "btn-ghost"}`}
                           disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
                           onClick={() => {
                             setShowMoreSheet(false);
@@ -931,7 +905,7 @@ export function MobileApp({
                         >
                           {handoffJobs?.[selectedItem.work_id]?.status === "running"
                             ? "⏳ 正在交接…"
-                            : "🔁 标准交接开新 (Handoff)"}
+                            : "🔁 交接开新（支持换引擎）"}
                         </button>
                       )}
                       {selectedItem.source_type === "manual" && (

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 import json
 import os
 import re
@@ -414,31 +415,45 @@ def read_agy_transcript_messages(
     tf = root / sid / ".system_generated" / "logs" / "transcript.jsonl"
     if not tf.is_file():
         return []
-    out: list[dict[str, str]] = []
+    out: deque[dict[str, str]] = deque(maxlen=max(1, int(limit)))
     try:
-        for raw_line in tf.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except Exception:
-                continue
-            stype = str(obj.get("type") or "")
-            content = str(obj.get("content") or "").strip()
-            if not content:
-                continue
-            if stype == "USER_INPUT":
-                out.append({"role": "user", "text": content})
-            elif stype == "PLANNER_RESPONSE":
-                out.append({"role": "assistant", "text": content})
+        with tf.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                stype = str(obj.get("type") or "")
+                content = str(obj.get("content") or "").strip()
+                if not content:
+                    continue
+                if stype == "USER_INPUT":
+                    out.append({"role": "user", "text": content})
+                elif stype == "PLANNER_RESPONSE":
+                    out.append({"role": "assistant", "text": content})
     except Exception:
         return []
-    return out[-max(1, int(limit)) :]
+    return list(out)
+
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{16,}"), r"\1***REDACTED***"),
+    (re.compile(r"\b(sk-[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"), "***REDACTED***"),
+)
+
+
+def _redact_secrets(text: str) -> str:
+    s = str(text or "")
+    for pat, repl in _SECRET_PATTERNS:
+        s = pat.sub(repl, s)
+    return s
 
 
 def _clip_text(text: str, max_chars: int) -> str:
-    s = str(text or "").strip()
+    s = _redact_secrets(str(text or "").strip())
     if len(s) <= max_chars:
         return s
     return s[: max(0, max_chars - 24)].rstrip() + "\n…（已按长度上限截断）"

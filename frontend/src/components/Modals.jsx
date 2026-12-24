@@ -1771,7 +1771,6 @@ export function HandoffModal({
 
   const engineLabel = (eng) => (eng === "codex" ? "Codex" : eng === "opencode" ? "OpenCode" : "agy");
   const engineOptions = [
-    { value: "", label: `保持原引擎 (${engineLabel(sourceEngine)})` },
     { value: "agy", label: "🐝 agy" },
     { value: "codex", label: "⚡ Codex" },
     { value: "opencode", label: "🧩 OpenCode" },
@@ -1842,14 +1841,14 @@ export function HandoffModal({
             </div>
           )}
 
-          <label className="field-label">目标接棒引擎</label>
+          <label className="field-label">接棒引擎（选当前引擎即普通交接）</label>
           <div className="handoff-engine-grid">
             {engineOptions.map((opt) => {
-              const selected = targetEngine === opt.value;
-              const isCurrentSame = opt.value && opt.value === sourceEngine;
+              const selected = effectiveEngine === opt.value;
+              const isCurrentSame = opt.value === sourceEngine;
               return (
                 <button
-                  key={opt.value || "keep"}
+                  key={opt.value}
                   type="button"
                   className={`handoff-engine-btn ${selected ? "active" : ""}`}
                   onClick={() => {

@@ -49,7 +49,7 @@ from .config import (
 ASSISTANT_STATE_FILE = DATA_DIR / "assistant_session.json"
 UPLOADS_DIR = DATA_DIR / "uploads"
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
-ASSISTANT_CAP_VERSION = 10
+ASSISTANT_CAP_VERSION = 11
 
 _CAPABILITY_DELTAS: dict[int, str] = {
     2: (
@@ -104,6 +104,11 @@ _CAPABILITY_DELTAS: dict[int, str] = {
         "  · 查看已安装插件与助理能力：`python -m zhongling.ctl plugins`\n"
         "  · 调用插件接口：`python -m zhongling.ctl plugin-call <plugin_id> <GET|POST|PUT|PATCH|DELETE> <path> [--json '<JSON>' | --data-file '<路径>']`\n"
         "- 当用户启用、更新或停用带助理能力的插件时，系统会自动把最新插件使用说明同步给你（无需重启或清记忆）；仅在用户明确提出相关需求时才调用对应插件。\n"
+    ),
+    11: (
+        "[Swarmunity 交接升级：支持跨引擎接力与本地历史兜底（v11）]\n"
+        "- `python -m zhongling.ctl handoff <work_id>` 新增可选参数：`--engine agy|codex|opencode`（跨引擎切换接棒，留空沿用原引擎）、`--model <model_id>`（指定目标模型）、`--direct-fallback`（跳过旧会话总结，直接基于本地历史提取生成交接文档）。\n"
+        "- 当某会话报错或额度耗尽时，如主人要求换引擎继续，直接用 `ctl handoff <work_id> --engine <目标引擎> --direct-fallback` 即可无缝接棒；仍遵循红线，严禁未经主人同意自动触发 handoff。\n"
     ),
 }
 
@@ -1302,7 +1307,7 @@ class AssistantSessionManager:
    - `python -m zhongling.ctl watchers` / `unwatch <watcher_id>` ：查看或取消后台盯盘
    - `python -m zhongling.ctl create --cwd "<目录>" [--engine agy|codex|opencode] [--title "..."] [--project "..."] [--prompt "..."]` ：新建托管会话
    - `python -m zhongling.ctl adopt|fork <session_id> [--engine agy|codex|opencode] [--cwd "..."] [--title "..."]` ：接管或安全分叉未托管会话
-   - `python -m zhongling.ctl handoff <work_id> [--next "下一步重点"] [--title "新标题"] [--wait]` ：标准交接开新（旧会话写 `handoff.md` → 自动开新继承元信息与草稿 → 归档休眠旧会话；**绝不自动触发，仅在用户明确要求时执行**）
+   - `python -m zhongling.ctl handoff <work_id> [--engine agy|codex|opencode] [--model "<模型>"] [--direct-fallback] [--next "下一步重点"] [--title "新标题"] [--wait]` ：标准交接开新（支持同引擎开新或跨引擎换接棒；原会话报错/额度耗尽自动本地历史兜底；**绝不自动触发，仅在用户明确要求时执行**）
    - `python -m zhongling.ctl delete <session_id> [--engine agy|codex|opencode]` ：永久删除会话（**严禁擅自删除，仅在用户明确要求删特定会话时才用**）
    - `python -m zhongling.ctl idea|note|rename <work_id> "<内容>"` / `stage <work_id> active|paused|done|archived` / `manual --title "..."`
    - `python -m zhongling.ctl usage` ：查看 agy & Codex 用量额度
