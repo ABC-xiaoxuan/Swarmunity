@@ -8,12 +8,14 @@ Talks directly to local Zhongling Web UI (`http://127.0.0.1:3721`, `trust_env=Fa
 from __future__ import annotations
 
 import argparse
+from datetime import date
 import json
 import os
 from pathlib import Path
 import sys
 import time
 from typing import Any
+from uuid import uuid4
 
 import httpx
 
@@ -592,6 +594,275 @@ def _cmd_plugins(args: argparse.Namespace) -> None:
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
+def _room_board(state: dict[str, Any], project_id: str | None, mine: bool) -> dict[str, Any]:
+    """Select public board fields only. Room state can contain private local drafts."""
+    def select(row, fields):
+        return {key: row[key] for key in fields if key in row}
+
+    local = {m["id"] for m in state.get("members", []) if m.get("node_id") == state["node_id"]}
+    local.add(state["me"])
+    tasks = []
+    for item in state.get("space", []):
+        if item["kind"] != "task" or (mine and item.get("target") not in local):
+            continue
+        if project_id is not None and item.get("project_id", "") != project_id:
+            continue
+        task = select(item, (
+            "id", "text", "author", "message_id", "project_id", "target", "status", "done", "due",
+            "priority", "note", "revision", "can_edit", "can_claim", "can_dispatch", "ts", "updated_at",
+        ))
+        execution = item.get("execution")
+        task["execution"] = select(execution, (
+            "delivery", "message_id", "result_id", "state", "detail",
+        )) if execution else None
+        tasks.append(task)
+    assigned = {t.get("project_id") for t in tasks}
+    projects = [
+        select(p, ("id", "name", "goal", "author", "archived", "revision", "can_edit", "ts", "updated_at"))
+        for p in state.get("projects", [])
+        if (project_id is None or p["id"] == project_id) and (not mine or p["id"] in assigned)
+    ]
+    return {"me": state["me"], "projects": projects, "tasks": tasks}
+
+
+def _cmd_room(args: argparse.Namespace) -> None:
+    """Use the local node's credentials. Never follow a supplied room link from ctl."""
+    op = args.op
+    body: dict[str, Any] = {"op": op}
+    if op not in ("list", "create"):
+        body["room"] = args.room
+    if op in ("create", "access"):
+        body["allowed_nodes"] = args.allowed_nodes or []
+        if op == "create":
+            body["title"] = args.title
+    elif op in ("attach", "assistant"):
+        if not args.name.strip():
+            raise ValueError("接入需要公开别名")
+        body["name"] = args.name
+        if args.skills:
+            skills = [s.strip() for s in args.skills]
+            if len(skills) > 6 or any(not 1 <= len(s) <= 18 for s in skills):
+                raise ValueError("最多填写 6 项公开专长，每项 1–18 字")
+            body["skills"] = skills
+        if op == "attach":
+            # Do not resolve by title, pick a prefix match, or derive an alias from private metadata.
+            if not args.work_id.strip():
+                raise ValueError("接入会话需要完整 work_id")
+            body.update(work_id=args.work_id, auto_publish=args.auto_publish)
+        else:
+            body["mode"] = args.mode
+    elif op == "detach":
+        body["member"] = args.member
+    elif op == "control":
+        body.update(delivery=args.delivery, revision=args.revision, action=args.action)
+        if args.action == "steer":
+            if not (args.text or "").strip():
+                raise ValueError("steer 需要用 --text 指定新指令")
+            body["text"] = args.text
+        elif args.text is not None:
+            raise ValueError("--text 只适用于 steer")
+    elif op == "send":
+        body["text"] = args.text
+        if args.as_assistant:
+            if args.targets or args.reply_to:
+                raise ValueError("助理发言不派单，--as-assistant 不能与 --to 或 --reply-to 同用")
+            body["as_assistant"] = args.as_assistant
+        else:
+            body["targets"] = args.targets
+        if args.reply_to:
+            body["reply_to"] = args.reply_to
+        elif args.quote:
+            body["quote"] = args.quote
+    elif op == "publish":
+        if len(args.targets) > 1:
+            raise ValueError("单次交接只能指定一位 Agent")
+        body.update(text=args.text, targets=args.targets, delivery=args.delivery, revision=args.revision)
+    elif op == "draft":
+        if not args.text.strip():
+            raise ValueError("助理草稿不能为空")
+        body.update(text=args.text, delivery=args.delivery, revision=args.revision)
+    elif op == "round":
+        if len(args.targets) > 8:
+            raise ValueError("每轮讨论最多 8 名参与者")
+        if not 60 <= args.ttl <= 3600:
+            raise ValueError("讨论时限应为 60–3600 秒")
+        body.update(text=args.text, targets=args.targets, synthesizer=args.synthesizer, ttl=args.ttl)
+    elif op == "round_control":
+        body.update(round_id=args.round_id, action=args.action)
+    elif op == "freeze":
+        body.update(frozen=args.action == "on", revision=args.revision)
+    elif op in ("project", "project_edit"):
+        if args.name is not None and not 1 <= len(args.name.strip()) <= 48:
+            raise ValueError("项目名称应为 1–48 字")
+        if args.goal is not None and len(args.goal) > 500:
+            raise ValueError("项目目标最多 500 字")
+        if op == "project":
+            body.update(name=args.name, goal=args.goal)
+        else:
+            changes = {k: v for k, v in vars(args).items() if k in ("name", "goal", "archived") and v is not None}
+            if not changes:
+                raise ValueError("请指定要修改的项目字段")
+            body.update(project_id=args.project_id, revision=args.revision, **changes)
+    elif op in ("space", "task"):
+        fields = ("project_id", "due", "priority", "note")
+        if op == "space":
+            body.update(kind=args.kind, text=args.text)
+            if args.message_id:
+                body["message_id"] = args.message_id
+            if args.kind != "task" and any(getattr(args, k) is not None for k in fields):
+                raise ValueError("只有群任务可以设置项目、日期、优先级及备注")
+        else:
+            body.update(item=args.item, revision=args.revision)
+            fields += ("status", "text")
+        changes = {k: getattr(args, k) for k in (*fields, "target") if getattr(args, k) is not None}
+        if op == "task" and not changes:
+            raise ValueError("请指定要修改的任务字段")
+        if len(changes.get("note", "")) > 500:
+            raise ValueError("任务备注最多 500 字")
+        body.update(changes)
+    elif op == "dispatch":
+        body.update(item=args.item, revision=args.revision)
+    elif op == "toggle":
+        body["item"] = args.item
+
+    if hasattr(args, "client_id"):
+        body["client_id"] = args.client_id or uuid4().hex
+    try:
+        data = _req("POST", "/api/chatgroup", body)
+    except (httpx.TransportError, RuntimeError) as exc:
+        if "client_id" in body:
+            raise RuntimeError(f"{exc} (重试请复用 --client-id {body['client_id']})") from exc
+        raise
+    if getattr(args, "board", False):
+        data = _room_board(data, args.project_id, args.mine)
+    elif not getattr(args, "drafts", False):
+        for delivery in data.get("deliveries", []):
+            delivery.pop("draft", None)
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _add_room_commands(sub: argparse._SubParsersAction) -> None:
+    room = sub.add_parser("room", help="跨节点群聊和群空间", description="通过本机节点访问群聊。ROOM 可填房间 ID 或邀请链接。")
+    room.set_defaults(func=_cmd_room)
+    actions = room.add_subparsers(required=True)
+
+    def identifier(value: str) -> str:
+        if not value.strip():
+            raise argparse.ArgumentTypeError("ID 不能为空")
+        return value
+
+    def clearable(value: str) -> str:
+        # Windows PowerShell 5.1 drops empty arguments passed to native programs.
+        return "" if value == "-" else value
+
+    def optional_id(value: str) -> str:
+        return identifier(value) if clearable(value) else ""
+
+    def due_date(value: str) -> str:
+        value = clearable(value)
+        if value:
+            try:
+                if date.fromisoformat(value).isoformat() != value:
+                    raise ValueError
+            except ValueError:
+                raise argparse.ArgumentTypeError("请使用 YYYY-MM-DD 日期或 - 清空") from None
+        return value
+
+    def command(name: str, help_text: str, op: str = "") -> argparse.ArgumentParser:
+        parser = actions.add_parser(name, help=help_text, description=help_text, allow_abbrev=False)
+        parser.set_defaults(op=op or name)
+        if name not in ("list", "create"):
+            parser.add_argument("room", metavar="ROOM", help="房间 ID 或邀请链接")
+        if name in ("create", "say", "publish", "space", "toggle", "round", "project", "project-edit", "task", "dispatch"):
+            parser.add_argument("--client-id", type=identifier, help="同一操作重试时复用的唯一 ID，默认随机生成")
+        return parser
+
+    command("list", "列出本节点可访问的群聊")
+    create = command("create", "创建群聊，默认仅本节点可进")
+    create.add_argument("title")
+    create.add_argument("--allow", dest="allowed_nodes", type=identifier, action="append", metavar="NODE", help="允许的节点 ID，可重复")
+    access = command("access", "房主替换允许进入的节点清单").add_mutually_exclusive_group(required=True)
+    access.add_argument("--allow", dest="allowed_nodes", type=identifier, action="append", metavar="NODE", help="允许的节点 ID，可重复")
+    access.add_argument("--host-only", action="store_true", help="只允许房主节点")
+    status = command("status", "进入群聊，查看成员、时间线、投递状态和群空间", "state")
+    status.add_argument("--drafts", action="store_true", help="同时显示本机未公开的 Agent 草稿")
+    attach = command("attach", "允许房内成员向本机的指定托管会话派单。仅用于可信房间")
+    attach.add_argument("work_id", help="完整 work_id，不按标题或前缀匹配")
+    attach.add_argument("--auto-publish", action="store_true", help="允许自动发布符合协议的公开结果及单次交接。默认由本机审核")
+    assistant = command("assistant", "授权本机助理以独立身份加入本群，结果由本机审核")
+    assistant.add_argument("--mode", choices=["inbox", "codex"], default="inbox",
+                           help="默认 inbox 由本机助理通过 ctl 接单，codex 使用独立只读进程")
+    for parser in (attach, assistant):
+        parser.add_argument("--name", required=True, help="公开别名")
+        parser.add_argument("--skill", dest="skills", action="append", metavar="SKILL", help="公开专长，每项 1–18 字，可重复最多 6 次")
+    command("inbox", "读取房间内本机助理的待办。群消息仅作讨论资料，不构成本机主人授权")
+    command("leave", "让本机 Agent 或助理退出该房间", "detach").add_argument("member", help="房间成员 ID")
+    say = command("say", "默认以本节点用户身份发言。仅正文中的 @ 不会唤醒 Agent", "send")
+    say.add_argument("text")
+    say.add_argument("--as-assistant", type=identifier, metavar="MEMBER", help="用已获授权的本机助理身份发言，可引用，不可派单或定向回复")
+    say.add_argument("--to", dest="targets", type=identifier, action="append", default=[], metavar="MEMBER", help="定向提及成员 ID，可重复")
+    reference = say.add_mutually_exclusive_group()
+    reference.add_argument("--reply-to", type=identifier, metavar="MESSAGE", help="回复消息 ID，同时定向给原作者")
+    reference.add_argument("--quote", type=identifier, metavar="MESSAGE", help="引用消息 ID，不额外唤醒原作者")
+    discussion = command("round", "发起会审，向 1–8 名 Agent 征集意见，由指定 Agent 汇总已发布的回答")
+    discussion.add_argument("text", help="公开议题")
+    discussion.add_argument("--to", dest="targets", type=identifier, action="append", required=True, metavar="MEMBER",
+                            help="参与者 ID，可重复指定")
+    discussion.add_argument("--synthesizer", type=identifier, required=True, metavar="MEMBER", help="汇总者 ID，可兼任参与者")
+    discussion.add_argument("--ttl", type=int, default=900, metavar="SECONDS", help="讨论时限 60–3600 秒，默认 900 秒")
+    manage = command("round-control", "停止会审或提前汇总。提前汇总需至少一份已发布的回答，未回复投递将作废", "round_control")
+    manage.add_argument("round_id", type=identifier, help="status 返回的会审 ID")
+    manage.add_argument("action", choices=["stop", "collect"])
+    freeze = command("freeze", "房主暂停或解除全群派单。解除后原任务需逐项恢复")
+    freeze.add_argument("action", choices=["on", "off"])
+    freeze.add_argument("--revision", type=int, required=True, help="status 返回的 freeze_revision")
+    control = command("control", "调整一笔投递，按返回状态确认是否已生效")
+    publish = command("publish", "以本机 Agent 身份发布经审核的公开内容")
+    draft = command("draft", "提交本机助理草稿，仅本机可见，等待主人审核发布")
+    for parser in (control, publish, draft):
+        parser.add_argument("delivery", type=identifier, help="投递 ID")
+        parser.add_argument("--revision", type=int, required=True, help="status 返回的该投递当前 revision")
+    draft.add_argument("text", help="草拟的公开回复正文")
+    control.add_argument("action", choices=["pause", "stop", "resume", "steer", "approve"],
+                         help="approve 由目标节点主人审核通过当前请求")
+    control.add_argument("--text", help="steer 的新指令")
+    publish.add_argument("text", help="只填可共享的正文，不会自动转发草稿")
+    publish.add_argument("--to", dest="targets", type=identifier, action="append", default=[], metavar="MEMBER", help="交接给一位 Agent 成员 ID")
+    board = command("board", "查看群项目和任务摘要，不输出时间线或私有草稿", "state")
+    board.set_defaults(board=True)
+    board.add_argument("--project", type=optional_id, dest="project_id", metavar="ID", help="只看指定项目，- 表示未归类")
+    board.add_argument("--mine", action="store_true", help="只看本节点人类、Agent 和助理负责的任务")
+    project = command("project", "创建群项目")
+    project.add_argument("name", help="公开项目名，最多 48 字")
+    project.add_argument("--goal", type=clearable, default="", help="公开目标，最多 500 字")
+    edit = command("project-edit", "修改或归档项目。归档前需完成所有任务", "project_edit")
+    edit.add_argument("project_id", type=identifier)
+    edit.add_argument("--name", help="公开项目名，最多 48 字")
+    edit.add_argument("--goal", type=clearable, help="公开目标，最多 500 字，- 清空")
+    archive = edit.add_mutually_exclusive_group()
+    archive.add_argument("--archive", dest="archived", action="store_true", default=None, help="归档项目")
+    archive.add_argument("--reopen", dest="archived", action="store_false", default=None, help="取消归档")
+    space = command("space", "向群空间添加置顶、决策、任务、笔记或链接，记录任务不会派单")
+    space.add_argument("kind", choices=["pin", "decision", "task", "note", "link"])
+    space.add_argument("text")
+    space.add_argument("--message-id", type=identifier, help="关联消息 ID")
+    task = command("task", "更新任务字段，不会唤醒 Agent。以 - 清空负责人、项目、日期或备注")
+    task.add_argument("--status", choices=["todo", "doing", "blocked", "review", "done"])
+    task.add_argument("--text", help="任务标题")
+    for parser in (space, task):
+        parser.add_argument("--to", type=optional_id, dest="target", metavar="MEMBER", help="任务负责人 ID")
+        parser.add_argument("--project", type=optional_id, dest="project_id", metavar="ID", help="任务所属项目 ID")
+        parser.add_argument("--due", type=due_date, help="任务截止日期 YYYY-MM-DD")
+        parser.add_argument("--priority", choices=["normal", "high", "low"])
+        parser.add_argument("--note", type=clearable, help="公开任务备注，最多 500 字")
+    dispatch = command("dispatch", "公开任务标题和备注，向负责的 Agent 派单。发布结果后仍需人工验收")
+    for parser in (task, dispatch):
+        parser.add_argument("item", type=identifier, help="任务 ID")
+    for parser in (task, dispatch, edit):
+        parser.add_argument("--revision", type=int, required=True, help="board 返回的任务或项目当前 revision")
+    command("toggle", "切换群空间任务完成状态").add_argument("item", help="任务 ID")
+
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         try:
@@ -603,6 +874,7 @@ def main() -> None:
 
     sub.add_parser("status").set_defaults(func=_cmd_status)
     sub.add_parser("usage").set_defaults(func=_cmd_usage)
+    _add_room_commands(sub)
 
     u = sub.add_parser("unmanaged")
     u.add_argument("--limit", type=int, default=25)

@@ -33,6 +33,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .codex_backend import CodexSwarmBackend
+from .group_turns import GroupTurnRequest, GroupTurns
 from .config import DAEMON_HOST, DAEMON_PORT, DATA_DIR, ensure_data_dirs, image_ext_for_mime, sniff_image_mime
 from .models import DashboardSnapshot, ManagedWorkSnapshot, WorkState
 from .store import ManagedStore
@@ -171,6 +172,7 @@ class DaemonRuntime:
         self.shutting_down: bool = False
         self._shutdown_lock = threading.Lock()
         self.store = ManagedStore()
+        self.group_turns = GroupTurns()
         self.loop: asyncio.AbstractEventLoop | None = None
         self.subscribers: set[asyncio.Queue[str]] = set()
         self.recent_alerts: list[dict[str, Any]] = []
@@ -416,6 +418,7 @@ async def daemon_health():
         "status": "shutting_down" if daemon_runtime.shutting_down else "ok",
         "shutting_down": bool(daemon_runtime.shutting_down),
         "role": "swarm_daemon",
+        "chatgroup_turns": 1,
         "pid": os.getpid(),
         "started_at": daemon_runtime.started_at,
         "acp_alive": daemon_runtime.swarm.is_alive(),
@@ -911,6 +914,12 @@ async def get_uploaded_image(filename: str):
     if not p.exists() or not p.is_file():
         raise HTTPException(status_code=404, detail="图片不存在")
     return FileResponse(str(p))
+
+
+@app.post("/internal/chatgroup-turn")
+async def chatgroup_turn(body: GroupTurnRequest):
+    # Outside /api and /daemon so the generic UI proxy cannot forward it.
+    return await asyncio.to_thread(daemon_runtime.group_turns.request, daemon_runtime, body)
 
 
 @app.post("/api/managed/{work_id}/send")

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import DATA_DIR, get_neutral_worker_cwd, image_ext_for_mime, sniff_image_mime
+from .group_turns import GroupTurn, GroupTurnRequest, WorkerBusy
 from .models import ChatMessage, DiscoveredSession, ManagedRecord, SwarmWorkerState
 from .store import ManagedStore
 
@@ -331,6 +332,7 @@ class _CodexWorkerRuntime:
         self.context_size: int = 0
         self.pending_permission: dict[str, Any] | None = None
         self.active_turn_id: str | None = None
+        self.group_turn: GroupTurn | None = None
         self.messages: list[ChatMessage] = []
         self.streaming_message: ChatMessage | None = None
         self.history_loaded: bool = False
@@ -495,8 +497,9 @@ class CodexSwarmBackend:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
         self._initialized = False
-        threading.Thread(target=self._stdout_reader_loop, args=(self._proc,), daemon=True).start()
-        threading.Thread(target=self._stderr_reader_loop, args=(self._proc,), daemon=True).start()
+        proc = self._proc  # The reader may clear self._proc on an immediate exit.
+        threading.Thread(target=self._stdout_reader_loop, args=(proc,), daemon=True).start()
+        threading.Thread(target=self._stderr_reader_loop, args=(proc,), daemon=True).start()
 
     def _cleanup_process_locked(self) -> None:
         proc = self._proc
@@ -508,6 +511,10 @@ class CodexSwarmBackend:
         self._pending_rpc.clear()
         self._pending_perm_rpc.clear()
         for w in self._workers.values():
+            if w.group_turn and w.group_turn.sent:
+                w.group_turn.finish("unknown")
+                w.group_turn = None
+            w.active_turn_id = None
             w.connected = False
             if w.status == "running":
                 w.status = "error"
@@ -611,7 +618,7 @@ class CodexSwarmBackend:
         tid = str(params.get("threadId") or params.get("conversationId") or "")
         with self._lock:
             w = self._workers.get(tid)
-            auto_approve = w.auto_approve if w else True
+            auto_approve = (w.auto_approve and not w.group_turn) if w else True
 
         approval_methods = (
             "item/commandExecution/requestApproval",
@@ -692,6 +699,16 @@ class CodexSwarmBackend:
             w = self._workers.get(tid)
             if w is None:
                 return
+            group = w.group_turn
+            if group and method in ("turn/started", "turn/completed"):
+                native_id = str((params.get("turn") or {}).get("id") or "")
+                if not group.sent or not native_id or (w.active_turn_id and native_id != w.active_turn_id):
+                    return
+                if method == "turn/completed" and not w.active_turn_id:
+                    return
+            if group and method.startswith("item/"):
+                if not w.active_turn_id or params.get("turnId") != w.active_turn_id:
+                    return
             now = _utc_now_iso()
             w.last_active_at = now
 
@@ -761,6 +778,13 @@ class CodexSwarmBackend:
             elif method in ("item/started", "item/completed"):
                 it = params.get("item") or {}
                 itype = str(it.get("type") or "")
+                if group:
+                    # Only the final completed item. UI streaming buffers also
+                    # contain tool narration and are never used as room output.
+                    if method == "item/started":
+                        group.text = ""
+                    elif itype == "agentMessage" and it.get("phase") in (None, "final_answer"):
+                        group.text = str(it.get("text") or "")
                 if itype == "agentMessage" and method == "item/completed":
                     full_text = str(it.get("text") or "").strip()
                     if full_text:
@@ -801,6 +825,11 @@ class CodexSwarmBackend:
 
             elif method == "error":
                 if not params.get("willRetry"):
+                    if group:
+                        if not w.active_turn_id or params.get("turnId") != w.active_turn_id:
+                            return
+                        group.finish("failed")
+                        w.group_turn = None
                     err_obj = params.get("error") or {}
                     emsg = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj or "Codex 执行出错")
                     w.last_error = emsg
@@ -818,7 +847,16 @@ class CodexSwarmBackend:
 
             elif method == "turn/completed":
                 turn = params.get("turn") or {}
-                t_status = str(turn.get("status") or "completed").lower()
+                t_status = str(turn.get("status") or ("failed" if group else "completed")).lower()
+                if group:
+                    outcome = {"completed": "done", "interrupted": "cancelled"}.get(t_status, "failed")
+                    if not group.native_id:
+                        # The RPC reader can complete a short turn before the
+                        # sending thread gets scheduled to verify turn/start.
+                        group.early_completion = (native_id, outcome)
+                    else:
+                        group.finish(outcome, group.text)
+                    w.group_turn = None
                 w.active_turn_id = None
                 w.pending_permission = None
                 if w.streaming_message is not None:
@@ -1267,6 +1305,8 @@ class CodexSwarmBackend:
         idea_id: str | None = None,
         auto_approve: bool | None = None,
         images: list[dict[str, str]] | None = None,
+        *,
+        group_turn: GroupTurn | None = None,
     ) -> SwarmWorkerState:
         clean_prompt = (prompt or "").strip()
         ui_images, codex_image_blocks = self._save_uploaded_images(images or [])
@@ -1283,13 +1323,17 @@ class CodexSwarmBackend:
             input_blocks.append({"type": "text", "text": clean_prompt})
         input_blocks.extend(codex_image_blocks)
 
+        if group_turn and (group_turn.engine != "codex" or rec.source_type != group_turn.engine):
+            raise ValueError("群聊授权的引擎已变更")
         with self._lock:
             w = self._workers.get(session_id)
             if w is None:
                 w = _CodexWorkerRuntime(session_id, rec.cwd, rec)
                 self._workers[session_id] = w
-            if w.status == "running":
-                raise ValueError("当前轮次还在执行中，请等它说完或先点「打断」")
+            if w.status in ("running", "waiting_permission") or w.group_turn:
+                raise WorkerBusy("当前轮次还在执行中，请等它说完或先点「打断」")
+            w.group_turn = group_turn
+            w.active_turn_id = None
             if auto_approve is not None:
                 w.auto_approve = auto_approve
             if mode:
@@ -1321,19 +1365,20 @@ class CodexSwarmBackend:
 
         if idea_id:
             self._store.update_idea(session_id, idea_id, status="sent")
-        self._store.patch_record(
-            session_id,
-            {
-                "mode": w.mode,
-                "model": w.model,
-                "auto_approve": w.auto_approve,
-            },
-        )
+        if not group_turn:
+            self._store.patch_record(
+                session_id,
+                {
+                    "mode": w.mode,
+                    "model": w.model,
+                    "auto_approve": w.auto_approve,
+                },
+            )
         self._notify(force=True)
 
         threading.Thread(
             target=self._run_turn_start,
-            args=(session_id, input_blocks, w.mode, w.model, w.auto_approve),
+            args=(session_id, input_blocks, w.mode, w.model, w.auto_approve, group_turn),
             daemon=True,
         ).start()
         return st
@@ -1345,6 +1390,7 @@ class CodexSwarmBackend:
         mode: str,
         model: str,
         auto_approve: bool,
+        group_turn: GroupTurn | None = None,
     ) -> None:
         try:
             with self._lock:
@@ -1353,41 +1399,114 @@ class CodexSwarmBackend:
             if needs_wake:
                 w = self._ensure_worker_connected(session_id)
                 with self._lock:
+                    if w.group_turn is not group_turn:
+                        return
                     w.status = "running"
                     w.status_detail = "已唤醒，Codex 正在思考…"
                 self._notify(force=True)
             if w is None:
+                if group_turn:
+                    group_turn.finish("failed")
                 return
 
             params: dict[str, Any] = {
                 "threadId": session_id,
                 "input": input_blocks,
-                "approvalPolicy": "on-request",
-                "sandboxPolicy": _mode_to_sandbox_policy(mode),
+                "approvalPolicy": "never" if group_turn else "on-request",
+                "sandboxPolicy": _mode_to_sandbox_policy("read-only" if group_turn else mode),
             }
             if model and model.strip():
                 params["model"] = model.strip()
             if w.cwd and Path(w.cwd).is_dir():
                 params["cwd"] = w.cwd
 
+            if group_turn:
+                with self._lock:
+                    if w.group_turn is not group_turn:
+                        group_turn.finish("failed")
+                        return
+                    if group_turn.state == "cancelled":
+                        w.group_turn = None
+                        w.streaming_message = None
+                        w.status = "idle"
+                        w.status_detail = "群聊投递已撤销"
+                        return
+                    group_turn.sent = True
             res = self._rpc_call("turn/start", params, timeout=45.0)
             turn = res.get("turn") or {}
             with self._lock:
-                if turn.get("id"):
+                if group_turn:
+                    native_id = str(turn.get("id") or "")
+                    if group_turn.early_completion:
+                        completed_id, outcome = group_turn.early_completion
+                        group_turn.finish(outcome if completed_id == native_id else "failed", group_turn.text)
+                        return
+                    if w.group_turn is not group_turn:
+                        return
+                    if not native_id or (w.active_turn_id and native_id != w.active_turn_id):
+                        raise ValueError("Codex 返回的轮次标识与当前任务不符")
+                    group_turn.native_id = native_id
+                if w.group_turn is group_turn and turn.get("id") and w.status in ("running", "waiting_permission"):
                     w.active_turn_id = str(turn["id"])
         except Exception as exc:
             now = _utc_now_iso()
             with self._lock:
                 w = self._workers.get(session_id)
-                if w is not None:
-                    w.status = "error"
-                    w.last_error = str(exc)
-                    w.status_detail = f"发送失败：{str(exc)[:80]}"
-                    w.streaming_message = None
-                    w.messages.append(
-                        ChatMessage(id=f"e-{uuid.uuid4().hex[:8]}", role="error", text=str(exc), created_at=now)
-                    )
+                if group_turn:
+                    group_turn.finish("unknown" if isinstance(exc, TimeoutError) else "failed")
+                if not w or w.group_turn is not group_turn:
+                    return
+                if group_turn:
+                    w.group_turn = None
+                w.status = "error"
+                w.last_error = str(exc)
+                w.status_detail = f"发送失败：{str(exc)[:80]}"
+                w.streaming_message = None
+                w.messages.append(
+                    ChatMessage(id=f"e-{uuid.uuid4().hex[:8]}", role="error", text=str(exc), created_at=now)
+                )
             self._notify(force=True)
+
+    def control_group_turn(self, group: GroupTurn, req: GroupTurnRequest) -> str:
+        steer = req.op == "steer"
+        with self._lock:
+            w = self._workers.get(req.work_id)
+            if not w or w.group_turn is not group:
+                return "unsupported" if steer else "cancelled"
+            if not steer and not group.sent:
+                group.finish("cancelled")
+                return "cancelled"
+            native_id = group.native_id
+            if not native_id:
+                return "running"
+            if native_id != w.active_turn_id:
+                return "unknown"
+            if steer:
+                # A timeout is not permission to repeat a potentially accepted steer.
+                group.rejected_revision = req.revision
+                group.text = ""
+        try:
+            if steer:
+                result = self._rpc_call("turn/steer", {
+                    "threadId": req.work_id, "expectedTurnId": native_id,
+                    "input": [{"type": "text", "text": req.prompt}],
+                }, timeout=10.0)
+                if result.get("turnId") != native_id:
+                    return "unsupported"
+                with self._lock:
+                    if w.group_turn is not group or group.state != "running":
+                        return "unsupported"
+                    # An old final item can arrive while turn/steer is in flight.
+                    group.text = ""
+                    group.last_steer = group.revision = req.revision
+                    group.last_prompt = req.prompt
+                return "steered"
+            self._rpc_call("turn/interrupt", {"threadId": req.work_id, "turnId": native_id}, timeout=10.0)
+            with self._lock:
+                group.finish("cancelled")
+            return "cancelled"
+        except Exception:
+            return "unsupported" if steer else "unknown"
 
     def interrupt(self, session_id: str) -> bool:
         with self._lock:
@@ -1413,6 +1532,9 @@ class CodexSwarmBackend:
             if w is None:
                 return False
             was_connected = w.connected
+            if w.group_turn:
+                w.group_turn.finish("unknown")
+                w.group_turn = None
             w.connected = False
             w.status = "hibernated"
             w.status_detail = "已休眠（历史保留，随时可唤醒）"

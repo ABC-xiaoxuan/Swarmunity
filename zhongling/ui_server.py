@@ -62,6 +62,8 @@ from .media_viewer import (
 )
 from .models import ChatMessage, DashboardSnapshot, ManagedRecord, ManagedWorkSnapshot
 from .collab import CollabManager
+from .chatgroup_node import ChatgroupNode
+from .group_assistant import GroupAssistant
 from .persona import PersonaManager
 from .plugins import PluginBackendASGI, PluginManager
 from .radar import RadarManager
@@ -778,9 +780,24 @@ async def lifespan(_app: FastAPI):
         node_updater.start_background_loop()
     else:
         node_updater = None
+    _app.state.chatgroup = None
+    group_task = None
+    group_assistant = GroupAssistant(assistant_mgr, DATA_DIR)
+    try:
+        groups = ChatgroupNode(load_bridge_config(), DATA_DIR, http_client, _get_daemon_url(), collab_mgr,
+                               assistant=group_assistant)
+        _app.state.chatgroup = groups
+        group_task = asyncio.create_task(groups.run())
+    except (OSError, ValueError):
+        print("[chatgroup] 无法加载节点配置或群授权，群聊已停用")
     try:
         yield
     finally:
+        if group_task:
+            group_task.cancel()
+            await asyncio.gather(group_task, return_exceptions=True)
+        await group_assistant.close()
+        _app.state.chatgroup = None
         if node_updater:
             node_updater.stop_background_loop()
             node_updater = None
@@ -1270,6 +1287,17 @@ async def ui_send_managed_message(work_id: str, request: Request):
         return {"ok": True}
 
 
+@app.post("/api/chatgroup")
+async def ui_chatgroup(body: dict, request: Request, response: Response):
+    groups = getattr(request.app.state, "chatgroup", None)
+    if not groups:
+        raise HTTPException(503, "群聊服务不可用，请检查本机配置或群授权文件")
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise HTTPException(415, "请使用 JSON 请求")
+    response.headers["Cache-Control"] = "private, no-store"
+    return await groups.request(body)
+
+
 @app.get("/api/collab/sessions")
 async def ui_list_collab_sessions(refresh: bool = False):
     if collab_mgr is None:
@@ -1288,6 +1316,16 @@ async def ui_remove_joined_collab(token: str):
 
 @app.post("/api/managed/{work_id}/collab")
 async def ui_set_session_collab_mode(work_id: str, body: CollabModeReq):
+    groups = getattr(app.state, "chatgroup", None)
+    if groups and body.mode == "collab":
+        async with groups.membership_lock:
+            if groups.attached(work_id):
+                raise HTTPException(409, "请先将该 Agent 从群聊移除，避免会话记录跨房间共享")
+            return await _set_session_collab_mode(work_id, body)
+    return await _set_session_collab_mode(work_id, body)
+
+
+async def _set_session_collab_mode(work_id: str, body: CollabModeReq):
     assert http_client is not None and collab_mgr is not None
     title = ""
     after_msg_id = ""
