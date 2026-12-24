@@ -22,6 +22,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -198,6 +199,19 @@ def _read_codex_provider_creds() -> tuple[str, str, str]:
     return provider_name, base_url, token
 
 
+def _build_codex_usage_url(base_url: str) -> str:
+    """Normalize Codex provider base_url to a single `/v1/usage` URL."""
+    clean = str(base_url or "").strip().rstrip("/")
+    if not clean:
+        return ""
+    path_low = urlsplit(clean).path.rstrip("/").lower()
+    if path_low.endswith("/v1/usage"):
+        return clean
+    if path_low.endswith("/v1"):
+        return f"{clean}/usage"
+    return f"{clean}/v1/usage"
+
+
 def _fetch_codex_usage() -> dict[str, Any]:
     provider_name, base_url, token = _read_codex_provider_creds()
     if not base_url or not token:
@@ -207,9 +221,10 @@ def _fetch_codex_usage() -> dict[str, Any]:
             "provider": provider_name,
         }
 
+    usage_url = _build_codex_usage_url(base_url)
     try:
         with httpx.Client(trust_env=False, timeout=10.0, follow_redirects=True) as client:
-            r = client.get(f"{base_url}/v1/usage", headers={"Authorization": f"Bearer {token}"})
+            r = client.get(usage_url, headers={"Authorization": f"Bearer {token}"})
         if r.status_code != 200:
             return {
                 "ok": False,
