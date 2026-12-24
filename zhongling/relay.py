@@ -2735,6 +2735,8 @@ async def relay_api_proxy(request: Request, path: str):
                 "Cache-Control": h_headers.get("cache-control") or "private, max-age=60",
                 "X-Accel-Buffering": "no",
             }
+            if h_headers.get("content-disposition"):
+                stream_headers["Content-Disposition"] = h_headers["content-disposition"]
             req_path = request.url.path
             req_query = request.url.query
 

@@ -2241,18 +2241,33 @@ async def api_media_diff_stats(path_a: str, path_b: str, ev: float = 0.0):
         raise HTTPException(status_code=500, detail=f"误差统计失败：{exc}") from exc
 
 
+def _attachment_disposition(filename: str) -> str:
+    from urllib.parse import quote as _url_quote
+
+    raw = (filename or "download").replace("\r", "").replace("\n", "").replace("/", "_").replace("\\", "_")
+    ascii_name = "".join(ch if 32 <= ord(ch) < 127 and ch not in ('"', "\\", ";") else "_" for ch in raw).strip() or "download"
+    return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{_url_quote(raw, safe="")}'
+
+
 @app.api_route("/api/media/raw", methods=["GET", "HEAD"])
-async def api_media_raw(request: Request, path: str):
+async def api_media_raw(request: Request, path: str, download: bool = False):
     try:
         range_hdr = request.headers.get("range")
         head_only = request.method == "HEAD"
         if not range_hdr and not head_only:
             p = await asyncio.to_thread(parse_media_path, path)
             if p.is_file() and p.stat().st_size > 16 * 1024 * 1024:
-                return FileResponse(str(p), headers={"Accept-Ranges": "bytes", "Cache-Control": "private, max-age=60"})
+                resp_headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, max-age=60"}
+                if download:
+                    resp_headers["Content-Disposition"] = _attachment_disposition(p.name)
+                return FileResponse(str(p), headers=resp_headers)
         status_code, data, mime, headers = await asyncio.to_thread(
             read_raw_media_range, path, range_hdr, head_only
         )
+        if download:
+            p = await asyncio.to_thread(parse_media_path, path)
+            headers = dict(headers)
+            headers["Content-Disposition"] = _attachment_disposition(p.name)
         return Response(content=data, status_code=status_code, media_type=mime, headers=headers)
     except RangeNotSatisfiableError as exc:
         return Response(

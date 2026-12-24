@@ -63,6 +63,10 @@ export function mediaRawUrl(path) {
   return appUrl(`/api/media/raw?path=${encodeURIComponent(String(path || ""))}`);
 }
 
+export function mediaDownloadUrl(path) {
+  return appUrl(`/api/media/raw?path=${encodeURIComponent(String(path || ""))}&download=1`);
+}
+
 function teardownVideoElement(el) {
   if (!el) return;
   try {
@@ -647,6 +651,17 @@ export function ResultViewerModal({
                 {tr("📁 画廊", "📁 Gallery")}
               </button>
             )}
+            {kind !== "dir" && info?.path && (
+              <a
+                href={mediaDownloadUrl(info.path)}
+                download={info.name || ""}
+                className="btn btn-xs btn-primary"
+                style={{ textDecoration: "none" }}
+                title={tr("下载原文件到本地", "Download original file")}
+              >
+                {tr("⬇ 下载", "⬇ Download")}
+              </a>
+            )}
             {kind === "html" && info?.site_url && (
               <a
                 href={appUrl(info.site_url)}
@@ -1067,14 +1082,25 @@ export function ResultViewerModal({
                   `Inline preview is not supported for this file type (${info?.name || curPath})`
                 )}
               </div>
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                style={{ marginTop: 12 }}
-                onClick={() => onCopyText?.(info?.path || curPath)}
-              >
-                {tr("📋 复制文件路径", "📋 Copy File Path")}
-              </button>
+              <div style={{ display: "flex", gap: 8, justifyContent: "center", flexWrap: "wrap", marginTop: 12 }}>
+                {info?.path && (
+                  <a
+                    href={mediaDownloadUrl(info.path)}
+                    download={info.name || ""}
+                    className="btn btn-sm btn-primary"
+                    style={{ textDecoration: "none" }}
+                  >
+                    {tr("⬇ 下载原文件", "⬇ Download File")}
+                  </a>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => onCopyText?.(info?.path || curPath)}
+                >
+                  {tr("📋 复制文件路径", "📋 Copy File Path")}
+                </button>
+              </div>
             </div>
           )}
         </div>
