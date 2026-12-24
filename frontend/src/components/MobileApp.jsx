@@ -84,7 +84,10 @@ export function MobileApp({
   handoffJobs,
   onOpenHandoff,
   collabMap,
+  joinedCollabRooms = [],
   onOpenCollab,
+  onOpenJoinedCollab,
+  onRemoveJoinedCollab,
   onRemoveManaged,
   onDeletePermanent,
   onResolvePermission,
@@ -1376,7 +1379,48 @@ export function MobileApp({
 
       {/* Unified Clean Inbox List (zero duplicate cards!) */}
       <div className="m-inbox-list">
-        {items.length === 0 ? (
+        {filterTab === "all" &&
+          (joinedCollabRooms || [])
+            .filter((rm) => {
+              const q = (search || "").trim().toLowerCase();
+              if (!q) return true;
+              return (
+                String(rm.title || "").toLowerCase().includes(q) ||
+                String(rm.host_node_id || "").toLowerCase().includes(q)
+              );
+            })
+            .map((rm) => (
+              <div
+                key={`m-ext-collab-${rm.token}`}
+                className="m-inbox-row is-external-collab"
+                onClick={() => onOpenJoinedCollab?.(rm)}
+              >
+                <div className="m-inbox-top">
+                  <span className="m-inbox-title">👥 {rm.title || rm.token}</span>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRemoveJoinedCollab?.(rm.token);
+                    }}
+                  >
+                    ✕
+                  </button>
+                </div>
+                <div className="m-inbox-meta">
+                  <span className="m-eng-tag collab">外部协作</span>
+                  <span className="m-proj-name">房主：{rm.host_node_id}</span>
+                  <span className="m-state-txt">
+                    · {!rm.active ? "已结束" : rm.host_online ? "在线" : "房主离线"}
+                  </span>
+                </div>
+                <div className="m-inbox-snip">
+                  {rm.active ? "点击直接回到该协作 Session 继续对话" : "房主已结束协作，点右侧 ✕ 移出"}
+                </div>
+              </div>
+            ))}
+        {items.length === 0 && (joinedCollabRooms || []).length === 0 ? (
           <div className="m-empty-box">
             <img src={brand.avatar} alt={brand.name} className="empty-avatar" />
             <h3>{brand.name}已就位</h3>

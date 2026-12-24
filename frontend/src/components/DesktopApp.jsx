@@ -242,7 +242,10 @@ export function DesktopApp({
   handoffJobs,
   onOpenHandoff,
   collabMap,
+  joinedCollabRooms = [],
   onOpenCollab,
+  onOpenJoinedCollab,
+  onRemoveJoinedCollab,
   onRemoveManaged,
   onDeletePermanent,
   onResolvePermission,
@@ -921,7 +924,59 @@ export function DesktopApp({
 
               {/* Stable-Ordered Work Cards Grid */}
               <section className="work-grid">
-                {filteredItems.length === 0 ? (
+                {(activeTab === "all" || activeTab === "active") &&
+                  selectedProject === "__ALL__" &&
+                  (joinedCollabRooms || [])
+                    .filter((rm) => {
+                      const q = (search || "").trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        String(rm.title || "").toLowerCase().includes(q) ||
+                        String(rm.host_node_id || "").toLowerCase().includes(q)
+                      );
+                    })
+                    .map((rm) => (
+                      <article
+                        key={`ext-collab-${rm.token}`}
+                        className={`work-card is-external-collab ${rm.active ? "" : "is-closed"}`}
+                        onClick={() => onOpenJoinedCollab?.(rm)}
+                      >
+                        <div className="work-card-head">
+                          <div className="card-title-row">
+                            <span className={`state-dot ${rm.active && rm.host_online ? "running" : "hibernated"}`} />
+                            <h3 className="card-title">{rm.title || rm.token}</h3>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-ghost"
+                            title="从工作区移出此协作卡片"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onRemoveJoinedCollab?.(rm.token);
+                            }}
+                          >
+                            ✕
+                          </button>
+                        </div>
+                        <div className="card-meta-tags">
+                          <span className="tag-chip collab-chip">👥 外部协作</span>
+                          <span className="tag-chip">房主：{rm.host_node_id}</span>
+                          {!rm.active ? (
+                            <span className="tag-chip offline">已结束</span>
+                          ) : rm.host_online ? (
+                            <span className="tag-chip swarm">房主在线</span>
+                          ) : (
+                            <span className="tag-chip offline">房主离线</span>
+                          )}
+                        </div>
+                        <div className="card-snippet">
+                          {rm.active
+                            ? `你参与过的 ${rm.host_node_id} 协作 Session · 点击直接进入继续对话`
+                            : "房主已切回普通 Session（协作已结束，可点右上角 ✕ 移出）"}
+                        </div>
+                      </article>
+                    ))}
+                {filteredItems.length === 0 && (joinedCollabRooms || []).length === 0 ? (
                   <div className="empty-state">当前筛选下没有会话。</div>
                 ) : (
                   filteredItems.map((it) => (

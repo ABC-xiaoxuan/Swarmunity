@@ -87,6 +87,8 @@ class CollabManager:
         self._relay_cfg_path = relay_cfg_path
         self._lock = threading.RLock()
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._joined_cache: list[dict[str, Any]] = []
+        self._joined_cache_ts: float = 0.0
         self._load()
 
     def _load(self) -> None:
@@ -159,6 +161,72 @@ class CollabManager:
                 for wid, rec in self._sessions.items()
                 if rec.get("mode") == "collab"
             }
+
+    def fetch_joined_rooms(self, *, force: bool = False) -> list[dict[str, Any]]:
+        """Fetch external collab rooms this node has joined from the configured public Relay."""
+        import time as _time
+
+        now = _time.monotonic()
+        with self._lock:
+            if not force and self._joined_cache_ts > 0 and (now - self._joined_cache_ts) < 8.0:
+                return [dict(x) for x in self._joined_cache]
+
+        rc = _load_local_relay_config(self._relay_cfg_path)
+        relay_url = rc.get("relay_url") or ""
+        node_id = rc.get("node_id") or ""
+        secret = rc.get("tunnel_secret") or ""
+        if not relay_url or not node_id or not secret:
+            return []
+
+        try:
+            with httpx.Client(trust_env=False, timeout=5.0) as client:
+                r = client.get(
+                    f"{relay_url}/api/relay-collab/joined",
+                    headers={
+                        "X-Zhongling-Node-Id": node_id,
+                        "X-Zhongling-Tunnel-Secret": secret,
+                    },
+                )
+            if r.status_code != 200:
+                return [dict(x) for x in self._joined_cache]
+            raw_rooms = r.json().get("rooms") or []
+            out: list[dict[str, Any]] = []
+            for it in raw_rooms:
+                if not isinstance(it, dict) or not it.get("token"):
+                    continue
+                tok = str(it["token"])
+                out.append({**it, "share_url": f"{relay_url}/room/{tok}"})
+            with self._lock:
+                self._joined_cache = out
+                self._joined_cache_ts = _time.monotonic()
+            return [dict(x) for x in out]
+        except Exception:
+            with self._lock:
+                return [dict(x) for x in self._joined_cache]
+
+    def remove_joined_room(self, token: str) -> bool:
+        clean_tok = str(token or "").strip().lower()
+        rc = _load_local_relay_config(self._relay_cfg_path)
+        relay_url = rc.get("relay_url") or ""
+        node_id = rc.get("node_id") or ""
+        secret = rc.get("tunnel_secret") or ""
+        with self._lock:
+            self._joined_cache = [x for x in self._joined_cache if str(x.get("token") or "") != clean_tok]
+            self._joined_cache_ts = 0.0
+        if not relay_url or not node_id or not secret or not clean_tok:
+            return False
+        try:
+            with httpx.Client(trust_env=False, timeout=6.0) as client:
+                r = client.delete(
+                    f"{relay_url}/api/relay-collab/joined/{clean_tok}",
+                    headers={
+                        "X-Zhongling-Node-Id": node_id,
+                        "X-Zhongling-Tunnel-Secret": secret,
+                    },
+                )
+            return r.status_code < 400
+        except Exception:
+            return False
 
     def _sync_relay_room(
         self,

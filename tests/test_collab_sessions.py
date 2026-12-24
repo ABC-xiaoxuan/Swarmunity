@@ -126,14 +126,22 @@ def test_relay_collab_room_lifecycle_and_access_control(tmp_path: Path, monkeypa
     assert stranger.get(f"/room/{tok}").status_code == 403
     assert stranger.get(f"/api/room/{tok}/state").status_code == 403
 
-    # Allowed friend-a logged in -> gets room HTML (200)
+    # Allowed friend-a logged in -> gets room HTML (200) and automatically records in joined workspace list
     friend = TestClient(relay_mod.app)
     assert friend.post("/api/auth/login", json={"node_id": "friend-a", "password": "friend-a-pass1"}).status_code == 200
     r_page = friend.get(f"/room/{tok}")
     assert r_page.status_code == 200
     assert "协作 Session" in r_page.text
 
-    # Host closes room (switches back to solo) -> room immediately returns 410 Gone
+    r_joined = friend.get("/api/relay-collab/joined")
+    assert r_joined.status_code == 200
+    rooms = r_joined.json()["rooms"]
+    assert len(rooms) == 1
+    assert rooms[0]["token"] == tok
+    assert rooms[0]["host_node_id"] == "host-pc"
+    assert rooms[0]["active"] is True
+
+    # Host closes room (switches back to solo) -> room immediately returns 410 Gone and joined shows active=False
     r_del = client.delete(
         f"/api/relay-collab/rooms/{tok}",
         headers={"X-Zhongling-Node-Id": "host-pc", "X-Zhongling-Tunnel-Secret": "host-sec"},
@@ -141,3 +149,8 @@ def test_relay_collab_room_lifecycle_and_access_control(tmp_path: Path, monkeypa
     assert r_del.status_code == 200
     assert friend.get(f"/room/{tok}").status_code == 410
     assert friend.get(f"/api/room/{tok}/state").status_code == 410
+    assert friend.get("/api/relay-collab/joined").json()["rooms"][0]["active"] is False
+
+    # Friend can remove the ended room card from their workspace
+    assert friend.delete(f"/api/relay-collab/joined/{tok}").status_code == 200
+    assert friend.get("/api/relay-collab/joined").json()["rooms"] == []

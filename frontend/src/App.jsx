@@ -90,6 +90,7 @@ export default function App() {
   const [handoffJobs, setHandoffJobs] = useState({});
   const handoffTimersRef = useRef({});
   const [collabMap, setCollabMap] = useState({});
+  const [joinedCollabRooms, setJoinedCollabRooms] = useState([]);
   const [collabModalItem, setCollabModalItem] = useState(null);
   const [jumpAssistantSeq, setJumpAssistantSeq] = useState(0);
   const [personaOpen, setPersonaOpen] = useState(false);
@@ -434,8 +435,9 @@ export default function App() {
 
       try {
         const cm = await api("/api/collab/sessions");
-        if (!cancelled && cm?.sessions && typeof cm.sessions === "object") {
-          setCollabMap(cm.sessions);
+        if (!cancelled) {
+          if (cm?.sessions && typeof cm.sessions === "object") setCollabMap(cm.sessions);
+          if (Array.isArray(cm?.joined)) setJoinedCollabRooms(cm.joined);
         }
       } catch (_) {}
 
@@ -2084,7 +2086,25 @@ export default function App() {
           : null
       ),
     collabMap,
+    joinedCollabRooms,
     onOpenCollab: (it) => setCollabModalItem(it || null),
+    onOpenJoinedCollab: (room) => {
+      if (!room?.token) return;
+      if (remoteMode) {
+        window.location.href = appUrl(`/room/${encodeURIComponent(room.token)}`);
+      } else if (room.share_url) {
+        window.open(room.share_url, "_blank", "noopener,noreferrer");
+      }
+    },
+    onRemoveJoinedCollab: async (token) => {
+      try {
+        await api(`/api/collab/joined/${encodeURIComponent(token)}`, { method: "DELETE" });
+        setJoinedCollabRooms((prev) => prev.filter((r) => r.token !== token));
+        toast("已从工作区移出该外部协作卡片", "ok");
+      } catch (err) {
+        toast(`移出失败: ${err.message}`, "warn");
+      }
+    },
     onRemoveManaged: handleRemoveManaged,
     onDeletePermanent: handleDeletePermanent,
     onResolvePermission: handleResolvePermission,

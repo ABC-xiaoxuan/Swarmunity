@@ -1271,10 +1271,19 @@ async def ui_send_managed_message(work_id: str, request: Request):
 
 
 @app.get("/api/collab/sessions")
-async def ui_list_collab_sessions():
+async def ui_list_collab_sessions(refresh: bool = False):
     if collab_mgr is None:
-        return {"ok": True, "sessions": {}}
-    return {"ok": True, "sessions": collab_mgr.list_collab_map()}
+        return {"ok": True, "sessions": {}, "joined": []}
+    joined = await asyncio.to_thread(collab_mgr.fetch_joined_rooms, force=bool(refresh))
+    return {"ok": True, "sessions": collab_mgr.list_collab_map(), "joined": joined}
+
+
+@app.delete("/api/collab/joined/{token}")
+async def ui_remove_joined_collab(token: str):
+    if collab_mgr is None:
+        return {"ok": True, "removed": False}
+    removed = await asyncio.to_thread(collab_mgr.remove_joined_room, token)
+    return {"ok": True, "removed": removed}
 
 
 @app.post("/api/managed/{work_id}/collab")

@@ -2984,6 +2984,21 @@ select:focus {
   background: var(--amber-bg);
   color: var(--amber);
 }
+.work-card.is-external-collab {
+  border-color: var(--amber-border);
+  background: linear-gradient(135deg, rgba(242, 169, 59, 0.06), rgba(124, 140, 248, 0.05)), var(--bg-elev);
+}
+.work-card.is-external-collab.is-closed {
+  opacity: 0.72;
+  border-style: dashed;
+}
+.m-inbox-row.is-external-collab {
+  border-left: 3px solid var(--amber);
+}
+.m-eng-tag.collab {
+  color: var(--amber);
+  background: var(--amber-bg);
+}
 .msg-mode-switch {
   margin: 12px auto;
   max-width: min(640px, 94%);

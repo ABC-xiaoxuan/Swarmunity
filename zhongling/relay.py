@@ -151,6 +151,7 @@ class _RelayState:
         self.registration_requests: list[dict[str, Any]] = []
         self.collab_rooms_path: Path = BASE_DIR / "data" / "relay_collab_rooms.json"
         self.collab_rooms: dict[str, dict[str, Any]] = {}
+        self.joined_collab_rooms: dict[str, list[dict[str, Any]]] = {}
         self.tunnels: dict[str, _NodeTunnel] = {}
         self.config_path: Path | None = None
         self._config_lock = threading.Lock()
@@ -1203,6 +1204,7 @@ class _RelayState:
     def _load_collab_rooms(self) -> None:
         with self._config_lock:
             self.collab_rooms = {}
+            self.joined_collab_rooms = {}
             if not self.collab_rooms_path.is_file():
                 return
             try:
@@ -1214,14 +1216,29 @@ class _RelayState:
                         for k, v in rooms.items()
                         if isinstance(v, dict) and _ROOM_TOKEN_RE.match(str(k))
                     }
+                joined = raw.get("joined") if isinstance(raw, dict) else None
+                if isinstance(joined, dict):
+                    for nid, items in joined.items():
+                        if isinstance(items, list):
+                            self.joined_collab_rooms[str(nid)] = [
+                                dict(it)
+                                for it in items
+                                if isinstance(it, dict) and _ROOM_TOKEN_RE.match(str(it.get("token") or ""))
+                            ][:40]
             except Exception:
                 self.collab_rooms = {}
+                self.joined_collab_rooms = {}
 
     def _save_collab_rooms_locked(self) -> None:
         self.collab_rooms_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.collab_rooms_path.with_suffix(".json.tmp")
         tmp.write_text(
-            json.dumps({"rooms": self.collab_rooms}, ensure_ascii=False, indent=2) + "\n",
+            json.dumps(
+                {"rooms": self.collab_rooms, "joined": self.joined_collab_rooms},
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
             encoding="utf-8",
         )
         try:
@@ -1287,6 +1304,74 @@ class _RelayState:
         with self._config_lock:
             r = self.collab_rooms.get(clean_tok)
             return dict(r) if r else None
+
+    def record_joined_collab_room(self, visitor_node: str, room: dict[str, Any], *, live_title: str = "") -> None:
+        """Remember an external collab room that `visitor_node` participated in so it appears in their workspace."""
+        host_nid = str(room.get("host_node_id") or "")
+        tok = str(room.get("token") or "").strip().lower()
+        if not visitor_node or not tok or visitor_node == host_nid:
+            return
+        now_ts = int(time.time())
+        title = live_title.strip()[:160] or str(room.get("title") or "").strip()[:160] or f"{host_nid} 的协作会话"
+        with self._config_lock:
+            cur_list = list(self.joined_collab_rooms.get(visitor_node) or [])
+            existing = next((it for it in cur_list if it.get("token") == tok), None)
+            if existing is not None:
+                existing["title"] = title
+                existing["host_node_id"] = host_nid
+                existing["last_visited_at"] = now_ts
+                cur_list = [existing] + [it for it in cur_list if it.get("token") != tok]
+            else:
+                cur_list.insert(
+                    0,
+                    {
+                        "token": tok,
+                        "host_node_id": host_nid,
+                        "work_id": str(room.get("work_id") or ""),
+                        "title": title,
+                        "joined_at": now_ts,
+                        "last_visited_at": now_ts,
+                    },
+                )
+            self.joined_collab_rooms[visitor_node] = cur_list[:40]
+            if live_title.strip() and tok in self.collab_rooms:
+                self.collab_rooms[tok]["title"] = title
+            self._save_collab_rooms_locked()
+
+    def list_joined_collab_rooms(self, visitor_node: str) -> list[dict[str, Any]]:
+        with self._config_lock:
+            raw_list = list(self.joined_collab_rooms.get(visitor_node) or [])
+            out: list[dict[str, Any]] = []
+            for it in raw_list:
+                tok = str(it.get("token") or "")
+                live = self.collab_rooms.get(tok)
+                host_nid = str((live or it).get("host_node_id") or "")
+                allowed = (live or {}).get("allowed_nodes") or []
+                accessible = bool(live) and (not allowed or visitor_node in allowed or visitor_node == host_nid)
+                out.append(
+                    {
+                        "token": tok,
+                        "host_node_id": host_nid,
+                        "work_id": str((live or it).get("work_id") or ""),
+                        "title": str((live or {}).get("title") or it.get("title") or tok),
+                        "active": accessible,
+                        "host_online": host_nid in self.tunnels,
+                        "joined_at": int(it.get("joined_at") or 0),
+                        "last_visited_at": int(it.get("last_visited_at") or 0),
+                    }
+                )
+            return out
+
+    def remove_joined_collab_room(self, visitor_node: str, token: str) -> bool:
+        clean_tok = token.strip().lower()
+        with self._config_lock:
+            cur_list = list(self.joined_collab_rooms.get(visitor_node) or [])
+            new_list = [it for it in cur_list if str(it.get("token") or "") != clean_tok]
+            if len(new_list) == len(cur_list):
+                return False
+            self.joined_collab_rooms[visitor_node] = new_list
+            self._save_collab_rooms_locked()
+            return True
 
 
 relay_state = _RelayState()
@@ -2077,6 +2162,19 @@ async def api_relay_collab_delete_room(token: str, request: Request):
     return {"ok": True, "deleted": deleted}
 
 
+@app.get("/api/relay-collab/joined")
+async def api_relay_collab_joined(request: Request):
+    nid = _require_release_auth(request)
+    return {"ok": True, "rooms": relay_state.list_joined_collab_rooms(nid)}
+
+
+@app.delete("/api/relay-collab/joined/{token}")
+async def api_relay_collab_remove_joined(token: str, request: Request):
+    nid = _require_release_auth(request)
+    removed = relay_state.remove_joined_collab_room(nid, token)
+    return {"ok": True, "removed": removed}
+
+
 @app.get("/room/{token}")
 async def collab_room_page(token: str, request: Request):
     clean_tok = token.strip().lower()
@@ -2110,6 +2208,7 @@ async def collab_room_page(token: str, request: Request):
         )
     room_file = WEB_DIR / "collab_room.html"
     if room_file.exists():
+        relay_state.record_joined_collab_room(nid, room)
         return FileResponse(str(room_file))
     return HTMLResponse("<h1>Swarmunity Collab Room</h1><p>Missing web/collab_room.html</p>", status_code=500)
 
@@ -2141,6 +2240,7 @@ async def api_room_state(token: str, request: Request, limit: int = 80):
                 pass
         raise HTTPException(status_code=status, detail=detail)
     data = json.loads(body.decode("utf-8", errors="replace"))
+    relay_state.record_joined_collab_room(nid, room, live_title=str(data.get("title") or ""))
     data["visitor_node"] = nid
     data["host_node"] = host_nid
     data["is_host"] = nid == host_nid
