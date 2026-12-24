@@ -70,6 +70,8 @@ function WorkCard({ it, snapshot, isCollab = false, onOpen, onWake, onConvertMan
       <div className="card-meta-tags">
         {it.source_type === "opencode" ? (
           <span className="tag-chip engine-opencode">🧩 OpenCode</span>
+        ) : it.source_type === "kiro" ? (
+          <span className="tag-chip engine-kiro">👻 Kiro</span>
         ) : it.source_type === "codex" ? (
           <span className="tag-chip engine-codex">⚡ Codex</span>
         ) : it.source_type === "agy" ? (
@@ -964,6 +966,8 @@ export function DesktopApp({
                     ? "CODEX"
                     : selectedItem.source_type === "opencode"
                     ? "OPENCODE"
+                    : selectedItem.source_type === "kiro"
+                    ? "KIRO"
                     : selectedItem.source_type === "agy"
                     ? "AGY"
                     : "MANUAL"}
@@ -997,6 +1001,8 @@ export function DesktopApp({
               <div className="drawer-badges">
                 {selectedItem.source_type === "opencode" ? (
                   <span className="tag-chip engine-opencode">🧩 OpenCode</span>
+                ) : selectedItem.source_type === "kiro" ? (
+                  <span className="tag-chip engine-kiro">👻 Kiro</span>
                 ) : selectedItem.source_type === "codex" ? (
                   <span className="tag-chip engine-codex">⚡ Codex</span>
                 ) : selectedItem.source_type === "agy" ? (
@@ -1099,7 +1105,7 @@ export function DesktopApp({
                   }`}
                   disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
                   onClick={() => onOpenHandoff?.(selectedItem)}
-                  title="标准交接开新（Handoff）：同引擎开新或切换至 agy / Codex / OpenCode 接力，继承目录与草稿（报错自动本地兜底）"
+                  title="标准交接开新（Handoff）：同引擎开新或切换至其他可用引擎接力，继承目录与草稿（报错自动本地兜底）"
                 >
                   {handoffJobs?.[selectedItem.work_id]?.status === "running"
                     ? "⏳ 交接中…"

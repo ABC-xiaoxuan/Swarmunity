@@ -330,7 +330,7 @@
       refreshSpeakerHint();
 
       titleEl.textContent = data.title || data.work_id;
-      engineEl.textContent = data.source_type === "codex" ? "Codex" : data.source_type === "opencode" ? "OpenCode" : "agy";
+      engineEl.textContent = data.source_type === "codex" ? "Codex" : data.source_type === "opencode" ? "OpenCode" : data.source_type === "kiro" ? "Kiro" : "agy";
       subEl.textContent = `房主：${data.host_name || data.host_node}（${data.host_node}）· 仅共享当前单个 Session`;
 
       isRunning = data.worker_status === "running" || data.state === "running";

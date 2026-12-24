@@ -70,7 +70,7 @@ export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh 
     const items = snapshot?.items || [];
     return items
       .filter((it) => {
-        if (it.source_type !== "agy" && it.source_type !== "codex") return false;
+        if (it.source_type !== "agy" && it.source_type !== "codex" && it.source_type !== "kiro") return false;
         if ((it.memory?.user_stage || "active") !== "active") return false;
         const used = Number(it.worker?.used_tokens || 0);
         const ctx = Number(it.worker?.context_size || 0);

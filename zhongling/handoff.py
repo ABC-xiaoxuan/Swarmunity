@@ -24,11 +24,12 @@ MAX_FALLBACK_HANDOFF_CHARS = 18000
 MAX_FALLBACK_TURNS = 24
 MAX_FALLBACK_MSG_CHARS = 1200
 
-VALID_HANDOFF_ENGINES: tuple[str, ...] = ("agy", "codex", "opencode")
+VALID_HANDOFF_ENGINES: tuple[str, ...] = ("agy", "codex", "opencode", "kiro")
 _ENGINE_DISPLAY_NAMES: dict[str, str] = {
     "agy": "agy",
     "codex": "Codex",
     "opencode": "OpenCode",
+    "kiro": "Kiro",
 }
 _CODEX_SYSTEM_PREFIXES: tuple[str, ...] = (
     "<environment_context>",
@@ -50,8 +51,16 @@ def normalize_target_engine(target_engine: str, source_engine: str) -> str:
     if not raw:
         return src
     if raw not in VALID_HANDOFF_ENGINES:
-        raise ValueError(f"不支持的目标引擎：{target_engine}（仅支持 agy / codex / opencode）")
+        raise ValueError(f"不支持的目标引擎：{target_engine}（仅支持 agy / codex / opencode / kiro）")
     return raw
+
+
+def _default_mode_for_engine(engine: str) -> str:
+    if engine == "opencode":
+        return "build"
+    if engine == "kiro":
+        return "vibe"
+    return "auto"
 
 
 def resolve_handoff_model_and_mode(
@@ -69,12 +78,12 @@ def resolve_handoff_model_and_mode(
 
     if tgt == src:
         model: str | None = req_model or (str(source_model).strip() if source_model else None) or None
-        mode = str(source_mode or "").strip() or ("build" if tgt == "opencode" else "auto")
+        mode = str(source_mode or "").strip() or _default_mode_for_engine(tgt)
         return model, mode
 
     # Cross-engine handoff: NEVER inherit source_model unless user explicitly provided target_model
     model = req_model or None
-    mode = "build" if tgt == "opencode" else "auto"
+    mode = _default_mode_for_engine(tgt)
     return model, mode
 
 
@@ -830,6 +839,26 @@ class HandoffManager:
             return api_msgs
 
         eng = str(source_engine or "agy").strip().lower()
+        if eng == "kiro":
+            try:
+                pr = client.get(
+                    f"{self._base_url()}/api/sessions/{work_id}/preview?engine=kiro&limit={limit}",
+                    timeout=20.0,
+                )
+                if pr.status_code == 200:
+                    pv_msgs: list[dict[str, str]] = []
+                    for m in pr.json().get("messages") or []:
+                        if not isinstance(m, dict):
+                            continue
+                        role = str(m.get("role") or "").strip().lower()
+                        text = str(m.get("text") or "").strip()
+                        if role in ("user", "assistant", "error") and text:
+                            pv_msgs.append({"role": role, "text": text})
+                    if pv_msgs:
+                        return pv_msgs
+            except Exception:
+                pass
+            return []
         if eng == "opencode":
             return read_opencode_sqlite_messages(work_id, db_path=self._opencode_db_path, limit=limit)
         if eng == "codex":

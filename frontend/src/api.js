@@ -89,23 +89,35 @@ export async function api(url, options = {}) {
 }
 
 export function isAgentSource(it) {
-  return Boolean(it && (it.source_type === "agy" || it.source_type === "codex" || it.source_type === "opencode"));
+  return Boolean(
+    it && (it.source_type === "agy" || it.source_type === "codex" || it.source_type === "opencode" || it.source_type === "kiro")
+  );
 }
 
 export function engineDisplayName(engine) {
   const e = String(engine || "").trim().toLowerCase();
   if (e === "codex") return "Codex";
   if (e === "opencode") return "OpenCode";
+  if (e === "kiro") return "Kiro";
   return "agy";
+}
+
+export function hasKiroSupport(snap) {
+  if (!snap) return false;
+  if (snap.kiro_available || snap.kiro_alive) return true;
+  return Boolean((snap.items || []).some((it) => it?.source_type === "kiro"));
 }
 
 export function pickAlternativeEngine(sourceEngine, snap = null) {
   const src = String(sourceEngine || "agy").trim().toLowerCase();
-  const candidates = ["agy", "codex", "opencode"].filter((e) => e !== src);
+  const pool = ["agy", "codex", "opencode"];
+  if (hasKiroSupport(snap)) pool.push("kiro");
+  const candidates = pool.filter((e) => e !== src);
   const aliveMap = {
     agy: Boolean(snap?.acp_alive),
     codex: Boolean(snap?.codex_alive),
     opencode: Boolean(snap?.opencode_alive),
+    kiro: Boolean(snap?.kiro_alive),
   };
   const livePick = candidates.find((e) => aliveMap[e]);
   return livePick || candidates[0] || "agy";
@@ -124,12 +136,23 @@ export function getEngineModels(snap, engine) {
   if (!snap) return [];
   if (engine === "codex") return snap.codex_models || [];
   if (engine === "opencode") return snap.opencode_models || [];
+  if (engine === "kiro") return snap.kiro_models || [];
   return snap.available_models || [];
 }
 
 export function getEngineModes(snap, engine) {
   if (engine === "opencode") {
     return snap?.opencode_modes?.length ? snap.opencode_modes : [{ id: "build", name: "Build" }, { id: "plan", name: "Plan" }];
+  }
+  if (engine === "kiro") {
+    return snap?.kiro_modes?.length
+      ? snap.kiro_modes
+      : [
+          { id: "vibe", name: "Default" },
+          { id: "spec", name: "Spec" },
+          { id: "plan", name: "Plan" },
+          { id: "autonomous", name: "Autonomous" },
+        ];
   }
   if (engine === "codex") {
     return snap?.codex_modes?.length

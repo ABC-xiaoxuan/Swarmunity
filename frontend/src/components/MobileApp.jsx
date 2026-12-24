@@ -411,7 +411,7 @@ export function MobileApp({
               <span>{selectedItem.title}</span>
             </div>
             <div className="m-chat-sub">
-              {selectedItem.source_type === "codex" ? "Codex" : selectedItem.source_type === "opencode" ? "OpenCode" : selectedItem.source_type === "agy" ? "agy" : "手动"} ·{" "}
+              {selectedItem.source_type === "codex" ? "Codex" : selectedItem.source_type === "opencode" ? "OpenCode" : selectedItem.source_type === "kiro" ? "Kiro" : selectedItem.source_type === "agy" ? "agy" : "手动"} ·{" "}
               {statusText}
             </div>
           </div>
@@ -1413,8 +1413,8 @@ export function MobileApp({
                     <span className="m-inbox-time">{fmtRelative(it.updated_at)}</span>
                   </div>
                   <div className="m-inbox-meta">
-                    <span className={`m-eng-tag ${it.source_type === "codex" ? "codex" : it.source_type === "opencode" ? "opencode" : "agy"}`}>
-                      {it.source_type === "codex" ? "Codex" : it.source_type === "opencode" ? "OpenCode" : it.source_type === "agy" ? "agy" : "手动"}
+                    <span className={`m-eng-tag ${it.source_type === "codex" ? "codex" : it.source_type === "opencode" ? "opencode" : it.source_type === "kiro" ? "kiro" : "agy"}`}>
+                      {it.source_type === "codex" ? "Codex" : it.source_type === "opencode" ? "OpenCode" : it.source_type === "kiro" ? "Kiro" : it.source_type === "agy" ? "agy" : "手动"}
                     </span>
                     <span className="m-proj-name">{it.project}</span>
                     <span className="m-state-txt">· {STATE_LABELS[displayState] || displayState}</span>

@@ -36,7 +36,7 @@ from .codex_backend import CodexSwarmBackend
 from .config import DAEMON_HOST, DAEMON_PORT, DATA_DIR, ensure_data_dirs, image_ext_for_mime, sniff_image_mime
 from .models import DashboardSnapshot, ManagedWorkSnapshot, WorkState
 from .store import ManagedStore
-from .swarm import OpenCodeSwarmBackend, SwarmManager, discover_existing_sessions, preview_agy_session
+from .swarm import KiroSwarmBackend, OpenCodeSwarmBackend, SwarmManager, discover_existing_sessions, preview_agy_session
 
 
 def _utc_now_iso() -> str:
@@ -189,6 +189,11 @@ class DaemonRuntime:
             on_update=self.schedule_broadcast,
             on_alert=self._push_alert,
         )
+        self.kiro = KiroSwarmBackend(
+            self.store,
+            on_update=self.schedule_broadcast,
+            on_alert=self._push_alert,
+        )
 
     def is_codex(self, work_id: str) -> bool:
         rec = self.store.get(work_id)
@@ -200,6 +205,8 @@ class DaemonRuntime:
             return self.codex
         if rec and rec.source_type == "opencode":
             return self.opencode
+        if rec and rec.source_type == "kiro":
+            return self.kiro
         return self.swarm
 
     def _push_alert(self, work_id: str, title: str, state: str, reason: str) -> None:
@@ -334,12 +341,17 @@ class DaemonRuntime:
             codex_pid=self.codex.get_pid(),
             opencode_alive=self.opencode.is_alive(),
             opencode_pid=self.opencode.get_acp_pid(),
+            kiro_alive=self.kiro.is_alive(),
+            kiro_pid=self.kiro.get_acp_pid(),
+            kiro_available=self.kiro.is_available(),
             available_models=models_cat,
             available_modes=modes_cat,
             codex_models=codex_models,
             codex_modes=codex_modes,
             opencode_models=self.opencode.get_catalog()[0],
             opencode_modes=self.opencode.get_catalog()[1],
+            kiro_models=self.kiro.get_catalog()[0],
+            kiro_modes=self.kiro.get_catalog()[1],
             counts=counts,
             items=items,
             projects=projects,
@@ -380,6 +392,7 @@ class DaemonRuntime:
         await asyncio.to_thread(self.swarm.shutdown)
         await asyncio.to_thread(self.codex.shutdown)
         await asyncio.to_thread(self.opencode.shutdown)
+        await asyncio.to_thread(self.kiro.shutdown)
 
 
 daemon_runtime = DaemonRuntime()
@@ -411,6 +424,9 @@ async def daemon_health():
         "codex_pid": daemon_runtime.codex.get_pid(),
         "opencode_alive": daemon_runtime.opencode.is_alive(),
         "opencode_pid": daemon_runtime.opencode.get_acp_pid(),
+        "kiro_alive": daemon_runtime.kiro.is_alive(),
+        "kiro_pid": daemon_runtime.kiro.get_acp_pid(),
+        "kiro_available": daemon_runtime.kiro.is_available(),
         "managed_count": len(daemon_runtime.store.list_managed()),
     }
     if daemon_runtime.shutting_down:
@@ -432,6 +448,7 @@ async def daemon_shutdown():
                 daemon_runtime.swarm.shutdown,
                 daemon_runtime.codex.shutdown,
                 daemon_runtime.opencode.shutdown,
+                daemon_runtime.kiro.shutdown,
             ):
                 try:
                     fn()
@@ -566,6 +583,13 @@ async def discover_sessions(limit: int = 60, engine: str = "all"):
             daemon_runtime.opencode.discover_sessions, managed_ids, limit, hidden_ids
         )
         combined.extend(opencode_items)
+    if (eng == "kiro" and daemon_runtime.kiro.is_available()) or (
+        eng == "all" and daemon_runtime.kiro.is_alive()
+    ):
+        kiro_items = await asyncio.to_thread(
+            daemon_runtime.kiro.discover_sessions, managed_ids, limit, hidden_ids
+        )
+        combined.extend(kiro_items)
     combined.sort(key=lambda s: _parse_iso_ts(s.updated_at), reverse=True)
     return {"sessions": [s.model_dump() for s in combined[: limit * 2 if eng == "all" else limit]]}
 
@@ -587,6 +611,17 @@ async def create_managed_new(body: NewManagedReq):
         elif body.engine == "opencode":
             rec = await asyncio.to_thread(
                 daemon_runtime.opencode.create_new_managed,
+                body.cwd,
+                body.title,
+                body.project,
+                body.model,
+                body.mode,
+                body.prompt,
+                body.auto_approve,
+            )
+        elif body.engine == "kiro":
+            rec = await asyncio.to_thread(
+                daemon_runtime.kiro.create_new_managed,
                 body.cwd,
                 body.title,
                 body.project,
@@ -637,6 +672,16 @@ async def adopt_managed_existing(body: AdoptManagedReq):
                 body.auto_approve,
                 body.mode,
             )
+        elif body.engine == "kiro":
+            rec = await asyncio.to_thread(
+                daemon_runtime.kiro.adopt_existing_managed,
+                body.session_id,
+                body.cwd,
+                body.title,
+                body.project,
+                body.auto_approve,
+                body.mode,
+            )
         else:
             rec = await asyncio.to_thread(
                 daemon_runtime.swarm.adopt_existing_managed,
@@ -670,6 +715,16 @@ async def fork_managed_existing(body: ForkManagedReq):
         elif body.engine == "opencode":
             rec = await asyncio.to_thread(
                 daemon_runtime.opencode.fork_existing_managed,
+                body.session_id,
+                body.cwd,
+                body.title,
+                body.project,
+                body.auto_approve,
+                body.mode,
+            )
+        elif body.engine == "kiro":
+            rec = await asyncio.to_thread(
+                daemon_runtime.kiro.fork_existing_managed,
                 body.session_id,
                 body.cwd,
                 body.title,
@@ -712,7 +767,7 @@ async def preview_any_session(session_id: str, engine: str = "", limit: int = 30
         raise HTTPException(status_code=400, detail="无效的 session_id")
     eng = (engine or "").strip().lower()
     rec = daemon_runtime.store.get(sid)
-    if not eng and rec is not None and rec.source_type in ("agy", "codex", "opencode"):
+    if not eng and rec is not None and rec.source_type in ("agy", "codex", "opencode", "kiro"):
         eng = rec.source_type
 
     async def _try_agy() -> dict[str, Any]:
@@ -724,6 +779,9 @@ async def preview_any_session(session_id: str, engine: str = "", limit: int = 30
     async def _try_opencode() -> dict[str, Any]:
         return await asyncio.to_thread(daemon_runtime.opencode.preview_session, sid, limit)
 
+    async def _try_kiro() -> dict[str, Any]:
+        return await asyncio.to_thread(daemon_runtime.kiro.preview_session, sid, limit)
+
     try:
         if eng == "codex":
             data = await _try_codex()
@@ -731,6 +789,8 @@ async def preview_any_session(session_id: str, engine: str = "", limit: int = 30
             data = await _try_agy()
         elif eng == "opencode":
             data = await _try_opencode()
+        elif eng == "kiro":
+            data = await _try_kiro()
         else:
             try:
                 data = await _try_agy()
@@ -739,7 +799,15 @@ async def preview_any_session(session_id: str, engine: str = "", limit: int = 30
                     data = await _try_codex()
                 except FileNotFoundError:
                     if daemon_runtime.opencode.is_alive():
-                        data = await _try_opencode()
+                        try:
+                            data = await _try_opencode()
+                        except FileNotFoundError:
+                            if daemon_runtime.kiro.is_alive():
+                                data = await _try_kiro()
+                            else:
+                                raise
+                    elif daemon_runtime.kiro.is_alive():
+                        data = await _try_kiro()
                     else:
                         raise
     except FileNotFoundError as exc:
@@ -758,12 +826,14 @@ async def delete_session_permanently(session_id: str, engine: str = ""):
     eng = (engine or "").strip().lower()
     if not eng:
         rec = daemon_runtime.store.get(session_id)
-        eng = rec.source_type if rec and rec.source_type in ("codex", "opencode") else "agy"
+        eng = rec.source_type if rec and rec.source_type in ("codex", "opencode", "kiro") else "agy"
     try:
         if eng == "codex":
             backend = daemon_runtime.codex
         elif eng == "opencode":
             backend = daemon_runtime.opencode
+        elif eng == "kiro":
+            backend = daemon_runtime.kiro
         else:
             backend = daemon_runtime.swarm
         res = await asyncio.to_thread(backend.delete_session_permanently, session_id)
@@ -928,7 +998,7 @@ async def patch_memory(work_id: str, body: MemoryPatchReq):
     rec = daemon_runtime.store.patch_record(work_id, patch)
     if rec is None:
         raise HTTPException(status_code=404, detail="未找到该托管项")
-    for live_backend in (daemon_runtime.swarm, daemon_runtime.codex, daemon_runtime.opencode):
+    for live_backend in (daemon_runtime.swarm, daemon_runtime.codex, daemon_runtime.opencode, daemon_runtime.kiro):
         with live_backend._lock:
             w = live_backend._workers.get(work_id)
             if w is not None:
