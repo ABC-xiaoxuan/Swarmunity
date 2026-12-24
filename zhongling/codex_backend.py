@@ -14,17 +14,20 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
 from concurrent.futures import Future
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import DATA_DIR, get_neutral_worker_cwd, image_ext_for_mime, sniff_image_mime
+from .config import BASE_DIR, DATA_DIR, get_neutral_worker_cwd, image_ext_for_mime, sniff_image_mime
 from .group_turns import GroupTurn, GroupTurnRequest, WorkerBusy
 from .models import ChatMessage, DiscoveredSession, ManagedRecord, SwarmWorkerState
 from .store import ManagedStore
@@ -167,6 +170,66 @@ def _mode_to_sandbox_policy(mode: str) -> dict[str, Any]:
     if sb == "workspace-write":
         return {"type": "workspaceWrite"}
     return {"type": "dangerFullAccess"}
+
+
+def development_workspace(cwd: str, mode: str) -> Path:
+    """Validate local approval scope for both the BFF and daemon. No path in errors."""
+    if _mode_to_sandbox(mode) == "read-only":
+        raise ValueError("只读会话无法执行开发任务")
+    if not isinstance(cwd, str) or not cwd or cwd.startswith(("//", "\\\\")):
+        raise ValueError("开发任务需要明确指定本机项目目录")
+    path = Path(cwd)
+    if not path.is_absolute() or ".." in path.parts or path.parent == path:
+        raise ValueError("请使用本机项目的绝对路径，不能授权根目录")
+    try:
+        safe = path.resolve(strict=True) == path and path.is_dir()
+        home = Path.home().resolve()
+        protected = (BASE_DIR.resolve(), DATA_DIR.resolve())
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError("本机项目目录不存在或无法访问") from None
+    if not safe:
+        raise ValueError("请使用实际项目目录，不能使用文件或目录链接")
+    if path == home or path in home.parents:
+        raise ValueError("请指定项目目录，不能授权整个用户目录")
+    if any(path == root or path in root.parents or root in path.parents for root in protected):
+        raise ValueError("开发目录不能与 Swarmunity 服务或数据目录重叠")
+    return path
+
+
+@dataclass
+class _Development:
+    turn: GroupTurn
+    cwd: Path
+    deadline: float
+    proc: subprocess.Popen | None = None
+    stop_requested: bool = False
+
+
+def _start_project_process(cwd: Path, output: Path, model: str):
+    # Use the same executable checks and environment allowlist as the isolated
+    # assistant. Avoid the private app-server's thread, MCP and approval state.
+    from .group_assistant import _CONFIG, _RUNTIME_ENV, _executable
+
+    exe = _executable()
+    if not exe or (model and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}", model)):
+        raise ValueError("独立 Codex 开发进程不可用")
+    cmd = [*exe, "-a", "never"]
+    for setting in (*_CONFIG, "sandbox_workspace_write.writable_roots=[]",
+                    "sandbox_workspace_write.network_access=false",
+                    "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                    "sandbox_workspace_write.exclude_slash_tmp=true",
+                    'shell_environment_policy.inherit="core"'):
+        if not setting.startswith(("project_doc_max_bytes=", "features.apply_patch_freeform=")):
+            cmd.extend(["-c", setting])
+    cmd.extend(["exec", "--ephemeral", "--sandbox", "workspace-write", "--skip-git-repo-check",
+                "--output-last-message", str(output)])
+    if model:
+        cmd.extend(["--model", model])
+    return subprocess.Popen(
+        [*cmd, "-"], cwd=str(cwd), env={k: v for k, v in os.environ.items() if k.upper() in _RUNTIME_ENV},
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
 
 
 def _item_to_tool_title(item: dict[str, Any]) -> str:
@@ -380,6 +443,7 @@ class CodexSwarmBackend:
         self._pending_rpc: dict[int, Future[dict[str, Any]]] = {}
         self._pending_perm_rpc: dict[str, tuple[int, str]] = {}  # perm_id -> (rpc_id, method)
         self._workers: dict[str, _CodexWorkerRuntime] = {}
+        self._development: dict[str, _Development] = {}
         self._initialized = False
         self._available_models: list[dict[str, str]] = list(DEFAULT_CODEX_MODELS)
         self._available_modes: list[dict[str, str]] = list(DEFAULT_CODEX_MODES)
@@ -410,7 +474,11 @@ class CodexSwarmBackend:
             w = self._workers.get(session_id)
             if w is None:
                 return None
-            return w.to_state(list(self._available_models), list(self._available_modes))
+            state = w.to_state(list(self._available_models), list(self._available_modes))
+            if session_id in self._development:
+                state.status = "running"
+                state.status_detail = "群聊开发中（独立 Codex 进程，已授权项目写入）"
+            return state
 
     def get_last_previews(self, session_id: str) -> tuple[str, str, int]:
         with self._lock:
@@ -534,6 +602,8 @@ class CodexSwarmBackend:
 
     def shutdown(self) -> None:
         with self._lock:
+            for wid in list(self._development):
+                self._stop_development_locked(wid)
             self._cleanup_process_locked()
 
     def _send_json(self, obj: dict[str, Any]) -> None:
@@ -1268,6 +1338,8 @@ class CodexSwarmBackend:
 
     def wake_worker(self, session_id: str) -> SwarmWorkerState:
         with self._lock:
+            if session_id in self._development:
+                raise WorkerBusy("群聊开发任务执行中")
             w = self._workers.get(session_id)
             if w is not None and w.status == "running":
                 return w.to_state(list(self._available_models), list(self._available_modes))
@@ -1309,8 +1381,8 @@ class CodexSwarmBackend:
         group_turn: GroupTurn | None = None,
     ) -> SwarmWorkerState:
         clean_prompt = (prompt or "").strip()
-        ui_images, codex_image_blocks = self._save_uploaded_images(images or [])
-        if not clean_prompt and not codex_image_blocks:
+        ui_images, codex_image_blocks = ([], []) if group_turn else self._save_uploaded_images(images or [])
+        if not clean_prompt and not (codex_image_blocks or (group_turn and images)):
             raise ValueError("请输入文字或粘贴至少一张图片")
 
         rec = self._store.get(session_id)
@@ -1321,7 +1393,6 @@ class CodexSwarmBackend:
         input_blocks: list[dict[str, Any]] = []
         if clean_prompt:
             input_blocks.append({"type": "text", "text": clean_prompt})
-        input_blocks.extend(codex_image_blocks)
 
         if group_turn and (group_turn.engine != "codex" or rec.source_type != group_turn.engine):
             raise ValueError("群聊授权的引擎已变更")
@@ -1330,8 +1401,17 @@ class CodexSwarmBackend:
             if w is None:
                 w = _CodexWorkerRuntime(session_id, rec.cwd, rec)
                 self._workers[session_id] = w
-            if w.status in ("running", "waiting_permission") or w.group_turn:
+            if session_id in self._development or w.status in ("running", "waiting_permission") or w.group_turn:
                 raise WorkerBusy("当前轮次还在执行中，请等它说完或先点「打断」")
+            # Busy attempts are retried. Persist only once the worker accepts
+            # this validated batch and never submit a partial visual prompt.
+            if group_turn and images:
+                if any("url" in image for image in images):
+                    raise ValueError("群聊图片仅接受本轮上传的数据")
+                ui_images, codex_image_blocks = self._save_uploaded_images(images)
+                if len(codex_image_blocks) != len(images):
+                    raise ValueError("群聊图片未能完整保存")
+            input_blocks.extend(codex_image_blocks)
             w.group_turn = group_turn
             w.active_turn_id = None
             if auto_approve is not None:
@@ -1467,9 +1547,117 @@ class CodexSwarmBackend:
                 )
             self._notify(force=True)
 
+    def _approved_project(self, wid: str, turn: GroupTurn) -> tuple[Path, str]:
+        rec = self._store.get(wid)
+        worker = self._workers.get(wid)
+        if (not rec or rec.source_type != "codex" or rec.user_stage != "active" or not worker
+                or worker.cwd != turn.development_cwd or rec.cwd != turn.development_cwd
+                or _mode_to_sandbox(worker.mode) == "read-only"):
+            raise ValueError("开发授权与托管会话不匹配")
+        return development_workspace(rec.cwd, rec.mode), (rec.model or "").strip()
+
+    def recheck_development(self, wid: str) -> bool:
+        """A paused, moved or newly read-only record revokes the active edit."""
+        with self._lock:
+            job = self._development.get(wid)
+            if job:
+                try:
+                    self._approved_project(wid, job.turn)
+                except ValueError:
+                    return self._stop_development_locked(wid)
+            return True
+
+    def start_development(self, req: GroupTurnRequest, turn: GroupTurn) -> None:
+        """Reserve this worker and workspace without changing private thread state."""
+        wid = req.work_id
+        with self._lock:
+            if not req.development or turn.engine != "codex":
+                raise ValueError("开发授权已失效")
+            cwd, _ = self._approved_project(wid, turn)
+            worker = self._workers[wid]
+            if (worker.group_turn or worker.status in ("running", "waiting_permission")
+                    or worker.active_turn_id or wid in self._development
+                    or any(cwd == j.cwd or cwd in j.cwd.parents or j.cwd in cwd.parents
+                           for j in self._development.values())):
+                raise WorkerBusy("会话或项目正在执行其他任务")
+            job = _Development(turn, cwd, time.monotonic() + req.development_timeout)
+            self._development[wid] = job
+            try:
+                threading.Thread(target=self._run_development, args=(wid, job, req.prompt), daemon=True).start()
+            except Exception:
+                self._development.pop(wid)
+                raise
+        self._notify(force=True)
+
+    def _run_development(self, wid: str, job: _Development, prompt: str) -> None:
+        # No transcript fallback. Only a successful process's final message can
+        # become a local draft. Failure and timeout never expose diagnostics.
+        from .group_assistant import _terminate
+
+        state, draft = "failed", ""
+        try:
+            with tempfile.TemporaryDirectory(prefix="group-dev-", dir=DATA_DIR) as tmp:
+                output = Path(tmp) / "draft.txt"
+                with self._lock:
+                    if self._development.get(wid) is not job or job.deadline <= time.monotonic():
+                        return
+                    cwd, model = self._approved_project(wid, job.turn)
+                    if cwd != job.cwd:
+                        return
+                    proc = job.proc = _start_project_process(job.cwd, output, model)
+                    job.turn.sent = True
+                try:
+                    proc.communicate(prompt.encode("utf8"), timeout=max(0, job.deadline - time.monotonic()))
+                    if (proc.returncode == 0 and output.is_file() and not output.is_symlink()
+                            and output.stat().st_size <= 128000):
+                        draft = output.read_text(encoding="utf8")
+                        state = "done"
+                finally:
+                    with self._lock:
+                        if proc.poll() is None:
+                            try:
+                                _terminate(proc)
+                            except (OSError, subprocess.TimeoutExpired):
+                                # Keep the reservation until the process has
+                                # actually exited. Allow subsequent stop calls.
+                                job.stop_requested = True
+                    if proc.poll() is None:
+                        proc.wait()
+        except subprocess.TimeoutExpired:
+            state = "unknown"
+        except Exception:
+            state = "failed"
+        finally:
+            with self._lock:
+                if self._development.get(wid) is job:
+                    job.turn.finish("cancelled" if job.stop_requested else state, draft)
+                    del self._development[wid]
+            self._notify(force=True)
+
+    def _stop_development_locked(self, wid: str) -> bool:
+        from .group_assistant import _terminate
+
+        job = self._development[wid]
+        job.stop_requested = True
+        if job.proc is not None:
+            try:
+                _terminate(job.proc)
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+        job.turn.finish("cancelled")
+        del self._development[wid]
+        return True
+
     def control_group_turn(self, group: GroupTurn, req: GroupTurnRequest) -> str:
         steer = req.op == "steer"
         with self._lock:
+            if group.development_cwd:
+                if steer:
+                    return "unsupported"
+                job = self._development.get(req.work_id)
+                if not job or job.turn is not group:
+                    return "cancelled"
+                return "cancelled" if self._stop_development_locked(req.work_id) else "running"
             w = self._workers.get(req.work_id)
             if not w or w.group_turn is not group:
                 return "unsupported" if steer else "cancelled"
@@ -1510,6 +1698,8 @@ class CodexSwarmBackend:
 
     def interrupt(self, session_id: str) -> bool:
         with self._lock:
+            if session_id in self._development:
+                return self._stop_development_locked(session_id)
             w = self._workers.get(session_id)
             if w is None or not w.connected or not self.is_alive():
                 return False
@@ -1528,6 +1718,8 @@ class CodexSwarmBackend:
 
     def hibernate_worker(self, session_id: str) -> bool:
         with self._lock:
+            if session_id in self._development and not self._stop_development_locked(session_id):
+                raise WorkerBusy("群聊开发进程尚未停止")
             w = self._workers.get(session_id)
             if w is None:
                 return False

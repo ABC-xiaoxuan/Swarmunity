@@ -136,6 +136,18 @@ def test_relay_collab_room_lifecycle_and_access_control(tmp_path: Path, monkeypa
     assert r_page.status_code == 200
     assert "协作 Session" in r_page.text
 
+    # An online visitor uses the native UI. Both kinds of link must still
+    # select their own view, including behind a relay path prefix.
+    monkeypatch.setitem(relay_mod.relay_state.tunnels, "friend-a", object())
+    group = relay_mod.relay_state.chatgroups.execute(
+        "host-pc", dict(op="create", title="Group", allowed_nodes=["friend-a"]))
+    for token, view in ((tok, "collab_room"), (group["token"], "chatgroup")):
+        path = f"/room/{token}"
+        redirect = friend.get(path, headers={"X-Forwarded-Prefix": "/zl"}, follow_redirects=False)
+        assert redirect.status_code == 302
+        assert redirect.headers["location"] == f"/zl/?{view}={token}"
+        assert stranger.get(path, follow_redirects=False).status_code == 403
+
     r_joined = friend.get("/api/relay-collab/joined")
     assert r_joined.status_code == 200
     rooms = r_joined.json()["rooms"]

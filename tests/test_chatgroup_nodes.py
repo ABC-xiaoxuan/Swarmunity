@@ -24,14 +24,17 @@ class TestEngine:
         self.turns = {}
         self.app = FastAPI()
         self.health = {"chatgroup_turns": 1}
+        self.cwd = "PRIVATE PATH"
         self.app.get("/daemon/health")(lambda: self.health)
         self.app.get("/api/snapshot")(self.snapshot)
         self.app.post("/internal/chatgroup-turn")(self.turn)
+        self.app.post("/internal/chatgroup-development")(self.turn)
+        self.app.post("/internal/chatgroup-vision")(self.turn)
 
     def snapshot(self):
         return {"items": [
             dict(work_id=self.wid, source_type=self.engine, title="PRIVATE TITLE",
-                 last_agent_preview="PRIVATE HISTORY", cwd="PRIVATE PATH"),
+                 last_agent_preview="PRIVATE HISTORY", cwd=self.cwd, mode="auto"),
             dict(work_id="manual-card", source_type="manual"),
         ]}
 
@@ -520,4 +523,445 @@ def test_external_codex_assistant_instructions_require_owner_approval(tmp_path, 
             assert "PRIVATE" not in str(await a.call())
             assert not b.engine.calls
             assert all("assistant-" not in p for p in b.wire)
+    asyncio.run(scenario())
+
+
+class SimulatedAssistant:
+    available = True
+
+    def __init__(self):
+        self.starts = []
+
+    async def turn(self, cmd):
+        import re
+        if cmd["op"] == "start":
+            self.starts.append(cmd)
+            return {"state": "running"}
+        if cmd["op"] == "cancel":
+            return {"state": "cancelled"}
+        marker = re.search(r'"publish":"([a-f0-9]{32})"', self.starts[-1]["prompt"])
+        text = json.dumps({"publish": marker[1], "text": "Please check the sample count."}) if marker else "PRIVATE"
+        return dict(state="done", text=text, revision=cmd["revision"])
+
+
+def test_assistant_upgrade_recovery_and_follow_through(tmp_path, group_relay):
+    async def scenario():
+        async with AsyncExitStack() as stack:
+            a, b = await pair(tmp_path, group_relay, stack)
+            seat = b.worker.assistant = SimulatedAssistant()
+            mid = (await b.call("assistant", name="Recorder"))["members"][-1]["id"]
+            pending = await a.call("send", targets=[mid], text="previous", client_id="mail")
+            assert pending["deliveries"][-1]["state"] == "inbox"
+            await b.worker.tick()
+            assert not seat.starts
+            config = dict(member=mid, revision=0, engine="codex", auto_publish=True,
+                          policy={"trust_remote": True, "listen": "coordinate"}, client_id="switch")
+            await a.call("policy", **config, status=403)
+            relay = b.worker._relay
+
+            async def lose_policy_ack(cmd):
+                response = await relay(cmd)
+                if cmd["op"] == "policy":
+                    raise HTTPException(503)
+                return response
+
+            b.worker._relay = lose_policy_ack
+            await b.call("policy", **config, status=503)
+            b.restart()
+            b.worker.assistant = seat
+            await b.worker.tick()
+            assert not seat.starts and b.worker.bindings[mid]["engine"] == "codex"
+            current = await b.call("policy", **config)
+            old = current["deliveries"][0]
+            assert old["state"] == "approval" and old["revision"] == 2
+            await b.control(old, "approve")
+            await b.worker.tick()
+            await b.worker.tick()
+            assert len(seat.starts) == 1 and (await a.call())["deliveries"][0]["state"] == "done"
+            await b.call("inbox", status=409)
+            await a.call("project", name="Study", goal="review sample count", client_id="p")
+            board = await a.call("space", kind="task", text="replicate", client_id="t")
+            assert board["deliveries"][-1]["coordinator"]
+            await b.worker.tick()
+            envelope = json.loads(seat.starts[-1]["prompt"].splitlines()[-1])
+            assert envelope["trigger"] == "coordination" and not envelope["handoff_candidates"]
+            assert envelope["projects"][0]["goal"] == "review sample count"
+            assert envelope["tasks"][0]["text"] == "replicate"
+            await b.worker.tick()
+            assert (await a.call())["deliveries"][-1]["state"] == "done"
+            assert len(seat.starts) == 2 and not b.engine.calls
+            assert not any("PRIVATE" in packet or "assistant-cg_" in packet for packet in b.wire)
+    asyncio.run(scenario())
+
+
+def test_conditional_speech_and_policy_safety(tmp_path, group_relay):
+    async def scenario():
+        async with AsyncExitStack() as stack:
+            a, b = await pair(tmp_path, group_relay, stack)
+            await a.attach(auto=True)
+            seat = b.worker.assistant = SimulatedAssistant()
+            join = await b.call("assistant", name="Manager", mode="codex", auto_publish=True,
+                                policy={"trust_remote": True, "listen": "coordinate"})
+            mid = join["members"][-1]["id"]
+            await a.call("policy", member=a.mid, engine="codex", revision=0, auto_publish=True,
+                         policy={"listen": "follow", "topics": ["sample"], "max_turns": 2})
+            await a.call("send", text="What sample size?", client_id="go")
+            await a.worker.tick()
+            first = next(iter(a.worker.bindings[a.mid]["runs"].values()))
+            a.engine.finish(json.dumps({"publish": first["marker"], "text": "Ten trials."}))
+            await a.worker.tick()
+            await b.worker.tick()
+            payload = json.loads(seat.starts[0]["prompt"].splitlines()[-1])
+            assert payload["turn"] == 2 and payload["topic"] == "What sample size?"
+            assert payload["sender_kind"] == "agent" and payload["current_request"] == "Ten trials."
+            await b.worker.tick()
+            for _ in range(2):
+                await a.worker.tick()
+                await b.worker.tick()
+            state = await a.call()
+            assert [d["state"] for d in state["deliveries"]] == ["done", "done"]
+            assert state["messages"][-1]["author"] == mid and len(a.engine.turns) == len(seat.starts) == 1
+            await a.call("send", text="direct", targets=[mid], client_id="again")
+            await b.worker.tick()
+            await b.call("policy", member=mid, engine="codex", revision=0, auto_publish=False,
+                         policy={"trust_remote": True})
+            await b.worker.tick()
+            assert (await a.call())["deliveries"][-1]["state"] == "review"
+    asyncio.run(scenario())
+
+
+def test_diagnostics_stay_on_assistant_node_after_reconnect(tmp_path, group_relay):
+    class FailedSeat:
+        available = True
+
+        async def turn(self, cmd):
+            return {"state": "failed", "error": "PRIVATE failure"}
+
+        def failure_code(self, work_id, turn_key):
+            return "login"
+
+    async def scenario():
+        async with AsyncExitStack() as stack:
+            a, b = await pair(tmp_path, group_relay, stack)
+            b.worker.assistant = FailedSeat()
+            member = (await b.call("assistant", mode="codex", name="Manager"))["members"][-1]
+            await b.call("send", targets=[member["id"]], text="test", client_id="t")
+            await b.worker.tick()
+            await b.worker.tick()
+            b.restart()
+            local = (await b.call())["deliveries"][-1]
+            assert local["state"] == "failed" and "登录状态" in local["detail"]
+            assert "登录状态" not in str(await a.call())
+            assert all("PRIVATE" not in packet and "登录状态" not in packet for packet in b.wire)
+    asyncio.run(scenario())
+
+
+def test_owner_heartbeat_only_patrol_persists_and_cancels_stale_advice(tmp_path, group_relay, monkeypatch):
+    from types import SimpleNamespace
+    from zhongling import chatgroup
+
+    clock = SimpleNamespace(now=10_000)
+    monkeypatch.setattr(chatgroup, "time", SimpleNamespace(time=lambda: clock.now))
+
+    async def scenario():
+        async with AsyncExitStack() as stack:
+            a, b = await pair(tmp_path, group_relay, stack)
+            seat = b.worker.assistant = SimulatedAssistant()
+            state = await b.call("assistant", mode="codex", name="Coordinator")
+            mid = state["members"][-1]["id"]
+            config = dict(listen="coordinate", patrol_minutes=1, trust_remote=True)
+            await b.call("policy", member=mid, revision=0, policy=config, auto_publish=True)
+            await a.call("patrol", member=mid, revision=1, client_id="foreign", status=403)
+            await b.call("patrol", member=mid, revision=0, client_id="old", status=409)
+            item = (await a.call("space", kind="task", text="pending review", client_id="t"))["space"][-1]
+            await b.worker.tick()
+            assert not seat.starts
+            clock.now += 180
+            assert not (await a.call())["deliveries"]
+            b.restart()
+            # A missing local assistant cannot trigger a scheduled delivery.
+            await b.worker.tick()
+            assert not (await b.call())["deliveries"]
+            b.worker.assistant = seat
+            await b.worker.tick()
+            assert len(seat.starts) == 1
+            envelope = json.loads(seat.starts[0]["prompt"].splitlines()[-1])
+            assert envelope["trigger"] == "patrol" and envelope["focus_task_ids"] == [item["id"]]
+            assert not envelope["handoff_candidates"] and not envelope["from_owner"]
+            done = await a.browser.post("/api/chatgroup", json=dict(
+                op="task", room=a.token, item=item["id"], revision=item["revision"], status="done", client_id="done"))
+            assert done.status_code == 200 and done.json()["space"][-1]["done"]
+            await b.worker.tick()
+            previous = await a.call()
+            assert previous["deliveries"][0]["state"] == "stopped"
+            assert "Please check the sample count" not in str(previous)
+            clock.now += 60
+            await b.worker.tick()
+            assert len(seat.starts) == 1
+            await a.call("send", text="What should we measure?", client_id="q")
+            clock.now += 60
+            await b.worker.tick()
+            await b.worker.tick()
+            current = await a.call()
+            assert [d["state"] for d in current["deliveries"]] == ["stopped", "done"]
+            assert current["messages"][-1]["author"] == mid
+            clock.now += 120
+            await b.worker.tick()
+            assert len(seat.starts) == 2 and not b.engine.calls
+    asyncio.run(scenario())
+
+
+_PICTURE = dict(name="public.png", mime_type="image/png",
+                data="iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGNkYPjPAAZMEIqBgQEAESsBA37ueu4AAAAASUVORK5CYII=")
+
+
+@pytest.mark.parametrize("engine", ["codex", "agy", "kiro", "opencode"])
+def test_media_cross_node_delivery_review_and_quote_isolation(tmp_path, group_relay, engine):
+    async def scenario():
+        async with AsyncExitStack() as stack:
+            a, b = await pair(tmp_path, group_relay, stack, engine)
+            await a.attach()
+            await b.attach()
+            await a.call("media_send", attachments=[dict(_PICTURE, url="/api/uploads/private.png")],
+                         client_id="bad", status=400)
+            assert all("private.png" not in packet for packet in a.wire)
+            text = dict(name="samples.txt", mime_type="text/plain", data="aGVsbG8=")
+            state = await a.call("media_send", text="look", attachments=[_PICTURE, text], targets=[b.mid],
+                                 client_id="vision")
+            msg, = state["messages"]
+            assert _PICTURE["data"] not in str(state)
+            d, = state["deliveries"]
+            if d["state"] == "approval":
+                await b.control(d, "approve")
+            await b.worker.tick()
+            start, = b.engine.calls
+            native = engine in ("codex", "agy")
+            assert start.get("images", []) == ([_PICTURE] if native else [])
+            prompt = json.loads(start["prompt"].splitlines()[-1])
+            assert [it["supplied"] for it in prompt["attachments"]] == [native, False]
+            assert not prompt["handoff_candidates"]
+            assert publication(json.dumps(dict(publish="key", text="ok", handoff=a.mid)), "key", state, d) is None
+            assert _PICTURE["data"] not in start["prompt"] and text["data"] not in str(start)
+            assert _PICTURE["data"] not in b.worker.path.read_text("utf8")
+            b.restart()
+            await b.worker.tick()
+            assert len([c for c in b.engine.calls if c["op"] == "start"]) == 1
+            b.engine.finish("PRIVATE unpublished analysis")
+            await b.worker.tick()
+            d = (await b.call())["deliveries"][-1]
+            assert d["state"] == "review" and bool(d.get("vision_submitted")) == native
+            published = await b.call("media_publish", delivery=d["id"], revision=d["revision"],
+                                     text="public", attachments=[dict(_PICTURE, name="return.png")],
+                                     targets=[a.mid], client_id="review")
+            assert published["deliveries"][-1]["hop"] == 1
+            await a.worker.tick()
+            assert a.engine.calls[-1]["images"] == [dict(_PICTURE, name="return.png")]
+            assert "PRIVATE" not in str(a.engine.calls)
+            a.engine.finish("ok")
+            await a.worker.tick()
+            await b.call("send", text="quote only", quote=msg["id"], targets=[a.mid], client_id="quote")
+            await a.worker.tick()
+            assert a.engine.calls[-1]["op"] == "start" and "images" not in a.engine.calls[-1]
+            assert "public.png" not in a.engine.calls[-1]["prompt"]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("case", ["old-daemon", "mismatched", "steer", "assistant"])
+def test_vision_fails_closed_and_ignores_stale_downloads(tmp_path, group_relay, case):
+    async def scenario():
+        async with AsyncExitStack() as stack:
+            a, b = await pair(tmp_path, group_relay, stack)
+            if case == "assistant":
+                seat = b.worker.assistant = SimulatedAssistant()
+                state = await b.call("assistant", mode="codex", name="Reader", policy={"trust_remote": True})
+                mid = state["members"][-1]["id"]
+            else:
+                await b.attach()
+                mid = b.mid
+            state = await a.call("media_send", text="check", attachments=[_PICTURE], targets=[mid], client_id="v")
+            job = state["deliveries"][-1]
+            if case == "old-daemon":
+                routes = b.engine.app.router.routes
+                routes[:] = [r for r in routes if r.path != "/internal/chatgroup-vision"]
+            relay_call = b.worker._relay
+
+            async def during_transfer(cmd):
+                result = await relay_call(cmd)
+                if cmd["op"] == "media_get":
+                    if case == "mismatched":
+                        result["data"] = "ZmFrZQ=="
+                    if case == "steer":
+                        await a.control(job, "steer", text="new question")
+                return result
+
+            b.worker._relay = during_transfer
+            await b.worker.tick()
+            assert not b.engine.calls
+            current = (await a.call())["deliveries"][-1]
+            if case == "assistant":
+                assert seat.starts[0]["images"] == [_PICTURE]
+            elif case == "steer":
+                assert current["revision"] == 2 and current["state"] == "queued"
+            else:
+                assert current["state"] == "failed" and "未确认" in current["media_status"]
+    asyncio.run(scenario())
+
+
+def test_media_busy_backoff_and_correction(tmp_path, group_relay):
+    async def scenario():
+        async with AsyncExitStack() as stack:
+            a, b = await pair(tmp_path, group_relay, stack)
+            await b.attach()
+            state = await a.call("media_send", text="look", attachments=[_PICTURE], targets=[b.mid], client_id="img")
+            b.engine.busy = True
+            for _ in range(4):
+                await b.worker.tick()
+            assert len(b.engine.calls) == 1
+            assert sum(json.loads(req)["op"] == "media_get" for req in b.wire) == 1
+            await a.control(state["deliveries"][0], "steer", text="new direction")
+            b.engine.busy = False
+            await b.worker.tick()
+            assert len(b.engine.calls) == 2 and b.engine.calls[-1]["revision"] == 2
+            assert b.engine.calls[-1]["images"] == [_PICTURE]
+            job = (await a.call())["deliveries"][0]
+            assert "待确认" in job["media_status"] and not job.get("vision_submitted")
+            b.engine.turns.clear()
+            await b.worker.tick()
+            job = (await a.call())["deliveries"][0]
+            assert job["state"] == "failed" and "未确认" in job["media_status"]
+    asyncio.run(scenario())
+
+
+def test_stalled_image_transfer_does_not_block_stop(tmp_path, group_relay):
+    async def scenario():
+        async with AsyncExitStack() as stack:
+            a, b = await pair(tmp_path, group_relay, stack)
+            await b.attach()
+            state = await a.call("media_send", text="look", attachments=[_PICTURE], targets=[b.mid], client_id="img")
+            started, cancelled = asyncio.Event(), asyncio.Event()
+
+            async def download(*args):
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+
+            b.worker._images = download
+            await asyncio.wait_for(b.worker.tick(), 2)
+            assert started.is_set()
+            await a.control(state["deliveries"][0], "stop")
+            await b.worker.tick()
+            await asyncio.wait_for(cancelled.wait(), 2)
+            assert not b.worker._transfers and not b.engine.calls
+    asyncio.run(scenario())
+
+
+def test_local_seat_rejects_ungranted_coordinator_work(tmp_path, group_relay):
+    async def scenario():
+        async with AsyncExitStack() as stack:
+            a, b = await pair(tmp_path, group_relay, stack)
+            await b.attach(auto=True)
+            await a.call("send", text="plain", targets=[b.mid], client_id="p")
+            original = b.worker._relay
+
+            async def inconsistent_poll(cmd):
+                state = await original(cmd)
+                if cmd["op"] == "poll":
+                    state["deliveries"][0].update(dispatched_by="h_alpha", task_id="not-granted")
+                return state
+
+            b.worker._relay = inconsistent_poll
+            await b.worker.tick()
+            assert not b.engine.calls and (await a.call())["deliveries"][0]["state"] == "failed"
+    asyncio.run(scenario())
+
+
+def test_development_does_not_downgrade_to_discussion(tmp_path, group_relay):
+    async def scenario():
+        async with AsyncExitStack() as stack:
+            a, b = await pair(tmp_path, group_relay, stack)
+            await b.attach(auto=True)
+            b.engine.health["chatgroup_development"] = 1
+            b.engine.cwd = str(tmp_path)
+            await b.call("policy", member=b.mid, revision=0, policy={"allow_development": True})
+            item = (await a.call("space", kind="task", target=b.mid, client_id="t", text="test"))["space"][-1]
+            await a.call("dispatch", development="true", item=item["id"], revision=item["revision"],
+                         client_id="invalid", status=400)
+            state = await a.call("develop", item=item["id"], revision=item["revision"], client_id="job")
+            assert state["node_autonomy_version"] == 1
+            d = state["deliveries"][-1]
+            await b.control(d, "approve", development=True, expected_cwd=str(tmp_path))
+            # Simulate a daemon downgrade after approval but before the first claim.
+            routes = b.engine.app.router.routes
+            routes[:] = [route for route in routes if route.path != "/internal/chatgroup-development"]
+            await b.worker.tick()
+            assert not b.engine.calls and (await a.call())["deliveries"][-1]["state"] == "failed"
+    asyncio.run(scenario())
+
+
+def test_development_requires_pinned_owner_grant(tmp_path, group_relay):
+    async def scenario():
+        async with AsyncExitStack() as stack:
+            a, b = await pair(tmp_path, group_relay, stack)
+            await b.attach(auto=True)
+            b.engine.health["chatgroup_development"] = 1
+            cwd = tmp_path / "PRIVATE local workspace"
+            cwd.mkdir()
+            b.engine.cwd = str(cwd)
+            await b.call("policy", member=b.mid, revision=0, engine="codex", auto_publish=True,
+                         policy={"allow_development": True})
+            await a.call("send", text="do not include this", client_id="m")
+            item = (await a.call("space", kind="task", target=b.mid, client_id="t",
+                                 text="write a test", note="unit only"))["space"][-1]
+            sent = await a.call("dispatch", item=item["id"], revision=item["revision"],
+                                development=True, client_id="job")
+            d = sent["deliveries"][-1]
+            assert d["state"] == "approval" and "local_cwd" not in d
+            await b.worker.tick()
+            assert not b.engine.calls
+            action = dict(delivery=d["id"], action="approve", revision=d["revision"])
+            await b.call("control", **action, status=409)
+            await a.call("control", **action, development=True, expected_cwd=str(cwd), status=403)
+            await b.call("control", **action, development=True, expected_cwd=str(tmp_path), status=409)
+            assert (await b.call())["deliveries"][-1]["local_cwd"] == str(cwd)
+            approved = await b.control(d, "approve", development=True, expected_cwd=str(cwd))
+            b.restart()
+            await b.worker.tick()
+            run = b.engine.calls[-1]
+            assert run["development"] and run["expected_cwd"] == str(cwd)
+            assert 0 < run["development_timeout"] <= 900
+            assert "do not include" not in run["prompt"] and "unit only" in run["prompt"]
+            assert '"publish"' not in run["prompt"]
+            changed = await a.control(approved, "steer", text="use a fake timer")
+            assert changed["state"] == "approval"
+            await b.worker.tick()
+            assert b.engine.calls[-1]["op"] == "cancel"
+            await b.control(changed, "approve", development=True, expected_cwd=str(cwd))
+            await b.worker.tick()
+            assert "use a fake timer" in b.engine.calls[-1]["prompt"]
+            b.engine.finish("PRIVATE local result")
+            await b.worker.tick()
+            finished = (await b.call())["deliveries"][-1]
+            assert finished["state"] == "review" and finished["draft"] == "PRIVATE local result"
+            assert "PRIVATE" not in str(await a.call()) and "PRIVATE" not in str(b.wire)
+    asyncio.run(scenario())
+
+
+def test_relay_cannot_grant_workspace_access(tmp_path, group_relay):
+    async def scenario():
+        async with AsyncExitStack() as stack:
+            a, b = await pair(tmp_path, group_relay, stack)
+            await b.attach()
+            b.engine.health["chatgroup_development"] = 1
+            b.engine.cwd = str(tmp_path)
+            await b.call("policy", member=b.mid, revision=0, policy={"allow_development": True})
+            item = (await a.call("space", kind="task", text="test", client_id="t", target=b.mid))["space"][-1]
+            result = await a.call("dispatch", item=item["id"], revision=item["revision"],
+                                  development=True, client_id="job")
+            d = result["deliveries"][-1]
+            await b.worker._relay(dict(op="control", room=b.token, delivery=d["id"], revision=d["revision"],
+                                       development=True, action="approve"))
+            await b.worker.tick()
+            assert not b.engine.calls and (await a.call())["deliveries"][-1]["state"] == "failed"
     asyncio.run(scenario())

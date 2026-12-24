@@ -1,6 +1,7 @@
 """CLI contract tests. Never connect to a local daemon or a relay."""
 
 import asyncio
+import base64
 import json
 import sys
 from unittest.mock import Mock
@@ -177,6 +178,97 @@ def test_revision_scoped_control_and_publication(room):
     }
 
 
+def test_room_attachments_keep_original_bytes_and_public_basename(room, api, tmp_path):
+    note = tmp_path / "结论 1.MD"
+    note.write_bytes(b"# text\r\n")
+    image = tmp_path / "image.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n")
+    attachments = [dict(name=f.name, mime_type=mime, data=base64.b64encode(f.read_bytes()).decode("ascii"))
+                   for f, mime in ((note, "text/markdown"), (image, "image/png"))]
+    api.side_effect = lambda *args: {"messages": [{"attachments": [dict(a) for a in args[2]["attachments"]]}]}
+    body, response = room("say", "cg_x", "--file", str(note), "--file", str(image),
+                          "--to", "a1", "--reply-to", "m1", "--client-id", "s1")
+    assert body == {"op": "media_send", "room": "cg_x", "targets": ["a1"], "text": "", "reply_to": "m1",
+                    "attachments": attachments, "client_id": "s1"}
+    assert all("data" not in a for a in response["messages"][0]["attachments"])
+    body, _ = room("publish", "cg_x", "d1", "approved", "--file", str(note),
+                   "--revision", "2", "--to", "a2", "--client-id", "p1")
+    assert body == {"op": "media_publish", "room": "cg_x", "delivery": "d1", "revision": 2,
+                    "targets": ["a2"], "text": "approved", "attachments": attachments[:1], "client_id": "p1"}
+    assert room("publish", "cg_x", "d1", "--revision", "3", "--file", str(note))[0]["text"] == ""
+
+
+def test_room_attachment_rejects_invalid_inputs_before_post(room, api, tmp_path, monkeypatch, capsys):
+    assert ctl._ROOM_MEDIA_BYTES == 8 * 1024 * 1024
+    monkeypatch.setattr(ctl, "_ROOM_MEDIA_BYTES", 5)
+    bad = tmp_path / "private.exe"
+    bad.write_bytes(b"bad")
+    ok = tmp_path / "good.txt"
+    ok.write_bytes(b"123")
+    directory = tmp_path / "dir.txt"
+    directory.mkdir()
+    empty = tmp_path / "empty.txt"
+    empty.touch()
+    for files in ([bad], [directory], [empty], [tmp_path / "missing.txt"], [ok, ok], [ok] * 5,
+                  ["https://example.invalid/secret.txt"], [r"\\server\share\file.txt"]):
+        with pytest.raises(SystemExit):
+            room("say", "cg_x", "--to", "a1", *(arg for path in files for arg in ("--file", str(path))))
+        api.assert_not_called()
+        assert tmp_path.name not in capsys.readouterr().out
+
+
+def test_room_attachment_rejects_linked_files_and_directories(room, api, tmp_path):
+    from unittest.mock import patch
+    import stat
+
+    file = tmp_path / "report.txt"
+    file.write_text("public", encoding="utf8")
+    # Mock symlink metadata on Windows without requiring Developer Mode.
+    lstat = type(file).lstat
+    for linked in (file, tmp_path):
+        def metadata(path):
+            return Mock(st_mode=stat.S_IFLNK) if path == linked else lstat(path)
+
+        with patch.object(type(file), "lstat", metadata), pytest.raises(SystemExit):
+            room("say", "cg_x", "--file", str(file))
+        api.assert_not_called()
+
+
+def test_room_download_never_uses_server_filename_or_overwrites(room, api, tmp_path):
+    output = tmp_path / "selected.pdf"
+    payload = b"\x00%PDF\r\n\xff"
+    encoded = base64.b64encode(payload).decode("ascii")
+    api.side_effect = lambda *_: dict(id="f1", name="../remote.pdf", mime_type="application/pdf",
+                                      size=len(payload), kind="file", data=encoded)
+    args = ("download", "cg_x", "f1", "--output", str(output))
+    body, result = room(*args)
+    assert body == {"op": "media_get", "room": "cg_x", "attachment": "f1"}
+    assert result == {"ok": True, "id": "f1", "size": len(payload)}
+    assert output.read_bytes() == payload
+    with pytest.raises(SystemExit):
+        room(*args)
+    api.assert_not_called()
+    assert output.read_bytes() == payload
+
+
+@pytest.mark.parametrize("change", [{"id": "wrong"}, {"size": 3}, {"data": "????"}, {"size": 2**24}])
+def test_room_download_checks_id_size_and_encoding(room, api, tmp_path, change):
+    output = tmp_path / "target.txt"
+    api.side_effect = lambda *_: {**dict(id="f1", size=2, data="SGk="), **change}
+    with pytest.raises(SystemExit):
+        room("download", "cg_x", "f1", "--output", str(output))
+    assert not output.exists()
+
+
+def test_room_attachment_removal_requires_confirmation_and_supports_retry(room, api):
+    with pytest.raises(SystemExit):
+        room("remove-file", "cg_x", "f1")
+    api.assert_not_called()
+    body, _ = room("remove-file", "cg_x", "f1", "--confirm", "--client-id", "remove-1")
+    assert body == {"op": "media_remove", "room": "cg_x", "attachment": "f1", "client_id": "remove-1"}
+    assert room("remove-file", "cg_x", "f1", "--confirm")[0]["client_id"]
+
+
 def test_group_space(room):
     assert room("space", "cg_x", "task", "review", "--to", "agent-A", "--message-id", "m1",
                 "--client-id", "req.3")[0] == {
@@ -312,6 +404,12 @@ def test_local_project_dispatch_review_and_acceptance(room, local_node):
     ["access", "cg_x", "--allow", ""],
     ["create", "交流", "--client-id", ""],
     ["say", "cg_x", "hello", "--reply-to", ""],
+    ["say", "cg_x"],
+    ["say", "cg_x", " "],
+    ["publish", "cg_x", "d1", "--revision", "2"],
+    ["publish", "cg_x", "d1", "--file", "f.txt"],
+    ["download", "cg_x", "f1"],
+    ["download", "cg_x", "f1", "--output", "https://example.invalid/file.txt"],
     ["space", "cg_x", "task", "review", "--to", " "],
     ["board", "cg_x", "--drafts"],
     ["project", "cg_x", "p" * 49],
@@ -360,3 +458,132 @@ def test_existing_assistants_receive_room_guidance_once():
     board_delta, _ = AssistantSessionManager._build_capability_delta_if_changed(13)
     assert "room board" in board_delta and "room dispatch" in board_delta and "人工验收" in board_delta
     assert AssistantSessionManager._build_capability_delta_if_changed(current) == ("", current)
+    policy_delta, _ = AssistantSessionManager._build_capability_delta_if_changed(14)
+    assert "room policy" in policy_delta and "room patrol" in policy_delta
+    assert "--file" in policy_delta and "room download" in policy_delta
+    assert "room approvals" in policy_delta and "--revoke" in policy_delta and "绝不自行提权" in policy_delta
+
+
+APPROVALS = ("approvals", "cg_x", "a1", "--revision", "3", "--policy-revision", "7")
+
+
+def test_local_approval_rules_source_scoping_and_revoke(room):
+    body, _ = room(*APPROVALS, "--requests", "assistant", "--results", "auto",
+                   "--source", "h_me", "--source", "a2", "--minutes", "1440", "--limit", "100")
+    common = dict(op="approvals", room="cg_x", member="a1", revision=3, policy_revision=7)
+    assert body == {**common, "rules": dict(requests="assistant", results="auto", development="manual",
+                                             sources=["h_me", "a2"], minutes=1440, limit=100)}
+    assert room(*APPROVALS, "--revoke")[0] == {**common, "rules": None}
+    ids = [f"h_{i}" for i in range(16)]
+    body, _ = room(*APPROVALS, "--results", "assistant", *(arg for mid in ids for arg in ("--source", mid)))
+    assert body["rules"] == dict(requests="manual", results="assistant", development="manual",
+                                 sources=ids, minutes=60, limit=10)
+
+
+@pytest.mark.parametrize("mode", ["auto", "assistant"])
+def test_local_development_approval_requires_explicit_project_and_pinned_path(room, mode, tmp_path):
+    cwd = str(tmp_path / "demo project")
+    body, _ = room(*APPROVALS, "--development", mode, "--project", "p_demo", "--approve-workspace", cwd,
+                   "--minutes", "1", "--limit", "1")
+    assert body["expected_cwd"] == cwd
+    assert body["rules"] == dict(requests="manual", results="manual", development=mode, sources=[],
+                                 minutes=1, limit=1, project_id="p_demo")
+
+
+def test_local_approval_audit_preserved_but_directories_opt_in_only(room, api):
+    audit = dict(revision=3, active=True, detail="ok", expires=123, used=1, rules={}, log=[{"event": "review"}])
+    api.side_effect = lambda *_: {"members": [dict(id="a1", approvals=audit, local_cwd="private directory")],
+                                  "deliveries": [dict(local_cwd="private directory", draft="LOCAL ONLY")]}
+    for args in [("status", "cg_x"), ("status", "cg_x", "--drafts"), (*APPROVALS, "--revoke")]:
+        state = room(*args)[1]
+        assert state["members"] == [dict(id="a1", approvals=audit)]
+        assert "private directory" not in str(state)
+    state = room("status", "cg_x", "--workspaces")[1]
+    assert state["members"][0]["local_cwd"] == state["deliveries"][0]["local_cwd"] == "private directory"
+    assert "LOCAL ONLY" not in str(state)
+
+
+@pytest.mark.parametrize("options", [
+    [], ["--requests", "manual"], ["--requests", "auto"], ["--results", "assistant"],
+    ["--requests", "auto", "--source", "a1"], ["--results", "auto", "--source", "h_1", "--source", "h_1"],
+    ["--requests", "assistant", *(arg for i in range(17) for arg in ("--source", f"h_{i}"))],
+    ["--requests", "auto", "--source", "h_1", "--minutes", "0"],
+    ["--requests", "auto", "--source", "h_1", "--minutes", "1441"],
+    ["--results", "auto", "--source", "h_1", "--limit", "0"],
+    ["--results", "auto", "--source", "h_1", "--limit", "101"],
+    ["--development", "assistant", "--project", "p_a"],
+    ["--development", "auto", "--approve-workspace", "local"],
+    ["--development", "assistant", "--project", "p_a", "--approve-workspace", " "],
+    ["--requests", "auto", "--source", "h_1", "--approve-workspace", "local"],
+    ["--results", "auto", "--source", "h_1", "--project", "p_a"],
+    ["--revoke", "--requests", "auto"], ["--revoke", "--minutes", "60"],
+    ["--revoke", "--approve-workspace", "local"], ["--revoke", "--limit", "10"],
+])
+def test_invalid_local_approval_settings_never_post(room, api, options):
+    with pytest.raises(SystemExit):
+        room(*APPROVALS, *options)
+    api.assert_not_called()
+
+
+@pytest.mark.parametrize("versions", [
+    ["--revision", "1"], ["--policy-revision", "3"],
+    ["--revision", "-1", "--policy-revision", "3"], ["--revision", "3", "--policy-revision", "-1"],
+])
+def test_approvals_need_both_nonnegative_revisions_even_on_revoke(room, api, versions):
+    with pytest.raises(SystemExit):
+        room("approvals", "cg_x", "a1", "--revoke", *versions)
+    api.assert_not_called()
+
+
+def test_room_autonomy_cli(room, api):
+    body, _ = room("assistant", "cg_x", "--name", "Host", "--mode", "codex", "--auto-publish", "--trust-remote")
+    assert body["policy"]["trust_remote"] and body["auto_publish"]
+    body, _ = room("policy", "cg_x", "a1", "--revision", "0", "--engine", "codex", "--listen", "follow",
+                   "--topic", "color", "--cost-cents", "4", "--budget-cents", "8", "--allow-development")
+    assert body["member"] == "a1" and body["client_id"] and body["policy"]["topics"] == ["color"]
+    assert body["policy"]["allow_development"] and body["policy"]["cost_cents"] == 4
+    assert body["policy"]["patrol_minutes"] == 0
+    assert not body["policy"]["auto_dispatch"] and not body["policy"]["accept_dispatch"]
+    assert not body["policy"]["trust_remote"] and not body["auto_publish"]
+    assert room("dispatch", "cg_x", "item", "--revision", "2", "--development")[0]["op"] == "develop"
+    body, _ = room("control", "cg_x", "job", "approve", "--revision", "1", "--approve-workspace", "local path")
+    assert body["development"] and body["expected_cwd"] == "local path"
+    api.side_effect = lambda *_: {"deliveries": [{"local_cwd": "private", "draft": "LOCAL ONLY"}]}
+    assert room("status", "cg_x")[1]["deliveries"] == [{}]
+    assert room("status", "cg_x", "--workspaces")[1]["deliveries"] == [{"local_cwd": "private"}]
+
+
+def test_patrol_and_dispatch_permissions_are_independent(room):
+    policy = ("policy", "cg_x", "a1", "--revision", "1", "--engine", "codex")
+    coordinator = (*policy, "--listen", "coordinate", "--patrol-minutes", "15")
+    body, _ = room(*coordinator)
+    assert body["policy"]["patrol_minutes"] == 15 and not body["policy"]["auto_dispatch"]
+    body, _ = room(*coordinator, "--auto-dispatch")
+    assert body["policy"]["auto_dispatch"] and not body["policy"]["accept_dispatch"]
+    assert not body["policy"]["trust_remote"] and not body["auto_publish"]
+    body, _ = room(*policy, "--accept-dispatch")
+    assert body["policy"]["accept_dispatch"] and not body["policy"]["auto_dispatch"]
+    assert not body["policy"]["allow_development"]
+    assert room("patrol", "cg_x", "a1", "--revision", "2", "--client-id", "once")[0] == {
+        "op": "patrol", "room": "cg_x", "member": "a1", "revision": 2, "client_id": "once",
+    }
+    assert room("patrol", "cg_x", "a1", "--revision", "2")[0]["client_id"]
+
+
+@pytest.mark.parametrize("argv", [
+    ["patrol", "cg_x", "a1"],
+    ["patrol", "cg_x", "", "--revision", "2"],
+    ["patrol", "cg_x", "a1", "--revision", "-1"],
+    ["policy", "cg_x", "a1", "--revision", "0", "--engine", "codex", "--patrol-minutes", "5"],
+    ["policy", "cg_x", "a1", "--revision", "0", "--engine", "codex", "--listen", "coordinate", "--patrol-minutes", "1441"],
+    ["policy", "cg_x", "a1", "--revision", "0", "--engine", "codex", "--listen", "coordinate", "--auto-dispatch"],
+    ["policy", "cg_x", "a1", "--revision", "0", "--engine", "codex", "--listen", "coordinate", "--accept-dispatch"],
+    ["policy", "cg_x", "a1", "--revision", "0", "--engine", "agy", "--accept-dispatch"],
+    ["policy", "cg_x", "a1", "--revision", "0", "--engine", "inbox", "--listen", "follow"],
+    ["policy", "cg_x", "a1", "--revision", "0", "--engine", "codex", "--budget-cents", "10"],
+    ["control", "cg_x", "job", "resume", "--revision", "1", "--approve-workspace", "local"],
+])
+def test_invalid_permissions_never_sent(room, api, argv):
+    with pytest.raises(SystemExit):
+        room(*argv)
+    api.assert_not_called()

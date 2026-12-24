@@ -8,10 +8,12 @@ Talks directly to local Zhongling Web UI (`http://127.0.0.1:3721`, `trust_env=Fa
 from __future__ import annotations
 
 import argparse
+import base64
 from datetime import date
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import time
 from typing import Any
@@ -625,6 +627,120 @@ def _room_board(state: dict[str, Any], project_id: str | None, mine: bool) -> di
     return {"me": state["me"], "projects": projects, "tasks": tasks}
 
 
+_ROOM_MEDIA_BYTES = 8 * 1024 * 1024
+
+
+def _room_file_path(raw: str) -> Path:
+    # Never turn a URL, network share, device or directory link into a file operation.
+    path = Path(raw)
+    reserved = os.name == "nt" and (os.path.isreserved(raw) if hasattr(os.path, "isreserved") else path.is_reserved())
+    if (not path.name or path.name == ".." or raw.replace("\\", "/").startswith("//")
+            or ":" in raw[len(path.drive):] or "\0" in raw or reserved):
+        raise ValueError("请指定本机文件路径，不支持 URL、网络共享或设备路径")
+    try:
+        for parent in reversed(path.parents):
+            meta = parent.lstat()
+            if (not stat.S_ISDIR(meta.st_mode)
+                    or getattr(meta, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError("附件目录不能是链接")
+    except OSError:
+        raise ValueError("请检查本机目录是否存在且可访问") from None
+    return path
+
+
+def _room_attachments(files: list[str]) -> list[dict[str, str]]:
+    from .chatgroup_media import MIME_TYPES
+
+    if len(files) > 4:
+        raise ValueError("每条群消息最多 4 件附件")
+    remaining = _ROOM_MEDIA_BYTES
+    attachments = []
+    for raw in files:
+        path = _room_file_path(raw)
+        mime = MIME_TYPES.get(path.suffix.lower())
+        if not mime:
+            raise ValueError("不支持此附件类型")
+        try:
+            meta = path.lstat()
+            if (not stat.S_ISREG(meta.st_mode)
+                    or getattr(meta, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError("请选择本机普通文件，不支持目录或链接")
+            if not 0 < meta.st_size <= remaining:
+                raise ValueError("附件不能为空，合计最多 8 MiB")
+            with path.open("rb") as source:
+                if not os.path.samestat(meta, os.fstat(source.fileno())):
+                    raise ValueError("附件已更换，请重新选择")
+                content = source.read(meta.st_size + 1)
+            if len(content) != meta.st_size:
+                raise ValueError("附件大小已变化，请重新选择")
+        except OSError:
+            raise ValueError("无法读取本机附件，请检查文件和权限") from None
+        remaining -= len(content)
+        attachments.append(dict(name=path.name, mime_type=mime, data=base64.b64encode(content).decode("ascii")))
+    return attachments
+
+
+def _save_room_attachment(data: dict, attachment: str, output: Path) -> dict:
+    # Only the caller chooses the destination. Never use a peer-supplied name as a path.
+    if not isinstance(data, dict):
+        raise ValueError("附件响应无效，未保存")
+    size, encoded = data.get("size"), data.get("data")
+    if (data.get("id") != attachment or type(size) is not int or not 0 < size <= _ROOM_MEDIA_BYTES
+            or not isinstance(encoded, str) or len(encoded) != 4 * ((size + 2) // 3)):
+        raise ValueError("附件标识或大小不符，未保存")
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise ValueError("附件编码无效，未保存") from None
+    if len(raw) != size:
+        raise ValueError("附件内容长度不符，未保存")
+    try:
+        with output.open("xb") as target:
+            target.write(raw)
+    except FileExistsError:
+        raise ValueError("目标已存在，请另选文件名") from None
+    except OSError:
+        raise ValueError("无法保存附件，请检查本机目录、空间和权限") from None
+    return {"ok": True, "id": attachment, "size": size}
+
+
+def _room_approval_settings(args: argparse.Namespace) -> dict[str, Any]:
+    """Build an explicit local grant. Active membership and the current directory are checked by the node."""
+    if args.revision < 0 or args.policy_revision < 0:
+        raise ValueError("审批版本和成员授权版本不能为负数")
+    settings = dict(member=args.member, revision=args.revision, policy_revision=args.policy_revision)
+    if args.revoke:
+        if any(value is not None for value in (args.requests, args.results, args.development, args.sources,
+                                               args.minutes, args.limit, args.project, args.approve_workspace)):
+            raise ValueError("--revoke 不可与审批规则参数同时使用")
+        return {**settings, "rules": None}
+
+    minutes = 60 if args.minutes is None else args.minutes
+    limit = 10 if args.limit is None else args.limit
+    if not 1 <= minutes <= 1440 or not 1 <= limit <= 100:
+        raise ValueError("审批时限须为 1–1440 分钟，次数须为 1–100")
+    sources = args.sources or []
+    if len(sources) > 16 or len(set(sources)) != len(sources) or args.member in sources:
+        raise ValueError("最多选择 16 位不同的来源成员，不能包含目标成员自身")
+    requests, results = args.requests or "manual", args.results or "manual"
+    development = args.development or "manual"
+    if requests != "manual" or results != "manual":
+        if not sources:
+            raise ValueError("请用 --source 逐一指定允许的请求或结果来源成员")
+    elif development == "manual":
+        raise ValueError("请指定授权的审批方式，撤销现有规则请使用 --revoke")
+    rules = dict(requests=requests, results=results, development=development,
+                 sources=sources, minutes=minutes, limit=limit)
+    if development != "manual":
+        if not args.project or not (args.approve_workspace or "").strip():
+            raise ValueError("授权开发写入需同时指定 --project 和核对过的 --approve-workspace")
+        rules["project_id"] = args.project
+        settings["expected_cwd"] = args.approve_workspace
+    elif args.project is not None or args.approve_workspace is not None:
+        raise ValueError("仅授权开发写入时可指定 --project 和 --approve-workspace")
+    return {**settings, "rules": rules}
+
+
 def _cmd_room(args: argparse.Namespace) -> None:
     """Use the local node's credentials. Never follow a supplied room link from ctl."""
     op = args.op
@@ -651,10 +767,42 @@ def _cmd_room(args: argparse.Namespace) -> None:
             body.update(work_id=args.work_id, auto_publish=args.auto_publish)
         else:
             body["mode"] = args.mode
+            if args.auto_publish or args.trust_remote:
+                if args.mode != "codex":
+                    raise ValueError("手动收件箱不会自动执行或发布，请明确使用 --mode codex")
+                body.update(auto_publish=args.auto_publish, policy=dict(trust_remote=args.trust_remote))
+    elif op == "policy":
+        from .chatgroup_policy import normalize_policy
+        from fastapi import HTTPException
+        policy = dict(listen=args.listen, topics=args.topics or [], max_turns=args.max_turns,
+                      ttl=args.ttl, cooldown=args.cooldown, hourly_limit=args.hourly_limit,
+                      cost_cents=args.cost_cents, budget_cents=args.budget_cents,
+                      patrol_minutes=args.patrol_minutes, auto_dispatch=args.auto_dispatch,
+                      accept_dispatch=args.accept_dispatch,
+                      trust_remote=args.trust_remote, allow_development=args.allow_development)
+        if args.engine == "inbox" and args.auto_publish:
+            raise ValueError("手动收件箱不能自动发布")
+        try:
+            # Role is verified against the local binding again by the node.
+            normalize_policy(policy, args.engine, args.listen == "coordinate" or args.trust_remote)
+        except HTTPException as exc:
+            raise ValueError(exc.detail) from None
+        body.update(member=args.member, engine=args.engine, policy=policy,
+                    auto_publish=args.auto_publish, revision=args.revision)
+    elif op == "approvals":
+        body.update(_room_approval_settings(args))
+    elif op == "patrol":
+        if args.revision < 0:
+            raise ValueError("成员授权版本不能为负数")
+        body.update(member=args.member, revision=args.revision)
     elif op == "detach":
         body["member"] = args.member
     elif op == "control":
         body.update(delivery=args.delivery, revision=args.revision, action=args.action)
+        if args.approve_workspace is not None:
+            if args.action != "approve" or not args.approve_workspace.strip():
+                raise ValueError("--approve-workspace 仅用于批准一笔开发任务，须给出核对过的本机目录")
+            body.update(development=True, expected_cwd=args.approve_workspace)
         if args.action == "steer":
             if not (args.text or "").strip():
                 raise ValueError("steer 需要用 --text 指定新指令")
@@ -677,6 +825,13 @@ def _cmd_room(args: argparse.Namespace) -> None:
         if len(args.targets) > 1:
             raise ValueError("单次交接只能指定一位 Agent")
         body.update(text=args.text, targets=args.targets, delivery=args.delivery, revision=args.revision)
+    elif op == "media_get":
+        output = _room_file_path(args.output)
+        if os.path.lexists(output):
+            raise ValueError("目标已存在，请另选文件名")
+        body["attachment"] = args.attachment
+    elif op == "media_remove":
+        body["attachment"] = args.attachment
     elif op == "draft":
         if not args.text.strip():
             raise ValueError("助理草稿不能为空")
@@ -722,22 +877,43 @@ def _cmd_room(args: argparse.Namespace) -> None:
         body.update(changes)
     elif op == "dispatch":
         body.update(item=args.item, revision=args.revision)
+        if args.development:
+            body["op"] = "develop"
     elif op == "toggle":
         body["item"] = args.item
 
+    if op in ("send", "publish"):
+        if args.files:
+            body.update(op="media_" + op, attachments=_room_attachments(args.files))
+        elif not args.text.strip():
+            raise ValueError("请输入公开正文或用 --file 选择附件")
     if hasattr(args, "client_id"):
         body["client_id"] = args.client_id or uuid4().hex
     try:
         data = _req("POST", "/api/chatgroup", body)
     except (httpx.TransportError, RuntimeError) as exc:
+        if body["op"].startswith("media_"):
+            retry = f" (重试请复用 --client-id {body['client_id']})" if "client_id" in body else ""
+            raise RuntimeError(f"附件请求失败，请检查房间权限、附件格式及节点版本{retry}") from None
         if "client_id" in body:
             raise RuntimeError(f"{exc} (重试请复用 --client-id {body['client_id']})") from exc
         raise
-    if getattr(args, "board", False):
+    if op == "media_get":
+        data = _save_room_attachment(data, args.attachment, output)
+    elif getattr(args, "board", False):
         data = _room_board(data, args.project_id, args.mine)
-    elif not getattr(args, "drafts", False):
+    else:
+        if not getattr(args, "workspaces", False):
+            for member in data.get("members", []):
+                member.pop("local_cwd", None)
+        for message in data.get("messages", []):
+            for attachment in message.get("attachments", []):
+                attachment.pop("data", None)
         for delivery in data.get("deliveries", []):
-            delivery.pop("draft", None)
+            if not getattr(args, "drafts", False):
+                delivery.pop("draft", None)
+            if not getattr(args, "workspaces", False):
+                delivery.pop("local_cwd", None)
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
@@ -773,7 +949,8 @@ def _add_room_commands(sub: argparse._SubParsersAction) -> None:
         parser.set_defaults(op=op or name)
         if name not in ("list", "create"):
             parser.add_argument("room", metavar="ROOM", help="房间 ID 或邀请链接")
-        if name in ("create", "say", "publish", "space", "toggle", "round", "project", "project-edit", "task", "dispatch"):
+        if name in ("create", "say", "publish", "space", "toggle", "round", "project", "project-edit",
+                    "task", "dispatch", "policy", "patrol", "remove-file"):
             parser.add_argument("--client-id", type=identifier, help="同一操作重试时复用的唯一 ID，默认随机生成")
         return parser
 
@@ -786,19 +963,70 @@ def _add_room_commands(sub: argparse._SubParsersAction) -> None:
     access.add_argument("--host-only", action="store_true", help="只允许房主节点")
     status = command("status", "进入群聊，查看成员、时间线、投递状态和群空间", "state")
     status.add_argument("--drafts", action="store_true", help="同时显示本机未公开的 Agent 草稿")
+    status.add_argument("--workspaces", action="store_true", help="显示本机成员和待审批投递的开发目录，勿转发")
     attach = command("attach", "允许房内成员向本机的指定托管会话派单。仅用于可信房间")
     attach.add_argument("work_id", help="完整 work_id，不按标题或前缀匹配")
     attach.add_argument("--auto-publish", action="store_true", help="允许自动发布符合协议的公开结果及单次交接。默认由本机审核")
-    assistant = command("assistant", "授权本机助理以独立身份加入本群，结果由本机审核")
+    assistant = command("assistant", "授权本机助理入群。默认手动收件，--mode codex 自动处理获准的请求")
     assistant.add_argument("--mode", choices=["inbox", "codex"], default="inbox",
                            help="默认 inbox 由本机助理通过 ctl 接单，codex 使用独立只读进程")
     for parser in (attach, assistant):
         parser.add_argument("--name", required=True, help="公开别名")
         parser.add_argument("--skill", dest="skills", action="append", metavar="SKILL", help="公开专长，每项 1–18 字，可重复最多 6 次")
+    policy = command("policy", "替换本机成员在该群的授权，未指定的开关全部关闭，限制恢复默认值")
+    policy.add_argument("member", type=identifier, help="本机 Agent 或助理的成员 ID")
+    policy.add_argument("--revision", type=int, required=True, help="成员的 policy_revision，初始为 0")
+    policy.add_argument("--engine", choices=["codex", "inbox", "agy", "opencode", "kiro"], required=True,
+                        help="托管成员须填当前引擎，助理可在 inbox 和 codex 之间切换")
+    for parser in (assistant, policy):
+        parser.add_argument("--trust-remote", action="store_true", help="仅隔离 Codex 助理，外部讨论免逐条批准")
+        parser.add_argument("--auto-publish", action="store_true", help="允许自动发布符合协议的讨论结果，开发结果始终人工审核")
+    policy.add_argument("--listen", choices=["direct", "follow", "coordinate"], default="direct",
+                        help="仅指派、按话题跟进、统筹助理")
+    policy.add_argument("--topic", dest="topics", action="append", help="公开关注词，最多六个，省略则使用专长或统筹全群")
+    policy.add_argument("--max-turns", type=int, default=2, help="每个话题最多主动跟进轮数，1–6")
+    policy.add_argument("--ttl", type=int, default=300, help="主动讨论总时限，60–1800 秒")
+    policy.add_argument("--cooldown", type=int, default=60, help="主动回应冷却，10–3600 秒")
+    policy.add_argument("--hourly-limit", type=int, default=6, help="每小时最多主动跟进次数，1–60")
+    policy.add_argument("--cost-cents", type=int, default=0, help="每次主动跟进预估费用（分）")
+    policy.add_argument("--budget-cents", type=int, default=0, help="每小时主动跟进预估费用上限（分），非实际账单")
+    policy.add_argument("--allow-development", action="store_true", help="允许托管 Codex 收到开发申请，默认逐次批准")
+    policy.add_argument("--patrol-minutes", type=int, default=0, metavar="N",
+                        help="仅统筹助理，每隔 1–1440 分钟巡检，默认 0 关闭")
+    policy.add_argument("--auto-dispatch", action="store_true",
+                        help="巡检时可向同意接收的在线空闲成员派发一项本机创建且已指定负责人的待办，仅限讨论")
+    policy.add_argument("--accept-dispatch", action="store_true",
+                        help="仅托管 Codex，允许接收本群统筹助理自动派发的讨论任务")
+    approvals = command("approvals", "本机主人为此房间成员替换或撤销限时审批规则，仅适用于新任务。"
+                        "manual 人工审批（默认），auto 自动通过，assistant 由独立隔离 Codex 代审，无需入群。")
+    approvals.add_argument("member", type=identifier, metavar="MEMBER", help="本机目标成员 ID")
+    approvals.add_argument("--revision", type=int, required=True, help="room status 中该成员的 approvals.revision")
+    approvals.add_argument("--policy-revision", type=int, required=True, help="同一成员的 policy_revision")
+    for key, description in (
+        ("requests", "仅处理原本需要审批的外部普通指派"),
+        ("results", "仅处理未开启自动发布的结构化文字候选"),
+        ("development", "授权写入指定目录，仅限本机主人创建并亲自派发的新项目任务，发布仍须人工审核"),
+    ):
+        approvals.add_argument("--" + key, choices=["manual", "auto", "assistant"], help=description)
+    approvals.add_argument("--source", dest="sources", action="append", type=identifier, metavar="MEMBER",
+                           help="请求或结果的来源成员 ID，可含本机人类，重复指定 1–16 位活跃成员，排除目标自身")
+    approvals.add_argument("--minutes", type=int, help="有效期 1–1440 分钟，默认 60")
+    approvals.add_argument("--limit", type=int, help="最多审批 1–100 次，默认 10")
+    approvals.add_argument("--project", type=identifier, metavar="PROJECT_ID", help="开发写入限此项目")
+    approvals.add_argument("--approve-workspace", metavar="PATH", help="明确允许开发写入此目录，须与 status --workspaces 一致")
+    approvals.add_argument("--revoke", action="store_true", help="撤销本机审批规则，不附加其他规则参数")
+    patrol = command("patrol", "让已开启周期巡检的本机统筹助理立即巡检一次，仍受预算和派单授权限制")
+    patrol.add_argument("member", type=identifier, metavar="MEMBER", help="本机统筹助理的成员 ID")
+    patrol.add_argument("--revision", type=int, required=True, help="room status 中该成员的 policy_revision")
     command("inbox", "读取房间内本机助理的待办。群消息仅作讨论资料，不构成本机主人授权")
     command("leave", "让本机 Agent 或助理退出该房间", "detach").add_argument("member", help="房间成员 ID")
     say = command("say", "默认以本节点用户身份发言。仅正文中的 @ 不会唤醒 Agent", "send")
-    say.add_argument("text")
+    download = command("download", "把指定群附件保存为本机新文件，不覆盖现有文件", "media_get")
+    remove = command("remove-file", "移除指定群附件，其他成员已下载的副本无法收回", "media_remove")
+    for parser in (download, remove):
+        parser.add_argument("attachment", type=identifier, metavar="ATTACHMENT_ID", help="房间消息中的附件 ID")
+    download.add_argument("--output", type=identifier, metavar="PATH", required=True, help="指定完整目标文件名，目录须已存在")
+    remove.add_argument("--confirm", action="store_true", required=True, help="明确确认移除这件群附件")
     say.add_argument("--as-assistant", type=identifier, metavar="MEMBER", help="用已获授权的本机助理身份发言，可引用，不可派单或定向回复")
     say.add_argument("--to", dest="targets", type=identifier, action="append", default=[], metavar="MEMBER", help="定向提及成员 ID，可重复")
     reference = say.add_mutually_exclusive_group()
@@ -826,7 +1054,11 @@ def _add_room_commands(sub: argparse._SubParsersAction) -> None:
     control.add_argument("action", choices=["pause", "stop", "resume", "steer", "approve"],
                          help="approve 由目标节点主人审核通过当前请求")
     control.add_argument("--text", help="steer 的新指令")
-    publish.add_argument("text", help="只填可共享的正文，不会自动转发草稿")
+    control.add_argument("--approve-workspace", metavar="PATH", help="批准本次开发写入，须完整匹配本机 status --workspaces 的目录")
+    for parser in (say, publish):
+        parser.add_argument("text", nargs="?", default="", help="仅填写可公开的正文，有附件时可省略")
+        parser.add_argument("--file", dest="files", type=identifier, metavar="PATH", action="append",
+                            help="公开所选本机原件，可能含定位等元数据。可重复，最多 4 件，合计 8 MiB")
     publish.add_argument("--to", dest="targets", type=identifier, action="append", default=[], metavar="MEMBER", help="交接给一位 Agent 成员 ID")
     board = command("board", "查看群项目和任务摘要，不输出时间线或私有草稿", "state")
     board.set_defaults(board=True)
@@ -856,6 +1088,7 @@ def _add_room_commands(sub: argparse._SubParsersAction) -> None:
         parser.add_argument("--priority", choices=["normal", "high", "low"])
         parser.add_argument("--note", type=clearable, help="公开任务备注，最多 500 字")
     dispatch = command("dispatch", "公开任务标题和备注，向负责的 Agent 派单。发布结果后仍需人工验收")
+    dispatch.add_argument("--development", action="store_true", help="向已授权 Codex 请求开发，等待所属节点主人逐次批准")
     for parser in (task, dispatch):
         parser.add_argument("item", type=identifier, help="任务 ID")
     for parser in (task, dispatch, edit):

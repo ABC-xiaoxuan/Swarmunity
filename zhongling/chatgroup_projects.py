@@ -155,7 +155,7 @@ class ProjectBoard:
         _entry(item, self.room.me, self.room.now, "created")
         self.tasks[item["id"]] = item
 
-    def change_task(self, op, body):
+    def change_task(self, op, body, *, coordinator=None):
         item = self.tasks.get(field(body.get("item"), 48, "任务 ID"))
         require(item, "找不到本群任务", 404 if op == "toggle" else 409)
         # Old clients may still send an idempotent toggle without a revision.
@@ -170,29 +170,46 @@ class ProjectBoard:
             require(not item["execution"] or item["execution"]["state"] in TERMINAL,
                     "任务正在执行，请先在讨论中控制该投递", 409)
             require(claiming, "仅房主、项目或任务创建者及负责节点可修改", 403)
+        was_blocked = item["status"] == "blocked"
         if op == "dispatch":
             require(view["can_dispatch"], "请选择有效的 Agent，且任务尚未完成或待验收", 409)
-            self._dispatch(item)
+            development = body.get("development", False)
+            require(type(development) is bool, "开发标志须为布尔值")
+            if development:
+                target = self.room.member(item["target"])
+                require(target["engine"] == "codex" and target.get("role") != "assistant" and
+                        target.get("policy", {}).get("allow_development"), "负责人未开放开发申请", 403)
+            self._dispatch(item, development, coordinator)
         elif op == "toggle":
             item["status"] = "todo" if item["done"] else "done"
         else:
             require(edits, "请选择要修改的任务字段")
             self._set_fields(item, body)
-        _entry(item, self.room.me, self.room.now, "claim" if claiming else op)
+        actor = coordinator["id"] if coordinator else self.room.me
+        _entry(item, actor, self.room.now, "claim" if claiming else op)
+        if not was_blocked and item["status"] == "blocked":
+            self.room.discussion.task_event(item)
 
-    def _dispatch(self, item):
+    def _dispatch(self, item, development, coordinator):
         project = self.by_id.get(item["project_id"], {})
         text = item["text"] + ("\n\n进展说明\n" + item["note"] if item["note"] else "")
         # Reuse normal delivery checks, ACL, approval, queue, expiry and steering.
-        self.room.post(dict(text=text, targets=[item["target"]], quote=item["message_id"]), result=False)
+        self.room.post(dict(text=text, targets=[item["target"]], quote=item["message_id"]),
+                       result=False, coordinator=coordinator)
         d = self.room.room["deliveries"][-1]
         d["task_id"] = item["id"]
         d["instruction"] = item["text"]
         d["task_brief"] = dict(project=project.get("name", ""), goal=project.get("goal", ""),
                                priority=item["priority"], due=item["due"], note=item["note"])
+        if development:
+            d["development"] = True
+            self.room.enqueue(d)
         item["status"] = "doing"
         item["execution"] = dict(delivery=d["id"], message_id=d["message_id"], result_id="",
-                                 state=d["state"], detail=d["detail"])
+                                 state=d["state"], detail=d["detail"], development=development)
+        if coordinator:
+            d.update(dispatched_by=coordinator["id"], expires=self.room.now + coordinator["policy"]["ttl"])
+            item["execution"]["dispatched_by"] = coordinator["id"]
 
     def reconcile(self):
         """Close a dispatch exactly once, including when a member is revoked or a turn expires."""

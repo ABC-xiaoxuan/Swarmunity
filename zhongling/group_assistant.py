@@ -1,14 +1,15 @@
-"""A local, text-only draft seat for chatgroups, independent of the private assistant.
+"""A local draft seat for chatgroups, independent of the private assistant.
 
 Use a fresh Codex exec like agentic._run_codex_structured. Never resume a thread,
 pass the owner's bootstrap/persona or reuse the assistant's auto-approving client.
-Read-only Codex is not a filesystem isolation boundary. The node must require
-explicit authorization for external work and human review before publication.
+Read-only Codex is not a filesystem isolation boundary. External work and
+automatic publication require independent grants from the local node owner.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,7 @@ import tempfile
 import psutil
 
 from .codex_backend import resolve_codex_runtime
+from .config import image_ext_for_mime
 from .group_turns import GroupTurn, GroupTurnRequest
 
 
@@ -58,7 +60,7 @@ def _executable() -> list[str] | None:
     return None
 
 
-def _spawn(cwd: Path, output: Path, executable: list[str], model: str):
+def _spawn(cwd: Path, output: Path, executable: list[str], model: str, images: list[dict[str, str]]):
     cmd = [*executable, "-a", "never", "--disable", "shell_tool", "--disable", "unified_exec"]
     for setting in _CONFIG:
         cmd.extend(["-c", setting])
@@ -66,6 +68,12 @@ def _spawn(cwd: Path, output: Path, executable: list[str], model: str):
                 "--output-last-message", str(output)])
     if model:
         cmd.extend(["--model", model])
+    # Treat names as display metadata only. The temp directory belongs to
+    # this attempt and is removed on completion, cancellation or spawn error.
+    for index, image in enumerate(images, 1):
+        path = output.parent / f"input-{index}{image_ext_for_mime(image['mime_type'])}"
+        path.write_bytes(base64.b64decode(image["data"], validate=True))
+        cmd.extend(["--image", str(path)])
     cmd.append("-")
     return subprocess.Popen(
         cmd, cwd=str(cwd), env={k: v for k, v in os.environ.items() if k.upper() in _RUNTIME_ENV},
@@ -120,6 +128,13 @@ class GroupAssistant:
     def available(self) -> bool:
         return self._settings() is not None
 
+    def failure_code(self, work_id: str, turn_key: str) -> str:
+        # Keep process diagnostics out of turn snapshots and room data.
+        turn = self._turns.get((work_id, turn_key))
+        if turn is None:
+            return "unavailable" if not self.available else "unknown"
+        return getattr(turn, "failure_code", "failed")
+
     async def turn(self, cmd: dict) -> dict:
         req = GroupTurnRequest(**cmd)
         key = (req.work_id, req.turn_key)
@@ -136,7 +151,7 @@ class GroupAssistant:
             self._turns[key] = turn
             if len(self._turns) > 128:
                 del self._turns[next(iter(self._turns))]
-            self._task = asyncio.create_task(self._run(turn, req.prompt, *settings))
+            self._task = asyncio.create_task(self._run(turn, req.prompt, *settings, req.images))
         if req.op == "cancel":
             await self._cancel(turn)
         if req.op == "steer":
@@ -153,7 +168,7 @@ class GroupAssistant:
                 await asyncio.to_thread(_terminate, proc)
             await asyncio.shield(task)
 
-    async def _run(self, turn, prompt, executable, model):
+    async def _run(self, turn, prompt, executable, model, images):
         try:
             if turn.state != "running":
                 return
@@ -161,15 +176,22 @@ class GroupAssistant:
             with tempfile.TemporaryDirectory(prefix="group-assistant-", dir=self._data) as tmp:
                 cwd, output = Path(tmp) / "empty", Path(tmp) / "draft.txt"
                 cwd.mkdir()
-                proc = self._proc = await asyncio.to_thread(_spawn, cwd, output, executable, model)
+                proc = self._proc = await asyncio.to_thread(_spawn, cwd, output, executable, model, images)
                 try:
                     if turn.state != "running":
                         return
                     _, err = await asyncio.to_thread(proc.communicate, prompt.encode("utf8"), timeout=180)
                     if proc.returncode:
-                        if any(s in err.lower() for s in (b"unexpected argument", b"unknown feature",
-                                                          b"unrecognized option")):
+                        error = (err or b"").lower()
+                        if any(s in error for s in (b"unexpected argument", b"unknown feature",
+                                                     b"unrecognized option")):
                             self._disabled = True
+                            turn.failure_code = "incompatible"
+                        elif any(s in error for s in (b"unauthorized", b"not logged in", b"codex login",
+                                                       b"authentication failed")):
+                            turn.failure_code = "login"
+                        elif b"rate limit" in error or b"quota" in error:
+                            turn.failure_code = "quota"
                         turn.finish("failed")
                     elif output.is_file() and output.stat().st_size <= 128000:
                         turn.finish("done", output.read_text(encoding="utf8"))
@@ -180,8 +202,10 @@ class GroupAssistant:
                         await asyncio.to_thread(_terminate, proc)
         except FileNotFoundError:
             self._disabled = True
+            turn.failure_code = "unavailable"
             turn.finish("failed")
         except subprocess.TimeoutExpired:
+            turn.failure_code = "timeout"
             turn.finish("unknown")
         except Exception:
             # Never surface local paths, provider diagnostics or tool output.
