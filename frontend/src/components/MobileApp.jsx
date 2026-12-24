@@ -1432,49 +1432,58 @@ export function MobileApp({
             className="m-inbox-row is-external-collab"
             onClick={() => onOpenChatgroupRoom?.(rm)}
           >
-            <div className="m-inbox-top">
-              <span className="m-inbox-title">👥 {rm.title || rm.token}</span>
+            <span className="m-dot st-running" />
+            <div className="m-inbox-body">
+              <div className="m-inbox-top">
+                <span className="m-inbox-title">{rm.title || rm.token}</span>
+              </div>
+              <div className="m-inbox-meta">
+                <span className="m-eng-tag collab">{tr("多人群聊", "Group Room")}</span>
+                <span className="m-proj-name">{tr(`房主：${rm.host_node_id}`, `Host: ${rm.host_node_id}`)}</span>
+              </div>
+              <div className="m-inbox-snippet">
+                {tr("多 Agent × 多人群聊室 · 点击直接进入房间", "Multi-Agent group room · Tap to enter")}
+              </div>
             </div>
-            <div className="m-inbox-meta">
-              <span className="m-eng-tag collab">{tr("多人群聊", "Group Room")}</span>
-              <span className="m-proj-name">{tr(`房主：${rm.host_node_id}`, `Host: ${rm.host_node_id}`)}</span>
-            </div>
-            <div className="m-inbox-snip">
-              {tr("多 Agent × 多人群聊室 · 点击直接进入房间", "Multi-Agent group room · Tap to enter")}
-            </div>
+            <span className="m-chev">›</span>
           </div>
         ))}
         {visibleExternalCollab.map((rm) => (
-              <div
-                key={`m-ext-collab-${rm.token}`}
-                className="m-inbox-row is-external-collab"
-                onClick={() => onOpenJoinedCollab?.(rm)}
-              >
-                <div className="m-inbox-top">
-                  <span className="m-inbox-title">👥 {rm.title || rm.token}</span>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onRemoveJoinedCollab?.(rm.token);
-                    }}
-                  >
-                    ✕
-                  </button>
-                </div>
-                <div className="m-inbox-meta">
-                  <span className="m-eng-tag collab">{tr("外部协作", "External Collab")}</span>
-                  <span className="m-proj-name">{tr(`房主：${rm.host_node_id}`, `Host: ${rm.host_node_id}`)}</span>
-                  <span className="m-state-txt">
-                    · {!rm.active ? tr("已结束", "Closed") : rm.host_online ? tr("在线", "Online") : tr("房主离线", "Host Offline")}
-                  </span>
-                </div>
-                <div className="m-inbox-snip">
-                  {rm.active ? tr("点击直接回到该协作 Session 继续对话", "Tap to rejoin this collab session") : tr("房主已结束协作，点右侧 ✕ 移出", "Host ended collab — tap ✕ to remove")}
-                </div>
+          <div
+            key={`m-ext-collab-${rm.token}`}
+            className="m-inbox-row is-external-collab"
+            onClick={() => onOpenJoinedCollab?.(rm)}
+          >
+            <span className={`m-dot ${rm.active && rm.host_online ? "st-running" : "st-hibernated"}`} />
+            <div className="m-inbox-body">
+              <div className="m-inbox-top">
+                <span className="m-inbox-title">{rm.title || rm.token}</span>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  style={{ padding: "1px 6px", minHeight: "unset" }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRemoveJoinedCollab?.(rm.token);
+                  }}
+                >
+                  ✕
+                </button>
               </div>
-            ))}
+              <div className="m-inbox-meta">
+                <span className="m-eng-tag collab">{tr("外部协作", "External Collab")}</span>
+                <span className="m-proj-name">{tr(`房主：${rm.host_node_id}`, `Host: ${rm.host_node_id}`)}</span>
+                <span className="m-state-txt">
+                  · {!rm.active ? tr("已结束", "Closed") : rm.host_online ? tr("在线", "Online") : tr("房主离线", "Host Offline")}
+                </span>
+              </div>
+              <div className="m-inbox-snippet">
+                {rm.active ? tr("点击直接回到该协作 Session 继续对话", "Tap to rejoin this collab session") : tr("房主已结束协作，点右侧 ✕ 移出", "Host ended collab — tap ✕ to remove")}
+              </div>
+            </div>
+            <span className="m-chev">›</span>
+          </div>
+        ))}
         {items.length === 0 && visibleExternalCollab.length === 0 && visibleChatgroupRooms.length === 0 ? (
           <div className="m-empty-box">
             <img src={brand.avatar} alt={brand.name} className="empty-avatar" />
