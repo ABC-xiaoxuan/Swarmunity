@@ -1,0 +1,491 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { api, appUrl } from "../api";
+import { useIsMobile } from "../hooks/useMediaQuery";
+import { useI18n } from "../i18n";
+import { MessageList } from "./MessageList";
+
+function engineDisplay(src) {
+  if (src === "codex") return "Codex";
+  if (src === "opencode") return "OpenCode";
+  if (src === "kiro") return "Kiro";
+  return "agy";
+}
+
+export default function CollabRoomView({ token, initialRoom = null, onBack = null, onCopyText = null }) {
+  const isMobile = useIsMobile();
+  const { lang, setLang, tr } = useI18n();
+
+  const [data, setData] = useState(null);
+  const [closedMsg, setClosedMsg] = useState("");
+  const [errMsg, setErrMsg] = useState("");
+  const [promptText, setPromptText] = useState("");
+  const [sending, setSending] = useState(false);
+  const [showSheet, setShowSheet] = useState(false);
+  const [nick, setNick] = useState(() => {
+    try {
+      return localStorage.getItem("zl_collab_nick") || "";
+    } catch (_) {
+      return "";
+    }
+  });
+  const [toastMsg, setToastMsg] = useState("");
+  const pollTimerRef = useRef(null);
+  const mountedRef = useRef(true);
+  const closedRef = useRef(false);
+
+  const showToast = useCallback((text) => {
+    setToastMsg(text);
+    setTimeout(() => {
+      if (mountedRef.current) setToastMsg("");
+    }, 1800);
+  }, []);
+
+  const handleCopy = useCallback(
+    async (text) => {
+      if (onCopyText) {
+        onCopyText(text);
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(text || "");
+        showToast(tr("✓ 已复制", "✓ Copied"));
+      } catch (_) {}
+    },
+    [onCopyText, showToast, tr]
+  );
+
+  // Sync theme when mounted standalone (?collab_room=...)
+  useEffect(() => {
+    if (onBack) return; // App.jsx already manages theme
+    try {
+      const cached = localStorage.getItem("zl_theme");
+      if (cached === "light" || cached === "dark") {
+        document.documentElement.setAttribute("data-theme", cached);
+      }
+    } catch (_) {}
+    api("/api/preferences")
+      .then((prefs) => {
+        if (prefs?.theme === "light" || prefs?.theme === "dark") {
+          document.documentElement.setAttribute("data-theme", prefs.theme);
+          try {
+            localStorage.setItem("zl_theme", prefs.theme);
+          } catch (_) {}
+        }
+      })
+      .catch(() => {});
+  }, [onBack]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    closedRef.current = false;
+    setClosedMsg("");
+    setErrMsg("");
+
+    const poll = async () => {
+      if (!mountedRef.current || closedRef.current || !token) return;
+      if (document.hidden) {
+        pollTimerRef.current = setTimeout(poll, 2500);
+        return;
+      }
+      try {
+        const res = await fetch(appUrl(`/api/room/${encodeURIComponent(token)}/state?limit=120`), {
+          cache: "no-store",
+        });
+        if (!mountedRef.current) return;
+        const body = await res.json().catch(() => ({}));
+        if (res.status === 401) {
+          window.location.href = appUrl(`/login?next=room/${encodeURIComponent(token)}`);
+          return;
+        }
+        if (res.status === 404 || res.status === 410) {
+          closedRef.current = true;
+          setClosedMsg(
+            body.detail || tr("房主已切回普通 Session，本次协作已结束", "Host switched back to Solo mode; collaboration ended")
+          );
+          return;
+        }
+        if (!res.ok) {
+          setErrMsg(body.detail || tr(`连接失败 (HTTP ${res.status})`, `Connection error (HTTP ${res.status})`));
+        } else {
+          setErrMsg("");
+          setData(body);
+        }
+        const running = body?.worker_status === "running" || body?.state === "running";
+        pollTimerRef.current = setTimeout(poll, running ? 1200 : 2800);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setErrMsg(tr(`网络波动：${err?.message || "正在重试…"}`, `Network issue: ${err?.message || "retrying…"}`));
+        pollTimerRef.current = setTimeout(poll, 3000);
+      }
+    };
+
+    poll();
+    const onVis = () => {
+      if (!document.hidden && !closedRef.current) {
+        clearTimeout(pollTimerRef.current);
+        poll();
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      mountedRef.current = false;
+      clearTimeout(pollTimerRef.current);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [token, tr]);
+
+  const title = data?.title || initialRoom?.title || token || tr("协作 Session", "Collab Session");
+  const hostLabel = data?.host_name || data?.host_node || initialRoom?.host_node_id || "";
+  const engineLabel = engineDisplay(data?.source_type || initialRoom?.source_type);
+  const isRunning = data?.worker_status === "running" || data?.state === "running";
+  const displayState = closedMsg ? "hibernated" : isRunning ? "running" : data?.last_error ? "error" : "waiting_input";
+  const statusText = closedMsg
+    ? tr("已结束", "Closed")
+    : isRunning
+    ? data?.status_detail || tr("运行中…", "Running…")
+    : data?.last_error
+    ? tr("异常", "Error")
+    : tr("在线", "Online");
+
+  const effectiveSpeaker = nick.trim() || data?.visitor_node || tr("协作者", "Guest");
+
+  useEffect(() => {
+    if (!onBack) {
+      document.title = `${title} · Swarmunity`;
+    }
+  }, [title, onBack]);
+
+  const handleNickChange = (val) => {
+    setNick(val);
+    try {
+      localStorage.setItem("zl_collab_nick", val.trim());
+    } catch (_) {}
+  };
+
+  const handleBack = () => {
+    if (onBack) {
+      onBack();
+    } else {
+      window.location.href = appUrl("/");
+    }
+  };
+
+  const handleSend = async (e) => {
+    if (e) e.preventDefault();
+    const text = promptText.trim();
+    if (!text || sending || isRunning || closedMsg || !token) return;
+    setSending(true);
+    setErrMsg("");
+    try {
+      const res = await fetch(appUrl(`/api/room/${encodeURIComponent(token)}/send`), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: text, sender: effectiveSpeaker }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        window.location.href = appUrl(`/login?next=room/${encodeURIComponent(token)}`);
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(body.detail || tr(`发送失败 (HTTP ${res.status})`, `Send failed (HTTP ${res.status})`));
+      }
+      setPromptText("");
+      // Immediate refresh
+      const stRes = await fetch(appUrl(`/api/room/${encodeURIComponent(token)}/state?limit=120`), { cache: "no-store" });
+      if (stRes.ok) {
+        const stBody = await stRes.json().catch(() => null);
+        if (stBody && mountedRef.current) setData(stBody);
+      }
+    } catch (err) {
+      setErrMsg(err?.message || tr("发送失败", "Send failed"));
+    } finally {
+      if (mountedRef.current) setSending(false);
+    }
+  };
+
+  const messages = Array.isArray(data?.messages) ? data.messages : [];
+
+  // Mobile: 100% reuse normal Swarmunity MobileApp session layout (m-screen / m-chat-header / MessageList / m-composer)
+  if (isMobile) {
+    return (
+      <div className="m-screen">
+        <header className="m-chat-header">
+          <button type="button" className="m-icon-btn" onClick={handleBack} aria-label={tr("返回", "Back")}>
+            ←
+          </button>
+          <div className="m-chat-title-wrap" onClick={() => setShowSheet(true)}>
+            <div className="m-chat-title">
+              <span className={`m-dot st-${displayState}`} />
+              <span>{title}</span>
+            </div>
+            <div className="m-chat-sub">
+              👥 {hostLabel ? `${hostLabel} · ` : ""}
+              {engineLabel} · {statusText}
+            </div>
+          </div>
+          <div className="m-chat-actions">
+            <button
+              type="button"
+              className="m-icon-btn"
+              onClick={() => setShowSheet(true)}
+              aria-label={tr("协作设置", "Room Settings")}
+            >
+              ⋯
+            </button>
+          </div>
+        </header>
+
+        {(closedMsg || errMsg || data?.last_error) && (
+          <div className="m-error-handoff-bar">
+            <span className="m-error-handoff-text">
+              {closedMsg ? `👤 ${closedMsg}` : `⚠ ${errMsg || data?.last_error}`}
+            </span>
+          </div>
+        )}
+
+        <MessageList
+          messages={messages}
+          scrollSignal={token}
+          emptyText={
+            data
+              ? tr("多人协作已就绪，直接在下方发言即可。", "Collab session ready. Type below to join the conversation.")
+              : tr("正在连接房主协作 Session…", "Connecting to host collab session…")
+          }
+          onCopyText={handleCopy}
+          extraClass="m-chat-scroll"
+        />
+
+        <form className="m-composer" onSubmit={handleSend}>
+          <div className="m-composer-row">
+            <textarea
+              className="m-input"
+              rows={1}
+              value={promptText}
+              disabled={Boolean(closedMsg)}
+              onChange={(e) => setPromptText(e.target.value)}
+              placeholder={
+                closedMsg
+                  ? tr("协作已结束", "Collaboration ended")
+                  : isRunning
+                  ? tr("Agent 回复中…", "Agent is replying…")
+                  : tr(`以「${effectiveSpeaker}」发言…`, `Message as "${effectiveSpeaker}"…`)
+              }
+            />
+            <button
+              type="submit"
+              className="btn btn-primary m-send-btn"
+              disabled={sending || isRunning || Boolean(closedMsg) || !promptText.trim()}
+            >
+              {sending ? "…" : tr("发送", "Send")}
+            </button>
+          </div>
+        </form>
+
+        {showSheet && (
+          <div
+            className="modal-backdrop"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setShowSheet(false);
+            }}
+          >
+            <div className="modal m-sheet">
+              <div className="modal-head">
+                <h3>👥 {tr("协作 Session 信息", "Collab Session Info")}</h3>
+                <button type="button" className="btn btn-sm btn-icon" onClick={() => setShowSheet(false)}>
+                  ✕
+                </button>
+              </div>
+              <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div className="muted-sm">
+                  {tr(
+                    `房主：${hostLabel || "—"} · 引擎：${engineLabel} · 仅共享当前单个 Session`,
+                    `Host: ${hostLabel || "—"} · Engine: ${engineLabel} · Scoped to this session only`
+                  )}
+                </div>
+                <div>
+                  <label className="field-label">{tr("我的发言署名", "My Speaker Name")}</label>
+                  <input
+                    type="text"
+                    maxLength={32}
+                    value={nick}
+                    onChange={(e) => handleNickChange(e.target.value)}
+                    placeholder={data?.visitor_node || tr("你的称呼", "Your name")}
+                  />
+                </div>
+                <div style={{ display: "flex", gap: 8, justifyContent: "space-between", alignItems: "center" }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => setLang(lang === "en" ? "zh" : "en")}
+                  >
+                    🌐 {lang === "en" ? "切换中文" : "Switch to EN"}
+                  </button>
+                  <button type="button" className="btn btn-sm btn-primary" onClick={() => setShowSheet(false)}>
+                    {tr("完成", "Done")}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {toastMsg && <div className="toast-pill">{toastMsg}</div>}
+      </div>
+    );
+  }
+
+  // Desktop: Clean full-height Swarmunity session layout reusing MessageList + workbench styling
+  return (
+    <div
+      style={{
+        height: "100dvh",
+        display: "flex",
+        flexDirection: "column",
+        background: "var(--bg)",
+        color: "var(--text)",
+      }}
+    >
+      <div
+        className="drawer-head"
+        style={{
+          padding: "12px 20px",
+          borderBottom: "1px solid var(--border)",
+          background: "var(--bg-elev)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 12,
+          flexWrap: "wrap",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
+          <button type="button" className="btn btn-sm btn-ghost" onClick={handleBack}>
+            ← {tr("返回指挥台", "Back")}
+          </button>
+          <span className={`state-dot ${displayState}`} />
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <strong style={{ fontSize: 15, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {title}
+              </strong>
+              <span className="pill-badge" style={{ borderColor: "var(--amber-border)", color: "var(--amber)" }}>
+                👥 {tr("协作 Session", "Collab Session")}
+              </span>
+              <span className="pill-badge">{engineLabel}</span>
+            </div>
+            <div className="muted-sm" style={{ marginTop: 2 }}>
+              {tr(
+                `房主：${hostLabel || "—"} · ${statusText} · 仅共享当前单个 Session`,
+                `Host: ${hostLabel || "—"} · ${statusText} · Scoped to this session only`
+              )}
+            </div>
+          </div>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <label className="muted-sm" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <span>{tr("我的署名", "Name")}</span>
+            <input
+              type="text"
+              maxLength={32}
+              value={nick}
+              onChange={(e) => handleNickChange(e.target.value)}
+              placeholder={data?.visitor_node || tr("你的称呼", "Your name")}
+              style={{ width: 130, padding: "5px 9px", fontSize: 12.5 }}
+            />
+          </label>
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost"
+            onClick={() => setLang(lang === "en" ? "zh" : "en")}
+          >
+            🌐 {lang === "en" ? "中文" : "EN"}
+          </button>
+        </div>
+      </div>
+
+      {(closedMsg || errMsg || data?.last_error) && (
+        <div
+          style={{
+            padding: "8px 20px",
+            background: "var(--coral-bg)",
+            color: "var(--coral)",
+            fontSize: 12.5,
+            borderBottom: "1px solid var(--border)",
+          }}
+        >
+          {closedMsg ? `👤 ${closedMsg}` : `⚠ ${errMsg || data?.last_error}`}
+        </div>
+      )}
+
+      <div
+        style={{
+          flex: 1,
+          minHeight: 0,
+          maxWidth: 980,
+          width: "100%",
+          margin: "0 auto",
+          display: "flex",
+          flexDirection: "column",
+        }}
+      >
+        <MessageList
+          messages={messages}
+          scrollSignal={token}
+          emptyText={
+            data
+              ? tr("多人协作已就绪，直接在下方发言即可。", "Collab session ready. Type below to join the conversation.")
+              : tr("正在连接房主协作 Session…", "Connecting to host collab session…")
+          }
+          onCopyText={handleCopy}
+        />
+
+        <form
+          className="composer-box"
+          onSubmit={handleSend}
+          style={{
+            padding: "12px 16px 16px",
+            borderTop: "1px solid var(--border)",
+            background: "var(--bg)",
+          }}
+        >
+          <div style={{ display: "flex", gap: 10, alignItems: "flex-end" }}>
+            <textarea
+              rows={2}
+              value={promptText}
+              disabled={Boolean(closedMsg)}
+              onChange={(e) => setPromptText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  handleSend();
+                }
+              }}
+              placeholder={
+                closedMsg
+                  ? tr("协作已结束", "Collaboration ended")
+                  : isRunning
+                  ? tr("Agent 正在回复中…", "Agent is replying…")
+                  : tr(
+                      `以「${effectiveSpeaker}」发言… (Enter 发送, Shift+Enter 换行)`,
+                      `Message as "${effectiveSpeaker}"… (Enter to send, Shift+Enter for newline)`
+                    )
+              }
+              style={{ flex: 1, resize: "vertical" }}
+            />
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={sending || isRunning || Boolean(closedMsg) || !promptText.trim()}
+            >
+              {sending ? tr("发送中…", "Sending…") : tr("发送", "Send")}
+            </button>
+          </div>
+        </form>
+      </div>
+
+      {toastMsg && <div className="toast-pill">{toastMsg}</div>}
+    </div>
+  );
+}

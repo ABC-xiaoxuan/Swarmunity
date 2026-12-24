@@ -2219,9 +2219,12 @@ async def collab_room_page(token: str, request: Request):
             "<a href='../' style='color:#f2a93b;text-decoration:none'>← 返回我的指挥台</a></div></body></html>",
             status_code=403,
         )
+    relay_state.record_joined_collab_room(nid, room)
+    if nid in relay_state.tunnels:
+        # Visitor's own node is online: open inside native Swarmunity UI (reusing standard mobile/desktop session view)
+        return RedirectResponse(url=f"{_url_prefix(request)}/?collab_room={clean_tok}", status_code=302)
     room_file = WEB_DIR / "collab_room.html"
     if room_file.exists():
-        relay_state.record_joined_collab_room(nid, room)
         return FileResponse(str(room_file))
     return HTMLResponse("<h1>Swarmunity Collab Room</h1><p>Missing web/collab_room.html</p>", status_code=500)
 

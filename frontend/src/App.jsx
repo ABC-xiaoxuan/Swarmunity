@@ -25,6 +25,8 @@ import { useI18n } from "./i18n";
 import { PluginErrorBoundary, resolvePluginToolbarItems, usePlugins } from "./plugins";
 import { useIsMobile } from "./hooks/useMediaQuery";
 
+const CollabRoomView = React.lazy(() => import("./components/CollabRoomView"));
+
 export default function App() {
   const { lang, setLang, tr } = useI18n();
   const isMobile = useIsMobile(768);
@@ -93,6 +95,7 @@ export default function App() {
   const handoffTimersRef = useRef({});
   const [collabMap, setCollabMap] = useState({});
   const [joinedCollabRooms, setJoinedCollabRooms] = useState([]);
+  const [activeExternalCollab, setActiveExternalCollab] = useState(null);
   const [collabModalItem, setCollabModalItem] = useState(null);
   const [jumpAssistantSeq, setJumpAssistantSeq] = useState(0);
   const [personaOpen, setPersonaOpen] = useState(false);
@@ -423,6 +426,7 @@ export default function App() {
         if (prefs.theme) {
           setTheme(prefs.theme);
           document.documentElement.setAttribute("data-theme", prefs.theme);
+          try { localStorage.setItem("zl_theme", prefs.theme); } catch (_) {}
         }
         if (typeof prefs.agentic_model === "string") setAgenticModel(prefs.agentic_model);
       } catch (_) {}
@@ -1636,6 +1640,7 @@ export default function App() {
     const next = theme === "light" ? "dark" : "light";
     setTheme(next);
     document.documentElement.setAttribute("data-theme", next);
+    try { localStorage.setItem("zl_theme", next); } catch (_) {}
     api("/api/preferences", { method: "PATCH", body: JSON.stringify({ theme: next }) }).catch(() => {});
   };
 
@@ -2093,7 +2098,7 @@ export default function App() {
     onOpenJoinedCollab: (room) => {
       if (!room?.token) return;
       if (remoteMode) {
-        window.location.href = appUrl(`/room/${encodeURIComponent(room.token)}`);
+        setActiveExternalCollab(room);
       } else if (room.share_url) {
         window.open(room.share_url, "_blank", "noopener,noreferrer");
       }
@@ -2170,7 +2175,22 @@ export default function App() {
         onCopy={handleCopyText}
       />
 
-      {CustomShell ? (
+      {activeExternalCollab ? (
+        <React.Suspense
+          fallback={
+            <p role="status" style={{ padding: 24, textAlign: "center" }}>
+              {tr("正在载入协作 Session…", "Loading Collab Session…")}
+            </p>
+          }
+        >
+          <CollabRoomView
+            token={activeExternalCollab.token}
+            initialRoom={activeExternalCollab}
+            onBack={() => setActiveExternalCollab(null)}
+            onCopyText={handleCopyText}
+          />
+        </React.Suspense>
+      ) : CustomShell ? (
         <CustomUiErrorBoundary
           resetKey={isMobile ? "m" : "d"}
           fallback={defaultShell}
