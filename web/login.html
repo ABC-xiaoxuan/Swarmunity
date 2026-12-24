@@ -22,7 +22,7 @@
         var(--bg);
     }
     .login-card {
-      width: min(440px, 95vw);
+      width: min(460px, 95vw);
       background: var(--bg-elev);
       border: 1px solid var(--border-strong);
       border-radius: 18px;
@@ -30,7 +30,7 @@
       overflow: hidden;
     }
     .login-hero {
-      padding: 26px 26px 18px;
+      padding: 24px 26px 18px;
       display: flex;
       align-items: center;
       gap: 16px;
@@ -38,8 +38,8 @@
       background: linear-gradient(135deg, rgba(242, 169, 59, 0.07), rgba(124, 140, 248, 0.05));
     }
     .login-avatar {
-      width: 68px;
-      height: 68px;
+      width: 64px;
+      height: 64px;
       border-radius: 16px;
       object-fit: cover;
       border: 1.5px solid var(--amber-border);
@@ -58,11 +58,33 @@
       color: var(--text-muted);
       line-height: 1.5;
     }
+    .auth-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      padding: 12px 26px 0;
+    }
+    .auth-tab {
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--text-muted);
+      border-radius: 10px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .auth-tab.active {
+      background: rgba(242, 169, 59, 0.14);
+      border-color: var(--amber-border);
+      color: var(--text);
+    }
     .login-form {
-      padding: 22px 26px 26px;
+      padding: 20px 26px 24px;
       display: flex;
       flex-direction: column;
-      gap: 14px;
+      gap: 13px;
     }
     .login-form input {
       width: 100%;
@@ -77,6 +99,12 @@
     .login-form input:focus {
       border-color: var(--amber-border);
     }
+    .field-hint {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      margin-top: 4px;
+      line-height: 1.4;
+    }
     .login-err {
       padding: 9px 12px;
       border-radius: 9px;
@@ -84,6 +112,25 @@
       border: 1px solid var(--coral-border);
       color: var(--coral);
       font-size: 12.5px;
+      line-height: 1.45;
+    }
+    .login-ok {
+      padding: 10px 12px;
+      border-radius: 9px;
+      background: rgba(74, 222, 128, 0.1);
+      border: 1px solid rgba(74, 222, 128, 0.35);
+      color: #86efac;
+      font-size: 12.5px;
+      line-height: 1.5;
+    }
+    .login-warn {
+      padding: 10px 12px;
+      border-radius: 9px;
+      background: rgba(242, 169, 59, 0.1);
+      border: 1px solid var(--amber-border);
+      color: var(--amber);
+      font-size: 12.5px;
+      line-height: 1.5;
     }
     .login-submit {
       width: 100%;
@@ -98,6 +145,35 @@
       text-align: center;
       margin-top: 2px;
     }
+    .pending-box {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 20px 26px 24px;
+    }
+    .config-pre {
+      margin: 0;
+      padding: 12px;
+      border-radius: 10px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.5;
+      overflow-x: auto;
+      white-space: pre;
+    }
+    .btn-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .btn-row .btn {
+      flex: 1;
+      justify-content: center;
+      min-width: 120px;
+    }
   </style>
 </head>
 <body>
@@ -106,9 +182,16 @@
       <img src="static/assets/swarmunity_avatar.svg" alt="Swarmunity" class="login-avatar" />
       <div>
         <h1 class="login-title">Swarmunity · 远程指挥台</h1>
-        <p class="login-sub">输入节点识别码与访问密码，接入你的个人多 Agent 蜂群。</p>
+        <p class="login-sub" id="hero-sub">输入节点识别码与访问密码，接入你的个人多 Agent 蜂群。</p>
       </div>
     </div>
+
+    <div class="auth-tabs hidden" id="auth-tabs">
+      <button type="button" class="auth-tab active" id="tab-login">🔐 已有节点登录</button>
+      <button type="button" class="auth-tab" id="tab-register">✨ 邀请码注册</button>
+    </div>
+
+    <!-- Login View -->
     <form class="login-form" id="login-form">
       <div>
         <label class="field-label" for="input-node-id">主机识别码 (Node ID)</label>
@@ -122,13 +205,162 @@
       <button type="submit" class="btn btn-primary login-submit" id="btn-login">🔐 连接 Swarmunity</button>
       <div class="login-foot">会话通过签名 HttpOnly Cookie 加密保持 · 建议配合 HTTPS 部署</div>
     </form>
+
+    <!-- Register View -->
+    <form class="login-form hidden" id="register-form">
+      <div>
+        <label class="field-label" for="reg-invite-code">邀请码</label>
+        <input id="reg-invite-code" type="text" required autocomplete="off" placeholder="例如：SWARM-ABCD-EFGH" style="text-transform:uppercase;letter-spacing:0.5px;" />
+      </div>
+      <div>
+        <label class="field-label" for="reg-node-id">主机识别码 (Node ID)</label>
+        <input id="reg-node-id" type="text" required autocomplete="off" placeholder="例如：xiaoming-pc（小写字母、数字、- 或 _）" />
+        <div class="field-hint">2~32 位，仅支持小写字母、数字、连字符 - 或下划线 _</div>
+      </div>
+      <div>
+        <label class="field-label" for="reg-password">设置访问密码</label>
+        <input id="reg-password" type="password" required autocomplete="new-password" placeholder="至少 6 位，用于网页/手机登录" />
+      </div>
+      <div>
+        <label class="field-label" for="reg-password-confirm">确认访问密码</label>
+        <input id="reg-password-confirm" type="password" required autocomplete="new-password" placeholder="再次输入访问密码" />
+      </div>
+      <div>
+        <label class="field-label" for="reg-note">申请备注（方便管理员识别）</label>
+        <input id="reg-note" type="text" maxlength="120" placeholder="例如：小明 · 公司电脑" />
+      </div>
+      <div id="reg-error" class="login-err hidden"></div>
+      <button type="submit" class="btn btn-primary login-submit" id="btn-register">✨ 提交注册申请</button>
+      <div class="login-foot">提交后需等待中继管理员审批通过，通过后即可立即接入</div>
+    </form>
+
+    <!-- Pending / Result View -->
+    <div class="pending-box hidden" id="pending-box">
+      <div id="pending-banner" class="login-warn">⏳ 申请已提交，正在等待管理员审批…</div>
+      <div style="font-size:12.5px;color:var(--text-muted);line-height:1.55;">
+        请先将下方配置保存为本地 Swarmunity 目录下的 <code style="color:var(--text);">relay.json</code>。管理员审批通过后，启动本机 Swarmunity 即可自动连上中继，并用刚才设置的密码登录。
+      </div>
+      <pre class="config-pre" id="relay-json-pre"></pre>
+      <div class="btn-row">
+        <button type="button" class="btn btn-primary" id="btn-copy-relay">📋 复制 relay.json</button>
+        <button type="button" class="btn btn-ghost" id="btn-check-status">🔄 刷新审批状态</button>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn btn-ghost hidden" id="btn-go-login">🔐 前往登录</button>
+        <button type="button" class="btn btn-ghost" id="btn-reset-pending" style="font-size:12px;">提交新申请</button>
+      </div>
+    </div>
   </div>
 
   <script>
-    const form = document.getElementById("login-form");
+    const loginForm = document.getElementById("login-form");
+    const regForm = document.getElementById("register-form");
+    const pendingBox = document.getElementById("pending-box");
+    const authTabs = document.getElementById("auth-tabs");
+    const tabLogin = document.getElementById("tab-login");
+    const tabRegister = document.getElementById("tab-register");
+    const heroSub = document.getElementById("hero-sub");
+
     const errBox = document.getElementById("login-error");
-    const btn = document.getElementById("btn-login");
+    const btnLogin = document.getElementById("btn-login");
     const nodeInput = document.getElementById("input-node-id");
+
+    const regErrBox = document.getElementById("reg-error");
+    const btnRegister = document.getElementById("btn-register");
+    const regInviteInput = document.getElementById("reg-invite-code");
+    const regNodeInput = document.getElementById("reg-node-id");
+    const regPwInput = document.getElementById("reg-password");
+    const regPwConfirmInput = document.getElementById("reg-password-confirm");
+    const regNoteInput = document.getElementById("reg-note");
+
+    const pendingBanner = document.getElementById("pending-banner");
+    const relayJsonPre = document.getElementById("relay-json-pre");
+    const btnCopyRelay = document.getElementById("btn-copy-relay");
+    const btnCheckStatus = document.getElementById("btn-check-status");
+    const btnGoLogin = document.getElementById("btn-go-login");
+    const btnResetPending = document.getElementById("btn-reset-pending");
+
+    const qs = new URLSearchParams(location.search);
+    const nextParam = (qs.get("next") || "").trim();
+    let registrationEnabled = false;
+    let currentPending = null;
+
+    function getRelayBaseUrl() {
+      const p = location.pathname.replace(/\/(login|register)\/?$/, "").replace(/\/+$/, "");
+      return location.origin + p;
+    }
+
+    function loadPendingState() {
+      try {
+        const raw = localStorage.getItem("zl_pending_reg");
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.request_id && parsed.node_id) return parsed;
+      } catch (_) {}
+      return null;
+    }
+
+    function savePendingState(st) {
+      currentPending = st;
+      try {
+        if (st) localStorage.setItem("zl_pending_reg", JSON.stringify(st));
+        else localStorage.removeItem("zl_pending_reg");
+      } catch (_) {}
+    }
+
+    function renderPendingBox(st) {
+      if (!st) return;
+      const cfg = {
+        relay_url: st.relay_url || getRelayBaseUrl(),
+        node_id: st.node_id,
+        tunnel_secret: st.tunnel_secret || "<请向管理员获取 tunnel_secret>",
+        local_ui_port: 3721,
+      };
+      relayJsonPre.textContent = JSON.stringify(cfg, null, 2);
+
+      btnGoLogin.classList.add("hidden");
+      if (st.status === "approved") {
+        pendingBanner.className = "login-ok";
+        pendingBanner.textContent = `✅ 节点「${st.node_id}」已审批通过！现在可以直接使用密码登录，或将 relay.json 放回本机连接。`;
+        btnGoLogin.classList.remove("hidden");
+      } else if (st.status === "rejected") {
+        pendingBanner.className = "login-err";
+        const reason = st.reject_reason ? `（原因：${st.reject_reason}）` : "";
+        pendingBanner.textContent = `❌ 节点「${st.node_id}」的申请未通过${reason}`;
+      } else {
+        pendingBanner.className = "login-warn";
+        pendingBanner.textContent = `⏳ 节点「${st.node_id}」申请已提交，正在等待管理员审批…`;
+      }
+    }
+
+    function switchTab(mode) {
+      errBox.classList.add("hidden");
+      regErrBox.classList.add("hidden");
+      if (mode === "register" && registrationEnabled) {
+        tabLogin.classList.remove("active");
+        tabRegister.classList.add("active");
+        loginForm.classList.add("hidden");
+        heroSub.textContent = "凭有效邀请码申请接入本中继，管理员审批通过后即可上线。";
+        if (currentPending) {
+          regForm.classList.add("hidden");
+          pendingBox.classList.remove("hidden");
+          renderPendingBox(currentPending);
+        } else {
+          pendingBox.classList.add("hidden");
+          regForm.classList.remove("hidden");
+        }
+      } else {
+        tabRegister.classList.remove("active");
+        tabLogin.classList.add("active");
+        regForm.classList.add("hidden");
+        pendingBox.classList.add("hidden");
+        loginForm.classList.remove("hidden");
+        heroSub.textContent = "输入节点识别码与访问密码，接入你的个人多 Agent 蜂群。";
+      }
+    }
+
+    tabLogin.addEventListener("click", () => switchTab("login"));
+    tabRegister.addEventListener("click", () => switchTab("register"));
 
     // Remember last used node_id for convenience (never stores password!)
     try {
@@ -136,15 +368,43 @@
       if (savedNode) nodeInput.value = savedNode;
     } catch (_) {}
 
-    form.addEventListener("submit", async (e) => {
+    currentPending = loadPendingState();
+
+    // Probe whether invite-code registration is enabled on this relay
+    (async () => {
+      try {
+        const res = await fetch("api/auth/register-info", { cache: "no-store" });
+        const data = await res.json().catch(() => ({}));
+        if (data && data.enabled) {
+          registrationEnabled = true;
+          authTabs.classList.remove("hidden");
+          const urlCode = (qs.get("code") || "").trim();
+          if (urlCode) {
+            regInviteInput.value = urlCode.toUpperCase();
+            // If user opened a fresh invite link, show the registration form directly
+            if (currentPending && currentPending.status !== "pending") {
+              savePendingState(null);
+            }
+          }
+          if (qs.get("tab") === "register" || urlCode) {
+            switchTab("register");
+            if (currentPending && currentPending.status === "pending") {
+              refreshPendingStatus(true);
+            }
+          }
+        }
+      } catch (_) {}
+    })();
+
+    loginForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       errBox.classList.add("hidden");
       const node_id = nodeInput.value.trim();
       const password = document.getElementById("input-password").value;
       if (!node_id || !password) return;
 
-      btn.disabled = true;
-      btn.textContent = "验证中…";
+      btnLogin.disabled = true;
+      btnLogin.textContent = "验证中…";
       try {
         const res = await fetch("api/auth/login", {
           method: "POST",
@@ -156,13 +416,142 @@
           throw new Error(data.detail || `登录失败 (HTTP ${res.status})`);
         }
         try { localStorage.setItem("zl_last_node_id", node_id); } catch (_) {}
-        location.href = "./";
+        location.href = nextParam === "admin" ? "./admin" : "./";
       } catch (err) {
         errBox.textContent = err.message || "登录失败";
         errBox.classList.remove("hidden");
-        btn.disabled = false;
-        btn.textContent = "🔐 连接 Swarmunity";
+        btnLogin.disabled = false;
+        btnLogin.textContent = "🔐 连接 Swarmunity";
       }
+    });
+
+    regForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      regErrBox.classList.add("hidden");
+      const invite_code = regInviteInput.value.trim().toUpperCase();
+      const node_id = regNodeInput.value.trim().toLowerCase();
+      const password = regPwInput.value;
+      const password2 = regPwConfirmInput.value;
+      const note = regNoteInput.value.trim();
+
+      if (!invite_code) {
+        regErrBox.textContent = "请输入邀请码";
+        regErrBox.classList.remove("hidden");
+        return;
+      }
+      if (!/^[a-z0-9][a-z0-9_-]{1,31}$/.test(node_id)) {
+        regErrBox.textContent = "主机识别码需为 2~32 位小写字母、数字、- 或 _，且以字母或数字开头";
+        regErrBox.classList.remove("hidden");
+        return;
+      }
+      if (password.trim().length < 6) {
+        regErrBox.textContent = "访问密码至少需要 6 位有效字符";
+        regErrBox.classList.remove("hidden");
+        return;
+      }
+      if (password !== password2) {
+        regErrBox.textContent = "两次输入的访问密码不一致";
+        regErrBox.classList.remove("hidden");
+        return;
+      }
+
+      btnRegister.disabled = true;
+      btnRegister.textContent = "提交中…";
+      try {
+        const res = await fetch("api/auth/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ invite_code, node_id, password, note }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.detail || `提交失败 (HTTP ${res.status})`);
+        }
+        const st = {
+          request_id: data.request_id,
+          node_id: data.node_id,
+          status: data.status || "pending",
+          tunnel_secret: data.tunnel_secret || "",
+          relay_url: getRelayBaseUrl(),
+          reject_reason: "",
+        };
+        savePendingState(st);
+        regForm.reset();
+        switchTab("register");
+      } catch (err) {
+        regErrBox.textContent = err.message || "提交申请失败";
+        regErrBox.classList.remove("hidden");
+      } finally {
+        btnRegister.disabled = false;
+        btnRegister.textContent = "✨ 提交注册申请";
+      }
+    });
+
+    async function refreshPendingStatus(silent = false) {
+      if (!currentPending) return;
+      if (!silent) {
+        btnCheckStatus.disabled = true;
+        btnCheckStatus.textContent = "查询中…";
+      }
+      try {
+        const u = `api/auth/register-status?node_id=${encodeURIComponent(currentPending.node_id)}&request_id=${encodeURIComponent(currentPending.request_id)}`;
+        const res = await fetch(u, { cache: "no-store" });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok) {
+          currentPending.status = data.status || currentPending.status;
+          currentPending.reject_reason = data.reject_reason || "";
+          savePendingState(currentPending);
+          renderPendingBox(currentPending);
+        } else if (res.status === 404 && !silent) {
+          pendingBanner.className = "login-err";
+          pendingBanner.textContent = "未查询到该申请记录（可能已被清理）。";
+        }
+      } catch (_) {
+        if (!silent) {
+          pendingBanner.className = "login-err";
+          pendingBanner.textContent = "网络查询失败，请稍后重试。";
+        }
+      } finally {
+        if (!silent) {
+          btnCheckStatus.disabled = false;
+          btnCheckStatus.textContent = "🔄 刷新审批状态";
+        }
+      }
+    }
+
+    btnCheckStatus.addEventListener("click", () => refreshPendingStatus(false));
+
+    btnCopyRelay.addEventListener("click", async () => {
+      const txt = relayJsonPre.textContent || "";
+      if (!txt) return;
+      try {
+        await navigator.clipboard.writeText(txt);
+        btnCopyRelay.textContent = "✅ 已复制 relay.json";
+        setTimeout(() => { btnCopyRelay.textContent = "📋 复制 relay.json"; }, 1800);
+      } catch (_) {
+        const ta = document.createElement("textarea");
+        ta.value = txt;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+        btnCopyRelay.textContent = "✅ 已复制 relay.json";
+        setTimeout(() => { btnCopyRelay.textContent = "📋 复制 relay.json"; }, 1800);
+      }
+    });
+
+    btnGoLogin.addEventListener("click", () => {
+      if (currentPending?.node_id) {
+        nodeInput.value = currentPending.node_id;
+        try { localStorage.setItem("zl_last_node_id", currentPending.node_id); } catch (_) {}
+      }
+      switchTab("login");
+      document.getElementById("input-password").focus();
+    });
+
+    btnResetPending.addEventListener("click", () => {
+      savePendingState(null);
+      switchTab("register");
     });
   </script>
 </body>

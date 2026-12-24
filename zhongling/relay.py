@@ -22,6 +22,7 @@ import mimetypes
 import os
 
 mimetypes.add_type("font/woff2", ".woff2")
+import re
 import secrets
 import threading
 import time
@@ -60,6 +61,33 @@ class LoginReq(BaseModel):
 class ChangePasswordReq(BaseModel):
     current_password: str = Field(min_length=1, max_length=256)
     new_password: str = Field(min_length=6, max_length=128)
+
+
+class RegisterReq(BaseModel):
+    invite_code: str = Field(min_length=4, max_length=64)
+    node_id: str = Field(min_length=2, max_length=32)
+    password: str = Field(min_length=6, max_length=128)
+    note: str = Field(default="", max_length=120)
+
+
+class CreateInviteReq(BaseModel):
+    note: str = Field(default="", max_length=100)
+    max_uses: int = Field(default=1, ge=1, le=100)
+    expires_hours: int = Field(default=72, ge=0, le=8760)
+    custom_code: str = Field(default="", max_length=40)
+
+
+class RejectRegistrationReq(BaseModel):
+    reason: str = Field(default="", max_length=200)
+    refund_invite: bool = Field(default=True)
+
+
+_NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+_INVITE_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{3,39}$")
+_RESERVED_NODE_IDS = frozenset(
+    {"admin", "relay", "system", "root", "all", "login", "register", "static", "api", "health"}
+)
+_INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
 @dataclass
@@ -101,6 +129,11 @@ class _NodeTunnel:
 class _RelayState:
     def __init__(self) -> None:
         self.nodes: dict[str, NodeCredential] = {}
+        self.admin_nodes: set[str] = set()
+        self.registration_enabled_cfg: bool | None = None
+        self.registration_path: Path = BASE_DIR / "data" / "relay_registration.json"
+        self.invite_codes: list[dict[str, Any]] = []
+        self.registration_requests: list[dict[str, Any]] = []
         self.tunnels: dict[str, _NodeTunnel] = {}
         self.config_path: Path | None = None
         self._config_lock = threading.Lock()
@@ -153,6 +186,8 @@ class _RelayState:
 
     def _load_config(self) -> None:
         self.nodes.clear()
+        self.admin_nodes.clear()
+        self.registration_enabled_cfg = None
         raw_secret = os.environ.get("ZHONGLING_COOKIE_SECRET", "").strip()
         cfg_path = os.environ.get("ZHONGLING_RELAY_SERVER_CONFIG", "").strip()
 
@@ -222,6 +257,27 @@ class _RelayState:
         if env_nid and env_pw:
             self.nodes[env_nid] = NodeCredential(env_nid, env_pw, env_sec, env_pw_ts)
 
+        # Admin nodes (allowed to manage invite codes & approve node registrations)
+        raw_admins = cfg_data.get("admin_nodes")
+        if isinstance(raw_admins, list):
+            for item in raw_admins:
+                s = str(item or "").strip()
+                if s:
+                    self.admin_nodes.add(s)
+        elif isinstance(raw_admins, str):
+            for item in raw_admins.split(","):
+                s = item.strip()
+                if s:
+                    self.admin_nodes.add(s)
+        env_admins = os.environ.get("ZHONGLING_RELAY_ADMIN_NODES", "").strip()
+        if env_admins:
+            for item in env_admins.split(","):
+                s = item.strip()
+                if s:
+                    self.admin_nodes.add(s)
+        if "registration_enabled" in cfg_data and cfg_data.get("registration_enabled") is not None:
+            self.registration_enabled_cfg = bool(cfg_data.get("registration_enabled"))
+
         if raw_secret:
             self.cookie_secret = hashlib.sha256(raw_secret.encode("utf-8")).digest()
         elif self.nodes:
@@ -271,11 +327,14 @@ class _RelayState:
         if self.config_path is not None:
             self.a2a_mailbox_path = self.config_path.parent / "relay_a2a_mailbox.json"
             self.a2a_attachments_dir = self.config_path.parent / "relay_a2a_attachments"
+            self.registration_path = self.config_path.parent / "relay_registration.json"
         else:
             self.a2a_mailbox_path = BASE_DIR / "data" / "relay_a2a_mailbox.json"
             self.a2a_attachments_dir = BASE_DIR / "data" / "relay_a2a_attachments"
+            self.registration_path = BASE_DIR / "data" / "relay_registration.json"
         self._load_a2a_mailbox()
         self._load_a2a_attachments()
+        self._load_registration_store()
 
     def _load_a2a_mailbox(self) -> None:
         with self._a2a_lock:
@@ -707,6 +766,418 @@ class _RelayState:
             cred.password_updated_at = now_ts
             return now_ts
 
+    # --- Invite-code Self-Registration & Admin Approval ---
+
+    def is_admin(self, node_id: str | None) -> bool:
+        return bool(node_id and node_id in self.admin_nodes and node_id in self.nodes)
+
+    def is_registration_enabled(self) -> bool:
+        if self.registration_enabled_cfg is False:
+            return False
+        if self.config_path is None or not self.config_path.is_file():
+            return False
+        return bool(self.admin_nodes)
+
+    def _load_registration_store(self) -> None:
+        with self._config_lock:
+            self.invite_codes = []
+            self.registration_requests = []
+            if not self.registration_path.is_file():
+                return
+            try:
+                raw = json.loads(self.registration_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    codes = raw.get("invite_codes")
+                    reqs = raw.get("requests")
+                    if isinstance(codes, list):
+                        self.invite_codes = [c for c in codes if isinstance(c, dict) and c.get("code")]
+                    if isinstance(reqs, list):
+                        self.registration_requests = [r for r in reqs if isinstance(r, dict) and r.get("id")]
+            except Exception:
+                self.invite_codes = []
+                self.registration_requests = []
+
+    def _save_registration_store_locked(self) -> None:
+        self.registration_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.registration_path.with_suffix(".json.tmp")
+        payload = {
+            "invite_codes": self.invite_codes,
+            "requests": self.registration_requests[-500:],
+        }
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        tmp.replace(self.registration_path)
+
+    def count_pending_registrations(self) -> int:
+        with self._config_lock:
+            return sum(1 for r in self.registration_requests if r.get("status") == "pending")
+
+    @staticmethod
+    def _generate_invite_code() -> str:
+        p1 = "".join(secrets.choice(_INVITE_ALPHABET) for _ in range(4))
+        p2 = "".join(secrets.choice(_INVITE_ALPHABET) for _ in range(4))
+        return f"SWARM-{p1}-{p2}"
+
+    def create_invite_code(
+        self,
+        admin_node: str,
+        *,
+        note: str = "",
+        max_uses: int = 1,
+        expires_hours: int = 72,
+        custom_code: str = "",
+    ) -> dict[str, Any]:
+        with self._config_lock:
+            code = custom_code.strip().upper()
+            if code:
+                if not _INVITE_CODE_RE.match(code):
+                    raise ValueError("自定义邀请码需为 4~40 位大写字母、数字、- 或 _")
+                if any(str(c.get("code") or "").upper() == code for c in self.invite_codes):
+                    raise ValueError(f"邀请码 {code} 已存在")
+            else:
+                existing = {str(c.get("code") or "").upper() for c in self.invite_codes}
+                code = self._generate_invite_code()
+                while code in existing:
+                    code = self._generate_invite_code()
+
+            now_ts = int(time.time())
+            exp_ts = now_ts + int(expires_hours) * 3600 if int(expires_hours) > 0 else 0
+            entry = {
+                "code": code,
+                "note": note.strip()[:100],
+                "max_uses": max(1, min(int(max_uses), 100)),
+                "used_count": 0,
+                "expires_at": exp_ts,
+                "revoked": False,
+                "created_at": now_ts,
+                "created_by": admin_node,
+            }
+            self.invite_codes.insert(0, entry)
+            self._save_registration_store_locked()
+            return dict(entry)
+
+    def revoke_invite_code(self, code: str) -> dict[str, Any]:
+        target = code.strip().upper()
+        with self._config_lock:
+            for item in self.invite_codes:
+                if str(item.get("code") or "").upper() == target:
+                    item["revoked"] = True
+                    self._save_registration_store_locked()
+                    return dict(item)
+            raise KeyError(f"未找到邀请码：{target}")
+
+    def submit_registration(
+        self,
+        *,
+        invite_code: str,
+        node_id: str,
+        password: str,
+        note: str = "",
+        client_ip: str = "",
+    ) -> dict[str, Any]:
+        clean_nid = node_id.strip().lower()
+        clean_pw = password.strip()
+        clean_code = invite_code.strip().upper()
+        clean_note = note.strip()[:120]
+
+        if not _NODE_ID_RE.match(clean_nid):
+            raise ValueError("主机识别码仅允许 2~32 位小写字母、数字、- 或 _，且需以字母或数字开头")
+        if clean_nid in _RESERVED_NODE_IDS:
+            raise ValueError("该主机识别码为系统保留名称，请换一个")
+        if len(clean_pw) < 6 or len(clean_pw) > 128:
+            raise ValueError("访问密码长度需在 6~128 位之间（不能全为空格）")
+
+        now_ts = int(time.time())
+        with self._config_lock:
+            if not self.is_registration_enabled():
+                raise PermissionError("当前中继未开启邀请注册")
+
+            # Constant-time scan over invite codes to avoid timing oracle
+            matched_invite: dict[str, Any] | None = None
+            code_bytes = clean_code.encode("utf-8")
+            for inv in self.invite_codes:
+                cand = str(inv.get("code") or "").upper().encode("utf-8")
+                if hmac.compare_digest(cand, code_bytes):
+                    matched_invite = inv
+            if matched_invite is None:
+                hmac.compare_digest(b"SWARM-0000-0000", code_bytes)
+                raise LookupError("邀请码无效或不存在")
+            if matched_invite.get("revoked"):
+                raise LookupError("该邀请码已作废")
+            exp_at = int(matched_invite.get("expires_at") or 0)
+            if exp_at > 0 and now_ts > exp_at:
+                raise LookupError("该邀请码已过期")
+            if int(matched_invite.get("used_count") or 0) >= int(matched_invite.get("max_uses") or 1):
+                raise LookupError("该邀请码已用完")
+
+            if clean_nid in self.nodes:
+                raise FileExistsError(f"主机识别码 {clean_nid} 已被注册，请换一个")
+            if any(
+                r.get("status") == "pending" and str(r.get("node_id") or "").lower() == clean_nid
+                for r in self.registration_requests
+            ):
+                raise FileExistsError(f"主机识别码 {clean_nid} 已有待审批的注册申请")
+
+            req_id = f"reg_{secrets.token_hex(8)}"
+            tunnel_secret = secrets.token_urlsafe(24)
+            req_entry = {
+                "id": req_id,
+                "node_id": clean_nid,
+                "access_password": clean_pw,
+                "tunnel_secret": tunnel_secret,
+                "note": clean_note,
+                "invite_code": str(matched_invite["code"]),
+                "status": "pending",
+                "client_ip": client_ip,
+                "created_at": now_ts,
+                "reviewed_at": 0,
+                "reviewed_by": "",
+                "reject_reason": "",
+            }
+            matched_invite["used_count"] = int(matched_invite.get("used_count") or 0) + 1
+            self.registration_requests.insert(0, req_entry)
+            self._save_registration_store_locked()
+            return {
+                "request_id": req_id,
+                "node_id": clean_nid,
+                "status": "pending",
+                "tunnel_secret": tunnel_secret,
+                "created_at": now_ts,
+            }
+
+    def get_registration_status(self, node_id: str, request_id: str) -> dict[str, Any] | None:
+        clean_nid = node_id.strip().lower()
+        clean_rid = request_id.strip()
+        if not clean_nid or not clean_rid:
+            return None
+        with self._config_lock:
+            for r in self.registration_requests:
+                if (
+                    hmac.compare_digest(str(r.get("id") or ""), clean_rid)
+                    and str(r.get("node_id") or "").lower() == clean_nid
+                ):
+                    return {
+                        "request_id": str(r["id"]),
+                        "node_id": str(r["node_id"]),
+                        "status": str(r.get("status") or "pending"),
+                        "created_at": int(r.get("created_at") or 0),
+                        "reviewed_at": int(r.get("reviewed_at") or 0),
+                        "reject_reason": str(r.get("reject_reason") or ""),
+                    }
+        return None
+
+    def approve_registration(self, req_id: str, admin_node: str) -> dict[str, Any]:
+        with self._config_lock:
+            if self.config_path is None or not self.config_path.is_file():
+                raise RuntimeError("当前中继未挂载可写的 relay_server.json 配置文件")
+
+            target: dict[str, Any] | None = None
+            for r in self.registration_requests:
+                if r.get("id") == req_id:
+                    target = r
+                    break
+            if target is None:
+                raise KeyError(f"未找到注册申请：{req_id}")
+            if target.get("status") != "pending":
+                raise ValueError(f"该申请当前状态为 {target.get('status')}，无法重复审批")
+
+            nid = str(target.get("node_id") or "").strip().lower()
+            pw = str(target.get("access_password") or "").strip()
+            tsec = str(target.get("tunnel_secret") or "").strip()
+            if not nid or not pw or not tsec:
+                raise ValueError("注册申请缺少必要凭证字段")
+            if nid in self.nodes:
+                raise FileExistsError(f"节点 {nid} 已存在")
+
+            raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise RuntimeError("relay_server.json 格式异常")
+
+            now_ts = int(time.time())
+            nodes_cfg = raw.get("nodes")
+            if isinstance(nodes_cfg, list):
+                if any(isinstance(e, dict) and str(e.get("node_id") or "").strip() == nid for e in nodes_cfg):
+                    raise FileExistsError(f"配置文件中已存在节点 {nid}")
+                nodes_cfg.append(
+                    {
+                        "node_id": nid,
+                        "access_password": pw,
+                        "tunnel_secret": tsec,
+                        "password_updated_at": now_ts,
+                    }
+                )
+            elif isinstance(nodes_cfg, dict):
+                if nid in nodes_cfg:
+                    raise FileExistsError(f"配置文件中已存在节点 {nid}")
+                nodes_cfg[nid] = {
+                    "access_password": pw,
+                    "tunnel_secret": tsec,
+                    "password_updated_at": now_ts,
+                }
+            else:
+                raw["nodes"] = [
+                    {
+                        "node_id": nid,
+                        "access_password": pw,
+                        "tunnel_secret": tsec,
+                        "password_updated_at": now_ts,
+                    }
+                ]
+
+            tmp = self.config_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            tmp.replace(self.config_path)
+
+            # Activate immediately in memory (zero relay restart!)
+            self.nodes[nid] = NodeCredential(nid, pw, tsec, now_ts)
+
+            target["status"] = "approved"
+            target["reviewed_at"] = now_ts
+            target["reviewed_by"] = admin_node
+            target["access_password"] = ""  # Scrub plaintext password from registration log once persisted
+            self._save_registration_store_locked()
+            return {
+                "id": str(target["id"]),
+                "node_id": nid,
+                "status": "approved",
+                "reviewed_at": now_ts,
+                "reviewed_by": admin_node,
+                "tunnel_secret": tsec,
+            }
+
+    def reject_registration(
+        self,
+        req_id: str,
+        admin_node: str,
+        *,
+        reason: str = "",
+        refund_invite: bool = True,
+    ) -> dict[str, Any]:
+        with self._config_lock:
+            target: dict[str, Any] | None = None
+            for r in self.registration_requests:
+                if r.get("id") == req_id:
+                    target = r
+                    break
+            if target is None:
+                raise KeyError(f"未找到注册申请：{req_id}")
+            if target.get("status") != "pending":
+                raise ValueError(f"该申请当前状态为 {target.get('status')}，无法重复审批")
+
+            now_ts = int(time.time())
+            target["status"] = "rejected"
+            target["reviewed_at"] = now_ts
+            target["reviewed_by"] = admin_node
+            target["reject_reason"] = reason.strip()[:200]
+            target["access_password"] = ""
+            target["tunnel_secret"] = ""
+
+            if refund_invite:
+                inv_code = str(target.get("invite_code") or "").upper()
+                for inv in self.invite_codes:
+                    if str(inv.get("code") or "").upper() == inv_code:
+                        inv["used_count"] = max(0, int(inv.get("used_count") or 0) - 1)
+                        break
+
+            self._save_registration_store_locked()
+            return {
+                "id": str(target["id"]),
+                "node_id": str(target.get("node_id") or ""),
+                "status": "rejected",
+                "reviewed_at": now_ts,
+                "reviewed_by": admin_node,
+                "reject_reason": target["reject_reason"],
+            }
+
+    def delete_node(self, node_id: str, admin_node: str) -> None:
+        clean_nid = node_id.strip()
+        with self._config_lock:
+            if clean_nid == admin_node or clean_nid in self.admin_nodes:
+                raise PermissionError("不能移除管理员节点")
+            if clean_nid not in self.nodes:
+                raise KeyError(f"节点不存在：{clean_nid}")
+            if self.config_path is None or not self.config_path.is_file():
+                raise RuntimeError("当前中继未挂载可写的 relay_server.json 配置文件")
+
+            raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise RuntimeError("relay_server.json 格式异常")
+            nodes_cfg = raw.get("nodes")
+            removed = False
+            if isinstance(nodes_cfg, list):
+                new_list = [e for e in nodes_cfg if not (isinstance(e, dict) and str(e.get("node_id") or "").strip() == clean_nid)]
+                if len(new_list) != len(nodes_cfg):
+                    raw["nodes"] = new_list
+                    removed = True
+            elif isinstance(nodes_cfg, dict) and clean_nid in nodes_cfg:
+                nodes_cfg.pop(clean_nid, None)
+                removed = True
+            if not removed:
+                raise RuntimeError(f"配置文件中未找到节点 {clean_nid}")
+
+            tmp = self.config_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            tmp.replace(self.config_path)
+
+            self.nodes.pop(clean_nid, None)
+            self.clear_node_dist_cache(clean_nid)
+
+    def get_admin_overview(self, admin_node: str) -> dict[str, Any]:
+        with self._config_lock:
+            nodes_list = []
+            for nid in sorted(self.nodes.keys()):
+                cred = self.nodes[nid]
+                tunnel = self.tunnels.get(nid)
+                nodes_list.append(
+                    {
+                        "node_id": nid,
+                        "online": tunnel is not None,
+                        "hostname": tunnel.hostname if tunnel else "",
+                        "connected_at": int(tunnel.connected_at) if tunnel else 0,
+                        "is_admin": nid in self.admin_nodes,
+                        "password_updated_at": cred.password_updated_at,
+                    }
+                )
+
+            sanitized_reqs = []
+            for r in self.registration_requests:
+                sanitized_reqs.append(
+                    {
+                        "id": str(r.get("id") or ""),
+                        "node_id": str(r.get("node_id") or ""),
+                        "note": str(r.get("note") or ""),
+                        "invite_code": str(r.get("invite_code") or ""),
+                        "status": str(r.get("status") or "pending"),
+                        "client_ip": str(r.get("client_ip") or ""),
+                        "created_at": int(r.get("created_at") or 0),
+                        "reviewed_at": int(r.get("reviewed_at") or 0),
+                        "reviewed_by": str(r.get("reviewed_by") or ""),
+                        "reject_reason": str(r.get("reject_reason") or ""),
+                        # Include tunnel_secret only for admin to assist users who lost their relay.json
+                        "tunnel_secret": str(r.get("tunnel_secret") or "") if r.get("status") in ("pending", "approved") else "",
+                    }
+                )
+
+            return {
+                "admin_node": admin_node,
+                "registration_enabled": self.is_registration_enabled(),
+                "pending_count": sum(1 for r in sanitized_reqs if r["status"] == "pending"),
+                "nodes": nodes_list,
+                "invite_codes": [dict(c) for c in self.invite_codes],
+                "requests": sanitized_reqs,
+            }
+
 
 relay_state = _RelayState()
 COOKIE_NAME = "zl_relay_session"
@@ -779,7 +1250,7 @@ async def _security_and_cache_middleware(request: Request, call_next):
         if resp.status_code == 200 and "cache-control" not in resp.headers:
             resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return resp
-    if p in ("/", "/login") or p.endswith((".js", ".css", ".html")):
+    if p in ("/", "/login", "/register", "/admin") or p.endswith((".js", ".css", ".html")):
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
         resp.headers["Pragma"] = "no-cache"
     return resp
@@ -794,6 +1265,13 @@ def _require_authed_node(request: Request) -> str:
     nid = _get_authed_node(request)
     if not nid:
         raise HTTPException(status_code=401, detail="未登录或登录已过期，请重新输入主机识别码与密码")
+    return nid
+
+
+def _require_admin_node(request: Request) -> str:
+    nid = _require_authed_node(request)
+    if not relay_state.is_admin(nid):
+        raise HTTPException(status_code=403, detail="仅中继管理员节点有权执行此操作")
     return nid
 
 
@@ -1157,11 +1635,73 @@ async def relay_release_download(request: Request):
 @app.get("/login")
 async def login_page(request: Request):
     if _get_authed_node(request):
+        nxt = (request.query_params.get("next") or "").strip()
+        if nxt == "admin":
+            return RedirectResponse(url=f"{_url_prefix(request)}/admin", status_code=302)
         return RedirectResponse(url=f"{_url_prefix(request)}/", status_code=302)
     login_file = WEB_DIR / "login.html"
     if login_file.exists():
         return FileResponse(str(login_file))
     return HTMLResponse("<h1>Zhongling Relay Login</h1><p>Missing web/login.html</p>", status_code=500)
+
+
+@app.get("/register")
+async def register_redirect(request: Request):
+    code = (request.query_params.get("code") or "").strip()
+    prefix = _url_prefix(request)
+    if code:
+        from urllib.parse import urlencode
+        return RedirectResponse(url=f"{prefix}/login?{urlencode({'tab': 'register', 'code': code})}", status_code=302)
+    return RedirectResponse(url=f"{prefix}/login?tab=register", status_code=302)
+
+
+@app.get("/api/auth/register-info")
+async def api_register_info():
+    return {"enabled": relay_state.is_registration_enabled()}
+
+
+@app.post("/api/auth/register")
+async def api_register(body: RegisterReq, request: Request):
+    client_ip = _get_client_ip(request.headers, request.client)
+    if not relay_state.check_rate_limit(client_ip):
+        raise HTTPException(status_code=429, detail="尝试次数过多，请 5 分钟后再试")
+
+    try:
+        res = relay_state.submit_registration(
+            invite_code=body.invite_code,
+            node_id=body.node_id,
+            password=body.password,
+            note=body.note,
+            client_ip=client_ip,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LookupError as exc:
+        relay_state.record_failed_login(client_ip)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"提交注册失败：{exc}") from exc
+
+    return {
+        "ok": True,
+        **res,
+        "detail": "注册申请已提交！请先保存下方 relay.json 配置，待管理员审批通过后即可连接并登录。",
+    }
+
+
+@app.get("/api/auth/register-status")
+async def api_register_status(request: Request, node_id: str = "", request_id: str = ""):
+    client_ip = _get_client_ip(request.headers, request.client)
+    if not relay_state.check_rate_limit(client_ip):
+        raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
+    info = relay_state.get_registration_status(node_id, request_id)
+    if info is None:
+        raise HTTPException(status_code=404, detail="未找到对应的注册申请记录")
+    return {"ok": True, **info}
 
 
 @app.post("/api/auth/login")
@@ -1259,13 +1799,127 @@ async def api_auth_me(request: Request):
     if not nid:
         return {"authenticated": False, "remote_mode": True}
     tunnel = relay_state.tunnels.get(nid)
-    return {
+    is_admin = relay_state.is_admin(nid)
+    payload: dict[str, Any] = {
         "authenticated": True,
         "remote_mode": True,
         "node_id": nid,
         "node_online": tunnel is not None,
         "hostname": tunnel.hostname if tunnel else "",
+        "is_admin": is_admin,
     }
+    if is_admin:
+        payload["pending_registrations"] = relay_state.count_pending_registrations()
+    return payload
+
+
+@app.get("/admin")
+async def relay_admin_page(request: Request):
+    nid = _get_authed_node(request)
+    if not nid:
+        return RedirectResponse(url=f"{_url_prefix(request)}/login?next=admin", status_code=302)
+    if not relay_state.is_admin(nid):
+        return HTMLResponse(
+            "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'><title>无权访问</title>"
+            "<body style='font-family:sans-serif;background:#0f1117;color:#e5e7eb;display:grid;place-items:center;min-height:100vh;margin:0'>"
+            "<div style='text-align:center;max-width:420px;padding:28px;border:1px solid #2b3040;border-radius:14px;background:#171a23'>"
+            "<h2 style='margin:0 0 10px'>403 · 仅管理员可访问</h2>"
+            "<p style='color:#9ca3af;font-size:14px;line-height:1.6'>当前登录节点不是中继管理员节点。</p>"
+            "<a href='./' style='color:#f2a93b;text-decoration:none'>← 返回指挥台</a></div></body></html>",
+            status_code=403,
+        )
+    admin_file = WEB_DIR / "relay_admin.html"
+    if admin_file.exists():
+        return FileResponse(str(admin_file))
+    return HTMLResponse("<h1>Swarmunity Relay Admin</h1><p>Missing web/relay_admin.html</p>", status_code=500)
+
+
+@app.get("/api/relay-admin/overview")
+async def api_relay_admin_overview(request: Request):
+    admin_nid = _require_admin_node(request)
+    return relay_state.get_admin_overview(admin_nid)
+
+
+@app.post("/api/relay-admin/invites")
+async def api_relay_admin_create_invite(body: CreateInviteReq, request: Request):
+    admin_nid = _require_admin_node(request)
+    try:
+        item = relay_state.create_invite_code(
+            admin_nid,
+            note=body.note,
+            max_uses=body.max_uses,
+            expires_hours=body.expires_hours,
+            custom_code=body.custom_code,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "invite": item}
+
+
+@app.post("/api/relay-admin/invites/{code}/revoke")
+async def api_relay_admin_revoke_invite(code: str, request: Request):
+    _require_admin_node(request)
+    try:
+        item = relay_state.revoke_invite_code(code)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "invite": item}
+
+
+@app.post("/api/relay-admin/requests/{req_id}/approve")
+async def api_relay_admin_approve_request(req_id: str, request: Request):
+    admin_nid = _require_admin_node(request)
+    try:
+        res = relay_state.approve_registration(req_id, admin_nid)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"审批失败：{exc}") from exc
+    return {"ok": True, "request": res}
+
+
+@app.post("/api/relay-admin/requests/{req_id}/reject")
+async def api_relay_admin_reject_request(req_id: str, body: RejectRegistrationReq, request: Request):
+    admin_nid = _require_admin_node(request)
+    try:
+        res = relay_state.reject_registration(
+            req_id,
+            admin_nid,
+            reason=body.reason,
+            refund_invite=body.refund_invite,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "request": res}
+
+
+@app.delete("/api/relay-admin/nodes/{node_id}")
+async def api_relay_admin_delete_node(node_id: str, request: Request):
+    admin_nid = _require_admin_node(request)
+    try:
+        relay_state.delete_node(node_id, admin_nid)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"移除节点失败：{exc}") from exc
+
+    # Disconnect active tunnel if the removed node is currently connected
+    tunnel = relay_state.tunnels.pop(node_id.strip(), None)
+    if tunnel is not None:
+        tunnel.fail_all_pending("节点已被管理员移除")
+        try:
+            await tunnel.ws.close(code=4003, reason="Node removed by admin")
+        except Exception:
+            pass
+    return {"ok": True, "node_id": node_id.strip()}
 
 
 def _resolve_local_web_file(subpath: str) -> Path | None:

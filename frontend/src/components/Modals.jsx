@@ -889,6 +889,7 @@ export function SettingsModal({
   const [confirmPw, setConfirmPw] = useState("");
   const [pwBusy, setPwBusy] = useState(false);
   const [pwMsg, setPwMsg] = useState({ ok: false, text: "" });
+  const [relayAuthMe, setRelayAuthMe] = useState(null);
   const settingsBackdrop = useBackdropClose(onClose);
 
   useEffect(() => {
@@ -902,6 +903,13 @@ export function SettingsModal({
     setNewPw("");
     setConfirmPw("");
     setPwMsg({ ok: false, text: "" });
+    if (remoteMode) {
+      api("/api/auth/me")
+        .then((d) => {
+          if (alive) setRelayAuthMe(d);
+        })
+        .catch(() => {});
+    }
     api("/api/update/status")
       .then((res) => {
         if (alive) setOtaInfo(res);
@@ -1569,6 +1577,43 @@ export function SettingsModal({
                     </button>
                   )}
                 </div>
+              </div>
+            </div>
+          )}
+
+          {remoteMode && relayAuthMe?.is_admin && (
+            <div className="card-block subtle" style={{ marginTop: 4 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <div>
+                  <strong>
+                    🛡️ 中继审批与邀请码
+                    {Number(relayAuthMe.pending_registrations || 0) > 0 && (
+                      <span
+                        style={{
+                          marginLeft: 8,
+                          padding: "1px 7px",
+                          borderRadius: 999,
+                          fontSize: 11,
+                          background: "rgba(242, 169, 59, 0.18)",
+                          border: "1px solid var(--amber-border)",
+                          color: "var(--amber)",
+                        }}
+                      >
+                        {relayAuthMe.pending_registrations} 待审批
+                      </span>
+                    )}
+                  </strong>
+                  <div className="muted-sm" style={{ marginTop: 2 }}>
+                    生成邀请码、审批新节点注册申请、管理已接入节点
+                  </div>
+                </div>
+                <a
+                  href={appUrl("/admin")}
+                  className="btn btn-xs btn-primary"
+                  style={{ textDecoration: "none", whiteSpace: "nowrap" }}
+                >
+                  打开管理台
+                </a>
               </div>
             </div>
           )}
