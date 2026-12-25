@@ -538,3 +538,68 @@ def test_legacy_agy_adaptive_efforts_hidden_until_acp_advertises_thought_level(t
     assert [e["id"] for e in w_new.available_efforts] == ["low", "medium", "high", "xhigh"]
     assert [e["id"] for e in mgr.get_efforts_catalog()] == ["low", "medium", "high", "xhigh"]
 
+
+def test_resumed_agy_worker_without_config_options_still_switches_model_via_set_config_option(
+    tmp_path: Path, monkeypatch
+):
+    """Regression test: when session/load of an older session with an expired model omits configOptions
+    (leaving w._model_config_id=None and w.available_models=[]), switching models must still try
+    session/set_config_option('model') first so agy >= 1.6.4 recovers and hydrates configOptions."""
+    store = _make_store(tmp_path, monkeypatch)
+    mgr = SwarmManager(store, engine="agy")
+    mgr.is_alive = lambda: True  # type: ignore[method-assign]
+
+    rec = store.register_managed(
+        work_id="agy-resumed-old",
+        cwd=str(tmp_path),
+        title="Old Resumed",
+        source_type="agy",
+    )
+    w = _WorkerRuntime("agy-resumed-old", str(tmp_path), rec)
+    w.connected = True
+    w.status = "idle"
+    mgr._workers["agy-resumed-old"] = w
+    # Simulate session/load returning only modes (no configOptions, no models)
+    mgr._capture_session_meta(
+        w,
+        {
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [{"id": "default", "name": "Default"}],
+            }
+        },
+    )
+    assert w._model_config_id is None
+    assert w.available_models == []
+
+    rpc_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_rpc(method: str, params: dict[str, Any], timeout: float | None = 30.0, **kwargs):
+        rpc_calls.append((method, dict(params)))
+        if method == "session/set_config_option" and params["configId"] == "model":
+            return {"configOptions": _agy_v164_config_options(params["value"], "high")}
+        if method == "session/set_config_option" and params["configId"] == "thought_level":
+            return {"configOptions": _agy_v164_config_options(w.model or "gemini-4-neon", params["value"])}
+        raise RuntimeError(f"Unexpected RPC {method}")
+
+    mgr._rpc_call = fake_rpc  # type: ignore[method-assign]
+    mgr.update_worker_config("agy-resumed-old", model="gemini-4-neon", reasoning_effort="xhigh")
+
+    assert (
+        "session/set_config_option",
+        {"sessionId": "agy-resumed-old", "configId": "model", "value": "gemini-4-neon"},
+    ) in rpc_calls
+    assert (
+        "session/set_config_option",
+        {"sessionId": "agy-resumed-old", "configId": "thought_level", "value": "xhigh"},
+    ) in rpc_calls
+    assert w.model == "gemini-4-neon"
+    assert w._model_config_id == "model"
+    assert len(w.available_models) == 4
+    assert w.reasoning_effort == "xhigh"
+
+    # Resetting model to "" clears persisted model to None cleanly
+    cleared = store.patch_record("agy-resumed-old", {"model": ""})
+    assert cleared is not None and cleared.model is None
+
+

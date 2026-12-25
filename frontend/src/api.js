@@ -228,11 +228,15 @@ export function getEngineEfforts(snap, engine, modelId = "", worker = null) {
   if (eng === "manual") return [];
   if (eng === "codex") return getCodexEfforts(snap, modelId);
 
-  // Connected ACP worker is the authoritative source of truth for the active model's thought_level options.
-  // If the current model removed thought_level (e.g. Orchestrator) or uses legacy suffixed models, this is [].
+  // Connected ACP worker is the authoritative source of truth once it has reported configOptions/models.
+  // If a resumed worker returned neither available_models nor available_efforts yet, fall back to the
+  // snapshot catalog so the user can still pick a model/effort and recover.
   if (worker && worker.connected) {
     const live = Array.isArray(worker.available_efforts) ? worker.available_efforts : [];
-    return live.map(formatEffortEntry).filter(Boolean);
+    const hasWorkerModels = Array.isArray(worker.available_models) && worker.available_models.length > 0;
+    if (live.length > 0 || hasWorkerModels) {
+      return live.map(formatEffortEntry).filter(Boolean);
+    }
   }
 
   // Known agy models without thought_level support when hibernated / creating new session
@@ -259,12 +263,24 @@ export function getEngineEfforts(snap, engine, modelId = "", worker = null) {
   return raw.map(formatEffortEntry).filter(Boolean);
 }
 
-export function getEngineModels(snap, engine) {
-  if (!snap) return [];
-  if (engine === "codex") return snap.codex_models || [];
-  if (engine === "opencode") return snap.opencode_models || [];
-  if (engine === "kiro") return snap.kiro_models || [];
-  return snap.available_models || [];
+export function getEngineModels(snap, engine, worker = null, opencodeModels = null) {
+  const eng = String(engine || "agy").trim().toLowerCase();
+  const workerModels =
+    worker && worker.connected && Array.isArray(worker.available_models) && worker.available_models.length > 0
+      ? worker.available_models
+      : null;
+  if (eng === "codex") return snap?.codex_models || [];
+  if (eng === "opencode") {
+    if (Array.isArray(opencodeModels) && opencodeModels.length > 0) return opencodeModels;
+    if (workerModels) return workerModels;
+    return snap?.opencode_models || [];
+  }
+  if (eng === "kiro") {
+    if (workerModels) return workerModels;
+    return snap?.kiro_models || [];
+  }
+  if (workerModels) return workerModels;
+  return snap?.available_models || [];
 }
 
 export function getEngineModes(snap, engine) {

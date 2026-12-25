@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   STATE_LABELS,
   appUrl,
+  engineDisplayName,
   fileKindIcon,
   fmtRelative,
   formatFileSize,
   getBrandAssets,
+  getCodexEfforts,
   getEngineEfforts,
   getEngineModels,
   getEngineModes,
@@ -56,6 +58,8 @@ export function MobileApp({
   watchers,
   onCancelWatcher,
   brandConfig,
+  agenticModel = "",
+  onChangeAgenticModel,
   assistantEngineCfg,
   onChangeAssistantEngine,
   opencodeModels = [],
@@ -469,8 +473,11 @@ export function MobileApp({
   if (selectedItem) {
     const w = selectedItem.worker;
     const eng = selectedItem.source_type || "agy";
-    const models = getEngineModels(snapshot, eng);
+    const models = getEngineModels(snapshot, eng, w, opencodeModels);
     const modes = getEngineModes(snapshot, eng);
+    const efforts = getEngineEfforts(snapshot, eng, selectedItem.model || "", w);
+    const curEff = selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? "";
+    const showEfforts = (efforts.length > 0 || Boolean(curEff)) && !(w?.connected && !efforts.length && (w?.available_models?.length || 0) > 0);
     const allIdeas = selectedItem.memory?.ideas || [];
     const queuedIdeas = allIdeas.filter((i) => i.status === "ready");
     const draftIdeas = allIdeas.filter((i) => i.status === "draft");
@@ -876,12 +883,14 @@ export function MobileApp({
             {showOptSheet && (
               <div className="m-opt-popover">
                 <div className="m-opt-row">
-                  <span>模型</span>
+                  <span>{tr("模型", "Model")}</span>
                   <select
                     value={selectedItem.model || ""}
+                    onFocus={() => setComposerFocused(true)}
+                    onBlur={() => setComposerFocused(false)}
                     onChange={(e) => onPatchMemory(selectedItem.work_id, { model: e.target.value })}
                   >
-                    <option value="">默认</option>
+                    <option value="">{tr(`默认（跟随 ${engineDisplayName(eng)}）`, `Default (${engineDisplayName(eng)})`)}</option>
                     {selectedItem.model && !models.some((m) => m.id === selectedItem.model) && (
                       <option value={selectedItem.model}>{selectedItem.model}</option>
                     )}
@@ -896,6 +905,8 @@ export function MobileApp({
                   <span>{tr("模式", "Mode")}</span>
                   <select
                     value={selectedItem.mode || "auto"}
+                    onFocus={() => setComposerFocused(true)}
+                    onBlur={() => setComposerFocused(false)}
                     onChange={(e) => onPatchMemory(selectedItem.work_id, { mode: e.target.value })}
                   >
                     {modes.map((m) => (
@@ -905,31 +916,27 @@ export function MobileApp({
                     ))}
                   </select>
                 </div>
-                {(() => {
-                  const efforts = getEngineEfforts(snapshot, selectedItem.source_type, selectedItem.model || "", selectedItem.worker);
-                  const curEff = selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? "";
-                  if (!efforts.length && !curEff) return null;
-                  if (selectedItem.worker?.connected && !efforts.length) return null;
-                  return (
-                    <div className="m-opt-row">
-                      <span>{tr("思考强度", "Effort")}</span>
-                      <select
-                        value={curEff}
-                        onChange={(e) => onPatchMemory(selectedItem.work_id, { reasoning_effort: e.target.value })}
-                      >
-                        <option value="">{tr("默认", "Default")}</option>
-                        {curEff && !efforts.some((ef) => ef.id === curEff) && (
-                          <option value={curEff}>{curEff}</option>
-                        )}
-                        {efforts.map((ef) => (
-                          <option key={ef.id} value={ef.id}>
-                            {ef.name}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  );
-                })()}
+                {showEfforts && (
+                  <div className="m-opt-row">
+                    <span>{tr("思考强度", "Effort")}</span>
+                    <select
+                      value={curEff}
+                      onFocus={() => setComposerFocused(true)}
+                      onBlur={() => setComposerFocused(false)}
+                      onChange={(e) => onPatchMemory(selectedItem.work_id, { reasoning_effort: e.target.value })}
+                    >
+                      <option value="">{tr("默认", "Default")}</option>
+                      {curEff && !efforts.some((ef) => ef.id === curEff) && (
+                        <option value={curEff}>{curEff}</option>
+                      )}
+                      {efforts.map((ef) => (
+                        <option key={ef.id} value={ef.id}>
+                          {ef.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
                 <div className="m-opt-checks">
                   <label className="inline-check">
                     <input
@@ -937,7 +944,7 @@ export function MobileApp({
                       checked={Boolean(selectedItem.memory?.auto_approve ?? true)}
                       onChange={(e) => onPatchMemory(selectedItem.work_id, { auto_approve: e.target.checked })}
                     />
-                    <span>自动放行权限</span>
+                    <span>{tr("自动放行权限", "Auto-approve")}</span>
                   </label>
                 </div>
               </div>
@@ -1047,6 +1054,59 @@ export function MobileApp({
                         </select>
                       </div>
                     </div>
+                    {selectedItem.source_type !== "manual" && (
+                      <>
+                        <label className="field-label">{tr("模型", "Model")}</label>
+                        <select
+                          value={selectedItem.model || ""}
+                          onChange={(e) => onPatchMemory(selectedItem.work_id, { model: e.target.value })}
+                        >
+                          <option value="">{tr(`默认（跟随 ${engineDisplayName(eng)}）`, `Default (${engineDisplayName(eng)})`)}</option>
+                          {selectedItem.model && !models.some((m) => m.id === selectedItem.model) && (
+                            <option value={selectedItem.model}>{selectedItem.model}</option>
+                          )}
+                          {models.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name}
+                            </option>
+                          ))}
+                        </select>
+                        <div className="two-col">
+                          <div>
+                            <label className="field-label">{tr("模式", "Mode")}</label>
+                            <select
+                              value={selectedItem.mode || "auto"}
+                              onChange={(e) => onPatchMemory(selectedItem.work_id, { mode: e.target.value })}
+                            >
+                              {modes.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          {showEfforts && (
+                            <div>
+                              <label className="field-label">{tr("思考强度", "Effort")}</label>
+                              <select
+                                value={curEff}
+                                onChange={(e) => onPatchMemory(selectedItem.work_id, { reasoning_effort: e.target.value })}
+                              >
+                                <option value="">{tr("默认", "Default")}</option>
+                                {curEff && !efforts.some((ef) => ef.id === curEff) && (
+                                  <option value={curEff}>{curEff}</option>
+                                )}
+                                {efforts.map((ef) => (
+                                  <option key={ef.id} value={ef.id}>
+                                    {ef.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    )}
                     <div className="m-sheet-btn-grid">
                       {selectedItem.cwd && (
                         <button
@@ -1297,7 +1357,36 @@ export function MobileApp({
             <option value="codex">⚡ Codex</option>
             <option value="opencode">🧩 OpenCode</option>
           </select>
-          {effAsstEng === "opencode" && (
+          {effAsstEng === "codex" ? (
+            <>
+              <select
+                className="m-chip-btn"
+                aria-label={tr("切换 Codex 助理模型", "Switch Codex assistant model")}
+                value={assistantEngineCfg?.codex_model || ""}
+                onChange={(e) => onChangeAssistantEngine?.({ codex_model: e.target.value })}
+              >
+                <option value="">{tr("Codex 默认模型", "Codex Default")}</option>
+                {(snapshot?.codex_models || []).map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                className="m-chip-btn"
+                aria-label={tr("切换 Codex 助理推理强度", "Switch Codex assistant effort")}
+                value={assistantEngineCfg?.codex_effort || ""}
+                onChange={(e) => onChangeAssistantEngine?.({ codex_effort: e.target.value })}
+              >
+                <option value="">{tr("思考：默认", "Effort: Default")}</option>
+                {getCodexEfforts(snapshot, assistantEngineCfg?.codex_model || "").map((ef) => (
+                  <option key={ef.id} value={ef.id}>
+                    {tr(`思考：${ef.name}`, `Effort: ${ef.name}`)}
+                  </option>
+                ))}
+              </select>
+            </>
+          ) : effAsstEng === "opencode" ? (
             <select
               className="m-chip-btn"
               aria-label="切换 OpenCode 助理模型"
@@ -1311,6 +1400,23 @@ export function MobileApp({
                 <option value={activeOcModel}>{activeOcModel}</option>
               )}
               {opencodeModels.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <select
+              className="m-chip-btn"
+              aria-label={tr("切换助理模型", "Switch assistant model")}
+              value={agenticModel}
+              onChange={(e) => onChangeAgenticModel?.(e.target.value)}
+            >
+              <option value="">{tr("默认模型 (agy)", "Default (agy)")}</option>
+              {agenticModel && !(snapshot?.available_models || []).some((m) => m.id === agenticModel) && (
+                <option value={agenticModel}>{agenticModel}</option>
+              )}
+              {(snapshot?.available_models || []).map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.name}
                 </option>

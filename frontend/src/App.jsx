@@ -890,16 +890,21 @@ export default function App() {
   const mergedOpenCodeModels =
     opencodeModels.length > 0 ? opencodeModels : snapshot?.opencode_models || [];
 
+  const selectedWorkEngine =
+    (snapshot?.items || []).find((i) => i.work_id === selectedWorkId)?.source_type || "";
+
   useEffect(() => {
     const needOpenCode =
       assistantEngineCfg?.effective_engine === "opencode" ||
-      assistantEngineCfg?.engine === "opencode";
+      assistantEngineCfg?.engine === "opencode" ||
+      selectedWorkEngine === "opencode";
     if (!needOpenCode || mergedOpenCodeModels.length > 0 || opencodeModelsProbedRef.current) return;
     opencodeModelsProbedRef.current = true;
     refreshOpenCodeModels(false);
   }, [
     assistantEngineCfg?.effective_engine,
     assistantEngineCfg?.engine,
+    selectedWorkEngine,
     mergedOpenCodeModels.length,
     refreshOpenCodeModels,
   ]);

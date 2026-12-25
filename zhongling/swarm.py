@@ -2070,8 +2070,14 @@ class SwarmManager:
             return
         effort_cfg_id = getattr(w, "_effort_config_id", None)
         avail_efforts = getattr(w, "available_efforts", None) or []
+        avail_models = getattr(w, "available_models", None) or []
+        mgr_efforts = getattr(self, "_available_efforts", None) or []
+        # Allow probing thought_level when a resumed session returned no configOptions yet (both worker lists empty)
+        # while the manager already confirmed this ACP binary supports thought_level.
         if not effort_cfg_id and not avail_efforts:
-            return
+            if avail_models or not mgr_efforts:
+                return
+            avail_efforts = mgr_efforts
         valid_efforts = {e["id"] for e in avail_efforts}
         eff_to_apply = clean
         if valid_efforts and eff_to_apply not in valid_efforts:
@@ -2230,15 +2236,25 @@ class SwarmManager:
         if target_model and target_model != w._applied_model and (not valid_models or target_model in valid_models):
             applied_via_config = False
             model_cfg_id = getattr(w, "_model_config_id", None)
-            if model_cfg_id:
+            # On agy >= 1.6.4, session/load of an older session may omit configOptions (leaving _model_config_id=None).
+            # Try session/set_config_option("model") whenever _model_config_id is set OR worker metadata was empty
+            # OR the manager already observed ACP thought_level support, then gracefully fall back to session/set_model.
+            should_try_config_opt = bool(
+                model_cfg_id
+                or not valid_models
+                or getattr(self, "_available_efforts", None)
+            )
+            if should_try_config_opt:
                 try:
                     res = self._rpc_call(
                         "session/set_config_option",
-                        {"sessionId": w.session_id, "configId": model_cfg_id, "value": target_model},
+                        {"sessionId": w.session_id, "configId": model_cfg_id or "model", "value": target_model},
                         timeout=5.0,
                     )
                     w._applied_model = target_model
                     w.model = target_model
+                    if not w._model_config_id:
+                        w._model_config_id = model_cfg_id or "model"
                     if isinstance(res, dict) and res.get("configOptions"):
                         self._apply_config_update_safe(w, res.get("configOptions"))
                     applied_via_config = True

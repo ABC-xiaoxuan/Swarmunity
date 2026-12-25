@@ -670,7 +670,7 @@ export function DesktopApp({
   };
 
   const eng = selectedItem?.source_type || "agy";
-  const drawerModels = getEngineModels(snapshot, eng);
+  const drawerModels = getEngineModels(snapshot, eng, selectedItem?.worker, opencodeModels);
   const drawerModes = getEngineModes(snapshot, eng);
   const allIdeas = selectedItem?.memory?.ideas || [];
   const queuedIdeas = allIdeas.filter((i) => i.status === "ready");
@@ -1769,7 +1769,7 @@ export function DesktopApp({
                         const efforts = getEngineEfforts(snapshot, eng, selectedItem.model || "", selectedItem.worker);
                         const curEff = selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? "";
                         if (!efforts.length && !curEff) return null;
-                        if (selectedItem.worker?.connected && !efforts.length) return null;
+                        if (selectedItem.worker?.connected && !efforts.length && (selectedItem.worker?.available_models?.length || 0) > 0) return null;
                         return (
                           <select
                             value={curEff}

@@ -102,13 +102,7 @@ export function NewSessionModal({
     }
   }, [open, tab, discEngine]);
 
-  const snapshotModels = getEngineModels(snapshot, engine);
-  const models =
-    engine === "opencode"
-      ? probedOcModels.length > 0
-        ? probedOcModels
-        : snapshotModels
-      : snapshotModels;
+  const models = getEngineModels(snapshot, engine, null, probedOcModels);
   const modes = getEngineModes(snapshot, engine);
   const newEfforts = getEngineEfforts(snapshot, engine, model);
 
@@ -135,10 +129,10 @@ export function NewSessionModal({
 
   useEffect(() => {
     if (!open || engine !== "opencode") return;
-    if (snapshotModels.length > 0 || probedOcModels.length > 0 || ocProbedOnceRef.current) return;
+    if ((snapshot?.opencode_models || []).length > 0 || probedOcModels.length > 0 || ocProbedOnceRef.current) return;
     ocProbedOnceRef.current = true;
     fetchOpenCodeModels(false);
-  }, [open, engine, snapshotModels.length, probedOcModels.length]);
+  }, [open, engine, snapshot?.opencode_models?.length, probedOcModels.length]);
 
   if (!open) return null;
 
@@ -2083,14 +2077,7 @@ export function HandoffModal({
     engineOptions.push({ value: "kiro", label: "👻 Kiro" });
   }
 
-  const availableTargetModels =
-    effectiveEngine === "opencode"
-      ? ocModels
-      : effectiveEngine === "kiro"
-      ? snapshot?.kiro_models || []
-      : effectiveEngine === "codex"
-      ? snapshot?.codex_models || []
-      : snapshot?.available_models || [];
+  const availableTargetModels = getEngineModels(snapshot, effectiveEngine, null, ocModels);
   const targetEfforts = getEngineEfforts(snapshot, effectiveEngine, targetModel);
 
   async function handleSubmit(e) {

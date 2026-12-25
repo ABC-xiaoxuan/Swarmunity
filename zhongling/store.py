@@ -266,7 +266,7 @@ class ManagedStore:
             }
             for k, v in patch.items():
                 if k in allowed and v is not None:
-                    if k == "reasoning_effort" and isinstance(v, str):
+                    if k in ("reasoning_effort", "model") and isinstance(v, str):
                         data[k] = v.strip() or None
                     else:
                         data[k] = v
