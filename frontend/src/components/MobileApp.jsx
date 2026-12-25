@@ -971,7 +971,7 @@ export function MobileApp({
                 onFocus={() => setComposerFocused(true)}
                 onBlur={() => setComposerFocused(false)}
                 onChange={(e) => setPromptText(e.target.value)}
-                placeholder={isRun ? "运行中… 输入后可排队发" : "发消息、图片或文件给 Agent…"}
+                placeholder={isRun ? tr("运行中，发送排队…", "Running, will queue…") : tr("发消息或文件…", "Message or files…")}
               />
               <button
                 type="button"
@@ -1460,7 +1460,7 @@ export function MobileApp({
               rows={1}
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
-              placeholder={chatBusy ? tr("正在处理上一条，发送将自动排队顺延…", "Busy — new messages will queue…") : tr("闲聊、传文档/表格/音频，或直接吩咐…", "Chat, attach files, or assign tasks…")}
+              placeholder={chatBusy ? tr("处理中，发送排队…", "Busy, will queue…") : tr("发消息或文件…", "Message or files…")}
             />
             {chatBusy && (
               <button type="button" className="btn btn-danger m-send-btn" onClick={onCancelChat} title="停止当前生成/等待">

@@ -1690,7 +1690,7 @@ export function VoiceCallOverlay({
                   <div className="vc-adv-grid">
                     <input
                       type="text"
-                      placeholder={tr("模型名（如 s1 / FunAudioLLM/CosyVoice2-0.5B）", "Model name (e.g., s1 / FunAudioLLM/CosyVoice2-0.5B)")}
+                      placeholder={tr("模型名（如 s1）", "Model (e.g., s1)")}
                       value={advDraft.tts_api_model}
                       onChange={(e) => setAdvDraft((p) => ({ ...p, tts_api_model: e.target.value }))}
                     />
@@ -1712,10 +1712,7 @@ export function VoiceCallOverlay({
               </div>
               <input
                 type="text"
-                placeholder={tr(
-                  "API URL，例如 https://api.groq.com/openai/v1/audio/transcriptions",
-                  "API URL, e.g., https://api.groq.com/openai/v1/audio/transcriptions"
-                )}
+                placeholder={tr("API URL（OpenAI 兼容接口）", "OpenAI-compatible STT API URL")}
                 value={advDraft.stt_api_url}
                 onChange={(e) => setAdvDraft((p) => ({ ...p, stt_api_url: e.target.value }))}
               />
@@ -1728,7 +1725,7 @@ export function VoiceCallOverlay({
                 />
                 <input
                   type="text"
-                  placeholder={tr("模型名，如 whisper-large-v3-turbo", "Model name, e.g., whisper-large-v3-turbo")}
+                  placeholder={tr("模型名（如 whisper-large-v3）", "Model (e.g., whisper-large-v3)")}
                   value={advDraft.stt_model}
                   onChange={(e) => setAdvDraft((p) => ({ ...p, stt_model: e.target.value }))}
                 />

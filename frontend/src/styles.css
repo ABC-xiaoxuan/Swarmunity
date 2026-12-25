@@ -3352,6 +3352,13 @@ select:focus {
   line-height: 1.35;
   resize: none;
 }
+input::placeholder,
+textarea[rows="1"]::placeholder,
+.m-input::placeholder {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .m-send-btn {
   height: 38px;
   padding: 0 14px;

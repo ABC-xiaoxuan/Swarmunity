@@ -706,7 +706,7 @@ export function A2AMailModal({
                       setEditingHeaderAlias(false);
                     }
                   }}
-                  placeholder={tr(`给 ${peerShort} 起个别名（留空恢复）`, `Set alias for ${peerShort} (empty to reset)`)}
+                  placeholder={tr("输入别名（留空恢复）", "Alias (blank to reset)")}
                 />
                 <button
                   type="submit"
@@ -897,10 +897,7 @@ export function A2AMailModal({
                           handleHandoffToAssistant(m.id);
                         }
                       }}
-                      placeholder={tr(
-                        "例如：查一下 xx 会话进展再礼貌回对方 / 先查完给我汇报",
-                        "e.g., Check session xx progress and reply politely / Inspect first and report to me"
-                      )}
+                      placeholder={tr("如：查进展后回复 / 先汇报给我", "e.g., Check progress then reply")}
                     />
                     <div className="a2a-handoff-acts">
                       <button
@@ -972,8 +969,8 @@ export function A2AMailModal({
                 }
               }}
               placeholder={tr(
-                `指示${assistantLabel}如何回复 ${peerName} 助理…（Ctrl+Enter 发送）`,
-                `Instruct ${assistantLabel} how to reply to ${peerName}'s assistant… (Ctrl+Enter to send)`
+                `指示${assistantLabel}如何回复… (Ctrl+Enter)`,
+                `Tell ${assistantLabel} how to reply… (Ctrl+Enter)`
               )}
             />
             <div className="a2a-reply-bar-acts">
@@ -1122,7 +1119,7 @@ export function A2AMailModal({
                     type="text"
                     value={newTo}
                     onChange={(e) => setNewTo(e.target.value)}
-                    placeholder={tr("输入目标 node_id（如 zassist、mike）", "Enter target node_id (e.g., zassist, mike)")}
+                    placeholder={tr("目标节点 ID（如 mike）", "Target node_id (e.g., mike)")}
                   />
                   <select value={newKind} onChange={(e) => setNewKind(e.target.value)}>
                     <option value="request">{tr("请求", "Request")}</option>
@@ -1168,10 +1165,7 @@ export function A2AMailModal({
                       handleInstructCompose(e);
                     }
                   }}
-                  placeholder={tr(
-                    `例如：跟 ${newTo.trim() || "对方"} 助理打个招呼，顺便问下他们那边的 macOS 复测结果怎么样了`,
-                    `e.g., Say hi to ${newTo.trim() || "the peer"}'s assistant and ask how their macOS retest went`
-                  )}
+                  placeholder={tr("告诉助理要跟对方沟通什么…", "What should your assistant ask or send…")}
                 />
               </div>
 
@@ -1307,10 +1301,7 @@ export function A2AMailModal({
                               handleSaveAlias(ck, currentAlias);
                             }
                           }}
-                          placeholder={tr(
-                            `仅本机显示的称呼（如：伟轩），留空显示 ${c.node_id}`,
-                            `Local display name (e.g., Alex), empty shows ${c.node_id}`
-                          )}
+                          placeholder={tr(`本地备注名（默认 ${c.node_id}）`, `Local alias (default: ${c.node_id})`)}
                         />
                         <button
                           type="button"
@@ -1343,10 +1334,7 @@ export function A2AMailModal({
                             rows={2}
                             value={currentRule}
                             onChange={(e) => setRuleDrafts((prev) => ({ ...prev, [ck]: e.target.value }))}
-                            placeholder={tr(
-                              "留空用默认保守标准（仅问候/确认收到，其余转人工）",
-                              "Leave empty for strict default (greetings & acks only; escalate everything else)"
-                            )}
+                            placeholder={tr("留空用默认规则（仅放行问候与确认）", "Blank = default (greetings & acks only)")}
                           />
                           <div className="a2a-handoff-acts">
                             <button

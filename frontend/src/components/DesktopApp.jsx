@@ -1734,8 +1734,8 @@ export function DesktopApp({
                     }}
                     placeholder={
                       isSelectedRunning
-                        ? tr("Agent 正在运行… 直接输入并回车即可「⏳ 排队发」，本轮跑完自动发出", "Agent is running… Press Enter to queue for after this turn")
-                        : tr("直接输入消息…（Enter 发送，Shift+Enter 换行，支持粘贴或拖拽图片/表格/PDF/文档）", "Type a message… (Enter to send, Shift+Enter for newline, paste or drop images/files)")
+                        ? tr("运行中，回车自动排队发…", "Running… Enter to queue")
+                        : tr("输入消息或拖入文件… (Enter 发送)", "Type a message or drop files… (Enter)")
                     }
                   />
 
@@ -2145,10 +2145,10 @@ export function DesktopApp({
                 }}
                 placeholder={
                   chatBusy
-                    ? tr("正在处理上一条，现在发送会自动排队顺延（Enter 排队）…", "Assistant is busy — send now to queue next (Enter to queue)…")
+                    ? tr("处理中，发送将自动排队…", "Busy — send to queue…")
                     : undercover
-                    ? tr("输入指令、问题或拖入文件（Enter 发送）…", "Type a message or drop files (Enter to send)…")
-                    : tr("闲聊、拖首歌进来听，或直接吩咐干活（Enter 发送）…", "Chat casually, drop audio/images, or assign tasks (Enter to send)…")
+                    ? tr("输入指令或拖入文件…", "Type or drop files…")
+                    : tr("闲聊、发文件或直接吩咐…", "Chat, drop files, or assign…")
                 }
               />
               {chatBusy && (

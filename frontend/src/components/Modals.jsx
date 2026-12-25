@@ -359,8 +359,8 @@ export function NewSessionModal({
                 }
               }}
               placeholder={tr(
-                "输入你想问的问题或交代的事情（也可以先留空创建空白对话，Ctrl+Enter 快捷创建）…",
-                "Enter your question or task (or leave blank for an empty session; Ctrl+Enter to start)…"
+                "输入问题或任务（可留空，Ctrl+Enter 创建）…",
+                "Enter a question or task (optional, Ctrl+Enter)…"
               )}
             />
 
@@ -380,10 +380,7 @@ export function NewSessionModal({
                   type="text"
                   value={cwd}
                   onChange={(e) => setCwd(e.target.value)}
-                  placeholder={tr(
-                    "不填则使用默认主目录（仅需读写本地文件/代码时再选）",
-                    "Defaults to home directory (pick a folder when working on local files/code)"
-                  )}
+                  placeholder={tr("留空默认主目录", "Default home folder")}
                   style={{ width: "100%", paddingRight: cwd ? 28 : undefined }}
                 />
                 {cwd && (
@@ -721,7 +718,7 @@ export function NewSessionModal({
                     type="text"
                     value={groupAllowed}
                     onChange={(e) => setGroupAllowed(e.target.value)}
-                    placeholder={tr("例如：mike, daiweixuan（留空仅自己可进）", "e.g., mike, alice (blank = host only)")}
+                    placeholder={tr("如 mike, alice（留空仅自己）", "e.g., mike, alice (blank = self)")}
                   />
                 </>
               )}
@@ -2275,8 +2272,8 @@ export function HandoffModal({
               }
             }}
             placeholder={tr(
-              "例如：继续完成刚才未改完的单元测试，跑通后汇报结果（留空则让新会话读完交接文档后先跟你确认计划）…",
-              "e.g., Finish the remaining unit tests and report results (leave blank to have the new session confirm the plan first)…"
+              "可选：给新会话的下一步指令（留空则先确认计划）…",
+              "Optional next instruction (blank = confirm plan first)…"
             )}
           />
 
@@ -2442,7 +2439,7 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
               type="text"
               value={hostName}
               onChange={(e) => setHostName(e.target.value)}
-              placeholder={tr("例如：swfly 或 老板（留空默认用节点名）", "e.g., Alex or Host (defaults to node name)")}
+              placeholder={tr("如 swfly（留空用节点名）", "e.g., Alex (default: node)")}
               maxLength={40}
             />
           </div>
@@ -2455,7 +2452,7 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
               type="text"
               value={allowedText}
               onChange={(e) => setAllowedText(e.target.value)}
-              placeholder={tr("例如：daiweixuan, mike（逗号分隔）", "e.g., alice, mike (comma-separated)")}
+              placeholder={tr("如 alice, mike（逗号分隔）", "e.g., alice, mike")}
             />
           </div>
 

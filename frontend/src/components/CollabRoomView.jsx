@@ -452,8 +452,8 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
                     : isRunning
                     ? tr("Agent 正在回复中…", "Agent is replying…")
                     : tr(
-                        `以「${effectiveSpeaker}」发言… (Enter 发送, Shift+Enter 换行)`,
-                        `Message as "${effectiveSpeaker}"… (Enter to send, Shift+Enter for newline)`
+                        `以「${effectiveSpeaker}」发言… (Enter 发送)`,
+                        `Message as "${effectiveSpeaker}"… (Enter)`
                       )
                 }
                 style={{ flex: 1, resize: "vertical" }}
@@ -606,8 +606,8 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
                   : isRunning
                   ? tr("Agent 正在回复中…", "Agent is replying…")
                   : tr(
-                      `以「${effectiveSpeaker}」发言… (Enter 发送, Shift+Enter 换行)`,
-                      `Message as "${effectiveSpeaker}"… (Enter to send, Shift+Enter for newline)`
+                      `以「${effectiveSpeaker}」发言… (Enter 发送)`,
+                      `Message as "${effectiveSpeaker}"… (Enter)`
                     )
               }
               style={{ flex: 1, resize: "vertical" }}
