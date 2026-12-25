@@ -75,6 +75,13 @@ export default function App() {
   const [chatStreaming, setChatStreaming] = useState(null);
   const [chatStatusDetail, setChatStatusDetail] = useState("");
   const prevChatBusyRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [newModal, setNewModal] = useState({ open: false, tab: "fresh", prefill: null });
   const [manualOpen, setManualOpen] = useState(false);
@@ -925,41 +932,56 @@ export default function App() {
     return () => clearInterval(timer);
   }, [watchers.length, applyChatState, applySnapshot]);
 
+  const isChatTimerSleeping = String(chatStatusDetail || "").includes("定时等待");
+
   // Live streaming poll ONLY while Zhongling Assistant is actively generating:
   // Uses lightweight ?stream_only=1 + ETag/304 (1 KB or 0 B instead of 116 KB full history!) and fetches full history ONCE on completion.
   useEffect(() => {
     if (!chatBusy) return;
     let alive = true;
+    let pollingInFlight = false;
     chatStreamEtagRef.current = "";
-    const isTimerSleeping = String(chatStatusDetail || "").includes("定时等待");
-    const intervalMs = voiceCallOpen ? 300 : !isTimerSleeping && (chatOpen || isMobile) ? 650 : 2500;
+    const intervalMs = voiceCallOpen ? 300 : !isChatTimerSleeping && (chatOpen || isMobile) ? 650 : 2500;
     const poll = async () => {
-      if (document.hidden && !voiceCallOpen) return;
+      if (pollingInFlight || (document.hidden && !voiceCallOpen)) return;
+      pollingInFlight = true;
       try {
         const { notModified, data } = await apiConditional("/api/chat?stream_only=1", chatStreamEtagRef);
-        if (!alive || notModified || !data) return;
+        if (!mountedRef.current || notModified || !data) return;
         const wasRunning = prevChatBusyRef.current;
+        const completed = wasRunning && !data.running;
         const countChanged =
           typeof data.message_count === "number" &&
           lastChatMsgCountRef.current >= 0 &&
           data.message_count !== lastChatMsgCountRef.current;
-        applyChatState(data);
-        if ((wasRunning && !data.running) || countChanged) {
+        if (completed || countChanged) {
+          let appliedFull = false;
           try {
             const full = await api("/api/chat");
-            if (alive) applyChatState(full);
+            if (mountedRef.current) {
+              applyChatState(full);
+              appliedFull = true;
+            }
           } catch (_) {}
+          if (!appliedFull && mountedRef.current) {
+            applyChatState(data);
+          }
+        } else if (alive) {
+          applyChatState(data);
         }
-        if (wasRunning && !data.running) {
+        if (completed) {
           // Assistant may have executed ctl watch / brand-set / brand-image / assistant-engine; refresh smoothly
           refreshWatchers();
           refreshBrandAndEngine();
           try {
             const snap = await api("/api/snapshot");
-            if (alive) applySnapshot(snap, false);
+            if (mountedRef.current) applySnapshot(snap, false);
           } catch (_) {}
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        pollingInFlight = false;
+      }
     };
     const timer = setInterval(poll, intervalMs);
     const onVis = () => {
@@ -971,7 +993,7 @@ export default function App() {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [chatBusy, voiceCallOpen, chatOpen, isMobile, chatStatusDetail, applyChatState, applySnapshot, refreshWatchers, refreshBrandAndEngine]);
+  }, [chatBusy, voiceCallOpen, chatOpen, isMobile, isChatTimerSleeping, applyChatState, applySnapshot, refreshWatchers, refreshBrandAndEngine]);
 
   const openChat = async () => {
     setSelectedWorkId(null);
