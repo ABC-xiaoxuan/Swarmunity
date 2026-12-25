@@ -44,6 +44,12 @@ from .config import (
     image_ext_for_mime,
     sniff_image_mime,
 )
+from .uploads import (
+    FILE_EXT_MIME,
+    format_file_size,
+    normalize_file_mime,
+    sanitize_display_filename,
+)
 
 
 ASSISTANT_STATE_FILE = DATA_DIR / "assistant_session.json"
@@ -137,6 +143,19 @@ IMAGE_EXT_MIME: dict[str, str] = {
 }
 _AUDIO_SUFFIXES = set(AUDIO_EXT_MIME.keys())
 _IMAGE_SUFFIXES = set(IMAGE_EXT_MIME.keys())
+_ASSISTANT_FILE_SUFFIXES = set(FILE_EXT_MIME.keys())
+_SAFE_EXTENSIONLESS_FILE_MIMES: dict[str, str] = {
+    "application/pdf": ".pdf",
+    "application/json": ".json",
+    "text/plain": ".txt",
+    "text/csv": ".csv",
+    "text/markdown": ".md",
+    "application/zip": ".zip",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.ms-excel": ".xls",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+}
 _RETRYABLE_RE = re.compile(
     r"(session not found|eof|connection reset|broken pipe|stream reading error|503|timed out|timeout|api error\s*\(\s*attempt|acp 进程未运行)",
     re.IGNORECASE,
@@ -158,11 +177,12 @@ def _find_agy_exe() -> str:
 
 
 def _guess_attachment_kind(filename: str, mime_type: str) -> tuple[str, str, str]:
-    """Return (kind, ext, normalized_mime) for an uploaded audio/image file."""
+    """Return (kind, ext, normalized_mime) for an uploaded audio, image, or common document/data/code file."""
     low_mime = (mime_type or "").split(";", 1)[0].strip().lower()
-    ext = Path(filename or "").suffix.lower()
+    clean_name = sanitize_display_filename(filename, fallback="")
+    ext = Path(clean_name).suffix.lower() if clean_name else ""
 
-    if ext in _AUDIO_SUFFIXES or low_mime.startswith("audio/"):
+    if ext in _AUDIO_SUFFIXES or (ext not in _ASSISTANT_FILE_SUFFIXES and low_mime.startswith("audio/")):
         if ext not in _AUDIO_SUFFIXES:
             ext = mimetypes.guess_extension(low_mime) or ".mp3"
             if ext == ".mpga":
@@ -170,7 +190,7 @@ def _guess_attachment_kind(filename: str, mime_type: str) -> tuple[str, str, str
         mime = AUDIO_EXT_MIME.get(ext, low_mime or "audio/mpeg")
         return "audio", ext, mime
 
-    if ext in _IMAGE_SUFFIXES or low_mime.startswith("image/"):
+    if ext in _IMAGE_SUFFIXES or (ext not in _ASSISTANT_FILE_SUFFIXES and low_mime.startswith("image/")):
         if ext not in _IMAGE_SUFFIXES:
             ext = mimetypes.guess_extension(low_mime) or ".png"
             if ext == ".jpe":
@@ -178,11 +198,22 @@ def _guess_attachment_kind(filename: str, mime_type: str) -> tuple[str, str, str
         mime = IMAGE_EXT_MIME.get(ext, low_mime or "image/png")
         return "image", ext, mime
 
-    raise ValueError("目前仅支持上传音频（mp3 / wav / m4a / flac / ogg / aac / opus）或图片（png / jpg / webp / gif）")
+    if ext in _ASSISTANT_FILE_SUFFIXES:
+        mime = normalize_file_mime(clean_name, low_mime)
+        return "file", ext, mime
+
+    if not ext and low_mime in _SAFE_EXTENSIONLESS_FILE_MIMES:
+        inferred_ext = _SAFE_EXTENSIONLESS_FILE_MIMES[low_mime]
+        mime = normalize_file_mime(f"upload{inferred_ext}", low_mime)
+        return "file", inferred_ext, mime
+
+    raise ValueError(
+        "目前支持上传音频（mp3 / wav / m4a / flac 等）、图片（png / jpg / webp / gif）或常见文档/表格/代码/压缩包文件（xlsx / csv / pdf / docx / pptx / txt / md / json / py / zip 等）"
+    )
 
 
 def save_assistant_upload(raw_bytes: bytes, filename: str, mime_type: str = "") -> dict[str, Any]:
-    """Persist an uploaded audio or image file to `data/uploads/` and return UI/backend metadata."""
+    """Persist an uploaded audio, image, or common document/code file to `data/uploads/` and return UI/backend metadata."""
     if not raw_bytes:
         raise ValueError("上传文件内容为空")
     if len(raw_bytes) > MAX_UPLOAD_BYTES:
@@ -194,12 +225,12 @@ def save_assistant_upload(raw_bytes: bytes, filename: str, mime_type: str = "") 
         ext = image_ext_for_mime(norm_mime, ext)
     ensure_data_dirs()
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-    prefix = "aud" if kind == "audio" else "img"
+    prefix = "aud" if kind == "audio" else ("img" if kind == "image" else "file")
     fname = f"{prefix}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}{ext}"
     fpath = UPLOADS_DIR / fname
     fpath.write_bytes(raw_bytes)
 
-    clean_name = Path(filename or f"{prefix}{ext}").name[:120]
+    clean_name = sanitize_display_filename(filename, fallback=f"{prefix}{ext}")
     return {
         "id": uuid.uuid4().hex[:8],
         "kind": kind,
@@ -2031,11 +2062,14 @@ class AssistantSessionManager:
             self._running = True
             self._last_error = ""
             has_audio = any(a.get("kind") == "audio" for a in clean_atts)
+            has_file = any(a.get("kind") == "file" for a in clean_atts)
             self._status_detail = (
                 "🎧 正在听你的语音…"
                 if has_audio and voice_mode
                 else "🎧 准备听你发的音频…"
                 if has_audio
+                else "📎 准备读取你发的文件…"
+                if has_file
                 else "🎙 正在组织回复…"
                 if voice_mode
                 else f"{self._get_brand_name()}正在思考…"
@@ -2106,7 +2140,9 @@ class AssistantSessionManager:
             parts.append("[语音通话：口语简短回1~2句，像熟人打电话，不用Markdown或列表；闲聊不调工具；凡涉及建会话/发消息/发站内信/派活等写操作，通话中一律先记下来确认，等挂断电话后再统一安排！]")
 
         acp_media_blocks: list[dict[str, Any]] = []
-        audio_notes: list[str] = []
+        att_notes: list[str] = []
+        has_audio_note = False
+        has_file_note = False
 
         for att in attachments:
             kind = str(att.get("kind") or "")
@@ -2127,27 +2163,37 @@ class AssistantSessionManager:
                         continue
                     except Exception:
                         pass
-                audio_notes.append(f"[用户附带音频（请务必先用 read_file 聆听再回应）: {fpath} （文件名：{name}）]")
+                has_audio_note = True
+                att_notes.append(f"[用户附带音频（请务必先用 read_file 聆听再回应）: {fpath} （文件名：{name}）]")
             elif kind == "image":
                 try:
                     raw_bytes = fpath.read_bytes()
                     real_mime = sniff_image_mime(raw_bytes, mime or "image/png")
                     b64 = base64.b64encode(raw_bytes).decode("ascii")
                     acp_media_blocks.append({"type": "image", "mimeType": real_mime, "data": b64})
-                    audio_notes.append(f"[用户附带本地图片路径（如需设为立绘/头像可直接传给 ctl brand-image --file）: {fpath} （文件名：{name}）]")
+                    att_notes.append(f"[用户附带本地图片路径（如需设为立绘/头像可直接传给 ctl brand-image --file）: {fpath} （文件名：{name}）]")
                 except Exception:
-                    audio_notes.append(f"[用户附带图片: {fpath} （文件名：{name}）]")
+                    att_notes.append(f"[用户附带图片: {fpath} （文件名：{name}）]")
+            elif kind == "file":
+                try:
+                    fsize = fpath.stat().st_size
+                except Exception:
+                    fsize = int(att.get("size") or 0)
+                has_file_note = True
+                att_notes.append(f"[用户附带文件: {fpath.resolve()}（文件名：{name}，大小 {format_file_size(fsize)}）]")
 
-        if audio_notes:
-            parts.append("\n".join(audio_notes))
+        if att_notes:
+            parts.append("\n".join(att_notes))
         if clean_msg:
             parts.append(clean_msg)
         elif voice_mode and any(b.get("type") == "audio" for b in acp_media_blocks):
             parts.append("直接听这段语音并用自然口语简短回应。")
-        elif audio_notes:
+        elif has_audio_note:
             parts.append(
                 "听一下我刚说的话并直接自然回应我。" if voice_mode else "听听我刚发的这首歌/音频，跟我聊聊你的真实感受吧。"
             )
+        elif has_file_note:
+            parts.append("请读取并查看我刚附带的文件。")
         elif any(b.get("type") == "image" for b in acp_media_blocks):
             parts.append("看看我刚发的图。")
 
@@ -2220,12 +2266,20 @@ class AssistantSessionManager:
                 notes.append(f"[用户附带本地图片路径（如需设为立绘/头像可直接用于 ctl brand-image --file）: {fpath} （文件名：{name}）]")
             elif kind == "audio":
                 notes.append(f"[用户附带音频文件（注：当前 Codex 引擎不支持直接听音频，可如实告知用户切回 agy 引擎来听歌）: {fpath}]")
+            elif kind == "file":
+                try:
+                    fsize = fpath.stat().st_size
+                except Exception:
+                    fsize = int(att.get("size") or 0)
+                notes.append(f"[用户附带文件: {fpath.resolve()}（文件名：{name}，大小 {format_file_size(fsize)}）]")
         if notes:
             parts.append("\n".join(notes))
         if clean_msg:
             parts.append(clean_msg)
         elif img_paths:
             parts.append("看看我刚发的图。")
+        elif notes:
+            parts.append("请读取并查看我刚附带的文件。")
 
         def _on_delta(delta: str) -> None:
             with self._lock:
@@ -2339,6 +2393,12 @@ class AssistantSessionManager:
                 notes.append(
                     f"[用户附带音频文件（注：当前 OpenCode 引擎不支持直接听音频，可如实告知用户切回 agy 引擎来听歌）: {fpath} （文件名：{name}）]"
                 )
+            elif kind == "file":
+                try:
+                    fsize = fpath.stat().st_size
+                except Exception:
+                    fsize = int(att.get("size") or 0)
+                notes.append(f"[用户附带文件: {fpath.resolve()}（文件名：{name}，大小 {format_file_size(fsize)}）]")
 
         if notes:
             parts.append("\n".join(notes))

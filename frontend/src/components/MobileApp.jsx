@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   STATE_LABELS,
   appUrl,
+  fileKindIcon,
   fmtRelative,
+  formatFileSize,
   getBrandAssets,
   getCodexEfforts,
   getEngineModels,
@@ -10,6 +12,7 @@ import {
   getHandoffSuggestion,
   isAgentSource,
   isHibernatedItem,
+  isImageFile,
   pickAlternativeEngine,
   readImageFileToPending,
   sortStableItems,
@@ -111,6 +114,7 @@ export function MobileApp({
   onSendChat,
   onCancelChat,
   onUploadChatFile,
+  onUploadSessionFile,
   onRunBriefing,
   onClearChat,
   onCopyText,
@@ -142,6 +146,8 @@ export function MobileApp({
   // Composer state for mobile session view
   const [promptText, setPromptText] = useState("");
   const [pendingImages, setPendingImages] = useState([]);
+  const [pendingFiles, setPendingFiles] = useState([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
   const [sending, setSending] = useState(false);
   const [showOptSheet, setShowOptSheet] = useState(false);
   const [showMoreSheet, setShowMoreSheet] = useState(false);
@@ -206,6 +212,8 @@ export function MobileApp({
   useEffect(() => {
     setPromptText("");
     setPendingImages([]);
+    setPendingFiles([]);
+    setUploadingFiles(false);
     setSending(false);
     setShowOptSheet(false);
     setShowMoreSheet(false);
@@ -327,21 +335,52 @@ export function MobileApp({
 
   const handleAttachFiles = async (fileList) => {
     const arr = Array.from(fileList || []);
+    if (!arr.length) return;
+    let imgCount = pendingImages.length;
+    let fileCount = pendingFiles.length;
+    const nonImages = [];
+
     for (const f of arr) {
-      if (pendingImages.length >= 4) {
-        toast("最多附带 4 张图片", "warn");
-        break;
+      if (isImageFile(f)) {
+        if (imgCount >= 4) {
+          toast("最多附带 4 张图片", "warn");
+          continue;
+        }
+        const res = await readImageFileToPending(f);
+        if (res?.error) toast(res.error, "warn");
+        else if (res) {
+          imgCount += 1;
+          setPendingImages((prev) => [...prev.slice(0, 3), res]);
+        }
+      } else {
+        nonImages.push(f);
       }
-      const res = await readImageFileToPending(f);
-      if (res?.error) toast(res.error, "warn");
-      else if (res) setPendingImages((prev) => [...prev.slice(0, 3), res]);
+    }
+
+    if (nonImages.length > 0 && onUploadSessionFile) {
+      setUploadingFiles(true);
+      try {
+        for (const f of nonImages) {
+          if (fileCount >= 6) {
+            toast("最多附带 6 个文件", "warn");
+            break;
+          }
+          const saved = await onUploadSessionFile(f);
+          if (saved) {
+            fileCount += 1;
+            setPendingFiles((prev) => (prev.length >= 6 ? prev : [...prev, saved]));
+          }
+        }
+      } finally {
+        setUploadingFiles(false);
+      }
     }
   };
 
   const handleSendSession = async (overrideText = null, forcedOutcome = null) => {
-    if (!selectedItem || sending) return;
+    if (!selectedItem || sending || uploadingFiles) return;
     const finalPrompt = (overrideText !== null ? overrideText : promptText).trim();
-    if (!finalPrompt && pendingImages.length === 0) return;
+    if (!finalPrompt && pendingImages.length === 0 && pendingFiles.length === 0) return;
     const isRun = selectedItem.worker?.status === "running" || selectedItem.state === "running";
     const curPred = predictionsState?.predictions?.[selectedItem.work_id];
     const hasReadyPred = curPred?.status === "ready" && (curPred?.suggestions || []).length > 0;
@@ -349,10 +388,11 @@ export function MobileApp({
     setSending(true);
     try {
       if (isRun && overrideText === null) {
-        const ok = await onQueuePrompt(selectedItem.work_id, finalPrompt, pendingImages);
+        const ok = await onQueuePrompt(selectedItem.work_id, finalPrompt, pendingImages, pendingFiles);
         if (ok !== false) {
           setPromptText("");
           setPendingImages([]);
+          setPendingFiles([]);
         }
       } else {
         if (forcedOutcome) {
@@ -385,6 +425,14 @@ export function MobileApp({
         await onSendPrompt(selectedItem.work_id, {
           prompt: finalPrompt,
           images: pendingImages.map((i) => ({ mime_type: i.mime_type, data: i.base64 || "", url: i.url || "", name: i.name })),
+          files: pendingFiles.map((f) => ({
+            id: f.id || "",
+            kind: "file",
+            name: f.name || "",
+            url: f.url || "",
+            mime_type: f.mime_type || "",
+            size: Number(f.size || 0),
+          })),
           model: selectedItem.model || null,
           mode: selectedItem.mode || "auto",
           reasoning_effort:
@@ -396,6 +444,7 @@ export function MobileApp({
         });
         setPromptText("");
         setPendingImages([]);
+        setPendingFiles([]);
       }
     } finally {
       setSending(false);
@@ -404,12 +453,13 @@ export function MobileApp({
 
   const handlePopDraftMobile = async (idea) => {
     if (!selectedItem) return;
-    const popped = await onPopDraft(selectedItem.work_id, idea, promptText, pendingImages);
+    const popped = await onPopDraft(selectedItem.work_id, idea, promptText, pendingImages, pendingFiles);
     if (typeof popped === "string") {
       setPromptText(popped);
     } else if (popped) {
       setPromptText(popped.text || "");
       setPendingImages(popped.images || []);
+      setPendingFiles(popped.files || []);
     }
     setShowMoreSheet(false);
   };
@@ -425,7 +475,13 @@ export function MobileApp({
     const draftIdeas = allIdeas.filter((i) => i.status === "draft");
     const isRun = w?.status === "running" || selectedItem.state === "running";
     const composerVisible =
-      atBottom || composerFocused || Boolean(promptText.trim()) || pendingImages.length > 0 || showOptSheet;
+      atBottom ||
+      composerFocused ||
+      Boolean(promptText.trim()) ||
+      pendingImages.length > 0 ||
+      pendingFiles.length > 0 ||
+      uploadingFiles ||
+      showOptSheet;
     const isSelectedHibernated = isHibernatedItem(selectedItem);
     const displaySelectedState = isSelectedHibernated ? "hibernated" : selectedItem.state;
     const statusText =
@@ -671,6 +727,29 @@ export function MobileApp({
               </div>
             )}
 
+            {(pendingFiles.length > 0 || uploadingFiles) && (
+              <div className="composer-files-bar compact">
+                {pendingFiles.map((f) => (
+                  <div key={f.id || f.url} className="file-chip" title={f.name}>
+                    <span className="file-chip-ico">{fileKindIcon(f.name, f.mime_type)}</span>
+                    <span className="file-chip-name">{f.name}</span>
+                    {f.size ? <span className="file-chip-size">{formatFileSize(f.size)}</span> : null}
+                    <button
+                      type="button"
+                      className="file-chip-rm"
+                      onClick={() => setPendingFiles((prev) => prev.filter((x) => (x.id || x.url) !== (f.id || f.url)))}
+                      aria-label={tr("移除文件", "Remove file")}
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+                {uploadingFiles && (
+                  <span className="file-chip is-uploading">⏳ {tr("上传中…", "Uploading…")}</span>
+                )}
+              </div>
+            )}
+
             {queuedIdeas.length > 0 && (
               <div className="queue-strip compact">
                 {queuedIdeas.map((q) => (
@@ -684,7 +763,15 @@ export function MobileApp({
                         {q.images.length > 2 && <span className="queue-img-more">+{q.images.length - 2}</span>}
                       </span>
                     )}
-                    <span className="queue-text">{q.text || `[图片×${(q.images || []).length}]`}</span>
+                    {(q.files || []).length > 0 && (
+                      <span className="queue-files-badge">📎×{q.files.length}</span>
+                    )}
+                    <span className="queue-text">
+                      {q.text ||
+                        ((q.files || []).length > 0
+                          ? `[文件×${q.files.length}] ${q.files[0]?.name || ""}`
+                          : `[图片×${(q.images || []).length}]`)}
+                    </span>
                     <div className="queue-row-btns">
                       {!isRun && (
                         <button
@@ -698,6 +785,14 @@ export function MobileApp({
                                 url: im.url || "",
                                 data: "",
                                 name: im.name || "",
+                              })),
+                              files: (q.files || []).map((f) => ({
+                                id: f.id || "",
+                                kind: "file",
+                                name: f.name || "",
+                                url: f.url || "",
+                                mime_type: f.mime_type || "",
+                                size: Number(f.size || 0),
                               })),
                               model: selectedItem.model || null,
                               mode: selectedItem.mode || "auto",
@@ -722,17 +817,19 @@ export function MobileApp({
               </div>
             )}
 
-            {(draftIdeas.length > 0 || promptText.trim() || pendingImages.length > 0) && (
+            {(draftIdeas.length > 0 || promptText.trim() || pendingImages.length > 0 || pendingFiles.length > 0) && (
               <div className="m-idea-strip">
-                {(promptText.trim() || pendingImages.length > 0) && (
+                {(promptText.trim() || pendingImages.length > 0 || pendingFiles.length > 0) && (
                   <button
                     type="button"
                     className="m-save-draft-pill"
+                    disabled={uploadingFiles}
                     onClick={async () => {
-                      const ok = await onAddIdea(selectedItem.work_id, promptText.trim(), pendingImages);
+                      const ok = await onAddIdea(selectedItem.work_id, promptText.trim(), pendingImages, pendingFiles);
                       if (ok !== false) {
                         setPromptText("");
                         setPendingImages([]);
+                        setPendingFiles([]);
                       }
                     }}
                   >
@@ -747,7 +844,12 @@ export function MobileApp({
                       onClick={() => handlePopDraftMobile(idea)}
                     >
                       💡 {(idea.images || []).length > 0 ? `🖼×${idea.images.length} ` : ""}
-                      {idea.text ? idea.text.slice(0, 22) : "图片草稿"}
+                      {(idea.files || []).length > 0 ? `📎×${idea.files.length} ` : ""}
+                      {idea.text
+                        ? idea.text.slice(0, 22)
+                        : (idea.files || []).length > 0
+                        ? idea.files[0]?.name || "文件草稿"
+                        : "图片草稿"}
                     </button>
                     {isRun && (
                       <button
@@ -841,7 +943,6 @@ export function MobileApp({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*"
                 multiple
                 className="hidden"
                 onChange={(e) => {
@@ -849,8 +950,15 @@ export function MobileApp({
                   e.target.value = "";
                 }}
               />
-              <button type="button" className="m-icon-btn" onClick={() => fileInputRef.current?.click()} title="贴图">
-                🖼
+              <button
+                type="button"
+                className="m-icon-btn"
+                disabled={uploadingFiles}
+                onClick={() => fileInputRef.current?.click()}
+                title="上传图片或文件"
+                aria-label="上传图片或文件"
+              >
+                {uploadingFiles ? "…" : "📎"}
               </button>
               <textarea
                 className="m-input"
@@ -859,7 +967,7 @@ export function MobileApp({
                 onFocus={() => setComposerFocused(true)}
                 onBlur={() => setComposerFocused(false)}
                 onChange={(e) => setPromptText(e.target.value)}
-                placeholder={isRun ? "运行中… 输入后可排队发" : "发消息给 Agent…"}
+                placeholder={isRun ? "运行中… 输入后可排队发" : "发消息、图片或文件给 Agent…"}
               />
               <button
                 type="button"
@@ -872,7 +980,7 @@ export function MobileApp({
               <button
                 type="button"
                 className="btn btn-primary m-send-btn"
-                disabled={sending || (!promptText.trim() && pendingImages.length === 0)}
+                disabled={sending || uploadingFiles || (!promptText.trim() && pendingImages.length === 0 && pendingFiles.length === 0)}
                 onClick={() => handleSendSession()}
               >
                 {sending ? "…" : isRun ? "⏳ 排队" : "发送"}
@@ -1283,7 +1391,6 @@ export function MobileApp({
             <input
               ref={chatFileInputRef}
               type="file"
-              accept="audio/*,image/*,.mp3,.wav,.m4a,.flac,.ogg,.aac,.opus"
               multiple
               style={{ display: "none" }}
               onChange={(e) => {
@@ -1296,17 +1403,17 @@ export function MobileApp({
               className="m-icon-btn"
               disabled={chatUploading}
               onClick={() => chatFileInputRef.current?.click()}
-              title="上传歌曲/音频或图片"
-              aria-label="上传歌曲或图片"
+              title="上传图片、音频或文档/表格"
+              aria-label="上传图片、音频或文件"
             >
-              {chatUploading ? "…" : "🎵"}
+              {chatUploading ? "…" : "📎"}
             </button>
             <textarea
               className="m-input"
               rows={1}
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
-              placeholder="闲聊、发首歌给我听，或直接吩咐…"
+              placeholder="闲聊、传文档/表格/音频，或直接吩咐…"
             />
             {chatBusy && (
               <button type="button" className="btn btn-danger m-send-btn" onClick={onCancelChat} title="停止当前生成/等待">

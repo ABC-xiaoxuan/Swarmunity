@@ -11,6 +11,7 @@ import {
   playBellChime,
   requestBrowserNotificationPermission,
   setActiveBrandConfig,
+  uploadSessionFile,
 } from "./api";
 import { A2AMailModal } from "./components/A2AMailModal";
 import { DesktopApp } from "./components/DesktopApp";
@@ -1066,6 +1067,16 @@ export default function App() {
     } catch (_) {}
   };
 
+  const handleUploadSessionFile = async (file) => {
+    if (!file) return null;
+    try {
+      return await uploadSessionFile(file);
+    } catch (err) {
+      toast(`文件上传失败: ${err.message}`, "warn");
+      return null;
+    }
+  };
+
   const handleUploadChatFile = async (file) => {
     if (!file) return null;
     if (file.size > 24 * 1024 * 1024) {
@@ -1455,25 +1466,48 @@ export default function App() {
       name: i.name || "",
     }));
 
-  const handleAddIdea = async (workId, text, images = []) => {
+  const serializeIdeaFiles = (files) =>
+    (files || [])
+      .filter((f) => f && f.url)
+      .map((f) => ({
+        id: f.id || "",
+        kind: "file",
+        name: f.name || "",
+        url: f.url || "",
+        mime_type: f.mime_type || "",
+        size: Number(f.size || 0),
+      }));
+
+  const formatAttachmentSummary = (imgCount, fileCount) => {
+    const parts = [];
+    if (imgCount > 0) parts.push(`${imgCount} 张图`);
+    if (fileCount > 0) parts.push(`${fileCount} 个文件`);
+    return parts.join("、");
+  };
+
+  const handleAddIdea = async (workId, text, images = [], files = []) => {
     const clean = (text || "").trim();
     const imgPayload = serializeIdeaImages(images);
-    if (!clean && imgPayload.length === 0) return false;
+    const filePayload = serializeIdeaFiles(files);
+    if (!clean && imgPayload.length === 0 && filePayload.length === 0) return false;
     try {
       const res = await api(`/api/managed/${encodeURIComponent(workId)}/ideas`, {
         method: "POST",
-        body: JSON.stringify({ text: clean, status: "draft", images: imgPayload }),
+        body: JSON.stringify({ text: clean, status: "draft", images: imgPayload, files: filePayload }),
       });
       await refreshSnapshot();
+      const attSummary = formatAttachmentSummary(imgPayload.length, filePayload.length);
       if (imgPayload.length > 0 && !(res?.idea?.images?.length)) {
-        toast("⚠ 文字已存草稿，但后台(3722)尚未重启，带图草稿需双击 restart.bat 后生效", "warn");
+        toast("⚠ 文字已存草稿，但后台(3722)尚未重启，带图草稿需重启后生效", "warn");
+      } else if (filePayload.length > 0 && !(res?.idea?.files?.length)) {
+        toast("⚠ 文字已存草稿，但后台(3722)尚未重启，带文件草稿需重启后生效", "warn");
       } else {
-        toast(imgPayload.length > 0 ? `💡 已存为草稿（含 ${imgPayload.length} 张图）` : "💡 已存为草稿");
+        toast(attSummary ? `💡 已存为草稿（含 ${attSummary}）` : "💡 已存为草稿");
       }
       return true;
     } catch (err) {
-      if (imgPayload.length > 0) {
-        toast("⚠ 后台(3722)尚未重启，暂不支持纯图/带图草稿，请方便时双击 restart.bat 生效", "warn");
+      if (imgPayload.length > 0 || filePayload.length > 0) {
+        toast(`存草稿失败: ${err.message}`, "warn");
       } else {
         toast(`存草稿失败: ${err.message}`, "warn");
       }
@@ -1481,13 +1515,14 @@ export default function App() {
     }
   };
 
-  const handlePopDraft = async (workId, idea, existingInput = "", existingImages = []) => {
+  const handlePopDraft = async (workId, idea, existingInput = "", existingImages = [], existingFiles = []) => {
     const prev = (existingInput || "").trim();
     const prevImgs = serializeIdeaImages(existingImages);
-    if ((prev && prev !== (idea.text || "").trim()) || prevImgs.length > 0) {
+    const prevFiles = serializeIdeaFiles(existingFiles);
+    if ((prev && prev !== (idea.text || "").trim()) || prevImgs.length > 0 || prevFiles.length > 0) {
       await api(`/api/managed/${encodeURIComponent(workId)}/ideas`, {
         method: "POST",
-        body: JSON.stringify({ text: prev, status: "draft", images: prevImgs }),
+        body: JSON.stringify({ text: prev, status: "draft", images: prevImgs, files: prevFiles }),
       }).catch(() => {});
     }
     await api(`/api/managed/${encodeURIComponent(workId)}/ideas/${encodeURIComponent(idea.id)}`, { method: "DELETE" });
@@ -1500,13 +1535,22 @@ export default function App() {
       dataUrl: appUrl(img.url || ""),
       base64: "",
     }));
-    return { text: idea.text || "", images: restoredImages };
+    const restoredFiles = (idea.files || []).map((f, idx) => ({
+      id: f.id || `draft-file-${Date.now()}-${idx}`,
+      kind: "file",
+      name: f.name || `文件${idx + 1}`,
+      url: f.url || "",
+      mime_type: f.mime_type || "",
+      size: Number(f.size || 0),
+    }));
+    return { text: idea.text || "", images: restoredImages, files: restoredFiles };
   };
 
-  const handleQueuePrompt = async (workId, text, images = []) => {
+  const handleQueuePrompt = async (workId, text, images = [], files = []) => {
     const clean = (text || "").trim();
     const imgPayload = serializeIdeaImages(images);
-    if (!clean && imgPayload.length === 0) return false;
+    const filePayload = serializeIdeaFiles(files);
+    if (!clean && imgPayload.length === 0 && filePayload.length === 0) return false;
     await api(`/api/managed/${encodeURIComponent(workId)}/memory`, {
       method: "PATCH",
       body: JSON.stringify({ auto_queue_ideas: true }),
@@ -1514,21 +1558,20 @@ export default function App() {
     try {
       const res = await api(`/api/managed/${encodeURIComponent(workId)}/ideas`, {
         method: "POST",
-        body: JSON.stringify({ text: clean, status: "ready", images: imgPayload }),
+        body: JSON.stringify({ text: clean, status: "ready", images: imgPayload, files: filePayload }),
       });
       await refreshSnapshot();
+      const attSummary = formatAttachmentSummary(imgPayload.length, filePayload.length);
       if (imgPayload.length > 0 && !(res?.idea?.images?.length)) {
-        toast("⚠ 文字已排队，但后台(3722)尚未重启，带图排队需双击 restart.bat 后生效", "warn");
+        toast("⚠ 文字已排队，但后台(3722)尚未重启，带图排队需重启后生效", "warn");
+      } else if (filePayload.length > 0 && !(res?.idea?.files?.length)) {
+        toast("⚠ 文字已排队，但后台(3722)尚未重启，带文件排队需重启后生效", "warn");
       } else {
-        toast(imgPayload.length > 0 ? `⏳ 已排队（含 ${imgPayload.length} 张图），本轮跑完自动发` : "⏳ 已排队，本轮跑完自动发");
+        toast(attSummary ? `⏳ 已排队（含 ${attSummary}），本轮跑完自动发` : "⏳ 已排队，本轮跑完自动发");
       }
       return true;
     } catch (err) {
-      if (imgPayload.length > 0) {
-        toast("⚠ 后台(3722)尚未重启，暂不支持带图排队，请方便时双击 restart.bat 生效", "warn");
-      } else {
-        toast(`排队失败: ${err.message}`, "warn");
-      }
+      toast(`排队失败: ${err.message}`, "warn");
       return false;
     }
   };
@@ -2201,6 +2244,7 @@ export default function App() {
     onSendChat: handleSendChat,
     onCancelChat: handleCancelChat,
     onUploadChatFile: handleUploadChatFile,
+    onUploadSessionFile: handleUploadSessionFile,
     onRunBriefing: handleRunBriefing,
     onClearChat: handleClearChat,
     onCopyText: handleCopyText,

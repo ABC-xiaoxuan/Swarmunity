@@ -24,6 +24,7 @@ class ChatMessage(BaseModel):
     text: str = ""
     progress_logs: list[str] = Field(default_factory=list)  # Intermediate turn narrations before final report
     images: list[dict[str, str]] = Field(default_factory=list)  # [{url, mime_type, name}]
+    files: list[dict[str, Any]] = Field(default_factory=list)  # [{id, kind, url, name, mime_type, size}]
     thinking: str = ""
     tools: list[dict[str, Any]] = Field(default_factory=list)
     created_at: str = ""
@@ -34,6 +35,7 @@ class IdeaItem(BaseModel):
     id: str
     text: str = ""
     images: list[dict[str, str]] = Field(default_factory=list)  # [{url, mime_type, name}]
+    files: list[dict[str, Any]] = Field(default_factory=list)  # [{id, kind, url, name, mime_type, size}]
     status: Literal["draft", "ready", "sent", "done"] = "draft"
     created_at: str
     updated_at: str

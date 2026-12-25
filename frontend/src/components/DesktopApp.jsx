@@ -2,8 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   STATE_LABELS,
   appUrl,
+  fileKindIcon,
   fmtDuration,
   fmtRelative,
+  formatFileSize,
   getBrandAssets,
   getCodexEfforts,
   getEngineModels,
@@ -11,6 +13,7 @@ import {
   getHandoffSuggestion,
   isAgentSource,
   isHibernatedItem,
+  isImageFile,
   pickAlternativeEngine,
   readImageFileToPending,
   sortStableItems,
@@ -272,6 +275,7 @@ export function DesktopApp({
   onSendChat,
   onCancelChat,
   onUploadChatFile,
+  onUploadSessionFile,
   onRunBriefing,
   onClearChat,
   onCopyText,
@@ -303,6 +307,8 @@ export function DesktopApp({
   const [recapOpen, setRecapOpen] = useState(false);
   const [promptText, setPromptText] = useState("");
   const [pendingImages, setPendingImages] = useState([]);
+  const [pendingFiles, setPendingFiles] = useState([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
   const [sending, setSending] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
   const [dragOver, setDragOver] = useState(false);
@@ -374,6 +380,8 @@ export function DesktopApp({
     setRecapOpen(false);
     setPromptText("");
     setPendingImages([]);
+    setPendingFiles([]);
+    setUploadingFiles(false);
     setSending(false);
     setDragOver(false);
     setConfirmDel(false);
@@ -502,14 +510,45 @@ export function DesktopApp({
 
   const handleAttachFiles = async (fileList) => {
     const arr = Array.from(fileList || []);
+    if (!arr.length) return;
+    let imgCount = pendingImages.length;
+    let fileCount = pendingFiles.length;
+    const nonImages = [];
+
     for (const f of arr) {
-      if (pendingImages.length >= 4) {
-        toast("单条消息最多附带 4 张图片", "warn");
-        break;
+      if (isImageFile(f)) {
+        if (imgCount >= 4) {
+          toast("单条消息最多附带 4 张图片", "warn");
+          continue;
+        }
+        const res = await readImageFileToPending(f);
+        if (res?.error) toast(res.error, "warn");
+        else if (res) {
+          imgCount += 1;
+          setPendingImages((prev) => [...prev.slice(0, 3), res]);
+        }
+      } else {
+        nonImages.push(f);
       }
-      const res = await readImageFileToPending(f);
-      if (res?.error) toast(res.error, "warn");
-      else if (res) setPendingImages((prev) => [...prev.slice(0, 3), res]);
+    }
+
+    if (nonImages.length > 0 && onUploadSessionFile) {
+      setUploadingFiles(true);
+      try {
+        for (const f of nonImages) {
+          if (fileCount >= 6) {
+            toast("单条消息最多附带 6 个文件", "warn");
+            break;
+          }
+          const saved = await onUploadSessionFile(f);
+          if (saved) {
+            fileCount += 1;
+            setPendingFiles((prev) => (prev.length >= 6 ? prev : [...prev, saved]));
+          }
+        }
+      } finally {
+        setUploadingFiles(false);
+      }
     }
   };
 
@@ -518,7 +557,7 @@ export function DesktopApp({
     if (!dtItems) return;
     const files = [];
     for (const it of dtItems) {
-      if (it.kind === "file" && it.type.startsWith("image/")) {
+      if (it.kind === "file") {
         const f = it.getAsFile();
         if (f) files.push(f);
       }
@@ -526,14 +565,18 @@ export function DesktopApp({
     if (files.length > 0) {
       e.preventDefault();
       await handleAttachFiles(files);
-      toast(`🖼 已粘贴 ${files.length} 张图片`);
+      const imgNum = files.filter((f) => isImageFile(f)).length;
+      const docNum = files.length - imgNum;
+      if (imgNum > 0 && docNum > 0) toast(`📎 已粘贴 ${imgNum} 张图片与 ${docNum} 个文件`);
+      else if (imgNum > 0) toast(`🖼 已粘贴 ${imgNum} 张图片`);
+      else toast(`📎 已附带 ${docNum} 个文件`);
     }
   };
 
   const handleSend = async (overrideText = null, forcedOutcome = null) => {
-    if (!selectedItem || sending) return;
+    if (!selectedItem || sending || uploadingFiles) return;
     const finalPrompt = (overrideText !== null ? overrideText : promptText).trim();
-    if (!finalPrompt && pendingImages.length === 0) return;
+    if (!finalPrompt && pendingImages.length === 0 && pendingFiles.length === 0) return;
     const isRun = selectedItem.worker?.status === "running" || selectedItem.state === "running";
     const curPred = predictionsState?.predictions?.[selectedItem.work_id];
     const hasReadyPred = curPred?.status === "ready" && (curPred?.suggestions || []).length > 0;
@@ -541,10 +584,11 @@ export function DesktopApp({
     setSending(true);
     try {
       if (isRun && overrideText === null) {
-        const ok = await onQueuePrompt(selectedItem.work_id, finalPrompt, pendingImages);
+        const ok = await onQueuePrompt(selectedItem.work_id, finalPrompt, pendingImages, pendingFiles);
         if (ok !== false) {
           setPromptText("");
           setPendingImages([]);
+          setPendingFiles([]);
         }
       } else {
         // Record implicit or explicit style-prediction feedback without blocking send
@@ -578,6 +622,14 @@ export function DesktopApp({
         await onSendPrompt(selectedItem.work_id, {
           prompt: finalPrompt,
           images: pendingImages.map((i) => ({ mime_type: i.mime_type, data: i.base64 || "", url: i.url || "", name: i.name })),
+          files: pendingFiles.map((f) => ({
+            id: f.id || "",
+            kind: "file",
+            name: f.name || "",
+            url: f.url || "",
+            mime_type: f.mime_type || "",
+            size: Number(f.size || 0),
+          })),
           model: selectedItem.model || null,
           mode: selectedItem.mode || "auto",
           reasoning_effort:
@@ -589,6 +641,7 @@ export function DesktopApp({
         });
         setPromptText("");
         setPendingImages([]);
+        setPendingFiles([]);
       }
     } finally {
       setSending(false);
@@ -597,12 +650,13 @@ export function DesktopApp({
 
   const handlePopDraftClick = async (idea) => {
     if (!selectedItem) return;
-    const popped = await onPopDraft(selectedItem.work_id, idea, promptText, pendingImages);
+    const popped = await onPopDraft(selectedItem.work_id, idea, promptText, pendingImages, pendingFiles);
     if (typeof popped === "string") {
       setPromptText(popped);
     } else if (popped) {
       setPromptText(popped.text || "");
       setPendingImages(popped.images || []);
+      setPendingFiles(popped.files || []);
     }
     setDrawerTab("session");
     setTimeout(() => promptInputRef.current?.focus(), 40);
@@ -1491,8 +1545,24 @@ export function DesktopApp({
                               {q.images.length > 3 && <span className="queue-img-more">+{q.images.length - 3}</span>}
                             </span>
                           )}
-                          <span className="queue-text" title={q.text || `[图片×${(q.images || []).length}]`}>
-                            {q.text || `[图片×${(q.images || []).length}]`}
+                          {(q.files || []).length > 0 && (
+                            <span className="queue-files-badge" title={q.files.map((f) => f.name).join(", ")}>
+                              📎×{q.files.length}
+                            </span>
+                          )}
+                          <span
+                            className="queue-text"
+                            title={
+                              q.text ||
+                              ((q.files || []).length > 0
+                                ? `[文件×${q.files.length}]`
+                                : `[图片×${(q.images || []).length}]`)
+                            }
+                          >
+                            {q.text ||
+                              ((q.files || []).length > 0
+                                ? `[文件×${q.files.length}] ${q.files[0]?.name || ""}`
+                                : `[图片×${(q.images || []).length}]`)}
                           </span>
                           <div className="queue-row-btns">
                             {!isSelectedRunning && (
@@ -1507,6 +1577,14 @@ export function DesktopApp({
                                       url: im.url || "",
                                       data: "",
                                       name: im.name || "",
+                                    })),
+                                    files: (q.files || []).map((f) => ({
+                                      id: f.id || "",
+                                      kind: "file",
+                                      name: f.name || "",
+                                      url: f.url || "",
+                                      mime_type: f.mime_type || "",
+                                      size: Number(f.size || 0),
                                     })),
                                     model: selectedItem.model || null,
                                     mode: selectedItem.mode || "auto",
@@ -1554,7 +1632,12 @@ export function DesktopApp({
                             onClick={() => handlePopDraftClick(idea)}
                           >
                             💡 {(idea.images || []).length > 0 ? `🖼×${idea.images.length} ` : ""}
-                            {idea.text ? idea.text.slice(0, 34) : "图片草稿"}
+                            {(idea.files || []).length > 0 ? `📎×${idea.files.length} ` : ""}
+                            {idea.text
+                              ? idea.text.slice(0, 34)
+                              : (idea.files || []).length > 0
+                              ? idea.files[0]?.name || "文件草稿"
+                              : "图片草稿"}
                           </button>
                           {isSelectedRunning && (
                             <button
@@ -1596,6 +1679,29 @@ export function DesktopApp({
                     </div>
                   )}
 
+                  {(pendingFiles.length > 0 || uploadingFiles) && (
+                    <div className="composer-files-bar">
+                      {pendingFiles.map((f) => (
+                        <div key={f.id || f.url} className="file-chip" title={f.name}>
+                          <span className="file-chip-ico">{fileKindIcon(f.name, f.mime_type)}</span>
+                          <span className="file-chip-name">{f.name}</span>
+                          {f.size ? <span className="file-chip-size">{formatFileSize(f.size)}</span> : null}
+                          <button
+                            type="button"
+                            className="file-chip-rm"
+                            onClick={() => setPendingFiles((prev) => prev.filter((x) => (x.id || x.url) !== (f.id || f.url)))}
+                            aria-label={tr("移除文件", "Remove file")}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ))}
+                      {uploadingFiles && (
+                        <span className="file-chip is-uploading">⏳ {tr("正在上传文件…", "Uploading…")}</span>
+                      )}
+                    </div>
+                  )}
+
                   <textarea
                     ref={promptInputRef}
                     rows={3}
@@ -1611,7 +1717,7 @@ export function DesktopApp({
                     placeholder={
                       isSelectedRunning
                         ? tr("Agent 正在运行… 直接输入并回车即可「⏳ 排队发」，本轮跑完自动发出", "Agent is running… Press Enter to queue for after this turn")
-                        : tr("直接输入消息…（Enter 发送，Shift+Enter 换行，支持 Ctrl+V 粘贴或拖拽图片）", "Type a message… (Enter to send, Shift+Enter for newline, paste or drop images)")
+                        : tr("直接输入消息…（Enter 发送，Shift+Enter 换行，支持粘贴或拖拽图片/表格/PDF/文档）", "Type a message… (Enter to send, Shift+Enter for newline, paste or drop images/files)")
                     }
                   />
 
@@ -1672,7 +1778,6 @@ export function DesktopApp({
                       <input
                         ref={fileInputRef}
                         type="file"
-                        accept="image/*"
                         multiple
                         className="hidden"
                         onChange={(e) => {
@@ -1680,19 +1785,26 @@ export function DesktopApp({
                           e.target.value = "";
                         }}
                       />
-                      <button type="button" className="btn btn-sm btn-ghost" onClick={() => fileInputRef.current?.click()}>
-                        🖼 {tr("贴图", "Image")}
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        disabled={uploadingFiles}
+                        onClick={() => fileInputRef.current?.click()}
+                        title={tr("上传图片或通用文件（表格 / PDF / Word / 代码 / 压缩包）", "Attach images or files (Excel / PDF / Word / code / zip)")}
+                      >
+                        {uploadingFiles ? "⏳" : "📎"} {tr("附件", "Attach")}
                       </button>
                       <button
                         type="button"
                         className="btn btn-sm btn-ghost"
-                        disabled={!promptText.trim() && pendingImages.length === 0}
+                        disabled={uploadingFiles || (!promptText.trim() && pendingImages.length === 0 && pendingFiles.length === 0)}
                         onClick={async () => {
-                          if (!promptText.trim() && pendingImages.length === 0) return;
-                          const ok = await onAddIdea(selectedItem.work_id, promptText.trim(), pendingImages);
+                          if (!promptText.trim() && pendingImages.length === 0 && pendingFiles.length === 0) return;
+                          const ok = await onAddIdea(selectedItem.work_id, promptText.trim(), pendingImages, pendingFiles);
                           if (ok !== false) {
                             setPromptText("");
                             setPendingImages([]);
+                            setPendingFiles([]);
                           }
                         }}
                       >
@@ -1701,7 +1813,7 @@ export function DesktopApp({
                       <button
                         type="button"
                         className="btn btn-primary"
-                        disabled={sending || (!promptText.trim() && pendingImages.length === 0)}
+                        disabled={sending || uploadingFiles || (!promptText.trim() && pendingImages.length === 0 && pendingFiles.length === 0)}
                         onClick={() => handleSend()}
                       >
                         {sending ? tr("发送中…", "Sending…") : isSelectedRunning ? tr("⏳ 排队发", "⏳ Queue") : tr("⚡ 发送", "⚡ Send")}
@@ -1910,7 +2022,6 @@ export function DesktopApp({
               <input
                 ref={chatFileInputRef}
                 type="file"
-                accept="audio/*,image/*,.mp3,.wav,.m4a,.flac,.ogg,.aac,.opus"
                 multiple
                 style={{ display: "none" }}
                 onChange={(e) => {
@@ -1923,9 +2034,9 @@ export function DesktopApp({
                 className="btn btn-ghost chat-attach-btn"
                 disabled={chatUploading}
                 onClick={() => chatFileInputRef.current?.click()}
-                title={undercover ? "上传音频或图片文件" : `发音频或图片给${brand.name}`}
+                title={undercover ? "上传图片、音频或文档/表格文件" : `发图片、音频或文档/表格给${brand.name}`}
               >
-                {chatUploading ? "…" : "🎵"}
+                {chatUploading ? "…" : "📎"}
               </button>
               <textarea
                 rows={2}

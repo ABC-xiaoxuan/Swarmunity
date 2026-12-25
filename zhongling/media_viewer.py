@@ -25,6 +25,7 @@ from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
 from .config import sniff_image_mime
+from .uploads import FILE_EXT_MIME
 
 os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
 
@@ -555,6 +556,7 @@ def read_raw_media_range(
     range_header: str | None = None,
     head_only: bool = False,
     max_chunk_bytes: int = MAX_RANGE_CHUNK_BYTES,
+    max_raw_bytes: int = MAX_RAW_BYTES,
 ) -> tuple[int, bytes, str, dict[str, str]]:
     """Serve raw media with RFC 7233 HTTP Byte-Range (206 Partial Content) & bounded chunk size.
 
@@ -566,8 +568,9 @@ def read_raw_media_range(
     if not p.is_file():
         raise ValueError("目标不是文件")
     total_size = p.stat().st_size
-    mime = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
-    if p.suffix.lower() in TEXT_SUFFIXES and mime == "application/octet-stream":
+    ext = p.suffix.lower()
+    mime = FILE_EXT_MIME.get(ext) or mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+    if ext in TEXT_SUFFIXES and mime == "application/octet-stream":
         mime = "text/plain; charset=utf-8"
 
     base_headers: dict[str, str] = {
@@ -620,7 +623,7 @@ def read_raw_media_range(
         }
         return 206, chunk, mime, headers
 
-    if total_size > MAX_RAW_BYTES:
+    if total_size > max_raw_bytes:
         raise ValueError(f"文件过大（{total_size / (1024 * 1024):.1f}MB），请使用 Range 分段加载")
     data = p.read_bytes()
     base_headers["Content-Length"] = str(len(data))
