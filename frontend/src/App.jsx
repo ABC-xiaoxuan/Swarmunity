@@ -72,6 +72,7 @@ export default function App() {
   const [voiceCallOpen, setVoiceCallOpen] = useState(false);
   const [chatMessages, setChatMessages] = useState([]);
   const [chatBusy, setChatBusy] = useState(false);
+  const [chatQueue, setChatQueue] = useState([]);
   const [chatStreaming, setChatStreaming] = useState(null);
   const [chatStatusDetail, setChatStatusDetail] = useState("");
   const prevChatBusyRef = useRef(false);
@@ -782,6 +783,9 @@ export default function App() {
     }
     const running = Boolean(data.running);
     setChatBusy(running);
+    if (Array.isArray(data.queued_messages)) {
+      setChatQueue(data.queued_messages);
+    }
     const sm = data.streaming_message || null;
     const smTools = Array.isArray(sm?.tools) ? sm.tools : [];
     const lastTool = smTools[smTools.length - 1];
@@ -935,10 +939,12 @@ export default function App() {
 
   const isChatTimerSleeping = String(chatStatusDetail || "").includes("定时等待");
 
-  // Live streaming poll ONLY while Zhongling Assistant is actively generating:
+  const hasChatQueue = chatQueue.length > 0;
+
+  // Live streaming poll ONLY while Zhongling Assistant is actively generating (or has queued follow-ups):
   // Uses lightweight ?stream_only=1 + ETag/304 (1 KB or 0 B instead of 116 KB full history!) and fetches full history ONCE on completion.
   useEffect(() => {
-    if (!chatBusy) return;
+    if (!chatBusy && !hasChatQueue) return;
     let alive = true;
     let pollingInFlight = false;
     chatStreamEtagRef.current = "";
@@ -994,7 +1000,7 @@ export default function App() {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [chatBusy, voiceCallOpen, chatOpen, isMobile, isChatTimerSleeping, applyChatState, applySnapshot, refreshWatchers, refreshBrandAndEngine]);
+  }, [chatBusy, hasChatQueue, voiceCallOpen, chatOpen, isMobile, isChatTimerSleeping, applyChatState, applySnapshot, refreshWatchers, refreshBrandAndEngine]);
 
   const openChat = async () => {
     setSelectedWorkId(null);
@@ -1144,20 +1150,23 @@ export default function App() {
     const atts = Array.isArray(attachments) ? attachments : [];
     const voiceMode = Boolean(opts?.voiceMode);
     const interruptIfRunning = Boolean(opts?.interruptIfRunning);
-    if ((!clean && atts.length === 0) || (chatBusy && !interruptIfRunning)) return;
-    setChatBusy(true);
-    prevChatBusyRef.current = true;
-    setChatStatusDetail(
-      atts.some((a) => a.kind === "audio")
-        ? voiceMode
-          ? "🎧 正在听你的语音…"
-          : "🎧 准备解析音频…"
-        : voiceMode
-        ? "🎙 正在组织回复…"
-        : undercoverRef.current
-        ? "系统正在思考…"
-        : `${getBrandAssets(false).name}正在思考…`
-    );
+    if (!clean && atts.length === 0) return;
+    const wasBusy = chatBusy;
+    if (!wasBusy || interruptIfRunning) {
+      setChatBusy(true);
+      prevChatBusyRef.current = true;
+      setChatStatusDetail(
+        atts.some((a) => a.kind === "audio")
+          ? voiceMode
+            ? "🎧 正在听你的语音…"
+            : "🎧 准备解析音频…"
+          : voiceMode
+          ? "🎙 正在组织回复…"
+          : undercoverRef.current
+          ? "系统正在思考…"
+          : `${getBrandAssets(false).name}正在思考…`
+      );
+    }
     try {
       const res = await api("/api/chat", {
         method: "POST",
@@ -1169,13 +1178,28 @@ export default function App() {
         }),
       });
       applyChatState(res);
+      if (res?.queued) {
+        toast(`⏳ 已加入排队（第 ${res.queue_pos || 1} 条），上一条完成后自动顺延执行`, "info");
+      }
     } catch (err) {
-      setChatBusy(false);
-      prevChatBusyRef.current = false;
-      setChatStreaming(null);
-      setChatStatusDetail("");
+      if (!wasBusy) {
+        setChatBusy(false);
+        prevChatBusyRef.current = false;
+        setChatStreaming(null);
+        setChatStatusDetail("");
+      }
       toast(`发送失败: ${err.message}`, "warn");
       if (voiceMode) throw err;
+    }
+  };
+
+  const handleRemoveChatQueue = async (queueId) => {
+    if (!queueId) return;
+    try {
+      const res = await api(`/api/chat/queue/${encodeURIComponent(queueId)}`, { method: "DELETE" });
+      applyChatState(res);
+    } catch (err) {
+      toast(`取消排队失败: ${err.message}`, "warn");
     }
   };
 
@@ -1190,18 +1214,25 @@ export default function App() {
 
   const handleRunBriefing = async () => {
     if (!isMobile) setChatOpen(true);
-    if (chatBusy) return;
-    setChatBusy(true);
-    prevChatBusyRef.current = true;
-    setChatStatusDetail("✨ 正在盘点托管与未托管工作…");
+    const wasBusy = chatBusy;
+    if (!wasBusy) {
+      setChatBusy(true);
+      prevChatBusyRef.current = true;
+      setChatStatusDetail("✨ 正在盘点托管与未托管工作…");
+    }
     try {
       const res = await api("/api/briefing", { method: "POST", body: JSON.stringify({}) });
       applyChatState(res);
+      if (res?.queued) {
+        toast(`⏳ 巡检简报已加入排队（第 ${res.queue_pos || 1} 条）`, "info");
+      }
     } catch (err) {
-      setChatBusy(false);
-      prevChatBusyRef.current = false;
-      setChatStreaming(null);
-      setChatStatusDetail("");
+      if (!wasBusy) {
+        setChatBusy(false);
+        prevChatBusyRef.current = false;
+        setChatStreaming(null);
+        setChatStatusDetail("");
+      }
       toast(`巡检失败: ${err.message}`, "warn");
     }
   };
@@ -2252,6 +2283,7 @@ export default function App() {
     chatOpen,
     chatMessages,
     chatBusy,
+    chatQueue,
     chatStreaming,
     chatStatusDetail,
     onOpenChat: openChat,
@@ -2267,6 +2299,7 @@ export default function App() {
       setVoiceCallOpen(true);
     },
     onSendChat: handleSendChat,
+    onRemoveChatQueue: handleRemoveChatQueue,
     onCancelChat: handleCancelChat,
     onUploadChatFile: handleUploadChatFile,
     onUploadSessionFile: handleUploadSessionFile,

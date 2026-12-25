@@ -396,11 +396,13 @@ class AssistantSessionManager:
         self._voice_turn_seq: int = 0
 
         self._running: bool = False
+        self._shutting_down: bool = False
         self._status_detail: str = ""
         self._last_error: str = ""
         self._used_tokens: int = 0
         self._context_size: int = 0
         self._messages: list[dict[str, Any]] = []
+        self._queued_messages: list[dict[str, Any]] = []
         self._streaming_message: dict[str, Any] | None = None
         self._known_internal_ids: set[str] = set()
 
@@ -745,6 +747,8 @@ class AssistantSessionManager:
 
     def shutdown(self) -> None:
         with self._lock:
+            self._shutting_down = True
+            self._queued_messages.clear()
             smsg = self._streaming_message
             if smsg and str(smsg.get("content") or "").strip():
                 self._messages.append(
@@ -1982,6 +1986,15 @@ class AssistantSessionManager:
                 if eff == "opencode"
                 else self._session_id
             )
+            queued_public = [
+                {
+                    "id": str(q.get("id") or ""),
+                    "content": str(q.get("display_content") or q.get("message") or ""),
+                    "attachments": list(q.get("attachments") or []),
+                    "created_at": str(q.get("created_at") or ""),
+                }
+                for q in self._queued_messages
+            ]
             res: dict[str, Any] = {
                 "message_count": msg_count,
                 "last_message_id": last_msg_id,
@@ -1990,6 +2003,8 @@ class AssistantSessionManager:
                 "status_detail": self._status_detail,
                 "last_error": self._last_error,
                 "streaming_message": stream_msg,
+                "queued_messages": queued_public,
+                "queue_count": len(queued_public),
                 "session_id": cur_sid,
                 "connected": is_conn,
                 "used_tokens": self._used_tokens,
@@ -2004,6 +2019,101 @@ class AssistantSessionManager:
             if msgs is not None:
                 res["messages"] = msgs
             return res
+
+    def _begin_turn_locked(
+        self,
+        *,
+        clean_msg: str,
+        clean_atts: list[dict[str, Any]],
+        voice_mode: bool = False,
+        display_content: str = "",
+        handoff_meta: dict[str, Any] | None = None,
+    ) -> None:
+        now = _utc_now_iso()
+        shown_text = (display_content or "").strip() or clean_msg
+        user_entry: dict[str, Any] = {
+            "id": f"u-{uuid.uuid4().hex[:8]}",
+            "role": "user",
+            "content": shown_text,
+            "attachments": [
+                {
+                    "id": str(a.get("id") or uuid.uuid4().hex[:6]),
+                    "kind": str(a.get("kind") or "image"),
+                    "url": str(a.get("url") or ""),
+                    "name": str(a.get("name") or "附件"),
+                    "mime_type": str(a.get("mime_type") or ""),
+                    "size": int(a.get("size") or 0),
+                }
+                for a in clean_atts
+            ],
+            "created_at": now,
+        }
+        if handoff_meta and isinstance(handoff_meta, dict):
+            user_entry["handoff"] = dict(handoff_meta)
+        if voice_mode:
+            user_entry["voice"] = True
+        self._messages.append(user_entry)
+        self._running = True
+        self._last_error = ""
+        has_audio = any(a.get("kind") == "audio" for a in clean_atts)
+        has_file = any(a.get("kind") == "file" for a in clean_atts)
+        self._status_detail = (
+            "🎧 正在听你的语音…"
+            if has_audio and voice_mode
+            else "🎧 准备听你发的音频…"
+            if has_audio
+            else "📎 准备读取你发的文件…"
+            if has_file
+            else "🎙 正在组织回复…"
+            if voice_mode
+            else f"{self._get_brand_name()}正在思考…"
+        )
+        self._streaming_message = {
+            "id": f"asst-{uuid.uuid4().hex[:8]}",
+            "role": "assistant",
+            "content": "",
+            "tools": [],
+            "streaming": True,
+            "voice": bool(voice_mode),
+            "created_at": now,
+        }
+        self._save_disk_locked()
+
+    def _maybe_start_next_queued(self) -> bool:
+        """If idle and queued messages exist, atomically dequeue and start the next turn."""
+        next_item: dict[str, Any] | None = None
+        with self._lock:
+            if self._shutting_down or self._running or not self._queued_messages:
+                return False
+            next_item = self._queued_messages.pop(0)
+            self._begin_turn_locked(
+                clean_msg=str(next_item.get("message") or ""),
+                clean_atts=list(next_item.get("attachments") or []),
+                voice_mode=bool(next_item.get("voice_mode")),
+                display_content=str(next_item.get("display_content") or ""),
+                handoff_meta=next_item.get("handoff_meta"),
+            )
+        threading.Thread(
+            target=self._run_turn,
+            args=(
+                str(next_item.get("message") or ""),
+                list(next_item.get("attachments") or []),
+                next_item.get("model"),
+                bool(next_item.get("voice_mode")),
+            ),
+            name="zl-assistant-turn",
+            daemon=True,
+        ).start()
+        return True
+
+    def remove_queued_message(self, queue_id: str) -> dict[str, Any]:
+        qid = str(queue_id or "").strip()
+        with self._lock:
+            before = len(self._queued_messages)
+            self._queued_messages = [q for q in self._queued_messages if str(q.get("id") or "") != qid]
+            removed = len(self._queued_messages) != before
+            snap = self.get_state()
+        return {**snap, "removed": removed}
 
     def send_message(
         self,
@@ -2034,14 +2144,9 @@ class AssistantSessionManager:
 
         with self._lock:
             if self._running:
-                raise ValueError(f"{self._get_brand_name()}正在回复上一句，请稍等或点「⏹ 停止」")
-            now = _utc_now_iso()
-            shown_text = (display_content or "").strip() or clean_msg
-            user_entry: dict[str, Any] = {
-                "id": f"u-{uuid.uuid4().hex[:8]}",
-                "role": "user",
-                "content": shown_text,
-                "attachments": [
+                if len(self._queued_messages) >= 20:
+                    raise ValueError("排队消息已达上限（20 条），请稍等处理完再发")
+                norm_atts = [
                     {
                         "id": str(a.get("id") or uuid.uuid4().hex[:6]),
                         "kind": str(a.get("kind") or "image"),
@@ -2051,39 +2156,29 @@ class AssistantSessionManager:
                         "size": int(a.get("size") or 0),
                     }
                     for a in clean_atts
-                ],
-                "created_at": now,
-            }
-            if handoff_meta and isinstance(handoff_meta, dict):
-                user_entry["handoff"] = dict(handoff_meta)
-            if voice_mode:
-                user_entry["voice"] = True
-            self._messages.append(user_entry)
-            self._running = True
-            self._last_error = ""
-            has_audio = any(a.get("kind") == "audio" for a in clean_atts)
-            has_file = any(a.get("kind") == "file" for a in clean_atts)
-            self._status_detail = (
-                "🎧 正在听你的语音…"
-                if has_audio and voice_mode
-                else "🎧 准备听你发的音频…"
-                if has_audio
-                else "📎 准备读取你发的文件…"
-                if has_file
-                else "🎙 正在组织回复…"
-                if voice_mode
-                else f"{self._get_brand_name()}正在思考…"
+                ]
+                q_item = {
+                    "id": f"q-{uuid.uuid4().hex[:8]}",
+                    "message": clean_msg,
+                    "display_content": (display_content or "").strip() or clean_msg,
+                    "attachments": norm_atts,
+                    "model": model,
+                    "voice_mode": bool(voice_mode),
+                    "handoff_meta": dict(handoff_meta) if isinstance(handoff_meta, dict) else None,
+                    "created_at": _utc_now_iso(),
+                }
+                self._queued_messages.append(q_item)
+                q_pos = len(self._queued_messages)
+                snap = self.get_state()
+                return {**snap, "queued": True, "queue_pos": q_pos, "queued_id": q_item["id"]}
+
+            self._begin_turn_locked(
+                clean_msg=clean_msg,
+                clean_atts=clean_atts,
+                voice_mode=voice_mode,
+                display_content=display_content,
+                handoff_meta=handoff_meta,
             )
-            self._streaming_message = {
-                "id": f"asst-{uuid.uuid4().hex[:8]}",
-                "role": "assistant",
-                "content": "",
-                "tools": [],
-                "streaming": True,
-                "voice": bool(voice_mode),
-                "created_at": now,
-            }
-            self._save_disk_locked()
             snap = self.get_state()
 
         threading.Thread(
@@ -2092,7 +2187,7 @@ class AssistantSessionManager:
             name="zl-assistant-turn",
             daemon=True,
         ).start()
-        return snap
+        return {**snap, "queued": False, "queue_pos": 0}
 
     def run_briefing(self, model: str | None = None) -> dict[str, Any]:
         prompt = (
@@ -2700,6 +2795,8 @@ class AssistantSessionManager:
                 if "session not found" in err.lower() or not self._is_acp_alive():
                     self._connected = False
                 self._save_disk_locked()
+        finally:
+            self._maybe_start_next_queued()
 
     def cancel(self) -> dict[str, Any]:
         with self._lock:
@@ -2808,6 +2905,7 @@ class AssistantSessionManager:
             self._used_tokens = 0
             self._context_size = 0
             self._pending_context_events = []
+            self._queued_messages = []
             self._messages = []
             self._streaming_message = None
             self._save_disk_locked()

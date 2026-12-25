@@ -107,11 +107,13 @@ export function MobileApp({
   onDeleteIdea,
   chatMessages,
   chatBusy,
+  chatQueue = [],
   chatStreaming,
   chatStatusDetail,
   onOpenChatTab,
   onOpenVoiceCall,
   onSendChat,
+  onRemoveChatQueue,
   onCancelChat,
   onUploadChatFile,
   onUploadSessionFile,
@@ -1313,13 +1315,12 @@ export function MobileApp({
               ))}
             </select>
           )}
-          <button type="button" className="m-chip-btn" disabled={chatBusy} onClick={onRunBriefing}>
+          <button type="button" className="m-chip-btn" onClick={onRunBriefing}>
             ✨ 巡检简报
           </button>
           <button
             type="button"
             className="m-chip-btn"
-            disabled={chatBusy}
             onClick={() => onSendChat("看看我还有哪些未托管的 agy / Codex / OpenCode session")}
           >
             📂 查未托管
@@ -1327,7 +1328,6 @@ export function MobileApp({
           <button
             type="button"
             className="m-chip-btn"
-            disabled={chatBusy}
             onClick={() => onSendChat("现在哪些会话在等我回复？给我排个优先级")}
           >
             🔔 谁在等我
@@ -1380,9 +1380,45 @@ export function MobileApp({
             const atts = chatAtts;
             setChatInput("");
             setChatAtts([]);
-            onSendChat(txt, atts, { interruptIfRunning: chatBusy });
+            onSendChat(txt, atts);
           }}
         >
+          {chatQueue.length > 0 && (
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 4,
+                marginBottom: 6,
+                padding: "6px 10px",
+                borderRadius: 8,
+                background: "var(--bg-soft, rgba(255,255,255,0.04))",
+                border: "1px solid var(--border)",
+                fontSize: 12,
+              }}
+            >
+              <div className="muted-sm" style={{ fontWeight: 600 }}>
+                ⏳ {tr(`排队待顺延（${chatQueue.length}）`, `Queued (${chatQueue.length})`)}
+              </div>
+              {chatQueue.map((q, idx) => (
+                <div
+                  key={q.id}
+                  style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+                >
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 }}>
+                    {idx + 1}. {q.content || (q.attachments?.length ? `[${q.attachments.length} 附件]` : "")}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost"
+                    onClick={() => onRemoveChatQueue?.(q.id)}
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           <AssistantAttachmentsPreview
             attachments={chatAtts}
             onRemove={(id) => setChatAtts((prev) => prev.filter((a) => (a.id || a.url) !== id))}
@@ -1413,7 +1449,7 @@ export function MobileApp({
               rows={1}
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
-              placeholder="闲聊、传文档/表格/音频，或直接吩咐…"
+              placeholder={chatBusy ? tr("正在处理上一条，发送将自动排队顺延…", "Busy — new messages will queue…") : tr("闲聊、传文档/表格/音频，或直接吩咐…", "Chat, attach files, or assign tasks…")}
             />
             {chatBusy && (
               <button type="button" className="btn btn-danger m-send-btn" onClick={onCancelChat} title="停止当前生成/等待">
@@ -1425,9 +1461,9 @@ export function MobileApp({
                 type="submit"
                 className="btn btn-primary m-send-btn"
                 disabled={chatUploading || (!chatInput.trim() && chatAtts.length === 0)}
-                title={chatBusy ? "打断当前等待并发送新消息" : "发送"}
+                title={chatBusy ? "加入排队，上一条完成后自动顺延执行" : "发送"}
               >
-                发送
+                {chatBusy ? tr("排队", "Queue") : tr("发送", "Send")}
               </button>
             )}
           </div>

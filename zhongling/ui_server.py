@@ -1973,6 +1973,12 @@ async def ui_cancel_chat():
     return assistant_mgr.cancel()
 
 
+@app.delete("/api/chat/queue/{queue_id}")
+async def ui_remove_chat_queue(queue_id: str):
+    assert assistant_mgr is not None
+    return assistant_mgr.remove_queued_message(queue_id)
+
+
 @app.delete("/api/chat")
 async def ui_clear_chat():
     assert assistant_mgr is not None

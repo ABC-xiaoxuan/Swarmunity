@@ -271,12 +271,14 @@ export function DesktopApp({
   chatOpen,
   chatMessages,
   chatBusy,
+  chatQueue = [],
   chatStreaming,
   chatStatusDetail,
   onOpenChat,
   onCloseChat,
   onOpenVoiceCall,
   onSendChat,
+  onRemoveChatQueue,
   onCancelChat,
   onUploadChatFile,
   onUploadSessionFile,
@@ -1977,7 +1979,7 @@ export function DesktopApp({
               <button type="button" className="btn btn-sm btn-ghost" onClick={() => onOpenPersona?.()} title={tr("定义助理回复风格", "Customize assistant persona")}>
                 🎙 {tr("风格", "Tone")}
               </button>
-              <button type="button" className="btn btn-sm btn-accent" disabled={chatBusy} onClick={onRunBriefing}>
+              <button type="button" className="btn btn-sm btn-accent" onClick={onRunBriefing}>
                 ✨ {tr("巡检简报", "Briefing")}
               </button>
               <button type="button" className="btn btn-sm btn-ghost" onClick={onClearChat}>
@@ -2029,9 +2031,55 @@ export function DesktopApp({
               const atts = chatAtts;
               setChatInput("");
               setChatAtts([]);
-              onSendChat(txt, atts, { interruptIfRunning: chatBusy });
+              onSendChat(txt, atts);
             }}
           >
+            {chatQueue.length > 0 && (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                  marginBottom: 8,
+                  padding: "6px 10px",
+                  borderRadius: 8,
+                  background: "var(--bg-soft, rgba(255,255,255,0.04))",
+                  border: "1px solid var(--border)",
+                  fontSize: 12,
+                }}
+              >
+                <div className="muted-sm" style={{ fontWeight: 600 }}>
+                  ⏳ {tr(`已排队待顺延执行（${chatQueue.length}）`, `Queued next (${chatQueue.length})`)}
+                </div>
+                {chatQueue.map((q, idx) => (
+                  <div
+                    key={q.id}
+                    style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+                  >
+                    <span
+                      style={{
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        minWidth: 0,
+                        flex: 1,
+                      }}
+                      title={q.content}
+                    >
+                      {idx + 1}. {q.content || (q.attachments?.length ? `[${q.attachments.length} 附件]` : "")}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost"
+                      onClick={() => onRemoveChatQueue?.(q.id)}
+                      title={tr("移出排队", "Remove from queue")}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
             <AssistantAttachmentsPreview
               attachments={chatAtts}
               onRemove={(id) => setChatAtts((prev) => prev.filter((a) => (a.id || a.url) !== id))}
@@ -2075,11 +2123,17 @@ export function DesktopApp({
                       const atts = chatAtts;
                       setChatInput("");
                       setChatAtts([]);
-                      onSendChat(txt, atts, { interruptIfRunning: chatBusy });
+                      onSendChat(txt, atts);
                     }
                   }
                 }}
-                placeholder={undercover ? tr("输入指令、问题或拖入文件（Enter 发送）…", "Type a message or drop files (Enter to send)…") : tr("闲聊、拖首歌进来听，或直接吩咐干活（Enter 发送）…", "Chat casually, drop audio/images, or assign tasks (Enter to send)…")}
+                placeholder={
+                  chatBusy
+                    ? tr("正在处理上一条，现在发送会自动排队顺延（Enter 排队）…", "Assistant is busy — send now to queue next (Enter to queue)…")
+                    : undercover
+                    ? tr("输入指令、问题或拖入文件（Enter 发送）…", "Type a message or drop files (Enter to send)…")
+                    : tr("闲聊、拖首歌进来听，或直接吩咐干活（Enter 发送）…", "Chat casually, drop audio/images, or assign tasks (Enter to send)…")
+                }
               />
               {chatBusy && (
                 <button type="button" className="btn btn-danger" onClick={onCancelChat} title={tr("停止当前生成/等待", "Stop generating")}>
@@ -2091,9 +2145,9 @@ export function DesktopApp({
                   type="submit"
                   className="btn btn-primary"
                   disabled={chatUploading || (!chatInput.trim() && chatAtts.length === 0)}
-                  title={chatBusy ? tr("打断当前等待并立即发送", "Interrupt and send now") : tr("发送", "Send")}
+                  title={chatBusy ? tr("加入排队，上一条完成后自动顺延执行", "Queue to run right after current turn") : tr("发送", "Send")}
                 >
-                  {tr("发送", "Send")}
+                  {chatBusy ? tr("⏳ 排队发", "⏳ Queue") : tr("发送", "Send")}
                 </button>
               )}
             </div>
