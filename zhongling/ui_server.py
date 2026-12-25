@@ -834,7 +834,7 @@ async def lifespan(_app: FastAPI):
             http_client = None
 
 
-app = FastAPI(title="钟灵 Web UI", version=__version__, lifespan=lifespan)
+app = FastAPI(title="Swarmunity Web UI", version=__version__, lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -3031,7 +3031,7 @@ async def proxy_to_daemon(request: Request, path: str):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="钟灵 Web UI 服务")
+    parser = argparse.ArgumentParser(description="Swarmunity Web UI 服务")
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     args = parser.parse_args()

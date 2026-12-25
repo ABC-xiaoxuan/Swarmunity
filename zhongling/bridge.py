@@ -195,7 +195,7 @@ async def run_bridge_forever(
                             )
                         except Exception as exc:
                             err_body = json.dumps(
-                                {"detail": f"本机钟灵 UI ({local_base}) 不可达：{exc}"},
+                                {"detail": f"本机 Swarmunity UI ({local_base}) 不可达：{exc}"},
                                 ensure_ascii=False,
                             ).encode("utf-8")
                             await _send_json(
@@ -316,11 +316,11 @@ def _acquire_single_instance_mutex(node_id: str) -> Any:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="钟灵本机公网桥接客户端 (Zhongling Bridge)")
+    parser = argparse.ArgumentParser(description="Swarmunity 本机公网桥接客户端 (Swarmunity Bridge)")
     parser.add_argument("--relay-url", default="", help="公网中转地址，如 https://relay.example.com")
     parser.add_argument("--node-id", default="", help="约定的主机识别码 (Node ID)")
     parser.add_argument("--secret", default="", help="约定的访问密码或隧道密钥")
-    parser.add_argument("--local-ui", default="", help=f"本机钟灵 UI 地址 (default: http://{DEFAULT_HOST}:{DEFAULT_PORT})")
+    parser.add_argument("--local-ui", default="", help=f"本机 Swarmunity UI 地址 (default: http://{DEFAULT_HOST}:{DEFAULT_PORT})")
     parser.add_argument("--config", default="", help="指定 relay.json 路径")
     args = parser.parse_args()
 

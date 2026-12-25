@@ -2221,7 +2221,7 @@ class SwarmManager:
     def _ensure_worker_connected(self, session_id: str, force_reconnect: bool = False) -> _WorkerRuntime:
         rec = self._store.get(session_id)
         if rec is None:
-            raise ValueError("该会话尚未加入钟灵管理列表")
+            raise ValueError("该会话尚未加入 Swarmunity 管理列表")
         with self._lock:
             w = self._workers.get(session_id)
             if w is None:
@@ -2365,7 +2365,7 @@ class SwarmManager:
 
         rec = self._store.get(session_id)
         if rec is None:
-            raise ValueError("该会话尚未加入钟灵管理列表")
+            raise ValueError("该会话尚未加入 Swarmunity 管理列表")
 
         now = _utc_now_iso()
         prompt_blocks: list[dict[str, Any]] = []

@@ -601,7 +601,7 @@ async def lifespan(_app: FastAPI):
         await daemon_runtime.stop()
 
 
-app = FastAPI(title="钟灵 Swarm Daemon", version=__version__, lifespan=lifespan)
+app = FastAPI(title="Swarmunity Swarm Daemon", version=__version__, lifespan=lifespan)
 
 
 @app.get("/daemon/health")
@@ -1080,7 +1080,7 @@ async def get_managed_messages(work_id: str, limit: int = 0):
             parts.append(f"上一轮指令：{' '.join(last_u.splitlines()).strip()[:200]}")
         if msgs:
             parts.append(f"当前共 {len(msgs)} 条消息记录。")
-        recap_para = "\n".join(parts) or "点击「✨ 用钟灵提炼」可自动生成一段话前情回顾。"
+        recap_para = "\n".join(parts) or "点击「✨ 提炼前情」可自动生成一段话前情回顾。"
 
     total_messages = len(msgs)
     eff_limit = max(0, int(limit or 0))
@@ -1451,7 +1451,7 @@ async def patch_prefs(body: PrefsPatchReq):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="钟灵底层 Swarm Daemon")
+    parser = argparse.ArgumentParser(description="Swarmunity 底层 Swarm Daemon")
     parser.add_argument("--host", default=DAEMON_HOST)
     parser.add_argument("--port", type=int, default=DAEMON_PORT)
     args = parser.parse_args()

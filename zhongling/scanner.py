@@ -606,7 +606,7 @@ class MechanicalScanner:
                 parts.append(f"待拍板：{mem.needs_decision.strip()}")
             if step_count:
                 parts.append(f"目前共推进了 {step_count} 步。")
-            recap_paragraph = "\n".join(parts) if parts else "暂无更多上下文，点击「✨ 提炼前情」可让钟灵阅读对话日志自动生成一段话回顾。"
+            recap_paragraph = "\n".join(parts) if parts else "暂无更多上下文，点击「✨ 提炼前情」可自动阅读对话日志生成一段话回顾。"
 
         recent_steps: list[dict[str, Any]] = []
         if tf.exists():
@@ -805,7 +805,7 @@ class MechanicalScanner:
 
         # 0. Active Zhongling dispatch running right now
         if active_job and active_job.status in ("queued", "running"):
-            return "running", False, "钟灵正在后台执行指令", None, 0
+            return "running", False, "正在后台执行指令", None, 0
 
         # 0.5. Active non-daemon background tasks, subagents, or in-flight RUNNING step
         task_log_recent = (
@@ -979,7 +979,7 @@ class MechanicalScanner:
             w_ts = _parse_iso_ts(w.last_active_at or fallback_updated) or now
             wait_sec = int(max(0.0, now - w_ts))
             if w.status == "running":
-                return "running", False, w.status_detail or "钟灵托管 Worker 运行中", None, 0
+                return "running", False, w.status_detail or "托管 Worker 运行中", None, 0
             if w.status == "waiting_permission":
                 st: WorkState = "waiting_approval"
                 reason = w.status_detail or "等待你批准工具权限"

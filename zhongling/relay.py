@@ -1841,7 +1841,7 @@ async def login_page(request: Request):
     login_file = WEB_DIR / "login.html"
     if login_file.exists():
         return FileResponse(str(login_file))
-    return HTMLResponse("<h1>Zhongling Relay Login</h1><p>Missing web/login.html</p>", status_code=500)
+    return HTMLResponse("<h1>Swarmunity Relay Login</h1><p>Missing web/login.html</p>", status_code=500)
 
 
 @app.get("/register")
@@ -2519,7 +2519,7 @@ async def tunnel_websocket(ws: WebSocket):
             ping_task.cancel()
         if tunnel is not None and relay_state.tunnels.get(node_id) is tunnel:
             relay_state.tunnels.pop(node_id, None)
-            tunnel.fail_all_pending("本机钟灵桥接已断开")
+            tunnel.fail_all_pending("本机 Swarmunity 桥接已断开")
 
 
 # --- Tunnel-Proxied Health, Safe Remote Overrides, SSE, and Generic /api/* ---
@@ -2538,7 +2538,7 @@ async def _forward_http_via_tunnel(
     if tunnel is None:
         raise HTTPException(
             status_code=503,
-            detail=f"主机「{node_id}」当前未在线，请确认家里电脑的钟灵桥接（start-bridge.bat 或 run.py）已启动",
+            detail=f"主机「{node_id}」当前未在线，请确认对应电脑的 Swarmunity 桥接（start-bridge.bat 或 run.py）已启动",
         )
 
     req_id = uuid.uuid4().hex[:12]
@@ -2794,7 +2794,7 @@ async def relay_api_proxy(request: Request, path: str):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="钟灵公网中转服务 (Zhongling Relay)")
+    parser = argparse.ArgumentParser(description="Swarmunity 公网中转服务 (Swarmunity Relay)")
     parser.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8721, help="Bind port (default: 8721)")
     parser.add_argument("--node-id", default="", help="Override ZHONGLING_NODE_ID")
@@ -2813,7 +2813,7 @@ def main() -> None:
         os.environ["ZHONGLING_RELAY_SERVER_CONFIG"] = args.config
 
     relay_state._load_config()
-    print(f"\n  🌐 钟灵公网中转服务已启动 -> http://{args.host}:{args.port}")
+    print(f"\n  🌐 Swarmunity 公网中转服务已启动 -> http://{args.host}:{args.port}")
     print(f"  🔐 已加载主机识别码数量: {len(relay_state.nodes)} ({', '.join(sorted(relay_state.nodes)) or '未配置!'})\n")
 
     uvicorn.run(

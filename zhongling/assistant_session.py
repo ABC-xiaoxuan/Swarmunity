@@ -664,7 +664,7 @@ class AssistantSessionManager:
                     pass
         for fut in list(self._pending_rpc.values()):
             if not fut.done():
-                fut.set_exception(RuntimeError("钟灵助理 ACP 连接已关闭"))
+                fut.set_exception(RuntimeError("常驻助理 ACP 连接已关闭"))
         self._pending_rpc.clear()
 
     def get_effective_engine(self) -> str:
@@ -779,7 +779,7 @@ class AssistantSessionManager:
     def _send_json(self, payload: dict[str, Any]) -> None:
         proc = self._proc
         if proc is None or proc.poll() is not None or proc.stdin is None:
-            raise RuntimeError("钟灵助理 ACP 进程未运行")
+            raise RuntimeError("常驻助理 ACP 进程未运行")
         line = json.dumps(payload, ensure_ascii=False) + "\n"
         with self._write_lock:
             proc.stdin.write(line)
@@ -1054,7 +1054,7 @@ class AssistantSessionManager:
         res = self._rpc_call("session/new", {"cwd": run_cwd, "mcpServers": []}, timeout=25.0)
         new_sid = str(res.get("sessionId") or "")
         if not new_sid:
-            raise RuntimeError("钟灵助理 session/new 未返回 sessionId")
+            raise RuntimeError("常驻助理 session/new 未返回 sessionId")
         with self._lock:
             self._session_id = new_sid
             self._connected = True

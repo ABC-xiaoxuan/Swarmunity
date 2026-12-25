@@ -43,7 +43,7 @@ CHAT_SCHEMA = {
     "properties": {
         "reply": {
             "type": "string",
-            "description": "钟灵给用户的简洁、清晰、直接的中文回复",
+            "description": "助理给用户的简洁、清晰、直接的中文回复",
         },
         "actions": {
             "type": "array",
@@ -79,10 +79,10 @@ CHAT_SCHEMA = {
                     },
                     "work_id": {"type": "string", "description": "已托管会话的 work_id"},
                     "session_id": {"type": "string", "description": "托管或未托管会话的完整 session_id"},
-                    "address_user": {"type": "string", "description": "update_persona：钟灵对用户的称呼习惯"},
-                    "tone_rules": {"type": "array", "items": {"type": "string"}, "description": "update_persona：钟灵说话节奏与习惯列表"},
-                    "catchphrases": {"type": "array", "items": {"type": "string"}, "description": "update_persona：钟灵常用口头禅/语气词列表"},
-                    "avoid_rules": {"type": "array", "items": {"type": "string"}, "description": "update_persona：钟灵禁用腔调列表"},
+                    "address_user": {"type": "string", "description": "update_persona：助理对用户的称呼习惯"},
+                    "tone_rules": {"type": "array", "items": {"type": "string"}, "description": "update_persona：助理说话节奏与习惯列表"},
+                    "catchphrases": {"type": "array", "items": {"type": "string"}, "description": "update_persona：助理常用口头禅/语气词列表"},
+                    "avoid_rules": {"type": "array", "items": {"type": "string"}, "description": "update_persona：助理禁用腔调列表"},
                     "enabled": {"type": "boolean", "description": "update_persona：是否启用自定义说话风格"},
                     "rule_id": {"type": "string", "description": "风格记忆规则 ID（update_style_rule / delete_style_rule 必填）"},
                     "category": {
@@ -554,10 +554,10 @@ def chat_with_zhongling(
    - `hibernate_session` (work_id): 让托管会话进入休眠释放进程
    - `interrupt_session` (work_id): 打断正在运行的托管会话
    - `send_prompt` (work_id, text): 直接向该托管会话发送指令/回复（休眠态会自动唤醒）
-   - `remove_managed` (work_id): 仅移出钟灵面板，保留原始历史记录
+   - `remove_managed` (work_id): 仅移出 Swarmunity 面板，保留原始历史记录
 4. 未托管 / 全局会话管理（必须使用下方列表中的真实 session_id）：
    - `inspect_session` (session_id, engine?): **只读查阅**任意托管或未托管会话的具体对话正文与摘要！当用户问「某个/某些 session 具体聊了啥」「先帮我查内容确认能不能删」时，请直接输出一个或多个 `inspect_session`（最多 6 个），系统会立刻读取真实正文并交给你生成最终答复。
-   - `adopt_session` (session_id, engine?, cwd?, title?, project?, release_external?): 把未托管会话接管进钟灵（如它被外部终端占用，仅当用户明确要求关闭原终端接管时才传 release_external=true，否则优先建议 fork_session 或先询问）
+   - `adopt_session` (session_id, engine?, cwd?, title?, project?, release_external?): 把未托管会话接管进 Swarmunity（如它被外部终端占用，仅当用户明确要求关闭原终端接管时才传 release_external=true，否则优先建议 fork_session 或先询问）
    - `fork_session` (session_id, engine?, cwd?, title?, project?): 从已有会话（即使正被外部终端占用）安全分叉出一个独立托管会话
    - `delete_session` (session_id, engine?): **永久删除**一个托管或未托管会话及其本地记录——**严格安全规则：只有用户明确要求「删除/清理」特定会话时才可输出，严禁擅自删除！**
 

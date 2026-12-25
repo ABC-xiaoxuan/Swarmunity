@@ -1334,7 +1334,7 @@ class CodexSwarmBackend:
     def _ensure_worker_connected(self, session_id: str) -> _CodexWorkerRuntime:
         rec = self._store.get(session_id)
         if rec is None:
-            raise ValueError("该 Codex 会话尚未加入钟灵管理列表")
+            raise ValueError("该 Codex 会话尚未加入 Swarmunity 管理列表")
         with self._lock:
             w = self._workers.get(session_id)
             if w is None:
@@ -1427,7 +1427,7 @@ class CodexSwarmBackend:
 
         rec = self._store.get(session_id)
         if rec is None:
-            raise ValueError("该 Codex 会话尚未加入钟灵管理列表")
+            raise ValueError("该 Codex 会话尚未加入 Swarmunity 管理列表")
 
         now = _utc_now_iso()
         input_blocks: list[dict[str, Any]] = []
