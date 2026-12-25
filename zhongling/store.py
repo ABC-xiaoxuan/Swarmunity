@@ -321,6 +321,7 @@ class ManagedStore:
         text: str = "",
         status: str = "draft",
         images: list[dict[str, str]] | None = None,
+        files: list[dict[str, Any]] | None = None,
     ) -> tuple[ManagedRecord, IdeaItem] | None:
         with self._lock:
             rec = self._records.get(work_id)
@@ -331,6 +332,7 @@ class ManagedStore:
                 id=uuid.uuid4().hex[:8],
                 text=(text or "").strip(),
                 images=list(images or []),
+                files=list(files or []),
                 status=status if status in ("draft", "ready", "sent", "done") else "draft",
                 created_at=now,
                 updated_at=now,
@@ -347,6 +349,7 @@ class ManagedStore:
         text: str | None = None,
         status: str | None = None,
         images: list[dict[str, str]] | None = None,
+        files: list[dict[str, Any]] | None = None,
     ) -> ManagedRecord | None:
         with self._lock:
             rec = self._records.get(work_id)
@@ -359,6 +362,8 @@ class ManagedStore:
                         idea.text = text.strip()
                     if images is not None:
                         idea.images = list(images)
+                    if files is not None:
+                        idea.files = list(files)
                     if status is not None and status in ("draft", "ready", "sent", "done"):
                         idea.status = status
                         if status == "sent":

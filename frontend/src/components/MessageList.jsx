@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { appUrl, fmtRelative } from "../api";
+import { appUrl, fileKindIcon, fmtRelative, formatFileSize } from "../api";
 import { useI18n } from "../i18n";
 import { renderMarkdown } from "../markdown";
 import { mediaRenderUrl } from "./ResultViewerModal";
@@ -211,6 +211,7 @@ export function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
 
   if (msg.role === "user") {
     const imgs = msg.images || [];
+    const files = msg.files || [];
     const speakerLabel = msg.speaker ? String(msg.speaker) : tr("你", "You");
     return (
       <div className="msg-row user">
@@ -228,6 +229,28 @@ export function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
                 return (
                   <a key={idx} href={src || "#"} target="_blank" rel="noopener noreferrer" className="msg-image-link" title={img.name || tr("查看大图", "View full image")}>
                     <img src={src} alt={img.name || tr("图片", "Image")} />
+                  </a>
+                );
+              })}
+            </div>
+          )}
+          {files.length > 0 && (
+            <div className="msg-files-list">
+              {files.map((f, idx) => {
+                const href = appUrl(f.url || "");
+                const sizeText = formatFileSize(f.size);
+                return (
+                  <a
+                    key={f.id || f.url || idx}
+                    href={href || "#"}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="msg-file-card"
+                    title={f.name || tr("打开或下载文件", "Open or download file")}
+                  >
+                    <span className="msg-file-ico">{fileKindIcon(f.name, f.mime_type)}</span>
+                    <span className="msg-file-name">{f.name || tr("附件", "File")}</span>
+                    {sizeText ? <span className="msg-file-size">{sizeText}</span> : null}
                   </a>
                 );
               })}

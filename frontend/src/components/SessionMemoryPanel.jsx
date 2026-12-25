@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { appUrl, IDEA_STATUS_LABELS } from "../api";
+import { appUrl, fileKindIcon, formatFileSize, IDEA_STATUS_LABELS } from "../api";
 import { useI18n } from "../i18n";
 
 export function SessionMemoryPanel({
@@ -87,8 +87,34 @@ export function SessionMemoryPanel({
                     ))}
                   </div>
                 )}
+                {(idea.files || []).length > 0 && (
+                  <div className="msg-files-list" style={{ marginBottom: 4 }}>
+                    {idea.files.map((f, fi) => (
+                      <a
+                        key={f.id || f.url || fi}
+                        href={appUrl(f.url)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="msg-file-card"
+                        title={f.name}
+                      >
+                        <span className="msg-file-ico">{fileKindIcon(f.name, f.mime_type)}</span>
+                        <span className="msg-file-name">{f.name}</span>
+                        {f.size ? <span className="msg-file-size">{formatFileSize(f.size)}</span> : null}
+                      </a>
+                    ))}
+                  </div>
+                )}
                 <div className="idea-text">
-                  {idea.text || tr(`[图片×${(idea.images || []).length}]`, `[Image ×${(idea.images || []).length}]`)}
+                  {idea.text ||
+                    ((idea.files || []).length > 0 && (idea.images || []).length > 0
+                      ? tr(
+                          `[图片×${idea.images.length} · 文件×${idea.files.length}]`,
+                          `[Images ×${idea.images.length} · Files ×${idea.files.length}]`
+                        )
+                      : (idea.files || []).length > 0
+                      ? tr(`[文件×${idea.files.length}]`, `[Files ×${idea.files.length}]`)
+                      : tr(`[图片×${(idea.images || []).length}]`, `[Image ×${(idea.images || []).length}]`))}
                 </div>
                 <div className="idea-row-foot">
                   <span className={`tag-chip ${idea.status === "ready" ? "queue-tag" : ""}`}>

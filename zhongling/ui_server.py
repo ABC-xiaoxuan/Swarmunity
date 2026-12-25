@@ -70,6 +70,7 @@ from .plugins import PluginBackendASGI, PluginManager
 from .radar import RadarManager
 from .style_memory import StyleMemoryManager
 from .swarm import load_messages_from_transcript, load_opencode_models_cache, probe_opencode_models_cli
+from .uploads import MAX_UPLOAD_BYTES, InvalidUploadError, resolve_upload_filename, save_general_upload
 try:
     from .updater import NodeUpdater, OTA_FULL_RESTART_CODE
 except ImportError:  # Standalone node deployment kits omit OTA updater cleanly
@@ -1959,18 +1960,36 @@ async def ui_upload_chat_media(request: Request, filename: str = "upload.bin"):
         raise HTTPException(status_code=500, detail=f"上传失败：{exc}") from exc
 
 
+@app.post("/api/uploads/file")
+async def ui_upload_general_file(request: Request, filename: str = "upload.bin"):
+    raw = await request.body()
+    mime = request.headers.get("content-type") or ""
+    try:
+        meta = await asyncio.to_thread(save_general_upload, raw, filename, mime, uploads_dir=UPLOADS_DIR)
+        return {"ok": True, "file": meta}
+    except InvalidUploadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"上传失败：{exc}") from exc
+
+
 @app.api_route("/api/uploads/{filename}", methods=["GET", "HEAD"])
 async def ui_serve_upload(request: Request, filename: str):
-    if not filename or "/" in filename or "\\" in filename or ".." in filename:
-        raise HTTPException(status_code=400, detail="非法文件名")
-    target = UPLOADS_DIR / filename
-    if not target.is_file():
+    try:
+        target = resolve_upload_filename(filename, uploads_dir=UPLOADS_DIR)
+    except InvalidUploadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError:
         raise HTTPException(status_code=404, detail="文件不存在")
     try:
         range_hdr = request.headers.get("range")
         head_only = request.method == "HEAD"
         status_code, data, mime, headers = await asyncio.to_thread(
-            read_raw_media_range, str(target), range_hdr, head_only
+            read_raw_media_range,
+            str(target),
+            range_hdr,
+            head_only,
+            max_raw_bytes=MAX_UPLOAD_BYTES,
         )
         return Response(content=data, status_code=status_code, media_type=mime, headers=headers)
     except RangeNotSatisfiableError as exc:

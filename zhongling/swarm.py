@@ -36,6 +36,7 @@ from .config import (
 from .group_turns import GroupTurn, GroupTurnRequest, WorkerBusy
 from .models import ChatMessage, DiscoveredSession, ManagedRecord, SwarmWorkerState
 from .store import ManagedStore
+from .uploads import format_files_prompt_block, resolve_session_files
 
 INTERNAL_MARKER = "[ZHONGLING_INTERNAL]"
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
@@ -1244,7 +1245,11 @@ class SwarmManager:
             last_err = ""
             for m in reversed(all_msgs):
                 if m.role == "user" and not last_u:
-                    last_u = m.text
+                    last_u = m.text or (
+                        f"[文件: {', '.join(str(f.get('name') or '附件') for f in m.files[:2])}]"
+                        if m.files
+                        else (f"[图片×{len(m.images)}]" if m.images else "")
+                    )
                 elif m.role == "assistant" and not last_a:
                     last_a = m.text or (m.tools[-1]["title"] if m.tools else "")
                 elif m.role == "error" and not last_err and not last_a and not last_u:
@@ -2348,13 +2353,15 @@ class SwarmManager:
         idea_id: str | None = None,
         auto_approve: bool | None = None,
         images: list[dict[str, str]] | None = None,
+        files: list[dict[str, Any]] | None = None,
         *,
         group_turn: GroupTurn | None = None,
     ) -> SwarmWorkerState:
         clean_prompt = (prompt or "").strip()
         ui_images, acp_image_blocks = ([], []) if group_turn else self._save_uploaded_images(images or [])
-        if not clean_prompt and not (acp_image_blocks or (group_turn and images)):
-            raise ValueError("请输入文字或粘贴至少一张图片")
+        ui_files, resolved_files = ([], []) if group_turn else resolve_session_files(files, uploads_dir=DATA_DIR / "uploads")
+        if not clean_prompt and not (acp_image_blocks or (group_turn and images)) and not ui_files:
+            raise ValueError("请输入文字、粘贴图片或附带至少一个文件")
 
         rec = self._store.get(session_id)
         if rec is None:
@@ -2362,8 +2369,16 @@ class SwarmManager:
 
         now = _utc_now_iso()
         prompt_blocks: list[dict[str, Any]] = []
+        file_prompt_block = format_files_prompt_block(resolved_files)
+        text_parts: list[str] = []
+        if file_prompt_block:
+            text_parts.append(file_prompt_block)
         if clean_prompt:
-            prompt_blocks.append({"type": "text", "text": clean_prompt})
+            text_parts.append(clean_prompt)
+        elif file_prompt_block and not (acp_image_blocks or (group_turn and images)):
+            text_parts.append("请查看并处理以上附带的本地文件。")
+        if text_parts:
+            prompt_blocks.append({"type": "text", "text": "\n\n".join(text_parts)})
 
         if group_turn and (group_turn.engine != self.engine or rec.source_type != group_turn.engine):
             raise ValueError("群聊授权的引擎已变更")
@@ -2397,6 +2412,7 @@ class SwarmManager:
                     role="user",
                     text=clean_prompt,
                     images=ui_images,
+                    files=ui_files,
                     created_at=now,
                 )
             )
@@ -2566,6 +2582,7 @@ class SwarmManager:
                     queued_next.text,
                     idea_id=queued_next.id,
                     images=list(queued_next.images or []),
+                    files=list(queued_next.files or []),
                 )
             elif self._on_alert and alert_title:
                 self._on_alert(session_id, alert_title, "waiting_input", alert_reason)

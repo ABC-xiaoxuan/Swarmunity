@@ -398,9 +398,77 @@ export function sniffImageMimeFromBase64(b64, fallback = "image/png") {
   return norm === "image/jpg" ? "image/jpeg" : norm || "image/png";
 }
 
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp)$/i;
+
+export function isImageFile(file) {
+  if (!file) return false;
+  if (file.type && file.type.startsWith("image/")) return true;
+  return IMAGE_EXT_RE.test(String(file.name || ""));
+}
+
+export function formatFileSize(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) {
+    const kb = n / 1024;
+    return kb < 10 ? `${kb.toFixed(1)} KB` : `${Math.round(kb)} KB`;
+  }
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function fileKindIcon(name, mimeType = "") {
+  const n = String(name || "").toLowerCase();
+  const m = String(mimeType || "").toLowerCase();
+  if (/\.(xlsx|xls|xlsm|ods|csv|tsv)$/i.test(n) || m.includes("spreadsheet") || m.includes("excel") || m.includes("csv")) {
+    return "📊";
+  }
+  if (/\.pdf$/i.test(n) || m === "application/pdf") return "📕";
+  if (/\.(docx|doc|odt|rtf)$/i.test(n) || m.includes("word")) return "📝";
+  if (/\.(pptx|ppt|odp)$/i.test(n) || m.includes("presentation") || m.includes("powerpoint")) return "📽";
+  if (/\.(zip|tar|gz|tgz|7z|rar)$/i.test(n) || m.includes("zip") || m.includes("compressed") || m.includes("tar")) {
+    return "📦";
+  }
+  if (/\.(mp3|wav|m4a|flac|ogg|aac|opus)$/i.test(n) || m.startsWith("audio/")) return "🎵";
+  if (/\.(py|js|jsx|mjs|cjs|ts|tsx|json|jsonl|yaml|yml|toml|xml|html|htm|css|sql|sh|bash|zsh|c|cc|cpp|h|hpp|go|rs|java|kt|swift|rb|php|vue|svelte)$/i.test(n)) {
+    return "💻";
+  }
+  return "📄";
+}
+
+export async function uploadSessionFile(file) {
+  if (!file) return null;
+  if (file.size <= 0) {
+    throw new Error("不能上传空文件");
+  }
+  if (file.size > 24 * 1024 * 1024) {
+    throw new Error("单文件超过 24MB 上限（本地大文件可直接发送路径读取）");
+  }
+  const qs = new URLSearchParams({ filename: file.name || "upload.bin" });
+  const res = await fetch(appUrl(`/api/uploads/file?${qs.toString()}`), {
+    method: "POST",
+    headers: { "Content-Type": file.type || "application/octet-stream" },
+    body: file,
+  });
+  if (res.status === 401) {
+    window.location.href = appUrl("login");
+    return null;
+  }
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const j = await res.json();
+      if (j.detail) msg = j.detail;
+    } catch (_) {}
+    throw new Error(msg);
+  }
+  const data = await res.json();
+  return data.file || null;
+}
+
 export function readImageFileToPending(file) {
   return new Promise((resolve) => {
-    if (!file || !file.type?.startsWith("image/")) return resolve(null);
+    if (!file || !isImageFile(file)) return resolve(null);
     if (file.size > 12 * 1024 * 1024) return resolve({ error: "单张图片不能超过 12MB" });
     const reader = new FileReader();
     reader.onload = () => {
@@ -408,7 +476,7 @@ export function readImageFileToPending(file) {
       const idx = rawDataUrl.indexOf(",");
       if (idx === -1) return resolve(null);
       const base64 = rawDataUrl.slice(idx + 1);
-      const realMime = sniffImageMimeFromBase64(base64, file.type);
+      const realMime = sniffImageMimeFromBase64(base64, file.type || "image/png");
       const dataUrl = `data:${realMime};base64,${base64}`;
       resolve({
         id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,

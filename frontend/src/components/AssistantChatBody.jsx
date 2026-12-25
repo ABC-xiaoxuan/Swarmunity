@@ -1,13 +1,10 @@
 import React, { useState } from "react";
-import { appUrl, getBrandAssets } from "../api";
+import { appUrl, fileKindIcon, formatFileSize, getBrandAssets } from "../api";
 import { tr, useI18n } from "../i18n";
 import { renderInlineMd, renderMarkdown } from "../markdown";
 
 function fmtSize(bytes) {
-  const n = Number(bytes || 0);
-  if (!n) return "";
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return formatFileSize(bytes);
 }
 
 function summarizeTools(tools, t = tr) {
@@ -31,11 +28,16 @@ export function AssistantAttachmentsPreview({ attachments, onRemove }) {
   return (
     <div className="chat-att-pending">
       {attachments.map((att) => (
-        <div key={att.id || att.url} className={`chat-att-chip ${att.kind === "audio" ? "is-audio" : "is-img"}`}>
+        <div
+          key={att.id || att.url}
+          className={`chat-att-chip ${att.kind === "audio" ? "is-audio" : att.kind === "file" ? "is-file" : "is-img"}`}
+        >
           {att.kind === "image" ? (
             <img src={appUrl(att.url)} alt={att.name} className="chat-att-thumb" />
           ) : (
-            <span className="chat-att-ico">🎵</span>
+            <span className="chat-att-ico">
+              {att.kind === "audio" ? "🎵" : fileKindIcon(att.name, att.mime_type)}
+            </span>
           )}
           <span className="chat-att-name" title={att.name}>
             {att.name}
@@ -118,6 +120,19 @@ export function AssistantMessageBubble({ msg }) {
                 </div>
                 <audio controls preload="metadata" src={appUrl(att.url)} className="chat-audio-player" />
               </div>
+            ) : att.kind === "file" ? (
+              <a
+                key={att.id || ai}
+                href={appUrl(att.url)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="chat-file-card"
+                title={att.name || tr("下载附件", "Download file")}
+              >
+                <span className="msg-file-ico">{fileKindIcon(att.name, att.mime_type)}</span>
+                <span className="msg-file-name">{att.name || tr("附件", "File")}</span>
+                {att.size ? <span className="msg-file-size">{fmtSize(att.size)}</span> : null}
+              </a>
             ) : (
               <a
                 key={att.id || ai}

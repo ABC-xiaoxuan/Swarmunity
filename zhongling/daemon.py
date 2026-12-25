@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -36,9 +36,17 @@ from . import __version__
 from .codex_backend import CodexSwarmBackend
 from .group_turns import GroupTurnRequest, GroupTurns, local_turn_transport
 from .config import DAEMON_HOST, DAEMON_PORT, DATA_DIR, ensure_data_dirs, image_ext_for_mime, sniff_image_mime
+from .media_viewer import RangeNotSatisfiableError, read_raw_media_range
 from .models import DashboardSnapshot, ManagedWorkSnapshot, WorkState
 from .store import ManagedStore
 from .swarm import KiroSwarmBackend, OpenCodeSwarmBackend, SwarmManager, discover_existing_sessions, preview_agy_session
+from .uploads import (
+    MAX_UPLOAD_BYTES,
+    InvalidUploadError,
+    resolve_session_files,
+    resolve_upload_filename,
+    save_general_upload,
+)
 
 AWAKE_SNAPSHOT_FILE = DATA_DIR / "last_awake_sessions.json"
 MAX_AUTO_WAKE_SESSIONS = 24
@@ -100,9 +108,19 @@ class ImageInput(BaseModel):
     name: str = ""
 
 
+class FileInput(BaseModel):
+    id: str = ""
+    kind: str = "file"
+    name: str = ""
+    url: str = ""
+    mime_type: str = ""
+    size: int = 0
+
+
 class SendPromptReq(BaseModel):
     prompt: str = ""
     images: list[ImageInput] = Field(default_factory=list)
+    files: list[FileInput] = Field(default_factory=list)
     model: str | None = None
     mode: str | None = None
     reasoning_effort: str | None = None
@@ -134,12 +152,14 @@ class IdeaCreateReq(BaseModel):
     text: str = ""
     status: str = "draft"
     images: list[ImageInput] = Field(default_factory=list)
+    files: list[FileInput] = Field(default_factory=list)
 
 
 class IdeaPatchReq(BaseModel):
     text: str | None = None
     status: str | None = None
     images: list[ImageInput] | None = None
+    files: list[FileInput] | None = None
 
 
 class ManualTaskCreateReq(BaseModel):
@@ -1084,14 +1104,51 @@ async def get_managed_messages(work_id: str, limit: int = 0):
     }
 
 
-@app.get("/api/uploads/{filename}")
-async def get_uploaded_image(filename: str):
-    if "/" in filename or "\\" in filename or ".." in filename:
-        raise HTTPException(status_code=400, detail="非法文件名")
-    p = DATA_DIR / "uploads" / filename
-    if not p.exists() or not p.is_file():
-        raise HTTPException(status_code=404, detail="图片不存在")
-    return FileResponse(str(p))
+@app.post("/api/uploads/file")
+async def upload_general_file(request: Request, filename: str = "upload.bin"):
+    raw = await request.body()
+    mime = request.headers.get("content-type") or ""
+    try:
+        meta = await asyncio.to_thread(
+            save_general_upload,
+            raw,
+            filename,
+            mime,
+            uploads_dir=DATA_DIR / "uploads",
+        )
+        return {"ok": True, "file": meta}
+    except InvalidUploadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"上传失败：{exc}") from exc
+
+
+@app.api_route("/api/uploads/{filename}", methods=["GET", "HEAD"])
+async def get_uploaded_file(request: Request, filename: str):
+    try:
+        target = resolve_upload_filename(filename, uploads_dir=DATA_DIR / "uploads")
+    except InvalidUploadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="文件不存在")
+    try:
+        range_hdr = request.headers.get("range")
+        head_only = request.method == "HEAD"
+        status_code, data, mime, headers = await asyncio.to_thread(
+            read_raw_media_range,
+            str(target),
+            range_hdr,
+            head_only,
+            max_raw_bytes=MAX_UPLOAD_BYTES,
+        )
+        return Response(content=data, status_code=status_code, media_type=mime, headers=headers)
+    except RangeNotSatisfiableError as exc:
+        return Response(
+            status_code=416,
+            headers={"Content-Range": f"bytes */{exc.total_size}", "Accept-Ranges": "bytes"},
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取附件失败：{exc}") from exc
 
 
 @app.post("/internal/chatgroup-vision")
@@ -1118,6 +1175,7 @@ async def chatgroup_turn(body: GroupTurnRequest, request: Request):
 async def send_managed_prompt(work_id: str, body: SendPromptReq):
     try:
         img_dicts = [i.model_dump() for i in body.images]
+        file_dicts = [f.model_dump() for f in body.files]
         backend = daemon_runtime.backend_for(work_id)
         if backend is daemon_runtime.codex:
             st = await asyncio.to_thread(
@@ -1129,6 +1187,7 @@ async def send_managed_prompt(work_id: str, body: SendPromptReq):
                 body.idea_id,
                 body.auto_approve,
                 img_dicts,
+                file_dicts,
                 reasoning_effort=body.reasoning_effort,
             )
         else:
@@ -1141,7 +1200,10 @@ async def send_managed_prompt(work_id: str, body: SendPromptReq):
                 body.idea_id,
                 body.auto_approve,
                 img_dicts,
+                file_dicts,
             )
+    except InvalidUploadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
@@ -1291,9 +1353,16 @@ def _persist_idea_images(images: list[ImageInput]) -> list[dict[str, str]]:
 @app.post("/api/managed/{work_id}/ideas")
 async def create_idea(work_id: str, body: IdeaCreateReq):
     saved_images = _persist_idea_images(body.images)
-    if not body.text.strip() and not saved_images:
-        raise HTTPException(status_code=400, detail="内容与图片不能同时为空")
-    res = daemon_runtime.store.add_idea(work_id, body.text, body.status, images=saved_images)
+    try:
+        saved_files, _ = resolve_session_files(
+            [f.model_dump() for f in body.files],
+            uploads_dir=DATA_DIR / "uploads",
+        )
+    except InvalidUploadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not body.text.strip() and not saved_images and not saved_files:
+        raise HTTPException(status_code=400, detail="内容、图片与文件不能同时为空")
+    res = daemon_runtime.store.add_idea(work_id, body.text, body.status, images=saved_images, files=saved_files)
     if res is None:
         raise HTTPException(status_code=404, detail="未找到该托管项")
     rec, idea = res
@@ -1304,12 +1373,22 @@ async def create_idea(work_id: str, body: IdeaCreateReq):
 @app.patch("/api/managed/{work_id}/ideas/{idea_id}")
 async def patch_idea(work_id: str, idea_id: str, body: IdeaPatchReq):
     saved_images = _persist_idea_images(body.images) if body.images is not None else None
+    saved_files = None
+    if body.files is not None:
+        try:
+            saved_files, _ = resolve_session_files(
+                [f.model_dump() for f in body.files],
+                uploads_dir=DATA_DIR / "uploads",
+            )
+        except InvalidUploadError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     rec = daemon_runtime.store.update_idea(
         work_id,
         idea_id,
         text=body.text,
         status=body.status,
         images=saved_images,
+        files=saved_files,
     )
     if rec is None:
         raise HTTPException(status_code=404, detail="未找到该想法")

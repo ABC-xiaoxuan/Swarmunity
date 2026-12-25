@@ -31,6 +31,7 @@ from .config import BASE_DIR, DATA_DIR, get_neutral_worker_cwd, image_ext_for_mi
 from .group_turns import GroupTurn, GroupTurnRequest, WorkerBusy
 from .models import ChatMessage, DiscoveredSession, ManagedRecord, SwarmWorkerState
 from .store import ManagedStore
+from .uploads import format_files_prompt_block, resolve_session_files
 
 
 DEFAULT_CODEX_EFFORTS: list[str] = ["low", "medium", "high", "xhigh"]
@@ -494,7 +495,11 @@ class CodexSwarmBackend:
             last_a = ""
             for m in reversed(all_msgs):
                 if m.role == "user" and not last_u:
-                    last_u = m.text
+                    last_u = m.text or (
+                        f"[文件: {', '.join(str(f.get('name') or '附件') for f in m.files[:2])}]"
+                        if m.files
+                        else (f"[图片×{len(m.images)}]" if m.images else "")
+                    )
                 elif m.role in ("assistant", "error") and not last_a:
                     last_a = m.text or (m.tools[-1]["title"] if m.tools else "")
                 if last_u and last_a:
@@ -976,7 +981,12 @@ class CodexSwarmBackend:
                     if rec:
                         next_ready = next((i for i in rec.ideas if i.status == "ready"), None)
                         if next_ready:
-                            auto_queue_next = (next_ready.id, next_ready.text, list(next_ready.images or []))
+                            auto_queue_next = (
+                                next_ready.id,
+                                next_ready.text,
+                                list(next_ready.images or []),
+                                list(next_ready.files or []),
+                            )
                     if not auto_queue_next:
                         alert_payload = (tid, rec_title, "waiting_input", "Codex 已回复完成，等你下一步输入")
                 should_force = True
@@ -984,9 +994,9 @@ class CodexSwarmBackend:
         self._notify(force=should_force)
 
         if auto_queue_next:
-            idea_id, idea_text, idea_images = auto_queue_next
+            idea_id, idea_text, idea_images, idea_files = auto_queue_next
             try:
-                self.send_prompt(tid, idea_text, idea_id=idea_id, images=idea_images)
+                self.send_prompt(tid, idea_text, idea_id=idea_id, images=idea_images, files=idea_files)
             except Exception:
                 pass
         elif alert_payload and self._on_alert:
@@ -1355,7 +1365,7 @@ class CodexSwarmBackend:
                 if pending_local:
                     tail_user_texts = {m.text.strip() for m in loaded_msgs[-3:] if m.role == "user"}
                     for lm in pending_local:
-                        if lm.text.strip() not in tail_user_texts or lm.images:
+                        if lm.text.strip() not in tail_user_texts or lm.images or lm.files:
                             loaded_msgs.append(lm)
                 w.messages = loaded_msgs
                 w.history_loaded = True
@@ -1404,14 +1414,16 @@ class CodexSwarmBackend:
         idea_id: str | None = None,
         auto_approve: bool | None = None,
         images: list[dict[str, str]] | None = None,
+        files: list[dict[str, Any]] | None = None,
         *,
         reasoning_effort: str | None = None,
         group_turn: GroupTurn | None = None,
     ) -> SwarmWorkerState:
         clean_prompt = (prompt or "").strip()
         ui_images, codex_image_blocks = ([], []) if group_turn else self._save_uploaded_images(images or [])
-        if not clean_prompt and not (codex_image_blocks or (group_turn and images)):
-            raise ValueError("请输入文字或粘贴至少一张图片")
+        ui_files, resolved_files = ([], []) if group_turn else resolve_session_files(files, uploads_dir=DATA_DIR / "uploads")
+        if not clean_prompt and not (codex_image_blocks or (group_turn and images)) and not ui_files:
+            raise ValueError("请输入文字、粘贴图片或附带至少一个文件")
 
         rec = self._store.get(session_id)
         if rec is None:
@@ -1419,8 +1431,16 @@ class CodexSwarmBackend:
 
         now = _utc_now_iso()
         input_blocks: list[dict[str, Any]] = []
+        file_prompt_block = format_files_prompt_block(resolved_files)
+        text_parts: list[str] = []
+        if file_prompt_block:
+            text_parts.append(file_prompt_block)
         if clean_prompt:
-            input_blocks.append({"type": "text", "text": clean_prompt})
+            text_parts.append(clean_prompt)
+        elif file_prompt_block and not (codex_image_blocks or (group_turn and images)):
+            text_parts.append("请查看并处理以上附带的本地文件。")
+        if text_parts:
+            input_blocks.append({"type": "text", "text": "\n\n".join(text_parts)})
 
         if group_turn and (group_turn.engine != "codex" or rec.source_type != group_turn.engine):
             raise ValueError("群聊授权的引擎已变更")
@@ -1462,6 +1482,7 @@ class CodexSwarmBackend:
                     role="user",
                     text=clean_prompt,
                     images=ui_images,
+                    files=ui_files,
                     created_at=now,
                 )
             )
