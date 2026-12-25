@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { api, appUrl, engineDisplayName, fmtRelative, getBrandAssets, getCodexEfforts, getEngineModels, getEngineModes, hasKiroSupport } from "../api";
+import { api, appUrl, engineDisplayName, fmtRelative, getBrandAssets, getCodexEfforts, getEngineEfforts, getEngineModels, getEngineModes, hasKiroSupport } from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useI18n } from "../i18n";
 import { PluginErrorBoundary } from "../plugins";
@@ -110,6 +110,7 @@ export function NewSessionModal({
         : snapshotModels
       : snapshotModels;
   const modes = getEngineModes(snapshot, engine);
+  const newEfforts = getEngineEfforts(snapshot, engine, model);
 
   async function fetchOpenCodeModels(forceRefresh = false) {
     if (loadingOcModels) return;
@@ -185,7 +186,7 @@ export function NewSessionModal({
           project: project.trim(),
           model: model || null,
           mode,
-          reasoning_effort: engine === "codex" && effort ? effort : null,
+          reasoning_effort: newEfforts.length > 0 && effort ? effort : null,
           prompt: cleanPrompt || null,
           auto_approve: true,
         }),
@@ -550,6 +551,7 @@ export function NewSessionModal({
                       setEngine("agy");
                       setModel("");
                       setMode("auto");
+                      setEffort("");
                     }}
                   >
                     🐝 agy
@@ -561,6 +563,7 @@ export function NewSessionModal({
                       setEngine("codex");
                       setModel("");
                       setMode("auto");
+                      setEffort("");
                     }}
                   >
                     ⚡ Codex
@@ -572,6 +575,7 @@ export function NewSessionModal({
                       setEngine("opencode");
                       setModel("");
                       setMode("build");
+                      setEffort("");
                     }}
                   >
                     🧩 OpenCode
@@ -584,6 +588,7 @@ export function NewSessionModal({
                         setEngine("kiro");
                         setModel("");
                         setMode("vibe");
+                        setEffort("");
                       }}
                     >
                       👻 Kiro
@@ -633,12 +638,14 @@ export function NewSessionModal({
                   </div>
                 </div>
 
-                {engine === "codex" && (
+                {newEfforts.length > 0 && (
                   <div>
-                    <label className="field-label">{tr("推理强度 (Effort)", "Reasoning Effort")}</label>
+                    <label className="field-label">{tr("思考强度 (Effort)", "Thinking Level / Effort")}</label>
                     <select value={effort} onChange={(e) => setEffort(e.target.value)}>
-                      <option value="">{tr("默认（跟随 Codex 设置）", "Default (Codex config)")}</option>
-                      {getCodexEfforts(snapshot, model).map((ef) => (
+                      <option value="">
+                        {tr(`默认（跟随 ${engineDisplayName(engine)} 设置）`, `Default (${engineDisplayName(engine)} config)`)}
+                      </option>
+                      {newEfforts.map((ef) => (
                         <option key={ef.id} value={ef.id}>
                           {ef.name}
                         </option>
@@ -2045,7 +2052,7 @@ export function HandoffModal({
     setTargetEngine(initialTargetEngine || "");
     setTargetModel("");
     setTargetEffort(
-      (initialTargetEngine || sourceEngine) === "codex"
+      (initialTargetEngine || sourceEngine) === sourceEngine
         ? item.reasoning_effort || item.memory?.reasoning_effort || ""
         : ""
     );
@@ -2087,6 +2094,7 @@ export function HandoffModal({
       : effectiveEngine === "codex"
       ? snapshot?.codex_models || []
       : snapshot?.available_models || [];
+  const targetEfforts = getEngineEfforts(snapshot, effectiveEngine, targetModel);
 
   async function handleSubmit(e) {
     e?.preventDefault?.();
@@ -2098,7 +2106,7 @@ export function HandoffModal({
         hibernateOld,
         targetEngine: targetEngine === sourceEngine ? "" : targetEngine,
         targetModel: targetModel.trim(),
-        targetEffort: effectiveEngine === "codex" ? targetEffort.trim() : "",
+        targetEffort: targetEfforts.length > 0 ? targetEffort.trim() : "",
         directFallback,
       });
     } finally {
@@ -2228,17 +2236,24 @@ export function HandoffModal({
             ))}
           </select>
 
-          {effectiveEngine === "codex" && (
+          {targetEfforts.length > 0 && (
             <>
               <label className="field-label" style={{ marginTop: 4 }}>
-                {tr("目标推理强度（Codex Effort，留空走默认）", "Target Reasoning Effort (Codex, blank = default)")}
+                {tr(
+                  `目标思考强度（${engineLabel(effectiveEngine)}，留空走默认）`,
+                  `Target Thinking Level (${engineLabel(effectiveEngine)}, blank = default)`
+                )}
               </label>
               <select value={targetEffort} onChange={(e) => setTargetEffort(e.target.value)}>
-                <option value="">{tr("默认（跟随原会话 / Codex 默认）", "Default (keep original / Codex default)")}</option>
-                {targetEffort && !getCodexEfforts(snapshot, targetModel).some((ef) => ef.id === targetEffort) && (
+                <option value="">
+                  {isCrossEngine
+                    ? tr(`默认（使用 ${engineLabel(effectiveEngine)} 默认）`, `Default (${engineLabel(effectiveEngine)} default)`)
+                    : tr(`默认（跟随原会话 / ${engineLabel(effectiveEngine)} 默认）`, `Default (keep original / ${engineLabel(effectiveEngine)} default)`)}
+                </option>
+                {targetEffort && !targetEfforts.some((ef) => ef.id === targetEffort) && (
                   <option value={targetEffort}>{targetEffort}</option>
                 )}
-                {getCodexEfforts(snapshot, targetModel).map((ef) => (
+                {targetEfforts.map((ef) => (
                   <option key={ef.id} value={ef.id}>
                     {ef.name}
                   </option>

@@ -187,15 +187,26 @@ export function isHibernatedItem(it) {
   return it.state === "hibernated" || stage !== "active";
 }
 
-const CODEX_EFFORT_LABELS = {
+const EFFORT_LABELS = {
   low: ["低 (Low)", "Low"],
   medium: ["中 (Medium)", "Medium"],
   high: ["高 (High)", "High"],
-  xhigh: ["超高 (XHigh)", "XHigh"],
+  xhigh: ["超高 (Extra)", "Extra"],
   max: ["极限 (Max)", "Max"],
   ultra: ["超级 (Ultra)", "Ultra"],
   persistent: ["持久 (Persistent)", "Persistent"],
 };
+
+function formatEffortEntry(item) {
+  const id = String(typeof item === "string" ? item : item?.id ?? item?.value ?? "").trim();
+  if (!id) return null;
+  const pair = EFFORT_LABELS[id.toLowerCase()];
+  const rawName = typeof item === "object" && item ? String(item.name || "").trim() : "";
+  return {
+    id,
+    name: pair ? tr(pair[0], pair[1]) : rawName || id,
+  };
+}
 
 export function getCodexEfforts(snap, modelId = "") {
   const models = Array.isArray(snap?.codex_models) ? snap.codex_models : [];
@@ -209,14 +220,43 @@ export function getCodexEfforts(snap, modelId = "") {
     Array.isArray(matched?.efforts) && matched.efforts.length > 0
       ? matched.efforts
       : ["low", "medium", "high", "xhigh"];
-  return raw.map((id) => {
-    const key = String(id || "").trim();
-    const pair = CODEX_EFFORT_LABELS[key.toLowerCase()];
-    return {
-      id: key,
-      name: pair ? tr(pair[0], pair[1]) : key,
-    };
-  });
+  return raw.map(formatEffortEntry).filter(Boolean);
+}
+
+export function getEngineEfforts(snap, engine, modelId = "", worker = null) {
+  const eng = String(engine || "agy").trim().toLowerCase();
+  if (eng === "manual") return [];
+  if (eng === "codex") return getCodexEfforts(snap, modelId);
+
+  // Connected ACP worker is the authoritative source of truth for the active model's thought_level options.
+  // If the current model removed thought_level (e.g. Orchestrator) or uses legacy suffixed models, this is [].
+  if (worker && worker.connected) {
+    const live = Array.isArray(worker.available_efforts) ? worker.available_efforts : [];
+    return live.map(formatEffortEntry).filter(Boolean);
+  }
+
+  // Known agy models without thought_level support when hibernated / creating new session
+  const wanted = String(modelId || "").trim().toLowerCase();
+  if (eng === "agy" && wanted.includes("orchestrator")) {
+    return [];
+  }
+  // Legacy agy (< 1.6.4) exposes effort-suffixed model IDs directly in available_models; never stack a separate effort dropdown
+  if (eng === "agy" && wanted && /-(xhigh|high|medium|low)$/.test(wanted)) {
+    const availModels = Array.isArray(snap?.available_models) ? snap.available_models : [];
+    if (availModels.some((m) => String(m?.id || "").trim().toLowerCase() === wanted)) {
+      return [];
+    }
+  }
+
+  let raw = [];
+  if (eng === "opencode") {
+    raw = Array.isArray(snap?.opencode_efforts) ? snap.opencode_efforts : [];
+  } else if (eng === "kiro") {
+    raw = Array.isArray(snap?.kiro_efforts) ? snap.kiro_efforts : [];
+  } else if (eng === "agy") {
+    raw = Array.isArray(snap?.available_efforts) ? snap.available_efforts : [];
+  }
+  return raw.map(formatEffortEntry).filter(Boolean);
 }
 
 export function getEngineModels(snap, engine) {

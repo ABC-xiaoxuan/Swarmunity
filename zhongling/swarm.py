@@ -39,6 +39,30 @@ from .store import ManagedStore
 from .uploads import format_files_prompt_block, resolve_session_files
 
 INTERNAL_MARKER = "[ZHONGLING_INTERNAL]"
+_EFFORT_CONFIG_IDS = ("thought_level", "reasoning_effort", "effort", "thinking_level")
+_LEGACY_EFFORT_SUFFIXES = ("-xhigh", "-high", "-medium", "-low")
+
+
+def split_legacy_model_effort(
+    model_id: str | None,
+    available_model_ids: set[str] | None = None,
+) -> tuple[str | None, str | None]:
+    """Split legacy suffixed agy model IDs (e.g. 'gemini-4-neon-high') into (base_model, effort)
+    when the engine exposes base models via ACP configOptions instead of suffixed model IDs."""
+    raw = str(model_id or "").strip()
+    if not raw:
+        return None, None
+    avail = available_model_ids or set()
+    if avail and raw in avail:
+        return raw, None
+    low = raw.lower()
+    for suffix in _LEGACY_EFFORT_SUFFIXES:
+        if low.endswith(suffix) and len(raw) > len(suffix):
+            base = raw[: -len(suffix)]
+            effort = suffix[1:]
+            if not avail or base in avail:
+                return base, effort
+    return raw, None
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _WIN_PATH_RE = re.compile(r"(?:^|[\s\"'`(\[=,:;])([A-Za-z]:[\\/][^\"'\r\n\t<>|*?]+)")
 _POSIX_PATH_RE = re.compile(
@@ -1051,8 +1075,10 @@ class _WorkerRuntime:
         self.auto_queue_ideas: bool = rec.auto_queue_ideas
         self.model: str | None = rec.model
         self.mode: str = rec.mode or "auto"
+        self.reasoning_effort: str | None = (rec.reasoning_effort or "").strip() or None
         self.available_models: list[dict[str, str]] = []
         self.available_modes: list[dict[str, str]] = []
+        self.available_efforts: list[dict[str, str]] = []
         self.auto_title: str = ""
         self.turn_count: int = 0
         self.used_tokens: int = 0
@@ -1070,9 +1096,13 @@ class _WorkerRuntime:
         self._replaying_history: bool = False
         self._replay_messages: list[ChatMessage] = []
         self._replay_last_user_msg_id: str = ""
-        # Track applied mode/model so we NEVER redundantly block on set_mode/set_model
+        # Track applied mode/model/effort so we NEVER redundantly block on set_mode/set_model/set_config_option
         self._applied_mode: str | None = None
         self._applied_model: str | None = None
+        self._applied_effort: str | None = None
+        self._model_config_id: str | None = None
+        self._mode_config_id: str | None = None
+        self._effort_config_id: str | None = None
 
     def to_state(self) -> SwarmWorkerState:
         return SwarmWorkerState(
@@ -1086,8 +1116,10 @@ class _WorkerRuntime:
             auto_queue_ideas=self.auto_queue_ideas,
             model=self.model,
             mode=self.mode,
+            reasoning_effort=self.reasoning_effort,
             available_models=list(self.available_models),
             available_modes=list(self.available_modes),
+            available_efforts=list(self.available_efforts),
             auto_title=self.auto_title,
             turn_count=self.turn_count,
             used_tokens=self.used_tokens,
@@ -1129,6 +1161,7 @@ class SwarmManager:
                 {"id": "build", "name": "Build"},
                 {"id": "plan", "name": "Plan"},
             ]
+            self._available_efforts: list[dict[str, str]] = []
         elif self.engine == "kiro":
             self._available_models = []
             self._available_modes = [
@@ -1137,9 +1170,13 @@ class SwarmManager:
                 {"id": "plan", "name": "Plan"},
                 {"id": "autonomous", "name": "Autonomous"},
             ]
+            self._available_efforts = []
         else:
             self._available_models = list(DEFAULT_AVAILABLE_MODELS)
             self._available_modes = list(DEFAULT_AVAILABLE_MODES)
+            # Strictly adaptive: only expose thought_level/efforts once ACP actually advertises it,
+            # so legacy agy (< 1.6.4, suffixed models without thought_level) never shows an invalid effort dropdown.
+            self._available_efforts = []
         self._last_stderr: list[str] = []
         self._last_notify_ts = 0.0
 
@@ -1201,6 +1238,10 @@ class SwarmManager:
     def get_catalog(self) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
         with self._lock:
             return list(self._available_models), list(self._available_modes)
+
+    def get_efforts_catalog(self) -> list[dict[str, str]]:
+        with self._lock:
+            return list(self._available_efforts)
 
     def get_worker_state(self, session_id: str) -> SwarmWorkerState | None:
         with self._lock:
@@ -1636,10 +1677,19 @@ class SwarmManager:
         if changed:
             self._notify(force=False)
 
-    def _apply_config_options_locked(self, w: _WorkerRuntime, config_options: Any) -> bool:
-        if not isinstance(config_options, list):
+    def _apply_config_options_locked(
+        self,
+        w: _WorkerRuntime,
+        config_options: Any,
+        *,
+        from_session_init: bool = False,
+    ) -> bool:
+        if not isinstance(config_options, list) or not config_options:
             return False
         changed = False
+        saw_model_option = False
+        saw_effort_option = False
+
         for config in config_options:
             if not isinstance(config, dict):
                 continue
@@ -1653,7 +1703,10 @@ class SwarmManager:
                 value = str(option.get("value") or "")
                 if value:
                     parsed.append({"id": value, "name": str(option.get("name") or value)})
+
             if (config_id == "model" or category == "model") and parsed:
+                saw_model_option = True
+                w._model_config_id = config_id or "model"
                 if parsed != w.available_models or parsed != self._available_models:
                     changed = True
                 w.available_models = parsed
@@ -1672,9 +1725,37 @@ class SwarmManager:
                 if current:
                     cur_s = str(current)
                     w._applied_model = cur_s
-                    if not w.model or self.engine == "opencode":
+                    if not from_session_init or not w.model or self.engine == "opencode":
+                        if w.model != cur_s:
+                            changed = True
                         w.model = cur_s
+            elif category == "thought_level" or config_id in _EFFORT_CONFIG_IDS:
+                saw_effort_option = True
+                w._effort_config_id = config_id or "thought_level"
+                if parsed != getattr(w, "available_efforts", None):
+                    changed = True
+                w.available_efforts = parsed
+                if parsed:
+                    cur_cat = getattr(self, "_available_efforts", None) or []
+                    if not cur_cat or len(parsed) >= len(cur_cat):
+                        if parsed != cur_cat:
+                            changed = True
+                        self._available_efforts = list(parsed)
+                    current = config.get("currentValue")
+                    if current:
+                        cur_s = str(current)
+                        w._applied_effort = cur_s
+                        if not from_session_init or not getattr(w, "reasoning_effort", None):
+                            if getattr(w, "reasoning_effort", None) != cur_s:
+                                changed = True
+                            w.reasoning_effort = cur_s
+                else:
+                    w._applied_effort = None
+                    if not from_session_init and getattr(w, "reasoning_effort", None) is not None:
+                        w.reasoning_effort = None
+                        changed = True
             elif (config_id in ("mode", "agent") or category == "mode") and parsed:
+                w._mode_config_id = config_id or "mode"
                 if parsed != w.available_modes or parsed != self._available_modes:
                     changed = True
                 w.available_modes = parsed
@@ -1683,80 +1764,105 @@ class SwarmManager:
                 if current:
                     cur_s = str(current)
                     w._applied_mode = cur_s
-                    if not w.mode or w.mode == "auto" or self.engine == "opencode":
+                    if not from_session_init or not w.mode or w.mode == "auto" or self.engine == "opencode":
+                        if w.mode != cur_s:
+                            changed = True
                         w.mode = cur_s
+
+        # Model switched to one without thought_level support (e.g. Orchestrator removes thought_level from configOptions)
+        if saw_model_option and not saw_effort_option:
+            if (
+                getattr(w, "available_efforts", None)
+                or getattr(w, "_effort_config_id", None)
+                or getattr(w, "_applied_effort", None)
+            ):
+                w.available_efforts = []
+                w._effort_config_id = None
+                w._applied_effort = None
+                if not from_session_init:
+                    w.reasoning_effort = None
+                changed = True
+            # Legacy agy advertising suffixed model IDs without thought_level: keep catalog empty
+            if self.engine == "agy" and any(
+                str(m.get("id") or "").lower().endswith(_LEGACY_EFFORT_SUFFIXES)
+                for m in (getattr(w, "available_models", None) or [])
+            ):
+                if getattr(self, "_available_efforts", None):
+                    self._available_efforts = []
+                    changed = True
+
         return changed
 
     def _capture_session_meta(self, w: _WorkerRuntime, res: dict[str, Any]) -> None:
-        if self.engine in ("opencode", "kiro"):
-            self._apply_config_options_locked(w, res.get("configOptions") or [])
-            models = (res.get("models") or {}).get("availableModels") or []
-            if models:
-                parsed_models = [
-                    {"id": str(m.get("modelId") or ""), "name": str(m.get("name") or m.get("modelId") or "")}
-                    for m in models
-                    if isinstance(m, dict) and m.get("modelId")
-                ]
-                if parsed_models:
-                    w.available_models = parsed_models
-                    self._available_models = parsed_models
-                    if self.engine == "kiro":
-                        save_kiro_models_cache(
-                            parsed_models,
-                            cache_path=getattr(self, "_models_cache_path", None),
-                        )
-                    cur_m = (res.get("models") or {}).get("currentModelId")
-                    if cur_m:
-                        w._applied_model = str(cur_m)
-                        if not w.model:
-                            w.model = str(cur_m)
-            modes = res.get("modes") or {}
-            if isinstance(modes, dict) and modes.get("availableModes"):
-                w.available_modes = [
-                    {"id": str(m.get("id") or ""), "name": str(m.get("name") or m.get("id") or "")}
-                    for m in modes["availableModes"]
-                    if isinstance(m, dict) and m.get("id")
-                ]
-                self._available_modes = list(w.available_modes)
-                if modes.get("currentModeId"):
-                    cur_mode = str(modes["currentModeId"])
-                    w._applied_mode = cur_mode
-                    if not w.mode or w.mode == "auto":
-                        w.mode = cur_mode
-            if self.engine == "kiro":
-                meta = res.get("_meta") or {}
-                if isinstance(meta, dict):
-                    ctx_usage = meta.get("contextUsage")
-                    if isinstance(ctx_usage, dict):
-                        self._apply_kiro_context_usage_locked(w, ctx_usage)
-            return
+        had_explicit_effort = bool(getattr(w, "reasoning_effort", None))
+        config_options = res.get("configOptions") or []
+        if config_options:
+            self._apply_config_options_locked(w, config_options, from_session_init=True)
 
+        has_config_models = bool(getattr(w, "_model_config_id", None) and getattr(w, "available_models", None))
         models = (res.get("models") or {}).get("availableModels") or []
-        if models:
+        if models and (not has_config_models or self.engine == "kiro"):
             parsed_models = [
                 {"id": str(m.get("modelId") or ""), "name": str(m.get("name") or m.get("modelId") or "")}
                 for m in models
                 if isinstance(m, dict) and m.get("modelId")
             ]
-            w.available_models = parsed_models
-            self._available_models = parsed_models
-            cur_m = (res.get("models") or {}).get("currentModelId")
-            if cur_m and not w.model:
-                w.model = str(cur_m)
-                w._applied_model = str(cur_m)
+            if parsed_models:
+                w.available_models = parsed_models
+                self._available_models = parsed_models
+                if self.engine == "kiro":
+                    save_kiro_models_cache(
+                        parsed_models,
+                        cache_path=getattr(self, "_models_cache_path", None),
+                    )
+                cur_m = (res.get("models") or {}).get("currentModelId")
+                if cur_m:
+                    w._applied_model = str(cur_m)
+                    if not w.model:
+                        w.model = str(cur_m)
+                # Legacy agy (< 1.6.4) reports only models.availableModels without ACP configOptions thought_level
+                if (
+                    self.engine == "agy"
+                    and not has_config_models
+                    and not getattr(w, "_effort_config_id", None)
+                    and not getattr(w, "available_efforts", None)
+                ):
+                    w.available_efforts = []
+                    w._effort_config_id = None
+                    w._applied_effort = None
+                    self._available_efforts = []
 
-        modes = (res.get("modes") or {}).get("availableModes") or []
-        if modes:
+        # Normalize persisted legacy suffixed model IDs (e.g. 'gemini-4-neon-high') when engine uses base models + thought_level
+        if has_config_models and w.model:
+            valid_ids = {m["id"] for m in (getattr(w, "available_models", None) or [])}
+            base_m, legacy_eff = split_legacy_model_effort(w.model, valid_ids)
+            if base_m and base_m != w.model:
+                w.model = base_m
+                if legacy_eff and not had_explicit_effort:
+                    w.reasoning_effort = legacy_eff
+
+        modes_obj = res.get("modes") or {}
+        if isinstance(modes_obj, dict) and modes_obj.get("availableModes") and not getattr(w, "available_modes", None):
             parsed_modes = [
                 {"id": str(m.get("id") or ""), "name": str(m.get("name") or m.get("id") or "")}
-                for m in modes
+                for m in modes_obj["availableModes"]
                 if isinstance(m, dict) and m.get("id")
             ]
-            w.available_modes = parsed_modes
-            self._available_modes = parsed_modes
-            cur_mode = (res.get("modes") or {}).get("currentModeId")
-            if cur_mode:
-                w._applied_mode = str(cur_mode)
+            if parsed_modes:
+                w.available_modes = parsed_modes
+                self._available_modes = list(parsed_modes)
+                if modes_obj.get("currentModeId"):
+                    cur_mode = str(modes_obj["currentModeId"])
+                    w._applied_mode = cur_mode
+                    if self.engine in ("opencode", "kiro") and (not w.mode or w.mode == "auto"):
+                        w.mode = cur_mode
+
+        if self.engine == "kiro":
+            meta = res.get("_meta") or {}
+            if isinstance(meta, dict):
+                ctx_usage = meta.get("contextUsage")
+                if isinstance(ctx_usage, dict):
+                    self._apply_kiro_context_usage_locked(w, ctx_usage)
 
     def _handle_session_update(self, params: dict[str, Any]) -> None:
         sid = str(params.get("sessionId") or "")
@@ -1938,44 +2044,112 @@ class SwarmManager:
 
         self._notify(force=should_force)
 
-    def _apply_mode_model_if_needed(self, w: _WorkerRuntime, mode: str | None, model: str | None) -> None:
+    def _apply_config_update_safe(self, w: _WorkerRuntime, config_options: Any) -> None:
+        if not config_options:
+            return
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                self._apply_config_options_locked(w, config_options)
+        else:
+            self._apply_config_options_locked(w, config_options)
+
+    def _apply_effort_if_needed(self, w: _WorkerRuntime, target_effort: str | None) -> None:
+        clean = (target_effort or "").strip() if isinstance(target_effort, str) else ""
+        if not clean:
+            return
+        effort_cfg_id = getattr(w, "_effort_config_id", None)
+        avail_efforts = getattr(w, "available_efforts", None) or []
+        if not effort_cfg_id and not avail_efforts:
+            return
+        valid_efforts = {e["id"] for e in avail_efforts}
+        eff_to_apply = clean
+        if valid_efforts and eff_to_apply not in valid_efforts:
+            # Graceful fallback when switching from a model supporting xhigh to one capping at high
+            if eff_to_apply == "xhigh" and "high" in valid_efforts:
+                eff_to_apply = "high"
+            else:
+                return
+        if eff_to_apply == getattr(w, "_applied_effort", None):
+            w.reasoning_effort = eff_to_apply
+            return
+        try:
+            res = self._rpc_call(
+                "session/set_config_option",
+                {
+                    "sessionId": w.session_id,
+                    "configId": effort_cfg_id or "thought_level",
+                    "value": eff_to_apply,
+                },
+                timeout=5.0,
+            )
+            w._applied_effort = eff_to_apply
+            w.reasoning_effort = eff_to_apply
+            if isinstance(res, dict) and res.get("configOptions"):
+                self._apply_config_update_safe(w, res.get("configOptions"))
+        except Exception:
+            pass
+
+    def _apply_mode_model_if_needed(
+        self,
+        w: _WorkerRuntime,
+        mode: str | None,
+        model: str | None,
+        reasoning_effort: str | None = None,
+    ) -> None:
+        avail_models = getattr(w, "available_models", None) or []
+        avail_modes = getattr(w, "available_modes", None) or []
+        valid_models = {entry["id"] for entry in avail_models}
+        target_model = model
+        target_effort = (reasoning_effort.strip() or None) if isinstance(reasoning_effort, str) else None
+        if target_model:
+            base_m, legacy_eff = split_legacy_model_effort(target_model, valid_models)
+            if base_m and base_m != target_model:
+                target_model = base_m
+                if not target_effort and legacy_eff:
+                    target_effort = legacy_eff
+
         if self.engine == "opencode":
             opencode_mode = mode
-            available_mode_ids = {entry["id"] for entry in w.available_modes}
+            available_mode_ids = {entry["id"] for entry in avail_modes}
             if opencode_mode == "auto":
                 opencode_mode = "build"
             elif opencode_mode in ("read-only", "plan") and "plan" in available_mode_ids:
                 opencode_mode = "plan"
-            for config_id, value, applied_attr in (
-                ("mode", opencode_mode, "_applied_mode"),
-                ("model", model, "_applied_model"),
-            ):
-                if not value or value == getattr(w, applied_attr):
-                    continue
-                if config_id == "mode" and available_mode_ids and value not in available_mode_ids:
-                    continue
+            if opencode_mode and opencode_mode != w._applied_mode and (not available_mode_ids or opencode_mode in available_mode_ids):
                 try:
-                    if config_id == "mode":
-                        self._rpc_call(
-                            "session/set_mode",
-                            {"sessionId": w.session_id, "modeId": value},
-                            timeout=5.0,
-                        )
-                    else:
-                        self._rpc_call(
-                            "session/set_config_option",
-                            {"sessionId": w.session_id, "configId": config_id, "value": value},
-                            timeout=5.0,
-                        )
-                    setattr(w, applied_attr, value)
-                    setattr(w, "mode" if config_id == "mode" else "model", value)
+                    self._rpc_call(
+                        "session/set_mode",
+                        {"sessionId": w.session_id, "modeId": opencode_mode},
+                        timeout=5.0,
+                    )
+                    w._applied_mode = opencode_mode
+                    w.mode = opencode_mode
                 except Exception:
                     pass
+            if target_model and target_model != w._applied_model and (not valid_models or target_model in valid_models):
+                try:
+                    res = self._rpc_call(
+                        "session/set_config_option",
+                        {
+                            "sessionId": w.session_id,
+                            "configId": getattr(w, "_model_config_id", None) or "model",
+                            "value": target_model,
+                        },
+                        timeout=5.0,
+                    )
+                    w._applied_model = target_model
+                    w.model = target_model
+                    if isinstance(res, dict) and res.get("configOptions"):
+                        self._apply_config_update_safe(w, res.get("configOptions"))
+                except Exception:
+                    pass
+            self._apply_effort_if_needed(w, target_effort)
             return
 
         if self.engine == "kiro":
             kiro_mode = mode
-            available_mode_ids = {entry["id"] for entry in w.available_modes}
+            available_mode_ids = {entry["id"] for entry in avail_modes}
             if kiro_mode in ("auto", "accept-edits", "default"):
                 if not available_mode_ids or "vibe" in available_mode_ids:
                     kiro_mode = "vibe"
@@ -1989,43 +2163,53 @@ class SwarmManager:
                     w.mode = kiro_mode
                 except Exception:
                     try:
-                        self._rpc_call(
+                        res = self._rpc_call(
                             "session/set_config_option",
-                            {"sessionId": w.session_id, "configId": "mode", "value": kiro_mode},
+                            {
+                                "sessionId": w.session_id,
+                                "configId": getattr(w, "_mode_config_id", None) or "mode",
+                                "value": kiro_mode,
+                            },
                             timeout=5.0,
                         )
                         w._applied_mode = kiro_mode
                         w.mode = kiro_mode
+                        if isinstance(res, dict) and res.get("configOptions"):
+                            self._apply_config_update_safe(w, res.get("configOptions"))
                     except Exception:
                         pass
 
-            target_model = model or w.model
-            valid_models = {entry["id"] for entry in w.available_models}
-            if target_model and target_model != w._applied_model and (not valid_models or target_model in valid_models):
+            kiro_model = target_model or w.model
+            if kiro_model and kiro_model != w._applied_model and (not valid_models or kiro_model in valid_models):
                 try:
-                    self._rpc_call(
+                    res = self._rpc_call(
                         "session/set_config_option",
-                        {"sessionId": w.session_id, "configId": "model", "value": target_model},
+                        {
+                            "sessionId": w.session_id,
+                            "configId": getattr(w, "_model_config_id", None) or "model",
+                            "value": kiro_model,
+                        },
                         timeout=5.0,
                     )
-                    w._applied_model = target_model
-                    w.model = target_model
+                    w._applied_model = kiro_model
+                    w.model = kiro_model
+                    if isinstance(res, dict) and res.get("configOptions"):
+                        self._apply_config_update_safe(w, res.get("configOptions"))
                 except Exception:
                     try:
                         self._rpc_call(
                             "session/set_model",
-                            {"sessionId": w.session_id, "modelId": target_model},
+                            {"sessionId": w.session_id, "modelId": kiro_model},
                             timeout=5.0,
                         )
-                        w._applied_model = target_model
-                        w.model = target_model
+                        w._applied_model = kiro_model
+                        w.model = kiro_model
                     except Exception:
                         pass
+            self._apply_effort_if_needed(w, target_effort)
             return
 
-        valid_modes = {m["id"] for m in w.available_modes}
-        valid_models = {m["id"] for m in w.available_models}
-
+        valid_modes = {m["id"] for m in avail_modes}
         if mode and mode != w._applied_mode and (not valid_modes or mode in valid_modes):
             try:
                 self._rpc_call("session/set_mode", {"sessionId": w.session_id, "modeId": mode}, timeout=3.0)
@@ -2033,13 +2217,68 @@ class SwarmManager:
                 w.mode = mode
             except Exception:
                 pass
-        if model and model != w._applied_model and (not valid_models or model in valid_models):
-            try:
-                self._rpc_call("session/set_model", {"sessionId": w.session_id, "modelId": model}, timeout=3.0)
-                w._applied_model = model
-                w.model = model
-            except Exception:
-                pass
+        if target_model and target_model != w._applied_model and (not valid_models or target_model in valid_models):
+            applied_via_config = False
+            model_cfg_id = getattr(w, "_model_config_id", None)
+            if model_cfg_id:
+                try:
+                    res = self._rpc_call(
+                        "session/set_config_option",
+                        {"sessionId": w.session_id, "configId": model_cfg_id, "value": target_model},
+                        timeout=5.0,
+                    )
+                    w._applied_model = target_model
+                    w.model = target_model
+                    if isinstance(res, dict) and res.get("configOptions"):
+                        self._apply_config_update_safe(w, res.get("configOptions"))
+                    applied_via_config = True
+                except Exception:
+                    applied_via_config = False
+            if not applied_via_config:
+                try:
+                    self._rpc_call("session/set_model", {"sessionId": w.session_id, "modelId": target_model}, timeout=3.0)
+                    w._applied_model = target_model
+                    w.model = target_model
+                except Exception:
+                    pass
+        self._apply_effort_if_needed(w, target_effort)
+
+    def update_worker_config(
+        self,
+        session_id: str,
+        *,
+        mode: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+    ) -> None:
+        """Apply mode/model/reasoning_effort immediately if worker is connected & idle so configOptions stay in sync."""
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is None:
+                return
+            if mode is not None:
+                w.mode = mode
+            if model is not None:
+                w.model = model.strip() or None
+            if reasoning_effort is not None:
+                w.reasoning_effort = reasoning_effort.strip() or None
+            can_apply_now = bool(w.connected and self.is_alive() and w.status == "idle" and not w._in_prompt_turn)
+            eff_mode = mode
+            eff_model = model.strip() or None if isinstance(model, str) else None
+            eff_effort = reasoning_effort.strip() or None if isinstance(reasoning_effort, str) else None
+        if not can_apply_now:
+            return
+        self._apply_mode_model_if_needed(w, eff_mode, eff_model, reasoning_effort=eff_effort)
+        # Sync any server-normalized model or model-constrained effort back to the persistent store
+        with self._lock:
+            patch: dict[str, Any] = {}
+            if eff_model is not None and w.model:
+                patch["model"] = w.model
+            if eff_model is not None or eff_effort is not None:
+                patch["reasoning_effort"] = w.reasoning_effort or ""
+        if patch:
+            self._store.patch_record(session_id, patch)
+        self._notify(force=True)
 
     # --- Public Managed Session Operations ---
 
@@ -2052,6 +2291,7 @@ class SwarmManager:
         mode: str = "auto",
         prompt: str | None = None,
         auto_approve: bool = True,
+        reasoning_effort: str | None = None,
     ) -> ManagedRecord:
         run_cwd = cwd.strip() if cwd.strip() else str(Path.home())
         if self.engine in ("opencode", "kiro") and run_cwd and Path(run_cwd).is_dir():
@@ -2065,6 +2305,7 @@ class SwarmManager:
         if not sid:
             raise RuntimeError("ACP session/new 未返回 sessionId")
 
+        clean_effort = (reasoning_effort or "").strip() or None
         rec = self._store.register_managed(
             work_id=sid,
             cwd=run_cwd,
@@ -2072,6 +2313,7 @@ class SwarmManager:
             project=project,
             model=model,
             mode=mode,
+            reasoning_effort=clean_effort,
             auto_approve=auto_approve,
             source_type=self.engine,
         )
@@ -2083,12 +2325,28 @@ class SwarmManager:
         with self._lock:
             self._workers[sid] = w
 
-        self._apply_mode_model_if_needed(w, mode, model)
+        self._apply_mode_model_if_needed(w, mode, w.model or model, reasoning_effort=w.reasoning_effort or clean_effort)
+        if hasattr(self._store, "patch_record"):
+            self._store.patch_record(
+                sid,
+                {
+                    "mode": w.mode,
+                    "model": w.model,
+                    "reasoning_effort": w.reasoning_effort or "",
+                },
+            )
         self._store.log_journal(f"[Swarm] 新建托管会话 {sid[:8]} ({run_cwd})")
         self._notify(force=True)
 
         if prompt and prompt.strip():
-            self.send_prompt(sid, prompt.strip(), mode=mode, model=model, auto_approve=auto_approve)
+            self.send_prompt(
+                sid,
+                prompt.strip(),
+                mode=w.mode,
+                model=w.model,
+                auto_approve=auto_approve,
+                reasoning_effort=w.reasoning_effort,
+            )
         return self._store.get(sid) or rec
 
     def adopt_existing_managed(
@@ -2144,7 +2402,7 @@ class SwarmManager:
         with self._lock:
             self._workers[session_id] = w
 
-        self._apply_mode_model_if_needed(w, mode, rec.model)
+        self._apply_mode_model_if_needed(w, mode, w.model or rec.model, reasoning_effort=w.reasoning_effort or rec.reasoning_effort)
         self._store.log_journal(f"[Swarm] 接管历史会话 {session_id[:8]} ({run_cwd})")
         self._notify(force=True)
         return self._store.get(session_id) or rec
@@ -2200,7 +2458,7 @@ class SwarmManager:
         with self._lock:
             self._workers[new_sid] = w
 
-        self._apply_mode_model_if_needed(w, mode, rec.model)
+        self._apply_mode_model_if_needed(w, mode, w.model or rec.model, reasoning_effort=w.reasoning_effort or rec.reasoning_effort)
         self._store.log_journal(f"[Swarm] 从 {session_id[:8]} Fork 出独立会话 {new_sid[:8]} ({run_cwd})")
         self._notify(force=True)
         return self._store.get(new_sid) or rec
@@ -2356,6 +2614,7 @@ class SwarmManager:
         files: list[dict[str, Any]] | None = None,
         *,
         group_turn: GroupTurn | None = None,
+        reasoning_effort: str | None = None,
     ) -> SwarmWorkerState:
         clean_prompt = (prompt or "").strip()
         ui_images, acp_image_blocks = ([], []) if group_turn else self._save_uploaded_images(images or [])
@@ -2401,6 +2660,9 @@ class SwarmManager:
             w.group_turn = group_turn
             if auto_approve is not None:
                 w.auto_approve = auto_approve
+            if reasoning_effort is not None:
+                w.reasoning_effort = reasoning_effort.strip() or None
+            eff_effort = w.reasoning_effort
             needs_wake = not (w.connected and self.is_alive())
             w.status = "running"
             w.status_detail = "正在唤醒休眠 Worker…" if needs_wake else "正在思考…"
@@ -2433,6 +2695,7 @@ class SwarmManager:
                 {
                     "mode": mode or w.mode,
                     "model": model or w.model,
+                    "reasoning_effort": w.reasoning_effort or "",
                     "auto_approve": w.auto_approve,
                 },
             )
@@ -2452,11 +2715,14 @@ class SwarmManager:
         mode: str | None,
         model: str | None,
         group_turn: GroupTurn | None = None,
+        reasoning_effort: str | None = None,
     ) -> None:
         with self._lock:
             w0 = self._workers.get(session_id)
             if w0 is not None:
                 w0._in_prompt_turn = True
+                if reasoning_effort is None:
+                    reasoning_effort = getattr(w0, "reasoning_effort", None)
         try:
             with self._lock:
                 w = self._workers.get(session_id)
@@ -2475,7 +2741,7 @@ class SwarmManager:
                 if group_turn:
                     group_turn.finish("failed")
                 return
-            self._apply_mode_model_if_needed(w, mode, model)
+            self._apply_mode_model_if_needed(w, mode, model, reasoning_effort=reasoning_effort)
             try:
                 res = self._rpc_call(
                     "session/prompt",
@@ -2519,7 +2785,7 @@ class SwarmManager:
                         w.last_error = None
                         w.status_detail = "自动重连成功，正在重新发送…"
                     self._notify(force=True)
-                    self._apply_mode_model_if_needed(w, mode, model)
+                    self._apply_mode_model_if_needed(w, mode, model, reasoning_effort=reasoning_effort)
                     res = self._rpc_call(
                         "session/prompt",
                         {
@@ -3047,7 +3313,7 @@ class KiroSwarmBackend(SwarmManager):
             w.status_detail = "已接管并热连接，可以直接继续聊"
             self._capture_session_meta(w, res)
 
-        self._apply_mode_model_if_needed(w, mode, rec.model)
+        self._apply_mode_model_if_needed(w, mode, w.model or rec.model, reasoning_effort=w.reasoning_effort or rec.reasoning_effort)
         self._store.log_journal(f"[Swarm] 接管 Kiro 历史会话 {session_id[:8]} ({run_cwd})")
         self._notify(force=True)
         return self._store.get(session_id) or rec

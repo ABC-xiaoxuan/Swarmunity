@@ -1399,11 +1399,14 @@ class AssistantSessionManager:
 
     def _build_periodic_reanchor_if_needed(self) -> tuple[str, str]:
         """Periodically re-anchor persona & core restraint rules at the tail (zero KV-cache invalidation!)."""
-        with self._lock:
-            turns = int(self._turns_since_anchor)
-            used = int(self._used_tokens)
-            last_tok = int(self._last_anchor_tokens)
-            prev_tok = int(self._prev_turn_tokens)
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return "", ""
+        with lock:
+            turns = int(getattr(self, "_turns_since_anchor", 0))
+            used = int(getattr(self, "_used_tokens", 0))
+            last_tok = int(getattr(self, "_last_anchor_tokens", 0))
+            prev_tok = int(getattr(self, "_prev_turn_tokens", 0))
 
         reason = ""
         if prev_tok >= 100_000 and 0 < used <= (prev_tok - _REANCHOR_COMPACT_DROP):
@@ -2171,7 +2174,7 @@ class AssistantSessionManager:
                     "attachments": list(q.get("attachments") or []),
                     "created_at": str(q.get("created_at") or ""),
                 }
-                for q in self._queued_messages
+                for q in (getattr(self, "_queued_messages", None) or ())
             ]
             res: dict[str, Any] = {
                 "message_count": msg_count,
@@ -2187,8 +2190,8 @@ class AssistantSessionManager:
                 "connected": is_conn,
                 "used_tokens": self._used_tokens,
                 "context_size": self._context_size,
-                "slim_pending": bool(self._slim_replay_transcript),
-                "turns_since_anchor": self._turns_since_anchor,
+                "slim_pending": bool(getattr(self, "_slim_replay_transcript", "")),
+                "turns_since_anchor": int(getattr(self, "_turns_since_anchor", 0)),
                 "engine": eng_cfg["engine"],
                 "effective_engine": eff,
                 "codex_model": eng_cfg.get("codex_model", ""),

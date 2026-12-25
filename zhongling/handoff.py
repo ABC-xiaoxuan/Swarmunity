@@ -944,7 +944,7 @@ class HandoffManager:
             "source_engine": source_type,
             "target_engine": resolved_target_engine,
             "target_model": resolved_model or "",
-            "target_effort": str(target_effort or "").strip() if resolved_target_engine == "codex" else "",
+            "target_effort": str(target_effort or "").strip(),
             "direct_fallback": bool(direct_fallback),
             "fallback_used": False,
             "fallback_reason": "",
@@ -1182,10 +1182,14 @@ class HandoffManager:
                     target_engine=target_engine,
                     fallback_used=fallback_used,
                 )
-                resolved_effort = (
-                    requested_target_effort
-                    or (str(initial_item.get("reasoning_effort") or worker_meta.get("reasoning_effort") or memory_meta.get("reasoning_effort") or "").strip() if source_engine == "codex" else "")
-                ) if target_engine == "codex" else ""
+                resolved_effort = requested_target_effort
+                if not resolved_effort and target_engine == source_engine:
+                    resolved_effort = str(
+                        initial_item.get("reasoning_effort")
+                        or worker_meta.get("reasoning_effort")
+                        or memory_meta.get("reasoning_effort")
+                        or ""
+                    ).strip()
                 new_payload: dict[str, Any] = {
                     "engine": target_engine,
                     "cwd": cwd,

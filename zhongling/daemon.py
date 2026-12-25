@@ -372,6 +372,14 @@ class DaemonRuntime:
         }
         projects = sorted({i.project for i in items if i.project})
 
+        def _safe_efforts(backend: Any) -> list[dict[str, str]]:
+            getter = getattr(backend, "get_efforts_catalog", None)
+            if callable(getter):
+                val = getter()
+                if isinstance(val, list):
+                    return val
+            return []
+
         return DashboardSnapshot(
             generated_at=_utc_now_iso(),
             acp_alive=self.swarm.is_alive(),
@@ -385,12 +393,15 @@ class DaemonRuntime:
             kiro_available=self.kiro.is_available(),
             available_models=models_cat,
             available_modes=modes_cat,
+            available_efforts=_safe_efforts(self.swarm),
             codex_models=codex_models,
             codex_modes=codex_modes,
             opencode_models=self.opencode.get_catalog()[0],
             opencode_modes=self.opencode.get_catalog()[1],
+            opencode_efforts=_safe_efforts(self.opencode),
             kiro_models=self.kiro.get_catalog()[0],
             kiro_modes=self.kiro.get_catalog()[1],
+            kiro_efforts=_safe_efforts(self.kiro),
             counts=counts,
             items=items,
             projects=projects,
@@ -819,6 +830,7 @@ async def create_managed_new(body: NewManagedReq):
                 body.mode,
                 body.prompt,
                 body.auto_approve,
+                body.reasoning_effort,
             )
         elif body.engine == "kiro":
             rec = await asyncio.to_thread(
@@ -830,6 +842,7 @@ async def create_managed_new(body: NewManagedReq):
                 body.mode,
                 body.prompt,
                 body.auto_approve,
+                body.reasoning_effort,
             )
         else:
             rec = await asyncio.to_thread(
@@ -841,6 +854,7 @@ async def create_managed_new(body: NewManagedReq):
                 body.mode,
                 body.prompt,
                 body.auto_approve,
+                body.reasoning_effort,
             )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1177,31 +1191,18 @@ async def send_managed_prompt(work_id: str, body: SendPromptReq):
         img_dicts = [i.model_dump() for i in body.images]
         file_dicts = [f.model_dump() for f in body.files]
         backend = daemon_runtime.backend_for(work_id)
-        if backend is daemon_runtime.codex:
-            st = await asyncio.to_thread(
-                daemon_runtime.codex.send_prompt,
-                work_id,
-                body.prompt,
-                body.mode,
-                body.model,
-                body.idea_id,
-                body.auto_approve,
-                img_dicts,
-                file_dicts,
-                reasoning_effort=body.reasoning_effort,
-            )
-        else:
-            st = await asyncio.to_thread(
-                backend.send_prompt,
-                work_id,
-                body.prompt,
-                body.mode,
-                body.model,
-                body.idea_id,
-                body.auto_approve,
-                img_dicts,
-                file_dicts,
-            )
+        st = await asyncio.to_thread(
+            backend.send_prompt,
+            work_id,
+            body.prompt,
+            body.mode,
+            body.model,
+            body.idea_id,
+            body.auto_approve,
+            img_dicts,
+            file_dicts,
+            reasoning_effort=body.reasoning_effort,
+        )
     except InvalidUploadError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ValueError as exc:
@@ -1288,6 +1289,19 @@ async def patch_memory(work_id: str, body: MemoryPatchReq):
                     w.mode = body.mode
                 if body.reasoning_effort is not None and hasattr(w, "reasoning_effort"):
                     w.reasoning_effort = body.reasoning_effort.strip() or None
+    if rec.source_type in ("agy", "opencode", "kiro") and (
+        body.model is not None or body.mode is not None or body.reasoning_effort is not None
+    ):
+        backend = daemon_runtime.backend_for(work_id)
+        if hasattr(backend, "update_worker_config"):
+            await asyncio.to_thread(
+                backend.update_worker_config,
+                work_id,
+                mode=body.mode,
+                model=body.model,
+                reasoning_effort=body.reasoning_effort,
+            )
+            rec = daemon_runtime.store.get(work_id) or rec
     if rec.source_type == "codex" and {"cwd", "mode", "user_stage"}.intersection(patch):
         if not await asyncio.to_thread(daemon_runtime.codex.recheck_development, work_id):
             raise HTTPException(409, "会话已更新，尚未确认群聊开发任务停止")

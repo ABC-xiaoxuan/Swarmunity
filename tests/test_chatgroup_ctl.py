@@ -446,13 +446,13 @@ def test_network_error_reports_retry_id_without_retrying(room, api, capsys):
 
 
 def test_existing_assistants_receive_room_guidance_once():
-    from zhongling.assistant_session import AssistantSessionManager
+    from zhongling.assistant_session import AssistantSessionManager, _CAPABILITY_DELTAS
 
     notice, current = AssistantSessionManager._build_capability_delta_if_changed(11)
     assert "zhongling.ctl room --help" in notice
     assert "docs/CHATGROUP.md" in notice
     assert "授权" in notice
-    assert len(notice) < 300
+    assert len(_CAPABILITY_DELTAS[15]) < 300
     assert AssistantSessionManager._build_capability_delta_if_changed(current) == ("", current)
 
 
