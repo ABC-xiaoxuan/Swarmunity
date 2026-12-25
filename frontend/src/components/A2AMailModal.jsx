@@ -169,7 +169,9 @@ export function A2AMailModal({
   const [replyAttachments, setReplyAttachments] = useState([]);
   const replyInputRef = useRef(null);
   const replyFileRef = useRef(null);
+  const threadListRef = useRef(null);
   const msgScrollRef = useRef(null);
+  const prevOpenRef = useRef(false);
 
   // Per-message expanded raw body state (raw assistant body is collapsed by default)
   const [expandedBodyIds, setExpandedBodyIds] = useState({});
@@ -222,22 +224,32 @@ export function A2AMailModal({
   }, [threads, filteredThreads, selectedThreadId]);
 
   useEffect(() => {
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
     if (!open) return;
     if (initialThreadId) {
       setSelectedThreadId(initialThreadId);
       setTab("inbox");
       setMobileDetailOpen(Boolean(isCompact));
-    } else {
+    } else if (justOpened) {
+      // Always start on Inbox -> newest thread at the very top when opening Mail fresh
+      setTab("inbox");
+      setSelectedThreadId("");
       setMobileDetailOpen(false);
+      requestAnimationFrame(() => {
+        if (threadListRef.current) threadListRef.current.scrollTop = 0;
+      });
     }
-    setSearchQuery("");
-    onRefreshA2A?.();
-    setPeersLoading(true);
-    api("/api/a2a/peers")
-      .then((d) => setPeers(d.peers || []))
-      .catch(() => setPeers([]))
-      .finally(() => setPeersLoading(false));
-  }, [open, initialThreadId, onRefreshA2A]);
+    if (justOpened) {
+      setSearchQuery("");
+      onRefreshA2A?.();
+      setPeersLoading(true);
+      api("/api/a2a/peers")
+        .then((d) => setPeers(d.peers || []))
+        .catch(() => setPeers([]))
+        .finally(() => setPeersLoading(false));
+    }
+  }, [open, initialThreadId, isCompact, onRefreshA2A]);
 
   useEffect(() => {
     if (!open || !activeThread) return;
@@ -256,7 +268,7 @@ export function A2AMailModal({
     }
   }, [open, activeThread?.thread_id]);
 
-  // Auto-scroll message list to latest message when thread opens or grows
+  // Auto-scroll message list to the newest message cleanly (showing its top if tall, or bottom if it fits)
   const activeMsgCount = activeThread?.messages?.length || 0;
   useEffect(() => {
     if (!open || tab !== "inbox" || !activeThread) return;
@@ -264,7 +276,13 @@ export function A2AMailModal({
     const el = msgScrollRef.current;
     if (!el) return;
     requestAnimationFrame(() => {
-      el.scrollTop = el.scrollHeight;
+      const cards = el.querySelectorAll(".a2a-msg-card");
+      const lastCard = cards.length > 0 ? cards[cards.length - 1] : null;
+      if (lastCard && lastCard.offsetHeight > el.clientHeight - 24) {
+        el.scrollTop = Math.max(0, lastCard.offsetTop - 12);
+      } else {
+        el.scrollTop = el.scrollHeight;
+      }
     });
   }, [open, tab, activeThread?.thread_id, activeMsgCount, isCompact, mobileDetailOpen]);
 
@@ -596,7 +614,7 @@ export function A2AMailModal({
           />
         </div>
       )}
-      <div className="a2a-thread-list">
+      <div className="a2a-thread-list" ref={threadListRef}>
         {filteredThreads.length === 0 ? (
           <div className="a2a-sub-hint" style={{ padding: "18px 8px", textAlign: "center" }}>
             {tr("没有匹配的站内信", "No matching messages")}
