@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 const STORAGE_KEY = "zl_lang";
 const listeners = new Set();
@@ -67,12 +67,13 @@ export function useI18n() {
       listeners.delete(onChange);
     };
   }, []);
+  const translate = useCallback((zh, en) => (lang === "en" ? en : zh), [lang]);
   return {
     lang,
     isEn: lang === "en",
     setLang,
     toggleLang,
-    tr: (zh, en) => (lang === "en" ? en : zh),
+    tr: translate,
   };
 }
 

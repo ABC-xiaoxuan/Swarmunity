@@ -30,8 +30,18 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
   });
   const [toastMsg, setToastMsg] = useState("");
   const pollTimerRef = useRef(null);
+  const pollNowRef = useRef(null);
   const mountedRef = useRef(true);
   const closedRef = useRef(false);
+  const trRef = useRef(tr);
+  trRef.current = tr;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const showToast = useCallback((text) => {
     setToastMsg(text);
@@ -76,22 +86,26 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
   }, [onBack]);
 
   useEffect(() => {
-    mountedRef.current = true;
+    let effectCancelled = false;
+    let inFlight = false;
     closedRef.current = false;
     setClosedMsg("");
     setErrMsg("");
 
     const poll = async () => {
-      if (!mountedRef.current || closedRef.current || !token) return;
+      if (effectCancelled || !mountedRef.current || closedRef.current || !token) return;
+      if (inFlight) return;
       if (document.hidden) {
         pollTimerRef.current = setTimeout(poll, 2500);
         return;
       }
+      inFlight = true;
+      clearTimeout(pollTimerRef.current);
       try {
         const res = await fetch(appUrl(`/api/room/${encodeURIComponent(token)}/state?limit=120`), {
           cache: "no-store",
         });
-        if (!mountedRef.current) return;
+        if (effectCancelled || !mountedRef.current) return;
         const body = await res.json().catch(() => ({}));
         if (res.status === 401) {
           window.location.href = appUrl(`/login?next=room/${encodeURIComponent(token)}`);
@@ -100,12 +114,13 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
         if (res.status === 404 || res.status === 410) {
           closedRef.current = true;
           setClosedMsg(
-            body.detail || tr("房主已切回普通 Session，本次协作已结束", "Host switched back to Solo mode; collaboration ended")
+            body.detail ||
+              trRef.current("房主已切回普通 Session，本次协作已结束", "Host switched back to Solo mode; collaboration ended")
           );
           return;
         }
         if (!res.ok) {
-          setErrMsg(body.detail || tr(`连接失败 (HTTP ${res.status})`, `Connection error (HTTP ${res.status})`));
+          setErrMsg(body.detail || trRef.current(`连接失败 (HTTP ${res.status})`, `Connection error (HTTP ${res.status})`));
         } else {
           setErrMsg("");
           setData(body);
@@ -113,26 +128,38 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
         const running = body?.worker_status === "running" || body?.state === "running";
         pollTimerRef.current = setTimeout(poll, running ? 1200 : 2800);
       } catch (err) {
-        if (!mountedRef.current) return;
-        setErrMsg(tr(`网络波动：${err?.message || "正在重试…"}`, `Network issue: ${err?.message || "retrying…"}`));
+        if (effectCancelled || !mountedRef.current) return;
+        setErrMsg(
+          trRef.current(`网络波动：${err?.message || "正在重试…"}`, `Network issue: ${err?.message || "retrying…"}`)
+        );
         pollTimerRef.current = setTimeout(poll, 3000);
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    pollNowRef.current = () => {
+      if (!effectCancelled && !closedRef.current) {
+        clearTimeout(pollTimerRef.current);
+        poll();
       }
     };
 
     poll();
     const onVis = () => {
-      if (!document.hidden && !closedRef.current) {
+      if (!document.hidden && !closedRef.current && !effectCancelled) {
         clearTimeout(pollTimerRef.current);
         poll();
       }
     };
     document.addEventListener("visibilitychange", onVis);
     return () => {
-      mountedRef.current = false;
+      effectCancelled = true;
+      pollNowRef.current = null;
       clearTimeout(pollTimerRef.current);
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [token, tr]);
+  }, [token]);
 
   const title = data?.title || initialRoom?.title || token || tr("协作 Session", "Collab Session");
   const hostLabel = data?.host_name || data?.host_node || initialRoom?.host_node_id || "";
@@ -200,11 +227,10 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
         throw new Error(body.detail || tr(`发送失败 (HTTP ${res.status})`, `Send failed (HTTP ${res.status})`));
       }
       setPromptText("");
-      // Immediate refresh
-      const stRes = await fetch(appUrl(`/api/room/${encodeURIComponent(token)}/state?limit=120`), { cache: "no-store" });
-      if (stRes.ok) {
-        const stBody = await stRes.json().catch(() => null);
-        if (stBody && mountedRef.current) setData(stBody);
+      setSending(false);
+      // Trigger an immediate refresh on the active poll loop
+      if (pollNowRef.current) {
+        pollNowRef.current();
       }
     } catch (err) {
       setErrMsg(err?.message || tr("发送失败", "Send failed"));
