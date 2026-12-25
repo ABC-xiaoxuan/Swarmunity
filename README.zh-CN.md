@@ -32,6 +32,7 @@ Swarmunity 将本机 **`agy` (Antigravity)**、**`Codex`**、**`OpenCode`** 与 
 - **思维镜像与静默预判**：长期沉淀个人偏好，按前缀缓存优化静默预判下一步高价值回复，并自动维护外层卡片的一句话战报。
 - **图形、Markdown 与大文件远程预览**：电脑和手机端均可直接浏览 PNG/JPG/WebP、HDR/EXR/PFM（实时 ACES/Reinhard/伪彩 Tonemapping + EV 曝光滑块）、A/B 差分热力图、HTML 报告、2MB Range 分片大 PDF、视频，以及专属纸白/暗色 **Markdown 阅读屏**（支持代码复制与站内本地链接跳转）。
 - **零端口反向隧道中继 + 邀请码审批后台（`bridge.py` ↔ `relay.py`）**：主动出站 WSS 穿透外网，支持邀请码自助注册（`/register`）、管理员审批与发码后台（`/admin`，按 `admin_nodes` 鉴权）、按节点自供前端（零跨节点版本错配）、自助改密与单会话协作房间路由。
+- **无中心纯 P2P 多中继联邦网络**（[docs/RELAY_MESH.md](docs/RELAY_MESH.md)）：多台对等中继可按共享 `cluster_secret` + 软状态 Gossip（含可选局域网 HMAC UDP 自动发现）组成局域网集群，或按成对密钥跨组织联邦互通，透明支持跨中继 A2A 站内信、附件、节点发现与多人协作 Session 代理。
 - **SAP/1 助理间站内信**（[docs/PROTOCOL_SAP_V1.md](docs/PROTOCOL_SAP_V1.md)）：同中继节点间异步助理对助理通信，支持四角色浓缩摘要、轻量附件（`--attach`）、防伪造鉴权、按联系人配置自动只读放行规则，以及一键转给助理处理。
 - **内置无 Git 一键 OTA 热更新（`updater.py`）**：直连中继的非 Git 用户可在「设置」中一键更新，或开启空闲静默自动更新（`"auto_update": true`），全程 SHA-256 校验 + `py_compile` 预检 + 滚动备份，绝不触碰 `data/` 与 `relay.json`。
 - **OTA 安全的个人定制 UI 覆盖层**（[docs/CUSTOM_UI_GUIDE.md](docs/CUSTOM_UI_GUIDE.md)）：支持把个性化的桌面/手机布局、菜单或悬浮面板写在 `data/custom_ui/entry.js` + `style.css` 中，内建 ErrorBoundary 与 `?safe=1` 逃生通道，OTA 升级永不覆盖。

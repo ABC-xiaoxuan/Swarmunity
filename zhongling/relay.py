@@ -31,7 +31,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -52,6 +52,7 @@ from .a2a_proto import (
 )
 from .config import BASE_DIR, WEB_DIR
 from .chatgroup import ChatgroupStore, TOKEN as GROUP_TOKEN
+from .relay_mesh import PeerRecord, RelayMesh, sanitize_relay_id
 
 
 class LoginReq(BaseModel):
@@ -179,8 +180,10 @@ class _RelayState:
         self.a2a_mailbox_path: Path = BASE_DIR / "data" / "relay_a2a_mailbox.json"
         self.a2a_attachments_dir: Path = BASE_DIR / "data" / "relay_a2a_attachments"
         self.a2a_attachments_index: dict[str, dict[str, Any]] = {}
+        self.a2a_remote_attachments: dict[str, dict[str, str]] = {}
         self.a2a_attachments_max_total_bytes: int = 256 * 1024 * 1024
         self.a2a_upload_times: dict[str, list[float]] = {}
+        self.mesh: RelayMesh = RelayMesh(local_snapshot_fn=self._build_mesh_local_snapshot)
         self._load_config()
 
     def get_cached_dist(self, node_id: str, subpath: str) -> tuple[str, bytes] | None:
@@ -358,6 +361,19 @@ class _RelayState:
         self._load_registration_store()
         self._load_collab_rooms()
         self.chatgroups = ChatgroupStore(self.collab_rooms_path.with_name("relay_chatgroups.sqlite3"))
+        self.mesh.configure(cfg_data, fallback_relay_host=self.a2a_relay_host)
+
+    def _build_mesh_local_snapshot(self) -> tuple[list[dict[str, Any]], list[str]]:
+        if self.a2a_allow_peer_discovery and self.a2a_policy != "disabled":
+            nodes_list = [
+                {"node_id": nid, "online": nid in self.tunnels}
+                for nid in sorted(self.nodes.keys())
+            ]
+        else:
+            nodes_list = []
+        with self._config_lock:
+            room_tokens = list(self.collab_rooms.keys())
+        return nodes_list, room_tokens
 
     def _load_a2a_mailbox(self) -> None:
         with self._a2a_lock:
@@ -418,6 +434,35 @@ class _RelayState:
             return sender_node in self.nodes and recipient_node in self.nodes
         if self.a2a_policy == "allowlist":
             return (sender_node, recipient_node) in self.a2a_allowlist or (sender_node, "*") in self.a2a_allowlist or ("*", recipient_node) in self.a2a_allowlist
+        return False
+
+    def check_a2a_federated_allowed(
+        self,
+        sender_addr: str,
+        recipient_addr: str,
+        *,
+        local_party: str,
+    ) -> bool:
+        if self.a2a_policy == "disabled":
+            return False
+        if local_party not in self.nodes:
+            return False
+        if self.a2a_policy == "open":
+            return True
+        if self.a2a_policy == "allowlist":
+            s_node, _ = parse_address(sender_addr)
+            r_node, _ = parse_address(recipient_addr)
+            s_keys = {sender_addr, s_node} - {""}
+            r_keys = {recipient_addr, r_node} - {""}
+            for sk in s_keys:
+                if (sk, "*") in self.a2a_allowlist:
+                    return True
+                for rk in r_keys:
+                    if (sk, rk) in self.a2a_allowlist:
+                        return True
+            for rk in r_keys:
+                if ("*", rk) in self.a2a_allowlist:
+                    return True
         return False
 
     def enqueue_a2a_message(self, recipient_node: str, envelope: dict[str, Any]) -> None:
@@ -619,10 +664,14 @@ class _RelayState:
             peers.append(
                 {
                     "node_id": other,
-                    "address": format_address(other, self.a2a_relay_host),
+                    "address": format_address(other, self.mesh.relay_id if self.mesh.enabled else self.a2a_relay_host),
                     "online": other in self.tunnels,
                 }
             )
+        if self.mesh.enabled:
+            for rp in self.mesh.list_remote_a2a_peers():
+                if self.check_a2a_federated_allowed(node_id, rp["address"], local_party=node_id):
+                    peers.append(rp)
         return peers
 
     def check_rate_limit(self, client_ip: str, node_id: str = "") -> bool:
@@ -1199,6 +1248,7 @@ class _RelayState:
                 "nodes": nodes_list,
                 "invite_codes": [dict(c) for c in self.invite_codes],
                 "requests": sanitized_reqs,
+                "mesh": self.mesh.get_status(),
             }
 
     # --- Collaborative Session Room Registry ---
@@ -1287,7 +1337,9 @@ class _RelayState:
             }
             self.collab_rooms[clean_tok] = entry
             self._save_collab_rooms_locked()
-            return dict(entry)
+            out = dict(entry)
+        self.mesh.notify_dirty()
+        return out
 
     def delete_collab_room(self, host_node_id: str, token: str) -> bool:
         clean_tok = token.strip().lower()
@@ -1299,7 +1351,8 @@ class _RelayState:
                 raise PermissionError("无权关闭其他节点的协作房间")
             self.collab_rooms.pop(clean_tok, None)
             self._save_collab_rooms_locked()
-            return True
+        self.mesh.notify_dirty()
+        return True
 
     def get_collab_room(self, token: str) -> dict[str, Any] | None:
         clean_tok = token.strip().lower()
@@ -1310,8 +1363,9 @@ class _RelayState:
     def record_joined_collab_room(self, visitor_node: str, room: dict[str, Any], *, live_title: str = "") -> None:
         """Remember an external collab room that `visitor_node` participated in so it appears in their workspace."""
         host_nid = str(room.get("host_node_id") or "")
+        host_relay_id = str(room.get("host_relay_id") or "").strip().lower()
         tok = str(room.get("token") or "").strip().lower()
-        if not visitor_node or not tok or visitor_node == host_nid:
+        if not visitor_node or not tok or (visitor_node == host_nid and not host_relay_id):
             return
         now_ts = int(time.time())
         title = live_title.strip()[:160] or str(room.get("title") or "").strip()[:160] or f"{host_nid} 的协作会话"
@@ -1321,24 +1375,34 @@ class _RelayState:
             if existing is not None:
                 existing["title"] = title
                 existing["host_node_id"] = host_nid
+                if host_relay_id:
+                    existing["host_relay_id"] = host_relay_id
                 existing["last_visited_at"] = now_ts
                 cur_list = [existing] + [it for it in cur_list if it.get("token") != tok]
             else:
-                cur_list.insert(
-                    0,
-                    {
-                        "token": tok,
-                        "host_node_id": host_nid,
-                        "work_id": str(room.get("work_id") or ""),
-                        "title": title,
-                        "joined_at": now_ts,
-                        "last_visited_at": now_ts,
-                    },
-                )
+                entry: dict[str, Any] = {
+                    "token": tok,
+                    "host_node_id": host_nid,
+                    "work_id": str(room.get("work_id") or ""),
+                    "title": title,
+                    "joined_at": now_ts,
+                    "last_visited_at": now_ts,
+                }
+                if host_relay_id:
+                    entry["host_relay_id"] = host_relay_id
+                cur_list.insert(0, entry)
             self.joined_collab_rooms[visitor_node] = cur_list[:40]
             if live_title.strip() and tok in self.collab_rooms:
                 self.collab_rooms[tok]["title"] = title
             self._save_collab_rooms_locked()
+
+    def get_joined_collab_relay_hint(self, visitor_node: str, token: str) -> str:
+        clean_tok = token.strip().lower()
+        with self._config_lock:
+            for it in self.joined_collab_rooms.get(visitor_node) or []:
+                if str(it.get("token") or "") == clean_tok:
+                    return str(it.get("host_relay_id") or "").strip().lower()
+        return ""
 
     def list_joined_collab_rooms(self, visitor_node: str) -> list[dict[str, Any]]:
         with self._config_lock:
@@ -1347,21 +1411,34 @@ class _RelayState:
             for it in raw_list:
                 tok = str(it.get("token") or "")
                 live = self.collab_rooms.get(tok)
-                host_nid = str((live or it).get("host_node_id") or "")
-                allowed = (live or {}).get("allowed_nodes") or []
-                accessible = bool(live) and (not allowed or visitor_node in allowed or visitor_node == host_nid)
-                out.append(
-                    {
-                        "token": tok,
-                        "host_node_id": host_nid,
-                        "work_id": str((live or it).get("work_id") or ""),
-                        "title": str((live or {}).get("title") or it.get("title") or tok),
-                        "active": accessible,
-                        "host_online": host_nid in self.tunnels,
-                        "joined_at": int(it.get("joined_at") or 0),
-                        "last_visited_at": int(it.get("last_visited_at") or 0),
-                    }
-                )
+                host_relay_id = str(it.get("host_relay_id") or "").strip().lower()
+                if live is not None:
+                    host_nid = str(live.get("host_node_id") or "")
+                    allowed = live.get("allowed_nodes") or []
+                    accessible = not allowed or visitor_node in allowed or visitor_node == host_nid
+                    host_online = host_nid in self.tunnels
+                elif host_relay_id and self.mesh.enabled:
+                    host_nid = str(it.get("host_node_id") or "")
+                    peer = self.mesh.get_peer(host_relay_id)
+                    accessible = bool(peer and tok in peer.collab_rooms)
+                    host_online = bool(peer and peer.nodes.get(host_nid, False))
+                else:
+                    host_nid = str(it.get("host_node_id") or "")
+                    accessible = False
+                    host_online = False
+                item_out: dict[str, Any] = {
+                    "token": tok,
+                    "host_node_id": host_nid,
+                    "work_id": str((live or it).get("work_id") or ""),
+                    "title": str((live or {}).get("title") or it.get("title") or tok),
+                    "active": accessible,
+                    "host_online": host_online,
+                    "joined_at": int(it.get("joined_at") or 0),
+                    "last_visited_at": int(it.get("last_visited_at") or 0),
+                }
+                if host_relay_id:
+                    item_out["host_relay_id"] = host_relay_id
+                out.append(item_out)
             return out
 
     def remove_joined_collab_room(self, visitor_node: str, token: str) -> bool:
@@ -1383,9 +1460,11 @@ COOKIE_NAME = "zl_relay_session"
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     relay_state._load_config()
+    await relay_state.mesh.start()
     try:
         yield
     finally:
+        await relay_state.mesh.stop()
         for t in list(relay_state.tunnels.values()):
             t.fail_all_pending("中转服务正在关闭")
         relay_state.tunnels.clear()
@@ -1581,27 +1660,131 @@ async def relay_a2a_send(request: Request):
             {"ok": False, "code": "invalid_envelope", "detail": "缺少收件人地址 to"},
             status_code=400,
         )
-    if to_host and relay_state.a2a_relay_host and to_host != relay_state.a2a_relay_host:
+
+    route_kind, target_peer, ambiguous_candidates = relay_state.mesh.resolve_a2a_target(
+        to_node,
+        to_host,
+        local_nodes=set(relay_state.nodes.keys()),
+        extra_local_host=relay_state.a2a_relay_host,
+    )
+    if route_kind == "cross_relay_disabled":
         return JSONResponse(
             {"ok": False, "code": "cross_relay_unsupported", "detail": f"当前中继不支持跨站投递到「{to_host}」"},
             status_code=400,
         )
-    if to_node == sender_node:
+    if route_kind == "unknown_relay":
         return JSONResponse(
-            {"ok": False, "code": "invalid_envelope", "detail": "不能给自己发送外联邮件"},
-            status_code=400,
+            {"ok": False, "code": "relay_not_found", "detail": f"当前 P2P 中继网中未找到目标中继「{to_host}」"},
+            status_code=404,
         )
-    if to_node not in relay_state.nodes:
+    if route_kind == "ambiguous":
+        return JSONResponse(
+            {
+                "ok": False,
+                "code": "ambiguous_recipient",
+                "detail": f"多个中继均存在节点「{to_node}」，请改用完整地址：{', '.join(ambiguous_candidates)}",
+                "candidates": ambiguous_candidates,
+            },
+            status_code=409,
+        )
+    if route_kind == "not_found":
         return JSONResponse(
             {"ok": False, "code": "recipient_not_found", "detail": f"未找到目标节点「{to_node}」"},
             status_code=404,
         )
-    if not relay_state.check_a2a_allowed(sender_node, to_node):
+
+    if route_kind == "local":
+        if to_node == sender_node:
+            return JSONResponse(
+                {"ok": False, "code": "invalid_envelope", "detail": "不能给自己发送外联邮件"},
+                status_code=400,
+            )
+        if not relay_state.check_a2a_allowed(sender_node, to_node):
+            return JSONResponse(
+                {"ok": False, "code": "policy_denied", "detail": f"中继策略不允许「{sender_node}」向「{to_node}」发送消息"},
+                status_code=403,
+            )
+        if not relay_state.check_a2a_rate_limit(sender_node, to_node):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "code": "rate_limited",
+                    "detail": f"发信过于频繁（每分钟向同一节点最多 {relay_state.a2a_pair_rate_limit_per_min} 封）。严禁分片连发大段代码/patch/文件，请改用 Git / PR / 链接。",
+                },
+                status_code=429,
+            )
+
+        # Stamp canonical verified sender & recipient addresses
+        req_host = (
+            (relay_state.mesh.relay_id if relay_state.mesh.enabled else "")
+            or relay_state.a2a_relay_host
+            or str(request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
+            or str(request.headers.get("host") or "").split(":")[0].strip().lower()
+        )
+        stamped = dict(raw_obj)
+        stamped["from"] = format_address(sender_node, req_host)
+        stamped["to"] = format_address(to_node, req_host)
+
+        try:
+            envelope = normalize_envelope(stamped, require_content=True, allow_unknown_proto=True)
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "code": "invalid_envelope", "detail": str(exc)},
+                status_code=400,
+            )
+
+        if envelope.get("kind") not in ("ack", "error"):
+            msum, mbody = extract_mail_content(envelope)
+            abuse_reason = detect_bulk_payload_abuse(msum, mbody)
+            if abuse_reason:
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "code": "payload_abuse",
+                        "detail": f"中继拒收（{abuse_reason}）：站内信禁止传输大段 git diff/patch、分片文本或 base64 文件，请改用 Git 分支 / PR / 共享链接并在邮件里只发摘要。",
+                    },
+                    status_code=400,
+                )
+
+        try:
+            relay_state.enqueue_a2a_message(to_node, envelope)
+        except OverflowError as exc:
+            return JSONResponse(
+                {"ok": False, "code": "mailbox_full", "detail": str(exc)},
+                status_code=429,
+            )
+
+        # Push in real time if recipient bridge is online (mailbox retains copy until acked!)
+        tunnel = relay_state.tunnels.get(to_node)
+        pushed = False
+        if tunnel is not None:
+            try:
+                await tunnel.send_json({"type": "a2a_deliver", "envelope": envelope})
+                pushed = True
+            except Exception:
+                pushed = False
+
+        return {
+            "ok": True,
+            "id": envelope["id"],
+            "thread_id": envelope["thread_id"],
+            "from": envelope["from"],
+            "to": envelope["to"],
+            "recipient_online": tunnel is not None,
+            "pushed": pushed,
+            "queued": True,
+        }
+
+    # Cross-relay P2P S2S delivery (1-hop direct to target peer relay)
+    assert target_peer is not None
+    canonical_to = format_address(to_node, target_peer.relay_id)
+    canonical_from = format_address(sender_node, relay_state.mesh.relay_id)
+    if not relay_state.check_a2a_federated_allowed(canonical_from, canonical_to, local_party=sender_node):
         return JSONResponse(
-            {"ok": False, "code": "policy_denied", "detail": f"中继策略不允许「{sender_node}」向「{to_node}」发送消息"},
+            {"ok": False, "code": "policy_denied", "detail": f"中继策略不允许「{sender_node}」跨中继向「{canonical_to}」发送消息"},
             status_code=403,
         )
-    if not relay_state.check_a2a_rate_limit(sender_node, to_node):
+    if not relay_state.check_a2a_rate_limit(sender_node, canonical_to):
         return JSONResponse(
             {
                 "ok": False,
@@ -1611,15 +1794,15 @@ async def relay_a2a_send(request: Request):
             status_code=429,
         )
 
-    # Stamp canonical verified sender & recipient addresses
-    req_host = (
-        relay_state.a2a_relay_host
-        or str(request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
-        or str(request.headers.get("host") or "").split(":")[0].strip().lower()
-    )
     stamped = dict(raw_obj)
-    stamped["from"] = format_address(sender_node, req_host)
-    stamped["to"] = format_address(to_node, req_host)
+    stamped["from"] = canonical_from
+    stamped["to"] = canonical_to
+    meta_in = dict(stamped.get("meta") or {}) if isinstance(stamped.get("meta"), dict) else {}
+    via = [str(v).strip().lower() for v in (meta_in.get("via") or []) if str(v).strip()]
+    if relay_state.mesh.relay_id not in via:
+        via.append(relay_state.mesh.relay_id)
+    meta_in["via"] = via
+    stamped["meta"] = meta_in
 
     try:
         envelope = normalize_envelope(stamped, require_content=True, allow_unknown_proto=True)
@@ -1643,33 +1826,32 @@ async def relay_a2a_send(request: Request):
             )
 
     try:
-        relay_state.enqueue_a2a_message(to_node, envelope)
-    except OverflowError as exc:
-        return JSONResponse(
-            {"ok": False, "code": "mailbox_full", "detail": str(exc)},
-            status_code=429,
+        resp = await relay_state.mesh.send_s2s_request(
+            target_peer,
+            "POST",
+            "/s2s/a2a/deliver",
+            body=json.dumps(envelope, ensure_ascii=False).encode("utf-8"),
+            content_type="application/json",
+            timeout=15.0,
         )
-
-    # Push in real time if recipient bridge is online (mailbox retains copy until acked!)
-    tunnel = relay_state.tunnels.get(to_node)
-    pushed = False
-    if tunnel is not None:
-        try:
-            await tunnel.send_json({"type": "a2a_deliver", "envelope": envelope})
-            pushed = True
-        except Exception:
-            pushed = False
-
-    return {
-        "ok": True,
-        "id": envelope["id"],
-        "thread_id": envelope["thread_id"],
-        "from": envelope["from"],
-        "to": envelope["to"],
-        "recipient_online": tunnel is not None,
-        "pushed": pushed,
-        "queued": True,
-    }
+    except Exception as exc:
+        return JSONResponse(
+            {
+                "ok": False,
+                "code": "peer_relay_unreachable",
+                "detail": f"无法连接目标中继「{target_peer.relay_id}」：{str(exc)[:160]}",
+            },
+            status_code=502,
+        )
+    try:
+        data = resp.json()
+    except Exception:
+        data = {"ok": False, "code": "peer_relay_error", "detail": resp.text[:200]}
+    if resp.status_code != 200:
+        return JSONResponse(data, status_code=resp.status_code)
+    if isinstance(data, dict):
+        data.setdefault("relayed_to", target_peer.relay_id)
+    return data
 
 
 @app.get("/relay/a2a/inbox")
@@ -1709,14 +1891,36 @@ async def relay_a2a_attachment_upload(request: Request):
     sender_node = _require_a2a_node(request)
     raw_to = str(request.query_params.get("to") or "").strip()
     to_node, to_host = parse_address(raw_to)
-    if not to_node or to_node not in relay_state.nodes:
-        raise HTTPException(status_code=404, detail=f"未找到目标节点「{to_node or raw_to}」")
-    if to_host and relay_state.a2a_relay_host and to_host != relay_state.a2a_relay_host:
+    route_kind, target_peer, ambiguous_candidates = relay_state.mesh.resolve_a2a_target(
+        to_node,
+        to_host,
+        local_nodes=set(relay_state.nodes.keys()),
+        extra_local_host=relay_state.a2a_relay_host,
+    )
+    if route_kind == "cross_relay_disabled":
         raise HTTPException(status_code=400, detail=f"当前中继不支持跨站上传附件到「{to_host}」")
-    if to_node == sender_node:
-        raise HTTPException(status_code=400, detail="不能给自己上传外联附件")
-    if not relay_state.check_a2a_allowed(sender_node, to_node):
-        raise HTTPException(status_code=403, detail=f"中继策略不允许「{sender_node}」向「{to_node}」发送附件")
+    if route_kind == "unknown_relay":
+        raise HTTPException(status_code=404, detail=f"当前 P2P 中继网中未找到目标中继「{to_host}」")
+    if route_kind == "ambiguous":
+        raise HTTPException(
+            status_code=409,
+            detail=f"多个中继均存在节点「{to_node}」，请改用完整地址：{', '.join(ambiguous_candidates)}",
+        )
+    if route_kind == "not_found":
+        raise HTTPException(status_code=404, detail=f"未找到目标节点「{to_node or raw_to}」")
+
+    if route_kind == "local":
+        if to_node == sender_node:
+            raise HTTPException(status_code=400, detail="不能给自己上传外联附件")
+        if not relay_state.check_a2a_allowed(sender_node, to_node):
+            raise HTTPException(status_code=403, detail=f"中继策略不允许「{sender_node}」向「{to_node}」发送附件")
+    else:
+        assert target_peer is not None
+        canonical_from = format_address(sender_node, relay_state.mesh.relay_id)
+        canonical_to = format_address(to_node, target_peer.relay_id)
+        if not relay_state.check_a2a_federated_allowed(canonical_from, canonical_to, local_party=sender_node):
+            raise HTTPException(status_code=403, detail=f"中继策略不允许「{sender_node}」跨中继向「{canonical_to}」发送附件")
+
     if not relay_state.check_a2a_upload_rate_limit(sender_node):
         raise HTTPException(status_code=429, detail="附件上传过于频繁，请稍后再试")
 
@@ -1730,8 +1934,285 @@ async def relay_a2a_attachment_upload(request: Request):
         )
     filename = str(request.query_params.get("name") or "attachment.bin")
     mime = str(request.query_params.get("mime") or request.headers.get("content-type") or "application/octet-stream")
+
+    if route_kind == "local":
+        desc = relay_state.store_a2a_attachment(
+            sender_node=sender_node,
+            recipient_node=to_node,
+            filename=filename,
+            mime=mime,
+            raw_bytes=raw_bytes,
+        )
+        return {"ok": True, "attachment": desc}
+
+    # Cross-relay attachment upload: store directly on recipient's Home Relay so download is local for recipient!
+    assert target_peer is not None
+    qs = (
+        f"from={quote(sender_node, safe='')}&to={quote(to_node, safe='')}"
+        f"&name={quote(filename, safe='')}&mime={quote(mime, safe='')}"
+    )
+    try:
+        resp = await relay_state.mesh.send_s2s_request(
+            target_peer,
+            "POST",
+            "/s2s/a2a/attachments/upload",
+            query=qs,
+            body=raw_bytes,
+            content_type=mime,
+            timeout=60.0,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"跨中继上传附件到「{target_peer.relay_id}」失败：{str(exc)[:160]}") from exc
+    if resp.status_code != 200:
+        try:
+            detail = str(resp.json().get("detail") or resp.text[:200])
+        except Exception:
+            detail = resp.text[:200]
+        raise HTTPException(status_code=resp.status_code, detail=detail)
+    data = resp.json()
+    att = data.get("attachment") if isinstance(data, dict) else None
+    if isinstance(att, dict) and att.get("id"):
+        with relay_state._a2a_lock:
+            relay_state.a2a_remote_attachments[str(att["id"])] = {
+                "relay_id": target_peer.relay_id,
+                "sender": sender_node,
+            }
+            if len(relay_state.a2a_remote_attachments) > 2000:
+                oldest_key = next(iter(relay_state.a2a_remote_attachments))
+                relay_state.a2a_remote_attachments.pop(oldest_key, None)
+    return data
+
+
+@app.get("/relay/a2a/attachments/{att_id}")
+async def relay_a2a_attachment_download(att_id: str, request: Request):
+    nid = _require_a2a_node(request)
+    try:
+        blob, entry = relay_state.get_a2a_attachment(att_id, nid)
+        return FileResponse(
+            str(blob),
+            media_type=str(entry.get("mime") or "application/octet-stream"),
+            filename=str(entry.get("name") or f"{att_id}.bin"),
+            headers={
+                "Cache-Control": "private, max-age=3600",
+                "X-Attachment-Sha256": str(entry.get("sha256") or ""),
+            },
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError:
+        # Check if this is an outbound cross-relay attachment the sender is fetching back
+        with relay_state._a2a_lock:
+            ptr = relay_state.a2a_remote_attachments.get(att_id.strip())
+        if ptr and ptr.get("sender") == nid and relay_state.mesh.enabled:
+            peer = relay_state.mesh.get_peer(ptr["relay_id"])
+            if peer is not None:
+                try:
+                    resp = await relay_state.mesh.send_s2s_request(
+                        peer,
+                        "GET",
+                        f"/s2s/a2a/attachments/{quote(att_id.strip(), safe='')}",
+                        query=f"requester={quote(nid, safe='')}",
+                        timeout=60.0,
+                    )
+                    if resp.status_code == 200:
+                        out_headers = {"Cache-Control": "private, max-age=3600"}
+                        for h in ("content-disposition", "x-attachment-sha256"):
+                            if h in resp.headers:
+                                out_headers[h] = resp.headers[h]
+                        return Response(
+                            content=resp.content,
+                            media_type=resp.headers.get("content-type", "application/octet-stream"),
+                            headers=out_headers,
+                        )
+                except Exception:
+                    pass
+        raise HTTPException(status_code=404, detail="附件不存在或已过期")
+
+
+@app.get("/relay/mesh/status")
+async def relay_mesh_status(request: Request):
+    # Accessible by either authenticated web user/admin or authenticated node bridge
+    authed = bool(_get_authed_node(request))
+    if not authed:
+        try:
+            _require_a2a_node(request)
+            authed = True
+        except HTTPException:
+            authed = False
+    if not authed:
+        raise HTTPException(status_code=401, detail="缺少有效节点凭证或登录会话")
+    return {"ok": True, "mesh": relay_state.mesh.get_status()}
+
+
+# --- P2P Relay-to-Relay Federation Endpoints (/s2s/*, HMAC-SHA256 Authenticated) ---
+
+
+async def _require_s2s_peer(request: Request, body: bytes) -> tuple[str, str]:
+    path_and_query = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+    try:
+        return relay_state.mesh.verify_s2s_request(
+            headers=request.headers,
+            method=request.method,
+            path_and_query=path_and_query,
+            body=body,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+
+@app.post("/s2s/gossip")
+async def s2s_gossip(request: Request):
+    raw_body = await request.body()
+    sender_relay_id, trust_scope = await _require_s2s_peer(request, raw_body)
+    try:
+        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"无效的 Gossip JSON：{exc}") from exc
+    relay_state.mesh.ingest_gossip(
+        payload,
+        sender_id=sender_relay_id,
+        trust_scope=trust_scope,
+        fallback_url=str(request.headers.get("x-swarmunity-relay-url") or ""),
+    )
+    reply_gossip = relay_state.mesh.build_gossip_payload(include_cluster_peers=(trust_scope == "cluster"))
+    return {"ok": True, "gossip": reply_gossip}
+
+
+@app.post("/s2s/a2a/deliver")
+async def s2s_a2a_deliver(request: Request):
+    raw_body = await request.body()
+    sender_relay_id, _trust_scope = await _require_s2s_peer(request, raw_body)
+    if len(raw_body) > MAX_ENVELOPE_BYTES:
+        return JSONResponse(
+            {"ok": False, "code": "invalid_envelope", "detail": f"单条消息超过 {MAX_ENVELOPE_BYTES // 1024}KB 上限"},
+            status_code=413,
+        )
+    try:
+        raw_obj = json.loads(raw_body.decode("utf-8"))
+        if not isinstance(raw_obj, dict):
+            raise ValueError("消息体必须是 JSON 对象")
+    except Exception as exc:
+        return JSONResponse(
+            {"ok": False, "code": "invalid_envelope", "detail": f"JSON 解析失败：{exc}"},
+            status_code=400,
+        )
+
+    from_node, from_host = parse_address(str(raw_obj.get("from") or ""))
+    if not from_node:
+        return JSONResponse({"ok": False, "code": "invalid_envelope", "detail": "缺少发件人 from"}, status_code=400)
+    if from_host and from_host != sender_relay_id:
+        return JSONResponse(
+            {
+                "ok": False,
+                "code": "sender_spoofing",
+                "detail": f"发件人中继「{from_host}」与已签名来源中继「{sender_relay_id}」不匹配",
+            },
+            status_code=403,
+        )
+
+    to_node, to_host = parse_address(str(raw_obj.get("to") or ""))
+    if not to_node or to_node not in relay_state.nodes:
+        return JSONResponse(
+            {"ok": False, "code": "recipient_not_found", "detail": f"目标中继未找到本地节点「{to_node}」"},
+            status_code=404,
+        )
+    if to_host and not relay_state.mesh.is_local_host(to_host, extra_local_host=relay_state.a2a_relay_host):
+        return JSONResponse(
+            {"ok": False, "code": "relay_mismatch", "detail": f"消息目标中继「{to_host}」不是本中继"},
+            status_code=400,
+        )
+
+    # Anti-loop guard via `meta.via`
+    meta_in = dict(raw_obj.get("meta") or {}) if isinstance(raw_obj.get("meta"), dict) else {}
+    via = [str(v).strip().lower() for v in (meta_in.get("via") or []) if str(v).strip()]
+    if relay_state.mesh.relay_id in via:
+        return JSONResponse(
+            {"ok": False, "code": "routing_loop", "detail": "检测到跨中继投递环路，已拦截"},
+            status_code=400,
+        )
+    if len(via) > relay_state.mesh.max_via_hops:
+        return JSONResponse(
+            {"ok": False, "code": "max_via_exceeded", "detail": "跨中继转发跳数超过上限"},
+            status_code=400,
+        )
+    if sender_relay_id not in via:
+        via.append(sender_relay_id)
+    meta_in["via"] = via
+
+    canonical_from = format_address(from_node, sender_relay_id)
+    canonical_to = format_address(to_node, relay_state.mesh.relay_id)
+
+    if not relay_state.check_a2a_federated_allowed(canonical_from, canonical_to, local_party=to_node):
+        return JSONResponse(
+            {"ok": False, "code": "policy_denied", "detail": f"目标中继策略不允许「{canonical_from}」向「{to_node}」发信"},
+            status_code=403,
+        )
+
+    stamped = dict(raw_obj)
+    stamped["from"] = canonical_from
+    stamped["to"] = canonical_to
+    stamped["meta"] = meta_in
+
+    try:
+        envelope = normalize_envelope(stamped, require_content=True, allow_unknown_proto=True)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "code": "invalid_envelope", "detail": str(exc)}, status_code=400)
+
+    if envelope.get("kind") not in ("ack", "error"):
+        msum, mbody = extract_mail_content(envelope)
+        abuse_reason = detect_bulk_payload_abuse(msum, mbody)
+        if abuse_reason:
+            return JSONResponse(
+                {"ok": False, "code": "payload_abuse", "detail": f"中继拒收（{abuse_reason}）"},
+                status_code=400,
+            )
+
+    try:
+        relay_state.enqueue_a2a_message(to_node, envelope)
+    except OverflowError as exc:
+        return JSONResponse({"ok": False, "code": "mailbox_full", "detail": str(exc)}, status_code=429)
+
+    tunnel = relay_state.tunnels.get(to_node)
+    pushed = False
+    if tunnel is not None:
+        try:
+            await tunnel.send_json({"type": "a2a_deliver", "envelope": envelope})
+            pushed = True
+        except Exception:
+            pushed = False
+
+    return {
+        "ok": True,
+        "id": envelope["id"],
+        "thread_id": envelope["thread_id"],
+        "from": envelope["from"],
+        "to": envelope["to"],
+        "recipient_online": tunnel is not None,
+        "pushed": pushed,
+        "queued": True,
+    }
+
+
+@app.post("/s2s/a2a/attachments/upload")
+async def s2s_a2a_attachment_upload(request: Request):
+    raw_bytes = await request.body()
+    sender_relay_id, _ = await _require_s2s_peer(request, raw_bytes)
+    from_node = str(request.query_params.get("from") or "").strip()
+    to_node = str(request.query_params.get("to") or "").strip()
+    if not from_node or not to_node or to_node not in relay_state.nodes:
+        raise HTTPException(status_code=404, detail=f"目标中继未找到节点「{to_node}」")
+    canonical_from = format_address(from_node, sender_relay_id)
+    canonical_to = format_address(to_node, relay_state.mesh.relay_id)
+    if not relay_state.check_a2a_federated_allowed(canonical_from, canonical_to, local_party=to_node):
+        raise HTTPException(status_code=403, detail=f"目标中继策略不允许「{canonical_from}」向「{to_node}」上传附件")
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="附件内容为空")
+    if len(raw_bytes) > MAX_ATTACHMENT_BYTES:
+        raise HTTPException(status_code=413, detail=f"单个附件不能超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB")
+    filename = str(request.query_params.get("name") or "attachment.bin")
+    mime = str(request.query_params.get("mime") or request.headers.get("content-type") or "application/octet-stream")
     desc = relay_state.store_a2a_attachment(
-        sender_node=sender_node,
+        sender_node=canonical_from,
         recipient_node=to_node,
         filename=filename,
         mime=mime,
@@ -1740,11 +2221,15 @@ async def relay_a2a_attachment_upload(request: Request):
     return {"ok": True, "attachment": desc}
 
 
-@app.get("/relay/a2a/attachments/{att_id}")
-async def relay_a2a_attachment_download(att_id: str, request: Request):
-    nid = _require_a2a_node(request)
+@app.get("/s2s/a2a/attachments/{att_id}")
+async def s2s_a2a_attachment_download(att_id: str, request: Request):
+    sender_relay_id, _ = await _require_s2s_peer(request, b"")
+    requester = str(request.query_params.get("requester") or "").strip()
+    if not requester:
+        raise HTTPException(status_code=400, detail="缺少 requester 参数")
+    canonical_req = format_address(requester, sender_relay_id)
     try:
-        blob, entry = relay_state.get_a2a_attachment(att_id, nid)
+        blob, entry = relay_state.get_a2a_attachment(att_id, canonical_req)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except FileNotFoundError as exc:
@@ -1760,6 +2245,124 @@ async def relay_a2a_attachment_download(att_id: str, request: Request):
     )
 
 
+def _check_s2s_room_allowed(room: dict[str, Any], visitor_node: str, sender_relay_id: str) -> None:
+    allowed = room.get("allowed_nodes") or []
+    if not allowed:
+        return
+    visitor_full = format_address(visitor_node, sender_relay_id)
+    if visitor_full not in allowed and visitor_node not in allowed:
+        raise HTTPException(status_code=403, detail="当前节点不在该协作房间的允许名单内")
+
+
+@app.get("/s2s/collab/room/{token}/meta")
+async def s2s_collab_room_meta(token: str, request: Request):
+    sender_relay_id, _ = await _require_s2s_peer(request, b"")
+    visitor_node = str(request.query_params.get("visitor") or "").strip()
+    room = relay_state.get_collab_room(token)
+    if room is None:
+        raise HTTPException(status_code=410, detail="该协作房间不存在或已切换回普通 Session")
+    _check_s2s_room_allowed(room, visitor_node, sender_relay_id)
+    host_nid = str(room.get("host_node_id") or "")
+    return {
+        "ok": True,
+        "room": {
+            "token": room["token"],
+            "host_node_id": host_nid,
+            "host_relay_id": relay_state.mesh.relay_id,
+            "work_id": room.get("work_id") or "",
+            "title": room.get("title") or "",
+            "host_online": host_nid in relay_state.tunnels,
+        },
+    }
+
+
+@app.get("/s2s/collab/room/{token}/state")
+async def s2s_collab_room_state(token: str, request: Request, limit: int = 80):
+    sender_relay_id, _ = await _require_s2s_peer(request, b"")
+    visitor_node = str(request.query_params.get("visitor") or "").strip()
+    room = relay_state.get_collab_room(token)
+    if room is None:
+        raise HTTPException(status_code=410, detail="该协作房间不存在或已切换回普通 Session")
+    _check_s2s_room_allowed(room, visitor_node, sender_relay_id)
+    host_nid = str(room["host_node_id"])
+    wid = str(room["work_id"])
+    if host_nid not in relay_state.tunnels:
+        raise HTTPException(status_code=503, detail=f"房主主机「{host_nid}@{relay_state.mesh.relay_id}」当前离线")
+    status, _rheaders, body = await _forward_http_via_tunnel(
+        host_nid,
+        "GET",
+        f"/api/collab/room/{wid}/state",
+        query=f"limit={max(10, min(int(limit or 80), 200))}",
+        timeout=20.0,
+    )
+    if status >= 400:
+        try:
+            detail = json.loads(body.decode("utf-8", errors="replace")).get("detail") or body.decode("utf-8", errors="replace")[:200]
+        except Exception:
+            detail = body.decode("utf-8", errors="replace")[:200]
+        if status == 410:
+            try:
+                relay_state.delete_collab_room(host_nid, token)
+            except Exception:
+                pass
+        raise HTTPException(status_code=status, detail=detail)
+    data = json.loads(body.decode("utf-8", errors="replace"))
+    data["visitor_node"] = format_address(visitor_node, sender_relay_id) if visitor_node else ""
+    data["host_node"] = format_address(host_nid, relay_state.mesh.relay_id)
+    data["host_relay_id"] = relay_state.mesh.relay_id
+    data["is_host"] = False
+    return data
+
+
+@app.post("/s2s/collab/room/{token}/send")
+async def s2s_collab_room_send(token: str, request: Request):
+    raw_body = await request.body()
+    sender_relay_id, _ = await _require_s2s_peer(request, raw_body)
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("invalid json")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="无效的发送请求体") from exc
+    visitor_node = str(payload.get("visitor_node") or "").strip()
+    prompt_txt = str(payload.get("prompt") or "").strip()
+    if not prompt_txt:
+        raise HTTPException(status_code=400, detail="消息内容不能为空")
+    room = relay_state.get_collab_room(token)
+    if room is None:
+        raise HTTPException(status_code=410, detail="该协作房间不存在或已切换回普通 Session")
+    _check_s2s_room_allowed(room, visitor_node, sender_relay_id)
+    host_nid = str(room["host_node_id"])
+    wid = str(room["work_id"])
+    if host_nid not in relay_state.tunnels:
+        raise HTTPException(status_code=503, detail=f"房主主机「{host_nid}@{relay_state.mesh.relay_id}」当前离线")
+    sender_label = str(payload.get("sender") or "").strip() or format_address(visitor_node, sender_relay_id)
+    fwd_payload = json.dumps(
+        {
+            "prompt": prompt_txt[:24000],
+            "sender": sender_label[:48],
+            "sender_node": format_address(visitor_node, sender_relay_id) if visitor_node else sender_relay_id,
+            "images": [],
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    status, _rheaders, body = await _forward_http_via_tunnel(
+        host_nid,
+        "POST",
+        f"/api/collab/room/{wid}/send",
+        headers={"content-type": "application/json"},
+        body=fwd_payload,
+        timeout=30.0,
+    )
+    if status >= 400:
+        try:
+            detail = json.loads(body.decode("utf-8", errors="replace")).get("detail") or body.decode("utf-8", errors="replace")[:200]
+        except Exception:
+            detail = body.decode("utf-8", errors="replace")[:200]
+        raise HTTPException(status_code=status, detail=detail)
+    return json.loads(body.decode("utf-8", errors="replace"))
+
+
 @app.get("/relay/health")
 async def relay_health(request: Request):
     # Hide internal node counts & version from anonymous internet scanners; show full details when authenticated
@@ -1771,12 +2374,19 @@ async def relay_health(request: Request):
             authed = True
     if not authed:
         return {"status": "ok", "role": "relay_server"}
+    mesh_st = relay_state.mesh.get_status()
     return {
         "status": "ok",
         "role": "relay_server",
         "version": __version__,
         "configured_nodes": len(relay_state.nodes),
         "online_nodes": len(relay_state.tunnels),
+        "mesh": {
+            "enabled": mesh_st["enabled"],
+            "relay_id": mesh_st["relay_id"],
+            "peers_online": mesh_st["peers_online"],
+            "peers_total": mesh_st["peers_total"],
+        },
     }
 
 
@@ -2197,6 +2807,34 @@ async def collab_room_page(token: str, request: Request):
         await asyncio.to_thread(relay_state.chatgroups.execute, nid, {"op": "state", "room": clean_tok})
         return RedirectResponse(url=f"{_url_prefix(request)}/?chatgroup={clean_tok}", status_code=302)
     room = relay_state.get_collab_room(clean_tok)
+    if room is None and relay_state.mesh.enabled:
+        hint_relay = str(request.query_params.get("relay") or "").strip().lower() or relay_state.get_joined_collab_relay_hint(nid, clean_tok)
+        peer = relay_state.mesh.resolve_collab_room_peer(clean_tok, hint_relay=hint_relay)
+        if peer is not None:
+            try:
+                r = await relay_state.mesh.send_s2s_request(
+                    peer,
+                    "GET",
+                    f"/s2s/collab/room/{quote(clean_tok, safe='')}/meta",
+                    query=f"visitor={quote(nid, safe='')}",
+                    timeout=10.0,
+                )
+                if r.status_code == 200:
+                    meta_room = (r.json() or {}).get("room")
+                    if isinstance(meta_room, dict):
+                        room = meta_room
+                elif r.status_code == 403:
+                    return HTMLResponse(
+                        "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'><title>无权进入</title>"
+                        "<body style='font-family:sans-serif;background:#0f1117;color:#e5e7eb;display:grid;place-items:center;min-height:100vh;margin:0'>"
+                        "<div style='text-align:center;max-width:420px;padding:28px;border:1px solid #2b3040;border-radius:14px;background:#171a23'>"
+                        "<h2 style='margin:0 0 10px'>403 · 无权进入该协作房间</h2>"
+                        "<p style='color:#9ca3af;font-size:14px;line-height:1.6'>当前节点未在房主设置的允许名单中。</p>"
+                        "<a href='../' style='color:#f2a93b;text-decoration:none'>← 返回我的指挥台</a></div></body></html>",
+                        status_code=403,
+                    )
+            except Exception:
+                pass
     if room is None:
         return HTMLResponse(
             "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'><title>协作已结束</title>"
@@ -2231,8 +2869,49 @@ async def collab_room_page(token: str, request: Request):
 
 @app.get("/api/room/{token}/state")
 async def api_room_state(token: str, request: Request, limit: int = 80):
-    nid, room = _require_room_access(token, request)
+    nid = _require_release_auth(request)
+    room = relay_state.get_collab_room(token)
+    if room is None:
+        if relay_state.mesh.enabled:
+            hint_relay = str(request.query_params.get("relay") or "").strip().lower() or relay_state.get_joined_collab_relay_hint(nid, token)
+            peer = relay_state.mesh.resolve_collab_room_peer(token, hint_relay=hint_relay)
+            if peer is not None:
+                lim = max(10, min(int(limit or 80), 200))
+                try:
+                    resp = await relay_state.mesh.send_s2s_request(
+                        peer,
+                        "GET",
+                        f"/s2s/collab/room/{quote(token.strip().lower(), safe='')}/state",
+                        query=f"visitor={quote(nid, safe='')}&limit={lim}",
+                        timeout=25.0,
+                    )
+                except Exception as exc:
+                    raise HTTPException(status_code=502, detail=f"连接房主中继「{peer.relay_id}」失败：{str(exc)[:160]}") from exc
+                if resp.status_code >= 400:
+                    try:
+                        detail = str(resp.json().get("detail") or resp.text[:200])
+                    except Exception:
+                        detail = resp.text[:200]
+                    raise HTTPException(status_code=resp.status_code, detail=detail)
+                data = resp.json()
+                host_nid, _ = parse_address(str(data.get("host_node") or ""))
+                relay_state.record_joined_collab_room(
+                    nid,
+                    {
+                        "token": token.strip().lower(),
+                        "host_node_id": host_nid or str(data.get("host_node") or ""),
+                        "host_relay_id": peer.relay_id,
+                        "work_id": str(data.get("work_id") or ""),
+                        "title": str(data.get("title") or ""),
+                    },
+                    live_title=str(data.get("title") or ""),
+                )
+                return data
+        raise HTTPException(status_code=410, detail="该协作房间不存在或已切换回普通 Session")
+    allowed = room.get("allowed_nodes") or []
     host_nid = str(room["host_node_id"])
+    if allowed and nid != host_nid and nid not in allowed:
+        raise HTTPException(status_code=403, detail="当前节点不在该协作房间的允许名单内")
     wid = str(room["work_id"])
     if host_nid not in relay_state.tunnels:
         raise HTTPException(status_code=503, detail=f"房主主机「{host_nid}」当前离线，请稍后再试")
@@ -2265,8 +2944,44 @@ async def api_room_state(token: str, request: Request, limit: int = 80):
 
 @app.post("/api/room/{token}/send")
 async def api_room_send(token: str, body_req: RelayRoomSendReq, request: Request):
-    nid, room = _require_room_access(token, request)
+    nid = _require_release_auth(request)
+    room = relay_state.get_collab_room(token)
+    if room is None:
+        if relay_state.mesh.enabled:
+            hint_relay = str(request.query_params.get("relay") or "").strip().lower() or relay_state.get_joined_collab_relay_hint(nid, token)
+            peer = relay_state.mesh.resolve_collab_room_peer(token, hint_relay=hint_relay)
+            if peer is not None:
+                s2s_body = json.dumps(
+                    {
+                        "prompt": body_req.prompt.strip(),
+                        "sender": (body_req.sender.strip() or nid)[:48],
+                        "visitor_node": nid,
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                try:
+                    resp = await relay_state.mesh.send_s2s_request(
+                        peer,
+                        "POST",
+                        f"/s2s/collab/room/{quote(token.strip().lower(), safe='')}/send",
+                        body=s2s_body,
+                        content_type="application/json",
+                        timeout=30.0,
+                    )
+                except Exception as exc:
+                    raise HTTPException(status_code=502, detail=f"连接房主中继「{peer.relay_id}」失败：{str(exc)[:160]}") from exc
+                if resp.status_code >= 400:
+                    try:
+                        detail = str(resp.json().get("detail") or resp.text[:200])
+                    except Exception:
+                        detail = resp.text[:200]
+                    raise HTTPException(status_code=resp.status_code, detail=detail)
+                return resp.json()
+        raise HTTPException(status_code=410, detail="该协作房间不存在或已切换回普通 Session")
+    allowed = room.get("allowed_nodes") or []
     host_nid = str(room["host_node_id"])
+    if allowed and nid != host_nid and nid not in allowed:
+        raise HTTPException(status_code=403, detail="当前节点不在该协作房间的允许名单内")
     wid = str(room["work_id"])
     if host_nid not in relay_state.tunnels:
         raise HTTPException(status_code=503, detail=f"房主主机「{host_nid}」当前离线")
@@ -2450,6 +3165,7 @@ async def tunnel_websocket(ws: WebSocket):
         tunnel = _NodeTunnel(node_id=node_id, ws=ws, hostname=hostname)
         relay_state.tunnels[node_id] = tunnel
         relay_state.clear_node_dist_cache(node_id)
+        relay_state.mesh.notify_dirty()
         await tunnel.send_json({"type": "auth_ok", "node_id": node_id, "server_version": __version__})
 
         # Flush any queued offline A2A messages immediately upon bridge reconnect
@@ -2520,6 +3236,7 @@ async def tunnel_websocket(ws: WebSocket):
         if tunnel is not None and relay_state.tunnels.get(node_id) is tunnel:
             relay_state.tunnels.pop(node_id, None)
             tunnel.fail_all_pending("本机 Swarmunity 桥接已断开")
+            relay_state.mesh.notify_dirty()
 
 
 # --- Tunnel-Proxied Health, Safe Remote Overrides, SSE, and Generic /api/* ---
@@ -2801,6 +3518,12 @@ def main() -> None:
     parser.add_argument("--password", default="", help="Override ZHONGLING_ACCESS_PASSWORD")
     parser.add_argument("--tunnel-secret", default="", help="Override ZHONGLING_TUNNEL_SECRET (defaults to password)")
     parser.add_argument("--config", default="", help="Path to relay_server.json")
+    parser.add_argument("--mesh-id", default="", help="P2P Relay Mesh ID (override ZHONGLING_MESH_ID)")
+    parser.add_argument("--mesh-url", default="", help="Reachable URL of this relay for peers (override ZHONGLING_MESH_URL)")
+    parser.add_argument("--mesh-secret", default="", help="Shared cluster secret for P2P LAN/cluster mesh")
+    parser.add_argument("--mesh-seed", action="append", default=[], help="Seed peer relay URL (repeatable)")
+    parser.add_argument("--mesh-lan", action="store_true", help="Enable authenticated LAN UDP auto-discovery")
+    parser.add_argument("--mesh-lan-port", type=int, default=0, help="UDP port for LAN auto-discovery (default: 8722)")
     args = parser.parse_args()
 
     if args.node_id:
@@ -2811,10 +3534,29 @@ def main() -> None:
         os.environ["ZHONGLING_TUNNEL_SECRET"] = args.tunnel_secret
     if args.config:
         os.environ["ZHONGLING_RELAY_SERVER_CONFIG"] = args.config
+    if args.mesh_id:
+        os.environ["ZHONGLING_MESH_ID"] = args.mesh_id
+    if args.mesh_url:
+        os.environ["ZHONGLING_MESH_URL"] = args.mesh_url
+    if args.mesh_secret:
+        os.environ["ZHONGLING_MESH_SECRET"] = args.mesh_secret
+    if args.mesh_seed:
+        os.environ["ZHONGLING_MESH_SEEDS"] = ",".join(args.mesh_seed)
+    if args.mesh_lan:
+        os.environ["ZHONGLING_MESH_LAN"] = "1"
+    if args.mesh_lan_port:
+        os.environ["ZHONGLING_MESH_LAN_PORT"] = str(args.mesh_lan_port)
 
     relay_state._load_config()
     print(f"\n  🌐 Swarmunity 公网中转服务已启动 -> http://{args.host}:{args.port}")
-    print(f"  🔐 已加载主机识别码数量: {len(relay_state.nodes)} ({', '.join(sorted(relay_state.nodes)) or '未配置!'})\n")
+    print(f"  🔐 已加载主机识别码数量: {len(relay_state.nodes)} ({', '.join(sorted(relay_state.nodes)) or '未配置!'})")
+    if relay_state.mesh.enabled:
+        m_st = relay_state.mesh.get_status()
+        print(
+            f"  🕸️  P2P 联邦中继网已启用: id={m_st['relay_id']} | url={m_st['advertise_url'] or '(未设)'} "
+            f"| lan_discovery={m_st['lan_discovery']} | static_peers={m_st['peers_total']}"
+        )
+    print()
 
     uvicorn.run(
         app,

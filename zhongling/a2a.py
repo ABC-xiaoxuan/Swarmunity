@@ -821,7 +821,7 @@ class A2AManager:
         for fp in raw_att_paths:
             desc, raw_bytes = self._upload_attachment_to_relay(
                 Path(fp),
-                to_node=to_node,
+                to_node=to_clean,
                 base=base,
                 node_id=node_id,
                 secret=secret,
