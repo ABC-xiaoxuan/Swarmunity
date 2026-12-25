@@ -82,6 +82,9 @@ async def run_bridge_forever(
     secret: str,
     local_ui_url: str = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}",
     stop_event: asyncio.Event | None = None,
+    *,
+    config_path: Path | None = None,
+    reload_from_config: bool = False,
 ) -> None:
     ws_url = normalize_relay_ws_url(relay_url)
     if not ws_url or not node_id or not secret:
@@ -93,6 +96,16 @@ async def run_bridge_forever(
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(175.0, connect=5.0), trust_env=False) as http_client:
         while stop_event is None or not stop_event.is_set():
+            if reload_from_config:
+                try:
+                    fresh = load_bridge_config(config_path)
+                    fresh_ws = normalize_relay_ws_url(fresh.get("relay_url") or "")
+                    if fresh_ws and fresh.get("node_id") and fresh.get("secret"):
+                        ws_url = fresh_ws
+                        node_id = str(fresh["node_id"])
+                        secret = str(fresh["secret"])
+                except Exception:
+                    pass
             sse_tasks: dict[str, asyncio.Task[None]] = {}
             req_tasks: set[asyncio.Task[None]] = set()
             send_lock = asyncio.Lock()
@@ -102,6 +115,7 @@ async def run_bridge_forever(
                 async with websockets.connect(
                     ws_url,
                     max_size=40 * 1024 * 1024,
+                    open_timeout=15,
                     ping_interval=20,
                     ping_timeout=20,
                     close_timeout=5,
@@ -341,8 +355,19 @@ def main() -> None:
         print(f"  ✓ [Bridge] 中继已在后台运行中（node_id={node_id}），无需重复打开本窗口。")
         return
 
+    cfg_path = Path(args.config) if args.config else None
+    reload_cfg = not (args.relay_url or args.node_id or args.secret)
     try:
-        asyncio.run(run_bridge_forever(relay_url, node_id, secret, local_ui))
+        asyncio.run(
+            run_bridge_forever(
+                relay_url,
+                node_id,
+                secret,
+                local_ui,
+                config_path=cfg_path,
+                reload_from_config=reload_cfg,
+            )
+        )
     except KeyboardInterrupt:
         print("\n  ✓ [Bridge] 已断开公网桥接。")
 

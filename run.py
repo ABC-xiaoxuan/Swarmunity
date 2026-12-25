@@ -303,7 +303,7 @@ def main() -> None:
         print(f"  ⚠️ 公网中转桥接启动跳过：{exc}")
 
     ui_url = f"http://{args.host}:{args.port}"
-    print(f"\n  🔔 钟灵 Web UI 已启动 -> {ui_url}")
+    print(f"\n  🔔 Swarmunity Web UI 已启动 -> {ui_url}")
     print("  🔄 手动重载模式：编辑文件不会自动重启，点页面顶部「🔄 重新加载」按钮即可安全重启 UI（先做语法校验）")
     print("  🛡️  Ctrl+C 仅退出 UI 服务，底层 Swarm Daemon 及运行中的 agy 不会中断（彻底停机用 python run.py --stop-daemon）\n")
 
@@ -350,6 +350,21 @@ def main() -> None:
                 break
             if rc == ui_reload_code:
                 print("\n  🔄 正在安全重启 Web UI 服务（底层 Swarm Daemon 保持在线）...\n")
+                # Self-heal bridge if it exited unexpectedly
+                if bridge_proc is not None and bridge_proc.poll() is not None:
+                    try:
+                        from zhongling.bridge import load_bridge_config
+
+                        bcfg = load_bridge_config()
+                        if bcfg.get("enabled") and bcfg.get("relay_url") and bcfg.get("node_id") and bcfg.get("secret"):
+                            bridge_proc = subprocess.Popen(
+                                [sys.executable, "-m", "zhongling.bridge", "--local-ui", f"http://{args.host}:{args.port}"],
+                                cwd=str(BASE_DIR),
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+                            )
+                            print(f"  🌐 已重新拉起公网中转桥接 (node_id={bcfg['node_id']})")
+                    except Exception:
+                        pass
                 time.sleep(0.25)
                 continue
             if rc == ota_full_restart_code:
