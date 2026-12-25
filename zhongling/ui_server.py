@@ -741,12 +741,17 @@ def _get_daemon_url() -> str:
     return os.environ.get("ZHONGLING_DAEMON_URL", DAEMON_URL).rstrip("/")
 
 
+def _get_local_ui_url() -> str:
+    port = os.environ.get("ZHONGLING_UI_PORT") or str(DEFAULT_PORT)
+    return f"http://127.0.0.1:{port}"
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global http_client, radar_mgr, style_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, brand_mgr, a2a_mgr, handoff_mgr, plugin_mgr, collab_mgr, node_updater
     http_client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0), trust_env=False)
     handoff_mgr = HandoffManager(_get_daemon_url)
-    plugin_mgr = PluginManager(daemon_url_getter=_get_daemon_url)
+    plugin_mgr = PluginManager(daemon_url_getter=_get_daemon_url, ui_url_getter=_get_local_ui_url)
     collab_mgr = CollabManager()
     radar_mgr = RadarManager()
     persona_mgr = PersonaManager()
@@ -826,6 +831,9 @@ async def lifespan(_app: FastAPI):
         if style_mgr:
             style_mgr.shutdown()
             style_mgr = None
+        if plugin_mgr:
+            plugin_mgr.shutdown()
+            plugin_mgr = None
         if radar_mgr:
             radar_mgr.shutdown()
             radar_mgr = None
@@ -938,7 +946,7 @@ async def api_custom_web_file(rel_path: str):
 def _get_plugin_mgr() -> PluginManager:
     global plugin_mgr
     if plugin_mgr is None:
-        plugin_mgr = PluginManager(daemon_url_getter=_get_daemon_url)
+        plugin_mgr = PluginManager(daemon_url_getter=_get_daemon_url, ui_url_getter=_get_local_ui_url)
     return plugin_mgr
 
 
@@ -3035,6 +3043,7 @@ def main() -> None:
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     args = parser.parse_args()
+    os.environ["ZHONGLING_UI_PORT"] = str(args.port)
     uvicorn.run(
         "zhongling.ui_server:app",
         host=args.host,

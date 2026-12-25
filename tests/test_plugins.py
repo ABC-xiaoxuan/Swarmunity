@@ -256,6 +256,60 @@ class PluginManagerTests(unittest.TestCase):
             self.assertIn("已清空", delta3)
             self.assertEqual(fp3, "")
 
+    def test_plugin_on_unload_lifecycle_hooks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "events.log"
+            mgr = PluginManager(
+                plugins_dir=Path(tmp) / "plugins",
+                data_dir=Path(tmp) / "data",
+                ui_url_getter=lambda: "http://127.0.0.1:3999",
+            )
+            zbytes = _make_plugin_zip(
+                {
+                    "plugin.json": json.dumps(
+                        {
+                            "id": "bg-worker",
+                            "name": "BG Worker",
+                            "version": "1.0.0",
+                            "backend": "backend.py",
+                        }
+                    ),
+                    "backend.py": (
+                        "from pathlib import Path\n"
+                        "def register(router, ctx):\n"
+                        f"    lf = Path({str(log_file)!r})\n"
+                        "    lf.write_text((lf.read_text() if lf.exists() else '') + f'load:{ctx[\"ui_url\"]()}\\n')\n"
+                        "    ctx['on_unload'](lambda: lf.write_text((lf.read_text() if lf.exists() else '') + 'unload\\n'))\n"
+                        "    @router.get('/ping')\n"
+                        "    def ping():\n"
+                        "        return {'ok': True}\n"
+                    ),
+                }
+            )
+            mgr.import_zip(zbytes)
+            lines = log_file.read_text().splitlines()
+            self.assertEqual(lines, ["load:http://127.0.0.1:3999"])
+
+            # Disabling calls on_unload
+            mgr.set_enabled("bg-worker", False)
+            self.assertEqual(log_file.read_text().splitlines(), ["load:http://127.0.0.1:3999", "unload"])
+
+            # Re-enabling loads again, reload unloads old before loading new, shutdown cleans up
+            mgr.set_enabled("bg-worker", True)
+            mgr.reload()
+            mgr.shutdown()
+            self.assertEqual(
+                log_file.read_text().splitlines(),
+                [
+                    "load:http://127.0.0.1:3999",
+                    "unload",
+                    "load:http://127.0.0.1:3999",
+                    "unload",
+                    "load:http://127.0.0.1:3999",
+                    "unload",
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

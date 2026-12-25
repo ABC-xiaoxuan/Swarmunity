@@ -135,17 +135,20 @@ class PluginManager:
         plugins_dir: Path | None = None,
         *,
         daemon_url_getter: Callable[[], str] | None = None,
+        ui_url_getter: Callable[[], str] | None = None,
         data_dir: Path | None = None,
     ) -> None:
         self._plugins_dir = (plugins_dir or (DATA_DIR / "plugins")).resolve()
         self._data_dir = (data_dir or DATA_DIR).resolve()
         self._daemon_url_getter = daemon_url_getter or (lambda: "http://127.0.0.1:3722")
+        self._ui_url_getter = ui_url_getter or (lambda: "http://127.0.0.1:3721")
         self._state_path = self._plugins_dir / "_state.json"
         self._lock = threading.RLock()
         self._enabled_map: dict[str, bool] = {}
         self._records: dict[str, dict[str, Any]] = {}
         self._backend_apps: dict[str, FastAPI] = {}
         self._backend_errors: dict[str, str] = {}
+        self._unload_hooks: dict[str, list[Callable[[], Any]]] = {}
         self._load_state()
         self.reload()
 
@@ -187,18 +190,45 @@ class PluginManager:
         except Exception:
             return None
 
-    def _build_plugin_context(self, pid: str, plugin_dir: Path) -> dict[str, Any]:
+    def _run_unload_hooks_locked(self, pid: str) -> None:
+        hooks = self._unload_hooks.pop(pid, None)
+        if not hooks:
+            return
+        for fn in reversed(hooks):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def _run_all_unload_hooks_locked(self) -> None:
+        for pid in list(self._unload_hooks.keys()):
+            self._run_unload_hooks_locked(pid)
+
+    def _build_plugin_context(
+        self,
+        pid: str,
+        plugin_dir: Path,
+        *,
+        on_unload: Callable[[Callable[[], Any]], None] | None = None,
+    ) -> dict[str, Any]:
         plugin_data = self._data_dir / "plugin_data" / pid
         plugin_data.mkdir(parents=True, exist_ok=True)
+
+        def _noop_unload(_fn: Callable[[], Any]) -> None:
+            return None
+
         return {
             "plugin_id": pid,
             "plugin_dir": plugin_dir,
             "plugin_data_dir": plugin_data,
             "data_dir": self._data_dir,
             "daemon_url": self._daemon_url_getter,
+            "ui_url": self._ui_url_getter,
+            "on_unload": on_unload or _noop_unload,
         }
 
     def _load_backend_locked(self, pid: str, plugin_dir: Path, backend_rel: str) -> None:
+        self._run_unload_hooks_locked(pid)
         self._backend_apps.pop(pid, None)
         self._backend_errors.pop(pid, None)
         if not backend_rel:
@@ -208,6 +238,12 @@ class PluginManager:
             self._backend_errors[pid] = f"未找到后端入口文件：{backend_rel}"
             return
         mod_name = f"zhongling_plugin_{pid.replace('-', '_')}_{int(time.time() * 1000)}"
+        hooks: list[Callable[[], Any]] = []
+
+        def _register_unload(fn: Callable[[], Any]) -> None:
+            if callable(fn):
+                hooks.append(fn)
+
         try:
             spec = importlib.util.spec_from_file_location(mod_name, str(target))
             if spec is None or spec.loader is None:
@@ -219,12 +255,22 @@ class PluginManager:
             if not callable(reg_fn):
                 raise RuntimeError("backend.py 必须导出 register(router, ctx) 函数")
             router = APIRouter()
-            ctx = self._build_plugin_context(pid, plugin_dir)
+            ctx = self._build_plugin_context(pid, plugin_dir, on_unload=_register_unload)
             reg_fn(router, ctx)
+            mod_unload = getattr(mod, "unload", None) or getattr(mod, "shutdown", None)
+            if callable(mod_unload) and mod_unload not in hooks:
+                hooks.append(mod_unload)
             sub_app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
             sub_app.include_router(router)
             self._backend_apps[pid] = sub_app
+            if hooks:
+                self._unload_hooks[pid] = hooks
         except Exception as exc:
+            for fn in reversed(hooks):
+                try:
+                    fn()
+                except Exception:
+                    pass
             self._backend_errors[pid] = f"{type(exc).__name__}: {exc}"
         finally:
             sys.modules.pop(mod_name, None)
@@ -300,6 +346,7 @@ class PluginManager:
 
     def reload(self) -> list[dict[str, Any]]:
         with self._lock:
+            self._run_all_unload_hooks_locked()
             self._records.clear()
             self._backend_apps.clear()
             self._backend_errors.clear()
@@ -414,6 +461,7 @@ class PluginManager:
             if flag and rec.get("has_backend") and not rec.get("manifest_error"):
                 self._load_backend_locked(plugin_id, rec["dir"], rec["backend_entry"])
             else:
+                self._run_unload_hooks_locked(plugin_id)
                 self._backend_apps.pop(plugin_id, None)
                 if not flag:
                     self._backend_errors.pop(plugin_id, None)
@@ -425,6 +473,7 @@ class PluginManager:
             if rec is None:
                 raise KeyError(f"未找到插件：{plugin_id}")
             pdir: Path = rec["dir"]
+            self._run_unload_hooks_locked(plugin_id)
             self._backend_apps.pop(plugin_id, None)
             self._backend_errors.pop(plugin_id, None)
             self._records.pop(plugin_id, None)
@@ -433,6 +482,12 @@ class PluginManager:
             if pdir.is_dir():
                 shutil.rmtree(pdir, ignore_errors=True)
             return {"ok": True, "id": plugin_id}
+
+    def shutdown(self) -> None:
+        """Run all plugin unload callbacks cleanly when 3721 Web UI shuts down."""
+        with self._lock:
+            self._run_all_unload_hooks_locked()
+            self._backend_apps.clear()
 
     def import_zip(self, zip_bytes: bytes) -> dict[str, Any]:
         if not zip_bytes:
