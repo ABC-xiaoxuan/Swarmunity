@@ -449,19 +449,11 @@ def test_existing_assistants_receive_room_guidance_once():
     from zhongling.assistant_session import AssistantSessionManager
 
     notice, current = AssistantSessionManager._build_capability_delta_if_changed(11)
-    assert "zhongling.ctl room" in notice and "完整work_id" in notice
-    assert "主人授权" in notice
-    assistant_delta, _ = AssistantSessionManager._build_capability_delta_if_changed(12)
-    assert "room inbox" in assistant_delta and "room draft" in assistant_delta
-    assert "--as-assistant" in assistant_delta and "--synthesizer" in assistant_delta
-    assert "主人授权" in assistant_delta
-    board_delta, _ = AssistantSessionManager._build_capability_delta_if_changed(13)
-    assert "room board" in board_delta and "room dispatch" in board_delta and "人工验收" in board_delta
+    assert "zhongling.ctl room --help" in notice
+    assert "docs/CHATGROUP.md" in notice
+    assert "授权" in notice
+    assert len(notice) < 300
     assert AssistantSessionManager._build_capability_delta_if_changed(current) == ("", current)
-    policy_delta, _ = AssistantSessionManager._build_capability_delta_if_changed(14)
-    assert "room policy" in policy_delta and "room patrol" in policy_delta
-    assert "--file" in policy_delta and "room download" in policy_delta
-    assert "room approvals" in policy_delta and "--revoke" in policy_delta and "绝不自行提权" in policy_delta
 
 
 APPROVALS = ("approvals", "cg_x", "a1", "--revision", "3", "--policy-revision", "7")
