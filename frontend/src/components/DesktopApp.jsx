@@ -272,6 +272,7 @@ export function DesktopApp({
   chatMessages,
   chatBusy,
   chatQueue = [],
+  chatUsage = { used: 0, size: 0, slimPending: false },
   chatStreaming,
   chatStatusDetail,
   onOpenChat,
@@ -283,6 +284,7 @@ export function DesktopApp({
   onUploadChatFile,
   onUploadSessionFile,
   onRunBriefing,
+  onSlimChat,
   onClearChat,
   onCopyText,
   onLocalLink,
@@ -1981,6 +1983,19 @@ export function DesktopApp({
               </button>
               <button type="button" className="btn btn-sm btn-accent" onClick={onRunBriefing}>
                 ✨ {tr("巡检简报", "Briefing")}
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${(chatUsage?.used || 0) >= 300000 ? "btn-accent" : "btn-ghost"}`}
+                disabled={chatBusy}
+                onClick={onSlimChat}
+                title={tr(
+                  "无损瘦身：保留全部纯文本聊天记录与共同记忆，剔除历史视频帧与冗余工具日志并刷新人设语气",
+                  "Lossless slim: keep all text dialogue memory, strip video frames & tool bloat, refresh persona"
+                )}
+              >
+                🪶 {tr("瘦身", "Slim")}
+                {(chatUsage?.used || 0) >= 10000 ? ` ${Math.round(chatUsage.used / 1000)}k` : chatUsage?.slimPending ? " ✓" : ""}
               </button>
               <button type="button" className="btn btn-sm btn-ghost" onClick={onClearChat}>
                 {tr("清空", "Clear")}

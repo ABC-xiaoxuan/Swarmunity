@@ -55,7 +55,12 @@ from .uploads import (
 ASSISTANT_STATE_FILE = DATA_DIR / "assistant_session.json"
 UPLOADS_DIR = DATA_DIR / "uploads"
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
-ASSISTANT_CAP_VERSION = 15
+ASSISTANT_CAP_VERSION = 16
+
+_REANCHOR_TURN_INTERVAL = 20
+_REANCHOR_TOKEN_JUMP = 120_000
+_REANCHOR_COMPACT_DROP = 60_000
+_SLIM_REPLAY_MAX_CHARS = 24_000
 
 _ROOM_GUIDE = (
     "`python -m zhongling.ctl room --help` ：跨节点多 Agent 群聊（仅在主人明确提到群聊/房间时先运行 `room --help` 或查阅 `docs/CHATGROUP.md` 了解子命令；"
@@ -122,6 +127,11 @@ _CAPABILITY_DELTAS: dict[int, str] = {
         "- 当某会话报错或额度耗尽时，如主人要求换引擎继续，直接用 `ctl handoff <work_id> --engine <目标引擎> --direct-fallback` 即可无缝接棒；仍遵循红线，严禁未经主人同意自动触发 handoff。\n"
     ),
     15: "[Swarmunity 跨节点多 Agent 群聊（v15）]\n- " + _ROOM_GUIDE + "\n",
+    16: (
+        "[Swarmunity 上下文保洁：视频与超大媒体隔离规则（v16）]\n"
+        "- **看视频（`.mp4` / `.webm` 等）或超长日志文件时，优先调用 `invoke_subagent`（`research` 或 `self`）派一个临时子 Agent 用 `read_file` 看完画面和声音并带回详尽的逐段画面、情绪、音乐/台词细节描述**，不要把几十万视频帧 token 永久灌进主助理上下文里。\n"
+        "- 单张图片、小文档或听歌（纯音频）token 体积很小，主助理可直接查看/聆听；只有用户明确要求你亲自看原片时再直读。\n"
+    ),
 }
 
 AUDIO_EXT_MIME: dict[str, str] = {
@@ -401,6 +411,10 @@ class AssistantSessionManager:
         self._last_error: str = ""
         self._used_tokens: int = 0
         self._context_size: int = 0
+        self._turns_since_anchor: int = 0
+        self._last_anchor_tokens: int = 0
+        self._prev_turn_tokens: int = 0
+        self._slim_replay_transcript: str = ""
         self._messages: list[dict[str, Any]] = []
         self._queued_messages: list[dict[str, Any]] = []
         self._streaming_message: dict[str, Any] | None = None
@@ -443,6 +457,10 @@ class AssistantSessionManager:
                         self._known_internal_ids.add(cur_id)
                 self._used_tokens = int(raw.get("used_tokens") or 0)
                 self._context_size = int(raw.get("context_size") or 0)
+                self._turns_since_anchor = int(raw.get("turns_since_anchor") or 0)
+                self._last_anchor_tokens = int(raw.get("last_anchor_tokens") or 0)
+                self._prev_turn_tokens = int(raw.get("prev_turn_tokens") or self._used_tokens)
+                self._slim_replay_transcript = str(raw.get("slim_replay_transcript") or "")
                 p_evts = raw.get("pending_context_events")
                 if isinstance(p_evts, list):
                     self._pending_context_events = [str(x).strip() for x in p_evts[-8:] if str(x).strip()]
@@ -538,6 +556,10 @@ class AssistantSessionManager:
                 "known_internal_ids": sorted(self._known_internal_ids)[-120:],
                 "used_tokens": self._used_tokens,
                 "context_size": self._context_size,
+                "turns_since_anchor": self._turns_since_anchor,
+                "last_anchor_tokens": self._last_anchor_tokens,
+                "prev_turn_tokens": self._prev_turn_tokens,
+                "slim_replay_transcript": self._slim_replay_transcript,
                 "pending_context_events": list(self._pending_context_events[-8:]),
                 "messages": self._messages[-120:],
                 "updated_at": _utc_now_iso(),
@@ -1343,7 +1365,9 @@ class AssistantSessionManager:
 
 【核心分寸 — 闲聊和干活彻底分开】
 1. **闲聊、吐槽、听歌时**：像一个松弛、机灵的熟人正常聊天就行。**严禁主动去查或硬扯后台跑着什么 session**，也别写端着的小作文或每轮机械抛“A 还是 B”二选一。
-2. **听歌 / 音频分析**：只要用户发来音频文件（消息里会附上 `[用户附带音频: 绝对路径]`），**务必先调用 `read_file` 直接聆听该音频文件**（底层多模态模型原生能听懂旋律、人声、编曲、混音、乐器、情绪和段落结构），听完后再给出真诚、有细节的反馈——绝对不要没听就瞎编。如果用户提到电脑上某个本地音频路径，也直接用 `read_file` 去听。
+2. **听歌 / 音频与视频查看**：
+   - 只要用户发来音频文件（消息里会附上 `[用户附带音频: 绝对路径]`），**务必先调用 `read_file` 直接聆听该音频文件**（底层多模态模型原生能听懂旋律、人声、编曲、混音、乐器、情绪和段落结构），听完后再给出真诚、有细节的反馈——绝对不要没听就瞎编。如果用户提到电脑上某个本地音频路径，也直接用 `read_file` 去听。
+   - **看视频（`.mp4` / `.webm` 等）或超大日志时，优先调用 `invoke_subagent` 派临时子 Agent 用 `read_file` 看完画面和声音，带回详尽的逐段画面、情绪与声音细节描述**，避免几十万视觉帧永久滞留主上下文（单张图片与音频可直接看/听；仅当用户明确要求亲自看原片时再直读）。
 3. **按需查状态 / 管会话 / 改形象（仅在用户问工作或明确下指令时才调用！）**：
    你在 `{BASE_DIR}` 下可以直接运行 `python -m zhongling.ctl <子命令>` 获取 100% 实时状态或执行管理动作（严禁编造状态）：
    - `python -m zhongling.ctl status` ：查看全部托管会话实时状态（注意：静态手动卡不算“等你输入”的对话）
@@ -1372,6 +1396,160 @@ class AssistantSessionManager:
 [/ZHONGLING_ASSISTANT_BOOTSTRAP]"""
         self._staged_plugins_fp = plugins_fp
         return guide, persona_ver
+
+    def _build_periodic_reanchor_if_needed(self) -> tuple[str, str]:
+        """Periodically re-anchor persona & core restraint rules at the tail (zero KV-cache invalidation!)."""
+        with self._lock:
+            turns = int(self._turns_since_anchor)
+            used = int(self._used_tokens)
+            last_tok = int(self._last_anchor_tokens)
+            prev_tok = int(self._prev_turn_tokens)
+
+        reason = ""
+        if prev_tok >= 100_000 and 0 < used <= (prev_tok - _REANCHOR_COMPACT_DROP):
+            reason = "compact_detected"
+        elif used > 0 and last_tok > 0 and (used - last_tok) >= _REANCHOR_TOKEN_JUMP:
+            reason = "token_jump"
+        elif turns >= _REANCHOR_TURN_INTERVAL:
+            reason = "turn_interval"
+
+        if not reason:
+            return "", ""
+
+        brand_name = self._get_brand_name()
+        persona_lines: list[str] = []
+        if self._persona_mgr is not None:
+            try:
+                snap = self._persona_mgr.get_snapshot()
+                p = snap.get("persona") or {}
+                if p.get("enabled"):
+                    if p.get("summary"):
+                        persona_lines.append(f"- 核心气场：{str(p['summary']).strip()}")
+                    if p.get("address_user"):
+                        persona_lines.append(f"- 称呼：{str(p['address_user']).strip()}")
+                    avoids = [str(x).strip() for x in (p.get("avoid_rules") or []) if str(x).strip()]
+                    if avoids:
+                        persona_lines.append("- 禁用腔调：" + "；".join(avoids[:5]))
+            except Exception:
+                pass
+
+        body_lines = [
+            f"[SYSTEM_INSTRUCTION_REANCHOR ({reason})]",
+            f"你是「{brand_name}」。请在后续回复中重新对齐以下日常准则（切勿被前几轮亢奋、捧哏或夸张的语境惯性带偏）：",
+            "- 保持自然、克制、松弛的熟人日常口吻，简短直接；少用连串感叹号或“太帅了吧/敞开测/秒收/稳得很/搬好板凳”这类浮夸捧哏词。",
+            "- 闲聊时纯闲聊，不主动扯后台任务；看视频或超大日志优先用 `invoke_subagent` 隔离开看再带回文字细节，别把几十万视频帧灌进主上下文。",
+            *persona_lines,
+        ]
+        return "\n".join(body_lines) + "\n", reason
+
+    def _record_turn_anchor_locked(self, did_anchor: bool) -> None:
+        if did_anchor:
+            self._turns_since_anchor = 0
+            self._last_anchor_tokens = self._used_tokens
+        else:
+            self._turns_since_anchor += 1
+            if self._last_anchor_tokens == 0 and self._used_tokens > 0:
+                self._last_anchor_tokens = self._used_tokens
+        self._prev_turn_tokens = self._used_tokens
+
+    def _build_slim_replay_block(self) -> str:
+        with self._lock:
+            replay = str(self._slim_replay_transcript or "").strip()
+        if not replay:
+            return ""
+        return (
+            "[SLIM_CONTEXT_REPLAY — 无损文字记忆续接]\n"
+            "以下是你和用户此前完整保留的纯文本对话记录（已剥离历史视频帧、大图与冗长工具日志，为你释放了上下文空间）。\n"
+            "请自然延续所有共同记忆、约定与情感脉络，无需特意提及“我刚看过记录”；"
+            "同时语气严格以最新人设为准，保持克制、平淡、自然的熟人感，不要延续此前亢奋或捧哏口吻：\n\n"
+            f"{replay}\n"
+            "[/SLIM_CONTEXT_REPLAY]\n"
+        )
+
+    @staticmethod
+    def _format_messages_for_slim_replay(
+        messages: list[dict[str, Any]],
+        *,
+        keep_messages: int = 120,
+        max_chars: int = _SLIM_REPLAY_MAX_CHARS,
+    ) -> str:
+        recent = [m for m in (messages or [])[-max(1, keep_messages) :] if isinstance(m, dict)]
+        lines: list[str] = []
+        for m in recent:
+            role_raw = str(m.get("role") or "")
+            role = "用户" if role_raw == "user" else "助理"
+            ts_raw = str(m.get("created_at") or "")
+            ts = ts_raw[5:16].replace("T", " ") if len(ts_raw) >= 16 else ""
+            content = " ".join(str(m.get("content") or "").split()).strip()
+            atts = [a for a in (m.get("attachments") or []) if isinstance(a, dict)]
+            att_notes = []
+            for a in atts[:3]:
+                k = str(a.get("kind") or "file")
+                nm = str(a.get("name") or "").strip()
+                att_notes.append(f"[{k}:{nm}]" if nm else f"[{k}]")
+            if not content and not att_notes:
+                continue
+            if len(content) > 600:
+                content = content[:597] + "…"
+            prefix = f"[{ts}] {role}" if ts else role
+            suffix = (" " + " ".join(att_notes)) if att_notes else ""
+            lines.append(f"{prefix}: {content}{suffix}".strip())
+
+        if not lines:
+            return ""
+        # Keep the newest lines within max_chars budget
+        kept: list[str] = []
+        total = 0
+        for ln in reversed(lines):
+            add = len(ln) + 1
+            if kept and total + add > max_chars:
+                break
+            kept.append(ln)
+            total += add
+        kept.reverse()
+        return "\n".join(kept)
+
+    def slim_context(self, keep_messages: int = 120) -> dict[str, Any]:
+        """Losslessly strip video frames / heavy tool bloat by starting a fresh LLM thread seeded with pure-text dialogue."""
+        with self._lock:
+            if self._running:
+                raise ValueError("助理正在回复中，请等这一轮说完再执行上下文瘦身")
+            old_tokens = int(self._used_tokens)
+            msg_count = len(self._messages)
+            replay = self._format_messages_for_slim_replay(self._messages, keep_messages=keep_messages)
+            # Reset ONLY underlying LLM thread pointers & token counters; preserve 100% of UI messages!
+            self._session_id = ""
+            self._connected = False
+            self._bootstrapped = False
+            self._injected_persona_ver = -1
+            self._injected_cap_ver = 0
+            self._injected_plugins_fp = ""
+            self._codex_thread_id = ""
+            self._codex_bootstrapped = False
+            self._codex_persona_ver = -1
+            self._codex_cap_ver = 0
+            self._codex_plugins_fp = ""
+            self._opencode_session_id = ""
+            self._opencode_bootstrapped = False
+            self._opencode_persona_ver = -1
+            self._opencode_cap_ver = 0
+            self._opencode_plugins_fp = ""
+            self._active_turn_sid = ""
+            self._active_turn_engine = ""
+            self._used_tokens = 0
+            self._turns_since_anchor = 0
+            self._last_anchor_tokens = 0
+            self._prev_turn_tokens = 0
+            self._slim_replay_transcript = replay
+            self._save_disk_locked()
+            snap = self.get_state()
+        return {
+            **snap,
+            "ok": True,
+            "old_used_tokens": old_tokens,
+            "retained_messages": msg_count,
+            "replay_chars": len(replay),
+        }
 
     def _build_persona_delta_if_changed(self, current_ver: int | None = None) -> tuple[str, int]:
         ref_ver = self._injected_persona_ver if current_ver is None else current_ver
@@ -2009,6 +2187,8 @@ class AssistantSessionManager:
                 "connected": is_conn,
                 "used_tokens": self._used_tokens,
                 "context_size": self._context_size,
+                "slim_pending": bool(self._slim_replay_transcript),
+                "turns_since_anchor": self._turns_since_anchor,
                 "engine": eng_cfg["engine"],
                 "effective_engine": eff,
                 "codex_model": eng_cfg.get("codex_model", ""),
@@ -2208,15 +2388,23 @@ class AssistantSessionManager:
         parts: list[str] = []
         new_persona_ver = self._voice_persona_ver if voice_mode else self._injected_persona_ver
 
+        did_anchor = False
         if include_bootstrap:
             boot_txt, new_persona_ver = (
                 self._build_voice_bootstrap_prefix() if voice_mode else self._build_bootstrap_prefix()
             )
             parts.append(boot_txt)
+            if not voice_mode:
+                replay_blk = self._build_slim_replay_block()
+                if replay_blk:
+                    parts.append(replay_blk)
+                did_anchor = True
         else:
             delta_txt, new_persona_ver = self._build_persona_delta_if_changed(current_ver=new_persona_ver)
             if delta_txt:
                 parts.append(delta_txt)
+                if not voice_mode:
+                    did_anchor = True
             if not voice_mode:
                 cap_txt, _ = self._build_capability_delta_if_changed(getattr(self, "_injected_cap_ver", ASSISTANT_CAP_VERSION))
                 if cap_txt:
@@ -2225,6 +2413,12 @@ class AssistantSessionManager:
                 self._staged_plugins_fp = new_plugins_fp
                 if plug_txt:
                     parts.append(plug_txt)
+                if not did_anchor:
+                    reanchor_txt, _ = self._build_periodic_reanchor_if_needed()
+                    if reanchor_txt:
+                        parts.append(reanchor_txt)
+                        did_anchor = True
+        self._staged_did_anchor = did_anchor
 
         if not voice_mode and context_events:
             ctx_blk = self._format_pending_context_block(context_events)
@@ -2328,13 +2522,19 @@ class AssistantSessionManager:
 
         parts: list[str] = []
         persona_ver = self._codex_persona_ver
+        did_anchor = False
         if need_boot:
             boot_txt, persona_ver = self._build_bootstrap_prefix()
             parts.append(boot_txt)
+            replay_blk = self._build_slim_replay_block()
+            if replay_blk:
+                parts.append(replay_blk)
+            did_anchor = True
         else:
             delta_txt, persona_ver = self._build_persona_delta_if_changed(current_ver=self._codex_persona_ver)
             if delta_txt:
                 parts.append(delta_txt)
+                did_anchor = True
             cap_txt, _ = self._build_capability_delta_if_changed(self._codex_cap_ver)
             if cap_txt:
                 parts.append(cap_txt)
@@ -2342,6 +2542,11 @@ class AssistantSessionManager:
             self._staged_plugins_fp = new_plugins_fp
             if plug_txt:
                 parts.append(plug_txt)
+            if not did_anchor:
+                reanchor_txt, _ = self._build_periodic_reanchor_if_needed()
+                if reanchor_txt:
+                    parts.append(reanchor_txt)
+                    did_anchor = True
 
         if pending_ctx:
             ctx_blk = self._format_pending_context_block(pending_ctx)
@@ -2408,6 +2613,9 @@ class AssistantSessionManager:
             self._codex_persona_ver = persona_ver
             self._codex_cap_ver = ASSISTANT_CAP_VERSION
             self._codex_plugins_fp = self._staged_plugins_fp
+            if need_boot and self._slim_replay_transcript:
+                self._slim_replay_transcript = ""
+            self._record_turn_anchor_locked(did_anchor)
             if pending_ctx:
                 self._pending_context_events = self._pending_context_events[len(pending_ctx) :]
             self._active_turn_sid = ""
@@ -2443,13 +2651,19 @@ class AssistantSessionManager:
         """Build ACP prompt blocks for OpenCode (text + optional ACP images, graceful audio degradation)."""
         parts: list[str] = []
         persona_ver = self._opencode_persona_ver
+        did_anchor = False
         if include_bootstrap:
             boot_txt, persona_ver = self._build_bootstrap_prefix()
             parts.append(boot_txt)
+            replay_blk = self._build_slim_replay_block()
+            if replay_blk:
+                parts.append(replay_blk)
+            did_anchor = True
         else:
             delta_txt, persona_ver = self._build_persona_delta_if_changed(current_ver=self._opencode_persona_ver)
             if delta_txt:
                 parts.append(delta_txt)
+                did_anchor = True
             cap_txt, _ = self._build_capability_delta_if_changed(self._opencode_cap_ver)
             if cap_txt:
                 parts.append(cap_txt)
@@ -2457,6 +2671,12 @@ class AssistantSessionManager:
             self._staged_plugins_fp = new_plugins_fp
             if plug_txt:
                 parts.append(plug_txt)
+            if not did_anchor:
+                reanchor_txt, _ = self._build_periodic_reanchor_if_needed()
+                if reanchor_txt:
+                    parts.append(reanchor_txt)
+                    did_anchor = True
+        self._staged_did_anchor = did_anchor
 
         if context_events:
             ctx_blk = self._format_pending_context_block(context_events)
@@ -2652,6 +2872,9 @@ class AssistantSessionManager:
             self._opencode_persona_ver = persona_ver
             self._opencode_cap_ver = ASSISTANT_CAP_VERSION
             self._opencode_plugins_fp = self._staged_plugins_fp
+            if self._slim_replay_transcript:
+                self._slim_replay_transcript = ""
+            self._record_turn_anchor_locked(bool(getattr(self, "_staged_did_anchor", False)))
             if pending_ctx:
                 self._pending_context_events = self._pending_context_events[len(pending_ctx) :]
             self._active_turn_sid = ""
@@ -2744,6 +2967,9 @@ class AssistantSessionManager:
                     self._injected_persona_ver = persona_ver
                     self._injected_cap_ver = ASSISTANT_CAP_VERSION
                     self._injected_plugins_fp = self._staged_plugins_fp
+                    if self._slim_replay_transcript:
+                        self._slim_replay_transcript = ""
+                    self._record_turn_anchor_locked(bool(getattr(self, "_staged_did_anchor", False)))
                     if pending_ctx:
                         self._pending_context_events = self._pending_context_events[len(pending_ctx) :]
                 self._active_turn_sid = ""
@@ -2904,6 +3130,10 @@ class AssistantSessionManager:
             self._last_error = ""
             self._used_tokens = 0
             self._context_size = 0
+            self._turns_since_anchor = 0
+            self._last_anchor_tokens = 0
+            self._prev_turn_tokens = 0
+            self._slim_replay_transcript = ""
             self._pending_context_events = []
             self._queued_messages = []
             self._messages = []

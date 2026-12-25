@@ -108,6 +108,7 @@ export function MobileApp({
   chatMessages,
   chatBusy,
   chatQueue = [],
+  chatUsage = { used: 0, size: 0, slimPending: false },
   chatStreaming,
   chatStatusDetail,
   onOpenChatTab,
@@ -118,6 +119,7 @@ export function MobileApp({
   onUploadChatFile,
   onUploadSessionFile,
   onRunBriefing,
+  onSlimChat,
   onClearChat,
   onCopyText,
   onLocalLink,
@@ -1337,6 +1339,15 @@ export function MobileApp({
           </button>
           <button type="button" className="m-chip-btn" onClick={onOpenStyleMirror}>
             🧠 镜像
+          </button>
+          <button
+            type="button"
+            className="m-chip-btn"
+            disabled={chatBusy}
+            onClick={onSlimChat}
+            title="保留全部文字记忆，剔除历史视频帧与冗余日志"
+          >
+            🪶 瘦身{(chatUsage?.used || 0) >= 10000 ? ` ${Math.round(chatUsage.used / 1000)}k` : chatUsage?.slimPending ? " ✓" : ""}
           </button>
           <button type="button" className="m-chip-btn" onClick={onClearChat}>
             🧹 清空

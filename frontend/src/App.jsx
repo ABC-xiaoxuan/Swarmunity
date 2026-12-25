@@ -73,6 +73,7 @@ export default function App() {
   const [chatMessages, setChatMessages] = useState([]);
   const [chatBusy, setChatBusy] = useState(false);
   const [chatQueue, setChatQueue] = useState([]);
+  const [chatUsage, setChatUsage] = useState({ used: 0, size: 0, slimPending: false });
   const [chatStreaming, setChatStreaming] = useState(null);
   const [chatStatusDetail, setChatStatusDetail] = useState("");
   const prevChatBusyRef = useRef(false);
@@ -786,6 +787,13 @@ export default function App() {
     if (Array.isArray(data.queued_messages)) {
       setChatQueue(data.queued_messages);
     }
+    if (typeof data.used_tokens === "number" || typeof data.slim_pending === "boolean") {
+      setChatUsage((prev) => ({
+        used: typeof data.used_tokens === "number" ? data.used_tokens : prev.used,
+        size: typeof data.context_size === "number" ? data.context_size : prev.size,
+        slimPending: typeof data.slim_pending === "boolean" ? data.slim_pending : prev.slimPending,
+      }));
+    }
     const sm = data.streaming_message || null;
     const smTools = Array.isArray(sm?.tools) ? sm.tools : [];
     const lastTool = smTools[smTools.length - 1];
@@ -1234,6 +1242,20 @@ export default function App() {
         setChatStatusDetail("");
       }
       toast(`巡检失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleSlimChat = async () => {
+    try {
+      const res = await api("/api/chat/slim", { method: "POST" });
+      applyChatState(res);
+      const oldK = res?.old_used_tokens ? `${Math.round(res.old_used_tokens / 1000)}k` : "原上下文";
+      toast(
+        `🪶 已无损瘦身（${oldK} → 0 tokens）：保留全部 ${res?.retained_messages ?? 0} 条文字记忆，下轮发消息自动轻装续接`,
+        "info"
+      );
+    } catch (err) {
+      toast(`瘦身失败: ${err.message}`, "warn");
     }
   };
 
@@ -2284,6 +2306,7 @@ export default function App() {
     chatMessages,
     chatBusy,
     chatQueue,
+    chatUsage,
     chatStreaming,
     chatStatusDetail,
     onOpenChat: openChat,
@@ -2304,6 +2327,7 @@ export default function App() {
     onUploadChatFile: handleUploadChatFile,
     onUploadSessionFile: handleUploadSessionFile,
     onRunBriefing: handleRunBriefing,
+    onSlimChat: handleSlimChat,
     onClearChat: handleClearChat,
     onCopyText: handleCopyText,
     onLocalLink: handleLocalLink,

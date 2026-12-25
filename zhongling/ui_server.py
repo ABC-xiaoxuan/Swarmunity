@@ -1979,6 +1979,15 @@ async def ui_remove_chat_queue(queue_id: str):
     return assistant_mgr.remove_queued_message(queue_id)
 
 
+@app.post("/api/chat/slim")
+async def ui_slim_chat():
+    assert assistant_mgr is not None
+    try:
+        return await asyncio.to_thread(assistant_mgr.slim_context)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.delete("/api/chat")
 async def ui_clear_chat():
     assert assistant_mgr is not None
