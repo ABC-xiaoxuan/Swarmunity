@@ -758,6 +758,7 @@ export default function App() {
 
   const handleSelectWork = (workId) => {
     setChatOpen(false);
+    setActiveExternalCollab(null);
     setSelectedWorkId(workId);
     setSessionDetail(null);
     loadedLimitRef.current = { workId, limit: 16 };
@@ -998,6 +999,7 @@ export default function App() {
   const openChat = async () => {
     setSelectedWorkId(null);
     setSessionDetail(null);
+    setActiveExternalCollab(null);
     setChatOpen(true);
     refreshWatchers();
     try {
@@ -2214,6 +2216,8 @@ export default function App() {
     collabMap,
     joinedCollabRooms,
     chatgroupRooms,
+    activeExternalCollab,
+    onCloseExternalCollab: () => setActiveExternalCollab(null),
     onOpenCollab: (it) => setCollabModalItem(it || null),
     onOpenChatgroupRoom: (room) => {
       if (!room?.token) return;
@@ -2221,11 +2225,10 @@ export default function App() {
     },
     onOpenJoinedCollab: (room) => {
       if (!room?.token) return;
-      if (remoteMode) {
-        setActiveExternalCollab(room);
-      } else if (room.share_url) {
-        window.open(room.share_url, "_blank", "noopener,noreferrer");
-      }
+      setSelectedWorkId(null);
+      setSessionDetail(null);
+      setChatOpen(false);
+      setActiveExternalCollab(room);
     },
     onRemoveJoinedCollab: async (token) => {
       try {
@@ -2300,7 +2303,7 @@ export default function App() {
         onCopy={handleCopyText}
       />
 
-      {activeExternalCollab ? (
+      {activeExternalCollab && isMobile ? (
         <React.Suspense
           fallback={
             <p role="status" style={{ padding: 24, textAlign: "center" }}>

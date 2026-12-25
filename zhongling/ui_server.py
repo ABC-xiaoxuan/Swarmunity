@@ -1318,6 +1318,30 @@ async def ui_remove_joined_collab(token: str):
     return {"ok": True, "removed": removed}
 
 
+@app.get("/api/room/{token}/state")
+async def ui_proxy_external_room_state(token: str, limit: int = 120):
+    """Allow local Desktop/Mobile UI (127.0.0.1:3721) to open joined external collab rooms in-drawer via relay."""
+    if collab_mgr is None:
+        raise HTTPException(status_code=503, detail="协作模块未就绪")
+    status_code, data = await asyncio.to_thread(collab_mgr.fetch_external_room_state, token, limit)
+    if status_code >= 400:
+        raise HTTPException(status_code=status_code, detail=data.get("detail") or f"HTTP {status_code}")
+    return data
+
+
+@app.post("/api/room/{token}/send")
+async def ui_proxy_external_room_send(token: str, body: CollabRoomSendReq):
+    """Allow local Desktop/Mobile UI (127.0.0.1:3721) to send messages to joined external collab rooms via relay."""
+    if collab_mgr is None:
+        raise HTTPException(status_code=503, detail="协作模块未就绪")
+    status_code, data = await asyncio.to_thread(
+        collab_mgr.send_external_room_message, token, body.prompt, body.sender
+    )
+    if status_code >= 400:
+        raise HTTPException(status_code=status_code, detail=data.get("detail") or f"HTTP {status_code}")
+    return data
+
+
 @app.post("/api/managed/{work_id}/collab")
 async def ui_set_session_collab_mode(work_id: str, body: CollabModeReq):
     groups = getattr(app.state, "chatgroup", None)

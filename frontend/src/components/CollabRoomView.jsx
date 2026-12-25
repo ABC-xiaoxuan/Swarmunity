@@ -11,7 +11,7 @@ function engineDisplay(src) {
   return "agy";
 }
 
-export default function CollabRoomView({ token, initialRoom = null, onBack = null, onCopyText = null }) {
+export default function CollabRoomView({ token, initialRoom = null, onBack = null, onCopyText = null, inDrawer = false }) {
   const isMobile = useIsMobile();
   const { lang, setLang, tr } = useI18n();
 
@@ -154,6 +154,15 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
       document.title = `${title} · Swarmunity`;
     }
   }, [title, onBack]);
+
+  useEffect(() => {
+    if (!inDrawer || !onBack) return;
+    const onKey = (e) => {
+      if (e.key === "Escape") onBack();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [inDrawer, onBack]);
 
   const handleNickChange = (val) => {
     setNick(val);
@@ -335,7 +344,110 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
     );
   }
 
-  // Desktop: Clean full-height Swarmunity session layout reusing MessageList + workbench styling
+  // Desktop slide-over drawer mode (matches normal session drawer pixel-for-pixel!)
+  if (inDrawer) {
+    return (
+      <aside className="drawer" aria-label={tr("外部协作会话", "External Collab Session")}>
+        <div className="drawer-header">
+          <div className="drawer-title-col">
+            <div className="drawer-badges">
+              <span className="tag-chip collab-chip">👥 {tr("外部协作", "External Collab")}</span>
+              <span className="tag-chip">{engineLabel}</span>
+              <span className={`state-badge state-${displayState}`}>{statusText}</span>
+              {hostLabel && (
+                <span className="tag-chip">{tr(`房主：${hostLabel}`, `Host: ${hostLabel}`)}</span>
+              )}
+            </div>
+            <div className="drawer-title-row">
+              <h2 className="drawer-title" title={title}>{title}</h2>
+            </div>
+          </div>
+          <div className="drawer-actions" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <label className="muted-sm" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <span>{tr("署名", "Name")}</span>
+              <input
+                type="text"
+                maxLength={32}
+                value={nick}
+                onChange={(e) => handleNickChange(e.target.value)}
+                placeholder={data?.visitor_node || tr("你的称呼", "Your name")}
+                style={{ width: 112, padding: "4px 8px", fontSize: 12.5 }}
+              />
+            </label>
+            <button type="button" className="btn btn-sm btn-icon" onClick={handleBack} aria-label={tr("关闭", "Close")}>
+              ✕
+            </button>
+          </div>
+        </div>
+
+        {(closedMsg || errMsg || data?.last_error) && (
+          <div
+            style={{
+              padding: "8px 18px",
+              background: "var(--coral-bg)",
+              color: "var(--coral)",
+              fontSize: 12.5,
+              borderBottom: "1px solid var(--border)",
+            }}
+          >
+            {closedMsg ? `👤 ${closedMsg}` : `⚠ ${errMsg || data?.last_error}`}
+          </div>
+        )}
+
+        <div className="drawer-session-layout">
+          <MessageList
+            messages={messages}
+            scrollSignal={token}
+            emptyText={
+              data
+                ? tr("多人协作已就绪，直接在下方发言即可。", "Collab session ready. Type below to join the conversation.")
+                : tr("正在连接房主协作 Session…", "Connecting to host collab session…")
+            }
+            onCopyText={handleCopy}
+          />
+
+          <form className="composer-box" onSubmit={handleSend} style={{ padding: "12px 16px 14px", borderTop: "1px solid var(--border)" }}>
+            <div style={{ display: "flex", gap: 10, alignItems: "flex-end" }}>
+              <textarea
+                rows={2}
+                value={promptText}
+                disabled={Boolean(closedMsg)}
+                onChange={(e) => setPromptText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    handleSend();
+                  }
+                }}
+                placeholder={
+                  closedMsg
+                    ? tr("协作已结束", "Collaboration ended")
+                    : isRunning
+                    ? tr("Agent 正在回复中…", "Agent is replying…")
+                    : tr(
+                        `以「${effectiveSpeaker}」发言… (Enter 发送, Shift+Enter 换行)`,
+                        `Message as "${effectiveSpeaker}"… (Enter to send, Shift+Enter for newline)`
+                      )
+                }
+                style={{ flex: 1, resize: "vertical" }}
+              />
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={sending || isRunning || Boolean(closedMsg) || !promptText.trim()}
+              >
+                {sending ? tr("发送中…", "Sending…") : tr("⚡ 发送", "⚡ Send")}
+              </button>
+            </div>
+          </form>
+        </div>
+        {toastMsg && <div className="toast-pill">{toastMsg}</div>}
+      </aside>
+    );
+  }
+
+  // Desktop standalone (?collab_room=...): Clean full-height Swarmunity session layout reusing MessageList + workbench styling
   return (
     <div
       style={{

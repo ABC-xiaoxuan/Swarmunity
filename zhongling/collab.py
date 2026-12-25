@@ -229,6 +229,58 @@ class CollabManager:
         except Exception:
             return False
 
+    def fetch_external_room_state(self, token: str, limit: int = 120) -> tuple[int, dict[str, Any]]:
+        clean_tok = str(token or "").strip().lower()
+        rc = _load_local_relay_config(self._relay_cfg_path)
+        relay_url = rc.get("relay_url") or ""
+        node_id = rc.get("node_id") or ""
+        secret = rc.get("tunnel_secret") or ""
+        if not relay_url or not node_id or not secret:
+            return 503, {"detail": "未配置 relay.json，无法在本地读取外部协作房间"}
+        try:
+            with httpx.Client(trust_env=False, timeout=20.0) as client:
+                r = client.get(
+                    f"{relay_url}/api/room/{clean_tok}/state",
+                    params={"limit": max(10, min(int(limit or 120), 200))},
+                    headers={
+                        "X-Zhongling-Node-Id": node_id,
+                        "X-Zhongling-Tunnel-Secret": secret,
+                    },
+                )
+            try:
+                data = r.json()
+            except Exception:
+                data = {"detail": r.text[:200] or f"HTTP {r.status_code}"}
+            return r.status_code, data if isinstance(data, dict) else {"detail": str(data)[:200]}
+        except Exception as exc:
+            return 503, {"detail": f"连接中继失败：{exc}"}
+
+    def send_external_room_message(self, token: str, prompt: str, sender: str = "") -> tuple[int, dict[str, Any]]:
+        clean_tok = str(token or "").strip().lower()
+        rc = _load_local_relay_config(self._relay_cfg_path)
+        relay_url = rc.get("relay_url") or ""
+        node_id = rc.get("node_id") or ""
+        secret = rc.get("tunnel_secret") or ""
+        if not relay_url or not node_id or not secret:
+            return 503, {"detail": "未配置 relay.json，无法在本地发送到外部协作房间"}
+        try:
+            with httpx.Client(trust_env=False, timeout=30.0) as client:
+                r = client.post(
+                    f"{relay_url}/api/room/{clean_tok}/send",
+                    headers={
+                        "X-Zhongling-Node-Id": node_id,
+                        "X-Zhongling-Tunnel-Secret": secret,
+                    },
+                    json={"prompt": prompt, "sender": sender or node_id},
+                )
+            try:
+                data = r.json()
+            except Exception:
+                data = {"detail": r.text[:200] or f"HTTP {r.status_code}"}
+            return r.status_code, data if isinstance(data, dict) else {"detail": str(data)[:200]}
+        except Exception as exc:
+            return 503, {"detail": f"连接中继失败：{exc}"}
+
     def _sync_relay_room(
         self,
         *,

@@ -2125,7 +2125,7 @@ async def api_relay_admin_delete_node(node_id: str, request: Request):
 
 
 def _require_room_access(token: str, request: Request) -> tuple[str, dict[str, Any]]:
-    nid = _require_authed_node(request)
+    nid = _require_release_auth(request)
     room = relay_state.get_collab_room(token)
     if room is None:
         raise HTTPException(status_code=410, detail="该协作房间不存在或已切换回普通 Session")

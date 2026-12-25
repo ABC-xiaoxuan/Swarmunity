@@ -27,6 +27,8 @@ import { MessageList } from "./MessageList";
 import { PredictionBar } from "./PredictionBar";
 import { RadarBoard } from "./RadarBoard";
 import { SessionMemoryPanel } from "./SessionMemoryPanel";
+
+const CollabRoomView = React.lazy(() => import("./CollabRoomView"));
 import { formatUsagePillText, formatUsagePillTitle } from "./UsageModal";
 
 function mascotSpeechFromCounts(counts, agentAttnCount, undercover = false) {
@@ -250,6 +252,8 @@ export function DesktopApp({
   collabMap,
   joinedCollabRooms = [],
   chatgroupRooms = [],
+  activeExternalCollab = null,
+  onCloseExternalCollab,
   onOpenCollab,
   onOpenJoinedCollab,
   onOpenChatgroupRoom,
@@ -318,6 +322,7 @@ export function DesktopApp({
   const drawerBackdrop = useBackdropClose(() => {
     onCloseWork?.();
     onCloseChat?.();
+    onCloseExternalCollab?.();
   });
 
   // Assistant chat local input & multimodal attachments (audio / image)
@@ -1125,7 +1130,7 @@ export function DesktopApp({
       </div>
 
       {/* Backdrop for Slide-Over Drawers */}
-      {(selectedItem || chatOpen) && (
+      {(selectedItem || chatOpen || activeExternalCollab) && (
         <div className="drawer-backdrop" {...drawerBackdrop} />
       )}
 
@@ -1171,6 +1176,19 @@ export function DesktopApp({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Wide Slide-Over External Collab Session Drawer */}
+      {activeExternalCollab && !selectedItem && (
+        <React.Suspense fallback={null}>
+          <CollabRoomView
+            token={activeExternalCollab.token}
+            initialRoom={activeExternalCollab}
+            inDrawer={true}
+            onBack={onCloseExternalCollab}
+            onCopyText={onCopyText}
+          />
+        </React.Suspense>
       )}
 
       {/* Wide Slide-Over Session Drawer */}
