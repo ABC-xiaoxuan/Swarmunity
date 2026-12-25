@@ -389,6 +389,85 @@ class SwarmRuntimeRecoveryTests(unittest.TestCase):
             codex_mgr._start_process_locked()
             self.assertEqual(mock_codex_popen.call_args.kwargs.get("cwd"), str(get_neutral_worker_cwd()))
 
+    def test_late_thought_or_chunk_after_cancel_never_leaves_zombie_streaming_message(self) -> None:
+        from zhongling import codex_backend
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp)
+            sid = "sess-cancel-late-chunk"
+            mgr, _ = self._make_manager(brain, sid)
+            w = mgr._workers[sid]
+            w.connected = True
+            w.status = "running"
+            w._in_prompt_turn = True
+            w.streaming_message = ChatMessage(id="s1", role="assistant", text="", thinking="thinking...", streaming=True)
+
+            # Simulate cancelled turn completion
+            with (
+                mock.patch.object(swarm, "AGY_BRAIN_DIR", brain),
+                mock.patch.object(mgr, "is_alive", return_value=True),
+                mock.patch.object(mgr, "_rpc_call", return_value={"stopReason": "cancelled"}),
+            ):
+                mgr._run_prompt_turn(sid, [{"type": "text", "text": "hi"}], "auto", None)
+
+            self.assertEqual(w.status, "idle")
+            self.assertFalse(w._in_prompt_turn)
+            self.assertIsNone(w.streaming_message)
+            self.assertEqual(w.status_detail, "已打断，等你下一步输入")
+
+            # Late trailing chunks after cancel must NOT spawn a zombie streaming_message or "正在思考中…"
+            with mock.patch.object(mgr, "is_alive", return_value=True):
+                mgr._handle_session_update(
+                    {"sessionId": sid, "update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "late thought"}}}
+                )
+                mgr._handle_session_update(
+                    {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "late text"}}}
+                )
+                mgr._handle_session_update(
+                    {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "late tool"}}
+                )
+            self.assertIsNone(w.streaming_message)
+            self.assertEqual(w.status, "idle")
+            self.assertEqual(w.status_detail, "已打断，等你下一步输入")
+
+        # Same check for Codex after turn/completed (interrupted)
+        store = _DummyStore([])
+        codex_mgr = codex_backend.CodexSwarmBackend(store)
+        rec = ManagedRecord(
+            work_id="cx-cancel-1",
+            source_type="codex",
+            cwd=".",
+            title="Codex cancel",
+            project="",
+            created_at="2026-01-01T00:00:00Z",
+        )
+        cw = codex_backend._CodexWorkerRuntime("cx-cancel-1", ".", rec)
+        cw.connected = True
+        cw.status = "running"
+        cw.active_turn_id = "turn-1"
+        cw.streaming_message = ChatMessage(id="a1", role="assistant", text="", streaming=True)
+        codex_mgr._workers["cx-cancel-1"] = cw
+
+        codex_mgr._handle_notification(
+            "turn/completed",
+            {"threadId": "cx-cancel-1", "turn": {"id": "turn-1", "status": "interrupted"}},
+        )
+        self.assertEqual(cw.status, "idle")
+        self.assertIsNone(cw.active_turn_id)
+        self.assertIsNone(cw.streaming_message)
+
+        codex_mgr._handle_notification(
+            "item/reasoning/summaryTextDelta",
+            {"threadId": "cx-cancel-1", "turnId": "turn-1", "delta": "late reasoning"},
+        )
+        codex_mgr._handle_notification(
+            "item/agentMessage/delta",
+            {"threadId": "cx-cancel-1", "turnId": "turn-1", "delta": "late delta"},
+        )
+        self.assertIsNone(cw.streaming_message)
+        self.assertEqual(cw.status, "idle")
+        self.assertEqual(cw.status_detail, "已打断，等你下一步输入")
+
 
 if __name__ == "__main__":
     unittest.main()

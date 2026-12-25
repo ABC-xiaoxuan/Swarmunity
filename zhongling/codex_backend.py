@@ -801,6 +801,11 @@ class CodexSwarmBackend:
             if group and method.startswith("item/"):
                 if not w.active_turn_id or params.get("turnId") != w.active_turn_id:
                     return
+            if not group and method.startswith("item/"):
+                if not w.active_turn_id and w.status not in ("running", "waiting_permission"):
+                    return
+                if w.active_turn_id and params.get("turnId") and str(params.get("turnId")) != w.active_turn_id:
+                    return
             now = _utc_now_iso()
             w.last_active_at = now
 

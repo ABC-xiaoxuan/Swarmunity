@@ -1482,6 +1482,7 @@ class SwarmManager:
                         w.connected = False
                         if w.status in ("running", "waiting_permission"):
                             w.pending_permission = None
+                            w._in_prompt_turn = False
                             w.status = "error"
                             w.last_error = "ACP 进程意外断开"
                             w.status_detail = "连接已断开，可重发消息自动重连"
@@ -1974,64 +1975,73 @@ class SwarmManager:
                 if "size" in upd:
                     w.context_size = int(upd.get("size") or 0)
             elif utype == "agent_message_chunk":
-                content = upd.get("content") or {}
-                txt = content.get("text") if isinstance(content, dict) else str(content)
-                if txt:
-                    if w.streaming_message is None:
-                        w.streaming_message = ChatMessage(
-                            id=f"msg-{uuid.uuid4().hex[:8]}",
-                            role="assistant",
-                            text="",
-                            created_at=str(meta_kiro.get("timestamp") or now),
-                            streaming=not replaying,
-                        )
-                    w.streaming_message.text += txt
-                    if not replaying:
-                        w.status_detail = "正在流式回复中…"
-            elif utype == "agent_thought_chunk":
-                content = upd.get("content") or {}
-                txt = content.get("text") if isinstance(content, dict) else str(content)
-                if txt:
-                    if w.streaming_message is None:
-                        w.streaming_message = ChatMessage(
-                            id=f"msg-{uuid.uuid4().hex[:8]}",
-                            role="assistant",
-                            text="",
-                            created_at=str(meta_kiro.get("timestamp") or now),
-                            streaming=not replaying,
-                        )
-                    w.streaming_message.thinking += txt
-                    if not replaying:
-                        w.status_detail = "正在思考中…"
-            elif utype in ("tool_call", "tool_call_update"):
-                if w.streaming_message is None:
-                    w.streaming_message = ChatMessage(
-                        id=f"msg-{uuid.uuid4().hex[:8]}",
-                        role="assistant",
-                        text="",
-                        created_at=str(meta_kiro.get("timestamp") or now),
-                        streaming=not replaying,
-                    )
-                elif utype == "tool_call" and w.streaming_message.text.strip():
-                    # Move pre-tool narration into progress_logs so final report stays clean!
-                    w.streaming_message.progress_logs.append(w.streaming_message.text.strip())
-                    w.streaming_message.text = ""
-                tc_id = str(upd.get("toolCallId") or upd.get("id") or uuid.uuid4().hex[:6])
-                title = str(upd.get("title") or upd.get("name") or "")
-                status = str(upd.get("status") or ("in_progress" if utype == "tool_call" else ""))
-                existing = next((t for t in w.streaming_message.tools if t["id"] == tc_id), None)
-                if existing:
-                    if title:
-                        existing["title"] = title
-                    if status:
-                        existing["status"] = status
+                if not replaying and not w._in_prompt_turn and w.status not in ("running", "waiting_permission"):
+                    pass
                 else:
-                    w.streaming_message.tools.append(
-                        {"id": tc_id, "title": title or "tool", "status": status or "in_progress"}
-                    )
-                if not replaying:
-                    w.status_detail = f"执行工具：{title or 'tool'}"
-                    should_force = True
+                    content = upd.get("content") or {}
+                    txt = content.get("text") if isinstance(content, dict) else str(content)
+                    if txt:
+                        if w.streaming_message is None:
+                            w.streaming_message = ChatMessage(
+                                id=f"msg-{uuid.uuid4().hex[:8]}",
+                                role="assistant",
+                                text="",
+                                created_at=str(meta_kiro.get("timestamp") or now),
+                                streaming=not replaying,
+                            )
+                        w.streaming_message.text += txt
+                        if not replaying:
+                            w.status_detail = "正在流式回复中…"
+            elif utype == "agent_thought_chunk":
+                if not replaying and not w._in_prompt_turn and w.status not in ("running", "waiting_permission"):
+                    pass
+                else:
+                    content = upd.get("content") or {}
+                    txt = content.get("text") if isinstance(content, dict) else str(content)
+                    if txt:
+                        if w.streaming_message is None:
+                            w.streaming_message = ChatMessage(
+                                id=f"msg-{uuid.uuid4().hex[:8]}",
+                                role="assistant",
+                                text="",
+                                created_at=str(meta_kiro.get("timestamp") or now),
+                                streaming=not replaying,
+                            )
+                        w.streaming_message.thinking += txt
+                        if not replaying:
+                            w.status_detail = "正在思考中…"
+            elif utype in ("tool_call", "tool_call_update"):
+                if not replaying and not w._in_prompt_turn and w.status not in ("running", "waiting_permission"):
+                    pass
+                else:
+                    if w.streaming_message is None:
+                        w.streaming_message = ChatMessage(
+                            id=f"msg-{uuid.uuid4().hex[:8]}",
+                            role="assistant",
+                            text="",
+                            created_at=str(meta_kiro.get("timestamp") or now),
+                            streaming=not replaying,
+                        )
+                    elif utype == "tool_call" and w.streaming_message.text.strip():
+                        # Move pre-tool narration into progress_logs so final report stays clean!
+                        w.streaming_message.progress_logs.append(w.streaming_message.text.strip())
+                        w.streaming_message.text = ""
+                    tc_id = str(upd.get("toolCallId") or upd.get("id") or uuid.uuid4().hex[:6])
+                    title = str(upd.get("title") or upd.get("name") or "")
+                    status = str(upd.get("status") or ("in_progress" if utype == "tool_call" else ""))
+                    existing = next((t for t in w.streaming_message.tools if t["id"] == tc_id), None)
+                    if existing:
+                        if title:
+                            existing["title"] = title
+                        if status:
+                            existing["status"] = status
+                    else:
+                        w.streaming_message.tools.append(
+                            {"id": tc_id, "title": title or "tool", "status": status or "in_progress"}
+                        )
+                    if not replaying:
+                        w.status_detail = f"执行工具：{title or 'tool'}"
+                        should_force = True
             elif utype == "plan":
                 entries = upd.get("entries") or []
                 if isinstance(entries, list):
@@ -2822,6 +2832,7 @@ class SwarmManager:
                             w.messages.append(w.streaming_message)
                         w.streaming_message = None
                     w._transcript_sig = _transcript_signature(session_id)
+                    w._in_prompt_turn = False
                     w.status = "idle"
                     w.status_detail = (
                         "已打断，等你下一步输入"
@@ -2881,6 +2892,7 @@ class SwarmManager:
                             created_at=_utc_now_iso(),
                         )
                     )
+                    w._in_prompt_turn = False
                     w.status = "error"
                     w.last_error = err_msg
                     w.status_detail = f"出错：{err_msg[:80]}"

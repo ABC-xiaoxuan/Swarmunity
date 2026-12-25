@@ -149,6 +149,7 @@ export default function App() {
   const loadedLimitRef = useRef({ workId: null, limit: 16 });
   const lastFetchedCountRef = useRef(-1);
   const lastSnapCountRef = useRef(-1);
+  const hadStreamingRef = useRef(false);
   const latestSnapRef = useRef(null);
   const a2aEtagRef = useRef("");
   const radarEtagRef = useRef("");
@@ -298,6 +299,7 @@ export default function App() {
       if (snapItem && typeof snapItem.message_count === "number") {
         lastSnapCountRef.current = snapItem.message_count;
       }
+      hadStreamingRef.current = Boolean((detail.messages || []).some((m) => m.streaming));
       setSessionDetail(detail);
     } catch (err) {
       if (selectedWorkIdRef.current === workId) {
@@ -364,6 +366,7 @@ export default function App() {
         if (item) {
           const streamMsg = item.worker?.streaming_message;
           if (streamMsg) {
+            hadStreamingRef.current = true;
             let needProgressResync = false;
             setSessionDetail((prev) => {
               if (!prev) return prev;
@@ -408,13 +411,35 @@ export default function App() {
               lastStreamResyncRef.current = Date.now();
               fetchSessionMessages(curWid);
             }
-          } else if (
-            lastSnapCountRef.current >= 0
-              ? item.message_count !== lastSnapCountRef.current
-              : item.message_count !== lastFetchedCountRef.current
-          ) {
-            lastSnapCountRef.current = item.message_count;
-            fetchSessionMessages(curWid);
+          } else {
+            const streamingEnded = hadStreamingRef.current;
+            hadStreamingRef.current = false;
+            // Always strip any lingering streaming bubble when worker has no active streaming_message
+            // (e.g. interrupted mid-thought before text/tools arrived, where message_count returns to the prior value)
+            setSessionDetail((prev) => {
+              if (!prev) return prev;
+              const prevList = prev.messages || [];
+              if (!prevList.some((m) => m.streaming)) return prev;
+              const cleaned = prevList
+                .map((m) => (m.streaming ? { ...m, streaming: false } : m))
+                .filter(
+                  (m) =>
+                    m.role !== "assistant" ||
+                    String(m.text || "").trim() ||
+                    (Array.isArray(m.tools) && m.tools.length > 0) ||
+                    (Array.isArray(m.progress_logs) && m.progress_logs.length > 0) ||
+                    String(m.thinking || "").trim()
+                );
+              return { ...prev, messages: cleaned };
+            });
+            const countChanged =
+              lastSnapCountRef.current >= 0
+                ? item.message_count !== lastSnapCountRef.current
+                : item.message_count !== lastFetchedCountRef.current;
+            if (streamingEnded || countChanged) {
+              lastSnapCountRef.current = item.message_count;
+              fetchSessionMessages(curWid);
+            }
           }
         }
       }
@@ -766,6 +791,7 @@ export default function App() {
     loadedLimitRef.current = { workId, limit: 16 };
     setLoadingOlderMessages(false);
     lastFetchedCountRef.current = -1;
+    hadStreamingRef.current = false;
     const snapItem = (latestSnapRef.current?.items || []).find((i) => i.work_id === workId);
     lastSnapCountRef.current = snapItem && typeof snapItem.message_count === "number" ? snapItem.message_count : -1;
     fetchSessionMessages(workId);
