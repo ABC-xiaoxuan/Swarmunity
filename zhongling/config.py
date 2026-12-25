@@ -68,6 +68,13 @@ DEFAULT_AVAILABLE_MODES: list[dict[str, str]] = [
     {"id": "default", "name": "Default"},
 ]
 
+DEFAULT_AVAILABLE_EFFORTS: list[dict[str, str]] = [
+    {"id": "low", "name": "Low"},
+    {"id": "medium", "name": "Medium"},
+    {"id": "high", "name": "High"},
+    {"id": "xhigh", "name": "Extra"},
+]
+
 
 def ensure_data_dirs() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)

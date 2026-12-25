@@ -6,7 +6,7 @@ import {
   fmtRelative,
   formatFileSize,
   getBrandAssets,
-  getCodexEfforts,
+  getEngineEfforts,
   getEngineModels,
   getEngineModes,
   getHandoffSuggestion,
@@ -439,10 +439,7 @@ export function MobileApp({
           })),
           model: selectedItem.model || null,
           mode: selectedItem.mode || "auto",
-          reasoning_effort:
-            selectedItem.source_type === "codex"
-              ? selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null
-              : null,
+          reasoning_effort: selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null,
           idea_id: null,
           auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
         });
@@ -801,9 +798,7 @@ export function MobileApp({
                               model: selectedItem.model || null,
                               mode: selectedItem.mode || "auto",
                               reasoning_effort:
-                                selectedItem.source_type === "codex"
-                                  ? selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null
-                                  : null,
+                                selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null,
                               idea_id: q.id,
                               auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
                             });
@@ -887,6 +882,9 @@ export function MobileApp({
                     onChange={(e) => onPatchMemory(selectedItem.work_id, { model: e.target.value })}
                   >
                     <option value="">默认</option>
+                    {selectedItem.model && !models.some((m) => m.id === selectedItem.model) && (
+                      <option value={selectedItem.model}>{selectedItem.model}</option>
+                    )}
                     {models.map((m) => (
                       <option key={m.id} value={m.id}>
                         {m.name}
@@ -907,12 +905,14 @@ export function MobileApp({
                     ))}
                   </select>
                 </div>
-                {selectedItem.source_type === "codex" && (() => {
+                {(() => {
+                  const efforts = getEngineEfforts(snapshot, selectedItem.source_type, selectedItem.model || "", selectedItem.worker);
                   const curEff = selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? "";
-                  const efforts = getCodexEfforts(snapshot, selectedItem.model || "");
+                  if (!efforts.length && !curEff) return null;
+                  if (selectedItem.worker?.connected && !efforts.length) return null;
                   return (
                     <div className="m-opt-row">
-                      <span>{tr("推理强度", "Effort")}</span>
+                      <span>{tr("思考强度", "Effort")}</span>
                       <select
                         value={curEff}
                         onChange={(e) => onPatchMemory(selectedItem.work_id, { reasoning_effort: e.target.value })}

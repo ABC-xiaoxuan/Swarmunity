@@ -8,6 +8,7 @@ import {
   formatFileSize,
   getBrandAssets,
   getCodexEfforts,
+  getEngineEfforts,
   getEngineModels,
   getEngineModes,
   getHandoffSuggestion,
@@ -641,10 +642,7 @@ export function DesktopApp({
           })),
           model: selectedItem.model || null,
           mode: selectedItem.mode || "auto",
-          reasoning_effort:
-            selectedItem.source_type === "codex"
-              ? selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null
-              : null,
+          reasoning_effort: selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null,
           idea_id: null,
           auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
         });
@@ -1611,9 +1609,7 @@ export function DesktopApp({
                                     model: selectedItem.model || null,
                                     mode: selectedItem.mode || "auto",
                                     reasoning_effort:
-                                      selectedItem.source_type === "codex"
-                                        ? selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null
-                                        : null,
+                                      selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null,
                                     idea_id: q.id,
                                     auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
                                   });
@@ -1750,6 +1746,9 @@ export function DesktopApp({
                         onChange={(e) => onPatchMemory(selectedItem.work_id, { model: e.target.value })}
                       >
                         <option value="">{tr(`默认（跟随 ${eng === "codex" ? "Codex" : eng === "opencode" ? "OpenCode" : eng === "kiro" ? "Kiro" : "agy"} 设置）`, `Default (${eng})`)}</option>
+                        {selectedItem.model && !drawerModels.some((m) => m.id === selectedItem.model) && (
+                          <option value={selectedItem.model}>{selectedItem.model}</option>
+                        )}
                         {drawerModels.map((m) => (
                           <option key={m.id} value={m.id}>
                             {m.name}
@@ -1766,18 +1765,20 @@ export function DesktopApp({
                           </option>
                         ))}
                       </select>
-                      {eng === "codex" && (() => {
+                      {(() => {
+                        const efforts = getEngineEfforts(snapshot, eng, selectedItem.model || "", selectedItem.worker);
                         const curEff = selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? "";
-                        const efforts = getCodexEfforts(snapshot, selectedItem.model || "");
+                        if (!efforts.length && !curEff) return null;
+                        if (selectedItem.worker?.connected && !efforts.length) return null;
                         return (
                           <select
                             value={curEff}
                             onChange={(e) => onPatchMemory(selectedItem.work_id, { reasoning_effort: e.target.value })}
-                            title={tr("Codex 推理强度 (Effort)", "Codex Reasoning Effort")}
+                            title={tr("思考强度 (Thought Level / Effort)", "Thinking Level / Reasoning Effort")}
                           >
                             <option value="">{tr("思考：默认", "Effort: Default")}</option>
                             {curEff && !efforts.some((ef) => ef.id === curEff) && (
-                              <option value={curEff}>{curEff}</option>
+                              <option value={curEff}>{tr(`思考：${curEff}`, `Effort: ${curEff}`)}</option>
                             )}
                             {efforts.map((ef) => (
                               <option key={ef.id} value={ef.id}>

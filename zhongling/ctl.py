@@ -150,7 +150,12 @@ def _cmd_preview(args: argparse.Namespace) -> None:
 def _cmd_send(args: argparse.Namespace) -> None:
     snap = _req("GET", "/api/snapshot")
     wid = _resolve_work_id(args.work_id, snap.get("items") or [])
-    res = _req("POST", f"/api/managed/{wid}/send", {"prompt": args.prompt})
+    payload: dict[str, Any] = {"prompt": args.prompt}
+    if getattr(args, "model", ""):
+        payload["model"] = args.model
+    if getattr(args, "effort", ""):
+        payload["reasoning_effort"] = args.effort
+    res = _req("POST", f"/api/managed/{wid}/send", payload)
     print(json.dumps({"ok": True, "work_id": wid, "status": res.get("status")}, ensure_ascii=False))
 
 
@@ -166,18 +171,23 @@ def _cmd_simple_action(args: argparse.Namespace) -> None:
 
 
 def _cmd_create(args: argparse.Namespace) -> None:
+    payload: dict[str, Any] = {
+        "cwd": args.cwd,
+        "engine": args.engine or "agy",
+        "title": args.title or "",
+        "project": args.project or "",
+        "prompt": (args.prompt or "").strip() or None,
+        "auto_approve": True,
+        "mode": "auto",
+    }
+    if getattr(args, "model", ""):
+        payload["model"] = args.model
+    if getattr(args, "effort", ""):
+        payload["reasoning_effort"] = args.effort
     res = _req(
         "POST",
         "/api/managed/new",
-        {
-            "cwd": args.cwd,
-            "engine": args.engine or "agy",
-            "title": args.title or "",
-            "project": args.project or "",
-            "prompt": (args.prompt or "").strip() or None,
-            "auto_approve": True,
-            "mode": "auto",
-        },
+        payload,
         timeout=45.0,
     )
     print(json.dumps({"ok": True, "created": res}, ensure_ascii=False))
@@ -192,6 +202,7 @@ def _cmd_handoff(args: argparse.Namespace) -> None:
         "hibernate_old": not bool(args.no_hibernate),
         "target_engine": args.engine or "",
         "target_model": args.model or "",
+        "target_effort": getattr(args, "effort", "") or "",
         "direct_fallback": bool(args.direct_fallback),
     }
     res = _req(
@@ -1125,6 +1136,8 @@ def main() -> None:
     s = sub.add_parser("send")
     s.add_argument("work_id")
     s.add_argument("prompt")
+    s.add_argument("--model", default="")
+    s.add_argument("--effort", default="")
     s.set_defaults(func=_cmd_send)
 
     for act in ("wake", "hibernate", "cancel", "remove"):
@@ -1137,6 +1150,8 @@ def main() -> None:
     cr.add_argument("--engine", default="agy", choices=["agy", "codex", "opencode", "kiro"])
     cr.add_argument("--title", default="")
     cr.add_argument("--project", default="")
+    cr.add_argument("--model", default="")
+    cr.add_argument("--effort", default="")
     cr.add_argument("--prompt", default="")
     cr.set_defaults(func=_cmd_create)
 
@@ -1146,6 +1161,7 @@ def main() -> None:
     ho.add_argument("--title", default="", help="新会话标题（留空沿用原标题）")
     ho.add_argument("--engine", default="", choices=["", "agy", "codex", "opencode", "kiro"], help="目标接棒引擎（留空沿用原引擎）")
     ho.add_argument("--model", default="", help="目标引擎指定模型（跨引擎留空则走目标引擎默认模型）")
+    ho.add_argument("--effort", default="", help="目标思考强度（如 low / medium / high / xhigh，留空走默认）")
     ho.add_argument("--direct-fallback", action="store_true", help="跳过旧会话总结，直接基于本地历史提取生成交接文档")
     ho.add_argument("--no-hibernate", action="store_true", help="交接后不自动休眠旧会话")
     ho.add_argument("--wait", action="store_true", help="同步等待交接完成并输出新会话 work_id")

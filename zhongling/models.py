@@ -83,6 +83,7 @@ class SwarmWorkerState(BaseModel):
     reasoning_effort: str | None = None
     available_models: list[dict[str, Any]] = Field(default_factory=list)
     available_modes: list[dict[str, str]] = Field(default_factory=list)
+    available_efforts: list[dict[str, str]] = Field(default_factory=list)
     auto_title: str = ""
     turn_count: int = 0
     used_tokens: int = 0
@@ -131,12 +132,15 @@ class DashboardSnapshot(BaseModel):
     kiro_available: bool = False
     available_models: list[dict[str, str]] = Field(default_factory=list)
     available_modes: list[dict[str, str]] = Field(default_factory=list)
+    available_efforts: list[dict[str, str]] = Field(default_factory=list)
     codex_models: list[dict[str, Any]] = Field(default_factory=list)
     codex_modes: list[dict[str, str]] = Field(default_factory=list)
     opencode_models: list[dict[str, str]] = Field(default_factory=list)
     opencode_modes: list[dict[str, str]] = Field(default_factory=list)
+    opencode_efforts: list[dict[str, str]] = Field(default_factory=list)
     kiro_models: list[dict[str, str]] = Field(default_factory=list)
     kiro_modes: list[dict[str, str]] = Field(default_factory=list)
+    kiro_efforts: list[dict[str, str]] = Field(default_factory=list)
     counts: dict[str, int]
     items: list[ManagedWorkSnapshot]
     projects: list[str]
