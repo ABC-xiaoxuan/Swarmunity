@@ -1692,10 +1692,55 @@ class A2AManager:
                 "messages": items,
             }
 
-    def get_state(self) -> dict[str, Any]:
+    def get_state(self, *, summary_only: bool = False) -> dict[str, Any]:
         base, node_id, secret = self._get_relay_conn()
         configured = bool(base and node_id and secret)
         with self._lock:
+            if summary_only:
+                unread_total = 0
+                recent_inbound: list[dict[str, Any]] = []
+                for m in self._messages:
+                    env = m.get("envelope") or {}
+                    if m.get("direction") != "in":
+                        continue
+                    if m.get("local_status") == "blocked":
+                        continue
+                    if not m.get("read"):
+                        unread_total += 1
+                    if str(env.get("kind") or "") == "ack":
+                        continue
+                    from_addr = str(env.get("from") or "")
+                    peer_key = normalize_node_id(from_addr).lower()
+                    c_dict = self._contacts.get(peer_key)
+                    peer_alias = str((c_dict or {}).get("alias") or "").strip()
+                    peer_asst = str((c_dict or {}).get("assistant_name") or "").strip()
+                    disp_sum, _ = self._render_message_summary(
+                        m,
+                        peer_assistant_hint=peer_asst,
+                        peer_alias_hint=peer_alias,
+                    )
+                    preview = " ".join(str(disp_sum or "收到新站内信").split())[:120]
+                    recent_inbound.append(
+                        {
+                            "id": str(m.get("id") or ""),
+                            "thread_id": str(env.get("thread_id") or m.get("id") or ""),
+                            "peer_name": peer_alias or peer_key or "外部节点",
+                            "preview": preview,
+                        }
+                    )
+                return {
+                    "ok": True,
+                    "proto": SAP_PROTO,
+                    "configured": configured,
+                    "self_node": node_id,
+                    "relay_url": base,
+                    "unread_count": unread_total,
+                    "last_sync_at": self._last_sync_at,
+                    "last_sync_error": self._last_sync_error,
+                    "summary_only": True,
+                    "recent_inbound": recent_inbound[-20:],
+                }
+
             contacts = sorted(
                 (dict(c) for c in self._contacts.values()),
                 key=lambda c: str(c.get("last_seen_at") or c.get("first_seen_at") or ""),

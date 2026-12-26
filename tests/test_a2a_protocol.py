@@ -658,3 +658,14 @@ def test_a2a_manual_contact_add_and_delete(tmp_path: Path):
     assert mgr2.get_state()["contacts"] == []
     with pytest.raises(KeyError):
         mgr2.delete_contact("alice")
+
+    # Lightweight summary_only omits threads/activity_log/contacts while keeping unread_count & recent_inbound
+    env_in = build_envelope(from_addr="bob", to_addr="selfnode", summary="ping", body="hello body" * 200)
+    mgr2.handle_inbound(env_in)
+    sum_st = mgr2.get_state(summary_only=True)
+    assert sum_st["summary_only"] is True
+    assert sum_st["unread_count"] == 1
+    assert "threads" not in sum_st
+    assert "activity_log" not in sum_st
+    assert len(sum_st["recent_inbound"]) == 1
+    assert sum_st["recent_inbound"][0]["peer_name"] == "bob"

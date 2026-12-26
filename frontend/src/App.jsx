@@ -109,6 +109,7 @@ export default function App() {
   const [a2aOpen, setA2AOpen] = useState(false);
   const [a2aInitialThreadId, setA2AInitialThreadId] = useState("");
   const [a2aState, setA2AState] = useState(null);
+  const [bootReady, setBootReady] = useState(false);
   const [browserNotifPerm, setBrowserNotifPerm] = useState(() => getBrowserNotificationPermission());
   const [browserNotifEnabled, setBrowserNotifEnabled] = useState(() => {
     try {
@@ -178,6 +179,7 @@ export default function App() {
   const sessionCacheRef = useRef(new Map());
   const prefetchInFlightRef = useRef(new Map());
   const a2aEtagRef = useRef("");
+  const a2aSummaryEtagRef = useRef("");
   const radarEtagRef = useRef("");
   const predEtagRef = useRef("");
   const chatStreamEtagRef = useRef("");
@@ -595,11 +597,15 @@ export default function App() {
         })
         .catch(() => {});
 
+      const bootFallbackTimer = setTimeout(() => {
+        if (!cancelled) setBootReady(true);
+      }, 600);
       try {
         const snap = await snapPromise;
         if (cancelled) return;
         applySnapshot(snap, true);
         setConnected(true);
+        setBootReady(true);
         const reopen = sessionStorage.getItem("zl_reopen_work");
         if (reopen) {
           sessionStorage.removeItem("zl_reopen_work");
@@ -609,7 +615,10 @@ export default function App() {
           }
         }
       } catch (err) {
+        setBootReady(true);
         if (!cancelled) toast(`初始化失败: ${err.message}`, "warn");
+      } finally {
+        clearTimeout(bootFallbackTimer);
       }
 
       if (cancelled) return;
@@ -1072,10 +1081,11 @@ export default function App() {
     [toast, formatAssistantEngineLabel]
   );
 
-  // Sync brand identity & assistant engine config on boot
+  // Sync brand identity & assistant engine config right after initial snapshot paints
   useEffect(() => {
+    if (!bootReady) return;
     refreshBrandAndEngine();
-  }, [refreshBrandAndEngine]);
+  }, [bootReady, refreshBrandAndEngine]);
 
   const handleCancelWatcher = useCallback(
     async (watcherId) => {
@@ -1090,10 +1100,11 @@ export default function App() {
     [refreshWatchers, toast]
   );
 
-  // Sync active watchers on boot and gently poll while any watcher is live
+  // Sync active watchers right after initial snapshot paints and gently poll while any watcher is live
   useEffect(() => {
+    if (!bootReady) return;
     refreshWatchers();
-  }, [refreshWatchers]);
+  }, [bootReady, refreshWatchers]);
 
   useEffect(() => {
     if (watchers.length === 0) return;
@@ -1192,32 +1203,37 @@ export default function App() {
     } catch (_) {}
   };
 
-  const refreshA2A = useCallback(async (force = false) => {
-    if (!force && document.hidden && !a2aOpen) return;
+  const refreshA2A = useCallback(async (force = false, wantFull = false) => {
+    const fetchFull = Boolean(wantFull || a2aOpen);
+    if (!force && document.hidden && !fetchFull) return;
     try {
-      if (force) a2aEtagRef.current = "";
-      const { notModified, data } = await apiConditional("/api/a2a/state", a2aEtagRef);
+      const etagRef = fetchFull ? a2aEtagRef : a2aSummaryEtagRef;
+      if (force) etagRef.current = "";
+      const url = fetchFull ? "/api/a2a/state" : "/api/a2a/state?summary_only=1";
+      const { notModified, data } = await apiConditional(url, etagRef);
       if (notModified || !data) return;
-      const threads = Array.isArray(data?.threads) ? data.threads : [];
-      const newlyArrived = [];
-      if (seenA2AInIdsRef.current === null) {
-        const initSet = new Set();
-        for (const t of threads) {
-          for (const m of t.messages || []) {
-            if (m?.id && m.direction === "in") initSet.add(m.id);
+
+      const inboundItems = [];
+      if (data.summary_only && Array.isArray(data.recent_inbound)) {
+        for (const it of data.recent_inbound) {
+          if (it?.id) {
+            inboundItems.push({
+              id: it.id,
+              threadId: it.thread_id || "",
+              peerName: String(it.peer_name || "外部节点").trim(),
+              preview: String(it.preview || "收到新站内信").trim().slice(0, 120),
+            });
           }
         }
-        seenA2AInIdsRef.current = initSet;
       } else {
+        const threads = Array.isArray(data?.threads) ? data.threads : [];
         for (const t of threads) {
           const peerName = String(t.peer_alias || t.peer_key || "外部节点").trim();
           for (const m of t.messages || []) {
             if (!m?.id || m.direction !== "in") continue;
-            if (seenA2AInIdsRef.current.has(m.id)) continue;
-            seenA2AInIdsRef.current.add(m.id);
             if (m.local_status === "blocked") continue;
             if (m.envelope?.kind === "ack") continue;
-            newlyArrived.push({
+            inboundItems.push({
               id: m.id,
               threadId: t.thread_id || "",
               peerName,
@@ -1227,6 +1243,17 @@ export default function App() {
                 .slice(0, 120),
             });
           }
+        }
+      }
+
+      const newlyArrived = [];
+      if (seenA2AInIdsRef.current === null) {
+        seenA2AInIdsRef.current = new Set(inboundItems.map((x) => x.id));
+      } else {
+        for (const item of inboundItems) {
+          if (seenA2AInIdsRef.current.has(item.id)) continue;
+          seenA2AInIdsRef.current.add(item.id);
+          newlyArrived.push(item);
         }
       }
 
@@ -1246,26 +1273,41 @@ export default function App() {
         });
       }
 
-      const sig = JSON.stringify(data);
-      if (sig !== lastA2ASigRef.current) {
-        lastA2ASigRef.current = sig;
-        setA2AState(data);
+      if (data.summary_only) {
+        setA2AState((prev) => ({
+          ...(prev || {}),
+          ok: data.ok,
+          proto: data.proto,
+          configured: data.configured,
+          self_node: data.self_node,
+          relay_url: data.relay_url,
+          unread_count: data.unread_count,
+          last_sync_at: data.last_sync_at,
+          last_sync_error: data.last_sync_error,
+        }));
+      } else {
+        const sig = JSON.stringify(data);
+        if (sig !== lastA2ASigRef.current) {
+          lastA2ASigRef.current = sig;
+          setA2AState(data);
+        }
       }
     } catch (_) {}
   }, [a2aOpen, toast, openA2AThread]);
 
   useEffect(() => {
-    refreshA2A(false);
-    const timer = setInterval(() => refreshA2A(false), a2aOpen ? 6000 : 12000);
+    if (!bootReady && !a2aOpen) return;
+    refreshA2A(a2aOpen, a2aOpen);
+    const timer = setInterval(() => refreshA2A(false, a2aOpen), a2aOpen ? 6000 : 15000);
     const onVis = () => {
-      if (!document.hidden) refreshA2A(false);
+      if (!document.hidden) refreshA2A(false, a2aOpen);
     };
     document.addEventListener("visibilitychange", onVis);
     return () => {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [a2aOpen, refreshA2A]);
+  }, [bootReady, a2aOpen, refreshA2A]);
 
   const loadChatHistory = async () => {
     refreshWatchers();
@@ -2383,9 +2425,9 @@ export default function App() {
     onOpenSettings: handleOpenSettings,
     onOpenStyleMirror: handleOpenStyleMirror,
     onOpenA2A: () => {
-      refreshA2A();
       setA2AInitialThreadId("");
       setA2AOpen(true);
+      refreshA2A(true, true);
     },
     a2aUnreadCount,
     jumpAssistantSeq,

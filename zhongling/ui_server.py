@@ -2676,9 +2676,9 @@ async def api_a2a_inbound(request: Request):
 
 
 @app.get("/api/a2a/state")
-async def api_a2a_state(request: Request):
+async def api_a2a_state(request: Request, summary_only: bool = False):
     assert a2a_mgr is not None
-    state = await asyncio.to_thread(a2a_mgr.get_state)
+    state = await asyncio.to_thread(a2a_mgr.get_state, summary_only=summary_only)
     return _etag_json_response(request, state)
 
 
