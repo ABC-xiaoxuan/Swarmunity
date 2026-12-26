@@ -278,6 +278,10 @@ export default function App() {
     try {
       document.querySelectorAll("link[rel='icon'], link[rel='apple-touch-icon']").forEach((el) => {
         el.setAttribute("href", brand.avatar);
+        if (el.rel === "icon") {
+          if (/\.svg(?:$|[?#])/i.test(brand.avatar)) el.setAttribute("type", "image/svg+xml");
+          else el.removeAttribute("type");
+        }
       });
     } catch (_) {}
     try {
