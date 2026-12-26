@@ -607,3 +607,54 @@ def test_a2a_anti_bulk_payload_abuse_and_burst_rate_limit(tmp_path: Path, monkey
     r5 = client.post("/relay/a2a/send", headers=hdrs, json=env5)
     assert r5.status_code == 429
     assert r5.json()["code"] == "rate_limited"
+
+
+def test_a2a_manual_contact_add_and_delete(tmp_path: Path):
+    store_file = tmp_path / "a2a_mail.json"
+    mgr = a2a.A2AManager(
+        store_path=store_file,
+        relay_cfg_fn=lambda: {"relay_url": "https://relay.test", "node_id": "selfnode", "secret": "sec"},
+        enable_bg_sync=False,
+    )
+
+    # Cannot add empty, whitespace, or self
+    with pytest.raises(ValueError):
+        mgr.add_contact("   ")
+    with pytest.raises(ValueError):
+        mgr.add_contact("bad name")
+    with pytest.raises(ValueError):
+        mgr.add_contact("selfnode")
+
+    # Add manual contact with alias, note, and default manual mode
+    created = mgr.add_contact("alice@relay.test", alias="爱丽丝", note="前端搭档")
+    assert created["contact_key"] == "alice"
+    assert created["node_id"] == "alice"
+    assert created["address"] == "alice@relay.test"
+    assert created["alias"] == "爱丽丝"
+    assert created["note"] == "前端搭档"
+    assert created["received_count"] == 0
+    assert created["added_manually"] is True
+    assert created["reply_mode"] == "manual"
+
+    # Duplicate rejected
+    with pytest.raises(ValueError):
+        mgr.add_contact("alice")
+
+    # Reload from disk preserves received_count == 0 and added_manually == True
+    mgr2 = a2a.A2AManager(
+        store_path=store_file,
+        relay_cfg_fn=lambda: {"relay_url": "https://relay.test", "node_id": "selfnode", "secret": "sec"},
+        enable_bg_sync=False,
+    )
+    st = mgr2.get_state()
+    assert len(st["contacts"]) == 1
+    assert st["contacts"][0]["received_count"] == 0
+    assert st["contacts"][0]["added_manually"] is True
+    assert st["contacts"][0]["alias"] == "爱丽丝"
+
+    # Delete removes contact cleanly
+    removed = mgr2.delete_contact("alice")
+    assert removed["contact_key"] == "alice"
+    assert mgr2.get_state()["contacts"] == []
+    with pytest.raises(KeyError):
+        mgr2.delete_contact("alice")

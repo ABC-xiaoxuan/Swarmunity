@@ -228,6 +228,14 @@ class A2AHandoffReq(BaseModel):
     instruction: str = Field(default="", max_length=2000)
 
 
+class A2AContactCreateReq(BaseModel):
+    address: str
+    alias: str = ""
+    note: str = ""
+    reply_mode: str = "manual"
+    allow_rule: str = ""
+
+
 class A2AContactPatchReq(BaseModel):
     reply_mode: str | None = None
     allow_rule: str | None = None
@@ -2695,6 +2703,23 @@ async def api_a2a_draft(body: A2ADraftReq):
         raise HTTPException(status_code=500, detail=f"生成草稿失败：{exc}") from exc
 
 
+@app.post("/api/a2a/contacts")
+async def api_a2a_create_contact(body: A2AContactCreateReq):
+    assert a2a_mgr is not None
+    try:
+        c = await asyncio.to_thread(
+            a2a_mgr.add_contact,
+            body.address,
+            alias=body.alias,
+            note=body.note,
+            reply_mode=body.reply_mode,
+            allow_rule=body.allow_rule,
+        )
+        return {"ok": True, "contact": c}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.patch("/api/a2a/contacts/{contact_key}")
 async def api_a2a_patch_contact(contact_key: str, body: A2AContactPatchReq):
     assert a2a_mgr is not None
@@ -2712,6 +2737,16 @@ async def api_a2a_patch_contact(contact_key: str, body: A2AContactPatchReq):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/a2a/contacts/{contact_key}")
+async def api_a2a_delete_contact(contact_key: str):
+    assert a2a_mgr is not None
+    try:
+        removed = await asyncio.to_thread(a2a_mgr.delete_contact, contact_key)
+        return {"ok": True, "deleted": removed}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.get("/api/a2a/threads/{thread_id}")

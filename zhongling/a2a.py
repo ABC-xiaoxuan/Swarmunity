@@ -180,7 +180,8 @@ class A2AManager:
                                 "reply_mode": mode,
                                 "first_seen_at": str(v.get("first_seen_at") or ""),
                                 "last_seen_at": str(v.get("last_seen_at") or ""),
-                                "received_count": int(v.get("received_count") or 1),
+                                "received_count": int(v["received_count"]) if v.get("received_count") is not None else 0,
+                                "added_manually": bool(v.get("added_manually", False)),
                                 "allow_rule": str(v.get("allow_rule") or ""),
                                 "note": str(v.get("note") or ""),
                             }
@@ -1515,6 +1516,65 @@ class A2AManager:
 
     # --- Contact Policy & Read State ---
 
+    def add_contact(
+        self,
+        address: str,
+        *,
+        alias: str = "",
+        note: str = "",
+        reply_mode: str = "manual",
+        allow_rule: str = "",
+    ) -> dict[str, Any]:
+        clean_addr = str(address or "").strip()
+        if not clean_addr or any(ch.isspace() for ch in clean_addr):
+            raise ValueError("请输入有效的用户名或地址（不能包含空格）")
+        if len(clean_addr) > 128:
+            raise ValueError("用户名或地址过长（最多 128 字符）")
+        node_id = normalize_node_id(clean_addr)
+        if not node_id or "/" in node_id or "\\" in node_id or len(node_id) > 64:
+            raise ValueError("用户名格式无效")
+        rm = str(reply_mode or "manual").strip().lower()
+        if rm not in VALID_CONTACT_MODES:
+            raise ValueError(f"无效的回复模式：{rm}（允许：{', '.join(VALID_CONTACT_MODES)}）")
+
+        _, self_node, _ = self._get_relay_conn()
+        if self_node and node_id.lower() == normalize_node_id(self_node).lower() and "@" not in clean_addr:
+            raise ValueError("不能添加自己为联系人")
+
+        ck = node_id.lower()
+        now_iso = utc_now_iso()
+        with self._lock:
+            if ck in self._contacts:
+                raise ValueError(f"联系人「{node_id}」已在通讯录中")
+            contact = {
+                "contact_key": ck,
+                "node_id": node_id,
+                "address": clean_addr,
+                "assistant_name": "",
+                "alias": str(alias or "").strip()[:48],
+                "reply_mode": rm,
+                "first_seen_at": now_iso,
+                "last_seen_at": "",
+                "received_count": 0,
+                "added_manually": True,
+                "allow_rule": str(allow_rule or "").strip()[:1000],
+                "note": str(note or "").strip()[:200],
+            }
+            self._contacts[ck] = contact
+            self._save_disk_locked()
+            return dict(contact)
+
+    def delete_contact(self, contact_key: str) -> dict[str, Any]:
+        ck = normalize_node_id(contact_key).lower()
+        if not ck:
+            raise KeyError("缺少联系人标识")
+        with self._lock:
+            removed = self._contacts.pop(ck, None)
+            if removed is None:
+                raise KeyError(f"未找到联系人「{contact_key}」")
+            self._save_disk_locked()
+            return dict(removed)
+
     def set_contact(
         self,
         contact_key: str,
@@ -1638,7 +1698,7 @@ class A2AManager:
         with self._lock:
             contacts = sorted(
                 (dict(c) for c in self._contacts.values()),
-                key=lambda c: str(c.get("last_seen_at") or ""),
+                key=lambda c: str(c.get("last_seen_at") or c.get("first_seen_at") or ""),
                 reverse=True,
             )
             threads_map: dict[str, dict[str, Any]] = {}

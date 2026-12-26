@@ -147,9 +147,19 @@ export function A2AMailModal({
   const [selectedThreadId, setSelectedThreadId] = useState("");
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [peers, setPeers] = useState([]);
-  const [peersLoading, setPeersLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
+
+  // Formal contacts book state
+  const [contactSearch, setContactSearch] = useState("");
+  const [addingContact, setAddingContact] = useState(false);
+  const [newContactAddr, setNewContactAddr] = useState("");
+  const [newContactAlias, setNewContactAlias] = useState("");
+  const [newContactNote, setNewContactNote] = useState("");
+  const [newContactMode, setNewContactMode] = useState("manual");
+  const [savingNewContact, setSavingNewContact] = useState(false);
+  const [expandedContactKey, setExpandedContactKey] = useState("");
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState("");
+  const [noteDrafts, setNoteDrafts] = useState({});
 
   // Instruction-driven compose state
   const [newTo, setNewTo] = useState("");
@@ -193,21 +203,19 @@ export function A2AMailModal({
   const contacts = a2aState?.contacts || [];
   const activityLog = a2aState?.activity_log || [];
 
-  const contactAliasMap = useMemo(() => {
-    const map = new Map();
-    for (const c of contacts) {
-      if (c?.contact_key && c?.alias) map.set(String(c.contact_key).toLowerCase(), String(c.alias).trim());
-    }
-    return map;
-  }, [contacts]);
+  const selectableContacts = useMemo(
+    () => contacts.filter((c) => c && c.reply_mode !== "blocked"),
+    [contacts]
+  );
 
-  const peerOnlineMap = useMemo(() => {
-    const map = new Map();
-    for (const p of peers) {
-      if (p?.node_id) map.set(String(p.node_id).toLowerCase(), Boolean(p.online));
-    }
-    return map;
-  }, [peers]);
+  const filteredContacts = useMemo(() => {
+    const q = contactSearch.trim().toLowerCase();
+    if (!q) return contacts;
+    return contacts.filter((c) => {
+      const hay = `${c.alias || ""} ${c.node_id || ""} ${c.address || ""} ${c.assistant_name || ""} ${c.note || ""}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [contacts, contactSearch]);
 
   const filteredThreads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -242,12 +250,10 @@ export function A2AMailModal({
     }
     if (justOpened) {
       setSearchQuery("");
+      setContactSearch("");
+      setAddingContact(false);
+      setConfirmDeleteKey("");
       onRefreshA2A?.();
-      setPeersLoading(true);
-      api("/api/a2a/peers")
-        .then((d) => setPeers(d.peers || []))
-        .catch(() => setPeers([]))
-        .finally(() => setPeersLoading(false));
     }
   }, [open, initialThreadId, isCompact, onRefreshA2A]);
 
@@ -308,8 +314,6 @@ export function A2AMailModal({
     try {
       const res = await api("/api/a2a/sync", { method: "POST" });
       await onRefreshA2A?.();
-      const pr = await api("/api/a2a/peers").catch(() => ({ peers: [] }));
-      setPeers(pr.peers || []);
       toast?.(
         res.pulled > 0
           ? tr(`✉️ 已拉取 ${res.pulled} 封新邮件`, `✉️ Pulled ${res.pulled} new message(s)`)
@@ -419,7 +423,7 @@ export function A2AMailModal({
     e?.preventDefault?.();
     if (sendingRef.current) return;
     if (!newTo.trim()) {
-      toast?.(tr("请填写或选择收件人节点 ID", "Please enter or select a recipient node ID"), "warn");
+      toast?.(tr("请输入对方用户名或从联系人中选择", "Please enter a username or pick from contacts"), "warn");
       return;
     }
     if (!newInstruction.trim()) {
@@ -551,6 +555,87 @@ export function A2AMailModal({
     }
   };
 
+  const handleAddContact = async (e) => {
+    e?.preventDefault?.();
+    const addr = newContactAddr.trim();
+    if (!addr) {
+      toast?.(tr("请输入对方的用户名或地址", "Please enter a username or address"), "warn");
+      return;
+    }
+    setSavingNewContact(true);
+    try {
+      await api("/api/a2a/contacts", {
+        method: "POST",
+        body: JSON.stringify({
+          address: addr,
+          alias: newContactAlias.trim(),
+          note: newContactNote.trim(),
+          reply_mode: newContactMode,
+        }),
+      });
+      setNewContactAddr("");
+      setNewContactAlias("");
+      setNewContactNote("");
+      setNewContactMode("manual");
+      setAddingContact(false);
+      await onRefreshA2A?.();
+      toast?.(tr(`👤 已将「${addr}」加入联系人`, `👤 Added "${addr}" to contacts`));
+    } catch (err) {
+      toast?.(tr(`添加联系人失败：${err.message}`, `Failed to add contact: ${err.message}`), "error");
+    } finally {
+      setSavingNewContact(false);
+    }
+  };
+
+  const handleQuickAddFromThread = async (peerAddr) => {
+    const addr = String(peerAddr || "").trim();
+    if (!addr) return;
+    setUpdatingContact(addr);
+    try {
+      await api("/api/a2a/contacts", {
+        method: "POST",
+        body: JSON.stringify({ address: addr }),
+      });
+      await onRefreshA2A?.();
+      toast?.(tr(`👤 已将「${addr}」加入联系人`, `👤 Added "${addr}" to contacts`));
+    } catch (err) {
+      toast?.(tr(`添加联系人失败：${err.message}`, `Failed to add contact: ${err.message}`), "error");
+    } finally {
+      setUpdatingContact("");
+    }
+  };
+
+  const handleDeleteContact = async (contactKey, displayName) => {
+    setUpdatingContact(contactKey);
+    try {
+      await api(`/api/a2a/contacts/${encodeURIComponent(contactKey)}`, { method: "DELETE" });
+      setConfirmDeleteKey("");
+      if (expandedContactKey === contactKey) setExpandedContactKey("");
+      await onRefreshA2A?.();
+      toast?.(tr(`🗑️ 已删除联系人「${displayName || contactKey}」`, `🗑️ Removed contact "${displayName || contactKey}"`));
+    } catch (err) {
+      toast?.(tr(`删除失败：${err.message}`, `Delete failed: ${err.message}`), "error");
+    } finally {
+      setUpdatingContact("");
+    }
+  };
+
+  const handleSaveNote = async (contactKey, noteText) => {
+    setUpdatingContact(contactKey);
+    try {
+      await api(`/api/a2a/contacts/${encodeURIComponent(contactKey)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ note: String(noteText || "").trim() }),
+      });
+      await onRefreshA2A?.();
+      toast?.(tr(`📝 已保存 ${contactKey} 的备注`, `📝 Saved note for ${contactKey}`));
+    } catch (err) {
+      toast?.(tr(`保存备注失败：${err.message}`, `Failed to save note: ${err.message}`), "error");
+    } finally {
+      setUpdatingContact("");
+    }
+  };
+
   const handleSaveAlias = async (contactKey, aliasText) => {
     setUpdatingContact(contactKey);
     const clean = String(aliasText || "").trim();
@@ -622,7 +707,6 @@ export function A2AMailModal({
         ) : (
           filteredThreads.map((t) => {
             const active = !isCompact && activeThread?.thread_id === t.thread_id;
-            const online = peerOnlineMap.get(String(t.peer_key || "").toLowerCase());
             return (
               <button
                 key={t.thread_id}
@@ -633,12 +717,6 @@ export function A2AMailModal({
                 <div className="a2a-thread-title">{t.last_preview || tr("（无摘要）", "(No summary)")}</div>
                 <div className="a2a-thread-meta">
                   <span className="a2a-thread-peer-sub">
-                    {online !== undefined && (
-                      <span
-                        className={`a2a-online-dot ${online ? "is-online" : ""}`}
-                        title={online ? tr("对方在线", "Peer online") : tr("对方离线", "Peer offline")}
-                      />
-                    )}
                     <span className="a2a-thread-peer-name" title={t.peer_address || t.peer_key}>
                       {t.peer_alias || t.peer_key}
                     </span>
@@ -665,7 +743,6 @@ export function A2AMailModal({
     if (!activeThread) return null;
     const peerShort = shortPeerName(activeThread.peer_address || activeThread.peer_key);
     const peerName = String(activeThread.peer_alias || "").trim() || peerShort;
-    const peerOnline = peerOnlineMap.get(String(activeThread.peer_key || "").toLowerCase());
     return (
       <div className="a2a-detail-pane">
         <div className="a2a-detail-head">
@@ -678,12 +755,6 @@ export function A2AMailModal({
               >
                 {tr("← 返回", "← Back")}
               </button>
-            )}
-            {peerOnline !== undefined && (
-              <span
-                className={`a2a-online-dot ${peerOnline ? "is-online" : ""}`}
-                title={peerOnline ? tr("对方在线", "Peer online") : tr("对方离线", "Peer offline")}
-              />
             )}
             {editingHeaderAlias && activeThread.contact ? (
               <form
@@ -781,7 +852,14 @@ export function A2AMailModal({
               </select>
             </label>
           ) : (
-            <span className="a2a-sub-hint">{tr("收到回信后可配自动回复", "Auto-reply available once peer replies")}</span>
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              disabled={updatingContact === (activeThread.peer_address || activeThread.peer_key)}
+              onClick={() => handleQuickAddFromThread(activeThread.peer_address || activeThread.peer_key)}
+            >
+              {tr("+ 加为联系人", "+ Add Contact")}
+            </button>
           )}
         </div>
 
@@ -1113,42 +1191,64 @@ export function A2AMailModal({
                 )}
               </div>
               <div>
-                <label className="field-label">{tr("目标节点", "Recipient Node")}</label>
+                <label className="field-label">{tr("收件人用户名", "Recipient Username")}</label>
                 <div className="a2a-compose-to-row">
                   <input
                     type="text"
                     value={newTo}
                     onChange={(e) => setNewTo(e.target.value)}
-                    placeholder={tr("目标节点 ID（如 mike）", "Target node_id (e.g., mike)")}
+                    placeholder={tr("输入对方用户名（如 alice）", "Enter username (e.g., alice)")}
                   />
                   <select value={newKind} onChange={(e) => setNewKind(e.target.value)}>
                     <option value="request">{tr("请求", "Request")}</option>
                     <option value="notify">{tr("通知", "Notify")}</option>
                   </select>
                 </div>
-                {peersLoading ? (
+                <div className="a2a-sub-hint" style={{ marginTop: 6 }}>
+                  {tr(
+                    "发送时会在当前中继上按该名称查找对应用户投递（跨中继可填写 用户名@中继域名）。",
+                    "The relay will look up and deliver to this username on send (use user@relay for cross-relay)."
+                  )}
+                </div>
+                {selectableContacts.length > 0 ? (
+                  <div className="a2a-compose-contacts-box">
+                    <span className="a2a-compose-contacts-label">{tr("从已有联系人选择：", "Pick from contacts:")}</span>
+                    <div className="a2a-peer-chips">
+                      {selectableContacts.map((c) => {
+                        const targetAddr = c.address || c.node_id;
+                        const selected =
+                          newTo.trim().toLowerCase() === targetAddr.toLowerCase() ||
+                          newTo.trim().toLowerCase() === String(c.node_id || "").toLowerCase();
+                        return (
+                          <button
+                            key={c.contact_key}
+                            type="button"
+                            className={`btn btn-xs ${selected ? "btn-primary" : "btn-ghost"}`}
+                            onClick={() => setNewTo(targetAddr)}
+                            title={targetAddr}
+                          >
+                            {c.alias ? `${c.alias} (${c.node_id})` : c.node_id}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : (
                   <div className="a2a-sub-hint" style={{ marginTop: 6 }}>
-                    {tr("正在查询同中继节点…", "Checking nodes on the same relay…")}
+                    {tr("暂无联系人，可先直接输入用户名发信，或", "No contacts yet — enter a username directly, or ")}{" "}
+                    <button
+                      type="button"
+                      className="a2a-inline-link"
+                      onClick={() => {
+                        setTab("contacts");
+                        setAddingContact(true);
+                      }}
+                    >
+                      {tr("去联系人列表添加", "add one in Contacts")}
+                    </button>
+                    {tr("。", ".")}
                   </div>
-                ) : peers.length > 0 ? (
-                  <div className="a2a-peer-chips">
-                    {peers.map((p) => {
-                      const palias = contactAliasMap.get(String(p.node_id || "").toLowerCase());
-                      return (
-                        <button
-                          key={p.node_id}
-                          type="button"
-                          className={`btn btn-xs ${newTo === p.node_id ? "btn-primary" : "btn-ghost"}`}
-                          onClick={() => setNewTo(p.node_id)}
-                          title={p.address || p.node_id}
-                        >
-                          <span className={`a2a-online-dot ${p.online ? "is-online" : ""}`} />
-                          {palias ? `${palias} (${p.node_id})` : p.node_id}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : null}
+                )}
               </div>
 
               <div>
@@ -1235,126 +1335,327 @@ export function A2AMailModal({
 
           {tab === "contacts" && (
             <div className="a2a-list-stack">
+              <div className="a2a-contacts-toolbar">
+                <input
+                  type="search"
+                  className="a2a-search-input a2a-contacts-search"
+                  value={contactSearch}
+                  onChange={(e) => setContactSearch(e.target.value)}
+                  placeholder={tr("搜索用户名、别名或备注…", "Search username, alias or note…")}
+                />
+                <button
+                  type="button"
+                  className={`btn btn-xs ${addingContact ? "btn-ghost" : "btn-primary"}`}
+                  onClick={() => setAddingContact((v) => !v)}
+                >
+                  {addingContact ? tr("收起表单", "Cancel") : tr("+ 添加联系人", "+ Add Contact")}
+                </button>
+              </div>
+
+              {addingContact && (
+                <form className="a2a-add-contact-card" onSubmit={handleAddContact}>
+                  <div className="a2a-add-contact-title">{tr("添加新联系人", "Add New Contact")}</div>
+                  <div className="a2a-add-contact-grid">
+                    <div>
+                      <label className="field-label">{tr("用户名 / 地址 *", "Username / Address *")}</label>
+                      <input
+                        type="text"
+                        autoFocus
+                        value={newContactAddr}
+                        onChange={(e) => setNewContactAddr(e.target.value)}
+                        placeholder={tr("如 alice 或 alice@relay", "e.g., alice or alice@relay")}
+                      />
+                    </div>
+                    <div>
+                      <label className="field-label">{tr("本地别名", "Local Alias")}</label>
+                      <input
+                        type="text"
+                        maxLength={48}
+                        value={newContactAlias}
+                        onChange={(e) => setNewContactAlias(e.target.value)}
+                        placeholder={tr("仅本机展示（可选）", "Local display name (optional)")}
+                      />
+                    </div>
+                    <div>
+                      <label className="field-label">{tr("备注", "Note")}</label>
+                      <input
+                        type="text"
+                        maxLength={200}
+                        value={newContactNote}
+                        onChange={(e) => setNewContactNote(e.target.value)}
+                        placeholder={tr("协作方向或说明（可选）", "Role or context (optional)")}
+                      />
+                    </div>
+                    <div>
+                      <label className="field-label">{tr("默认策略", "Default Policy")}</label>
+                      <select value={newContactMode} onChange={(e) => setNewContactMode(e.target.value)}>
+                        <option value="manual">{tr("先审后发（默认）", "Review First (Default)")}</option>
+                        <option value="auto_readonly">{tr("允许自动回复", "Allow Auto-Reply")}</option>
+                        <option value="blocked">{tr("拉黑拒收", "Blocked")}</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="a2a-add-contact-foot">
+                    <span className="a2a-sub-hint">
+                      {tr("发信时将在中继上按该用户名查找并投递。", "Delivery looks up this username on the relay.")}
+                    </span>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        onClick={() => setAddingContact(false)}
+                      >
+                        {tr("取消", "Cancel")}
+                      </button>
+                      <button
+                        type="submit"
+                        className="btn btn-xs btn-primary"
+                        disabled={savingNewContact || !newContactAddr.trim()}
+                      >
+                        {savingNewContact ? tr("添加中…", "Adding…") : tr("保存联系人", "Save Contact")}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              )}
+
               <div className="a2a-sub-hint">
                 {tr(
-                  "仅收到过对方来信的节点才会成为联系人，默认均为「先审后发」。切为「允许自动回复」后，助理仅在满足下方放行标准时自动代回（绝不改本地文件或执行命令），不满足则静默拦截转你处理。",
-                  "Only nodes you have received mail from appear as contacts, defaulting to \"Review First\". When set to \"Allow Auto-Reply\", the assistant only auto-replies if the allow-rule below is met (never modifying local files or running commands); otherwise it holds the message for you."
+                  "联系人可用于发信快速选择及独立配置自动回复策略（默认「先审后发」；开启「允许自动回复」后仅满足放行标准时自动代回，不满足则转你确认）。",
+                  "Contacts can be picked quickly when composing and hold per-contact reply policies (default \"Review First\"; \"Allow Auto-Reply\" only replies automatically when the allow-rule matches)."
                 )}
               </div>
-              {contacts.length === 0 ? (
+
+              {filteredContacts.length === 0 ? (
                 <div className="a2a-empty-box">
-                  {tr("还没有收到过其他节点的来信。", "No messages received from other nodes yet.")}
+                  <div className="a2a-empty-text">
+                    {contacts.length === 0
+                      ? tr("通讯录还是空的。点击上方「+ 添加联系人」主动添加，或收到对方来信时自动收录。", "Your contacts book is empty. Click \"+ Add Contact\" above, or contacts will be added automatically when you receive mail.")
+                      : tr("没有匹配的联系人。", "No contacts match your search.")}
+                  </div>
+                  {contacts.length === 0 && !addingContact && (
+                    <button type="button" className="btn btn-sm btn-primary" onClick={() => setAddingContact(true)}>
+                      {tr("+ 添加第一个联系人", "+ Add First Contact")}
+                    </button>
+                  )}
                 </div>
               ) : (
-                contacts.map((c) => {
-                  const ck = c.contact_key;
-                  const currentRule = Object.prototype.hasOwnProperty.call(ruleDrafts, ck)
-                    ? ruleDrafts[ck]
-                    : c.allow_rule || "";
-                  const dirty = currentRule.trim() !== String(c.allow_rule || "").trim();
-                  const currentAlias = Object.prototype.hasOwnProperty.call(aliasDrafts, ck)
-                    ? aliasDrafts[ck]
-                    : c.alias || "";
-                  const aliasDirty = currentAlias.trim() !== String(c.alias || "").trim();
-                  return (
-                    <div key={ck} className="a2a-contact-card">
-                      <div className="a2a-contact-head">
-                        <div style={{ minWidth: 0 }}>
-                          <div className="a2a-contact-name">
-                            {c.alias ? (
-                              <>
-                                {c.alias} <span className="a2a-sub-hint mono">({c.address || c.node_id})</span>
-                              </>
-                            ) : (
-                              c.address || c.node_id
-                            )}
-                          </div>
-                          <div className="a2a-sub-hint">
-                            {c.assistant_name ? tr(`助理：${c.assistant_name} · `, `Assistant: ${c.assistant_name} · `) : ""}
-                            {tr(`收信 ${c.received_count || 1} 封`, `${c.received_count || 1} received`)} ·{" "}
-                            {c.last_seen_at ? fmtRelative(c.last_seen_at) : "—"}
-                          </div>
-                        </div>
-                        <select
-                          value={c.reply_mode}
-                          disabled={updatingContact === ck}
-                          onChange={(e) => handleChangeContactMode(ck, e.target.value)}
-                        >
-                          <option value="manual">{tr("先审后发", "Review First")}</option>
-                          <option value="auto_readonly">{tr("允许自动回复", "Allow Auto-Reply")}</option>
-                          <option value="blocked">{tr("拉黑拒收", "Blocked")}</option>
-                        </select>
-                      </div>
+                <div className="a2a-contacts-directory">
+                  {filteredContacts.map((c) => {
+                    const ck = c.contact_key;
+                    const displayName = c.alias || c.node_id || c.address;
+                    const initial = (displayName || "?").trim().slice(0, 1).toUpperCase();
+                    const isExpanded = expandedContactKey === ck;
+                    const isConfirmDel = confirmDeleteKey === ck;
+                    const modeEntry = MODE_LABELS[c.reply_mode] || MODE_LABELS.manual;
+                    const currentRule = Object.prototype.hasOwnProperty.call(ruleDrafts, ck)
+                      ? ruleDrafts[ck]
+                      : c.allow_rule || "";
+                    const ruleDirty = currentRule.trim() !== String(c.allow_rule || "").trim();
+                    const currentAlias = Object.prototype.hasOwnProperty.call(aliasDrafts, ck)
+                      ? aliasDrafts[ck]
+                      : c.alias || "";
+                    const aliasDirty = currentAlias.trim() !== String(c.alias || "").trim();
+                    const currentNote = Object.prototype.hasOwnProperty.call(noteDrafts, ck)
+                      ? noteDrafts[ck]
+                      : c.note || "";
+                    const noteDirty = currentNote.trim() !== String(c.note || "").trim();
 
-                      <div className="a2a-alias-row">
-                        <span className="a2a-sub-hint" style={{ flexShrink: 0 }}>
-                          {tr("🏷️ 本地别名", "🏷️ Local Alias")}
-                        </span>
-                        <input
-                          type="text"
-                          maxLength={48}
-                          value={currentAlias}
-                          onChange={(e) => setAliasDrafts((prev) => ({ ...prev, [ck]: e.target.value }))}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" && aliasDirty) {
-                              e.preventDefault();
-                              handleSaveAlias(ck, currentAlias);
-                            }
-                          }}
-                          placeholder={tr(`本地备注名（默认 ${c.node_id}）`, `Local alias (default: ${c.node_id})`)}
-                        />
-                        <button
-                          type="button"
-                          className={`btn btn-xs ${aliasDirty ? "btn-primary" : "btn-ghost"}`}
-                          disabled={updatingContact === ck || !aliasDirty}
-                          onClick={() => handleSaveAlias(ck, currentAlias)}
-                        >
-                          {aliasDirty ? tr("保存", "Save") : "✓"}
-                        </button>
-                      </div>
+                    return (
+                      <div key={ck} className={`a2a-contact-card ${isExpanded ? "is-expanded" : ""}`}>
+                        <div className="a2a-contact-row">
+                          <div className={`a2a-contact-avatar mode-${c.reply_mode || "manual"}`}>{initial}</div>
+                          <div className="a2a-contact-main">
+                            <div className="a2a-contact-title-line">
+                              <span className="a2a-contact-name">{displayName}</span>
+                              {c.alias && <span className="tag-chip mono">{c.address || c.node_id}</span>}
+                              <span className={`a2a-mode-pill mode-${c.reply_mode || "manual"}`}>
+                                {tr(modeEntry.zh, modeEntry.en)}
+                              </span>
+                            </div>
+                            <div className="a2a-contact-sub-line">
+                              {!c.alias && c.address && c.address !== c.node_id ? (
+                                <span className="mono">{c.address}</span>
+                              ) : null}
+                              {c.assistant_name ? (
+                                <span>{tr(`助理：${c.assistant_name}`, `Assistant: ${c.assistant_name}`)}</span>
+                              ) : null}
+                              <span>
+                                {(c.received_count || 0) > 0
+                                  ? tr(`收信 ${c.received_count} 封`, `${c.received_count} received`)
+                                  : tr("手动添加", "Added manually")}
+                              </span>
+                              {c.last_seen_at ? <span>{fmtRelative(c.last_seen_at)}</span> : null}
+                            </div>
+                            {c.note && !isExpanded ? <div className="a2a-contact-note-preview">📝 {c.note}</div> : null}
+                          </div>
 
-                      {c.reply_mode !== "blocked" && (
-                        <div className="a2a-rule-box">
-                          <div className="a2a-rule-head">
-                            <span>{tr("🛡️ 放行标准", "🛡️ Auto-Reply Rule")}</span>
-                            <div className="a2a-preset-row">
-                              {ALLOW_RULE_PRESETS.map((pr) => (
+                          <div className="a2a-contact-actions">
+                            {isConfirmDel ? (
+                              <div className="a2a-confirm-del">
+                                <span className="a2a-sub-hint">{tr("确认删除？", "Delete?")}</span>
                                 <button
-                                  key={pr.key}
+                                  type="button"
+                                  className="btn btn-xs btn-danger"
+                                  disabled={updatingContact === ck}
+                                  onClick={() => handleDeleteContact(ck, displayName)}
+                                >
+                                  {tr("删除", "Confirm")}
+                                </button>
+                                <button
                                   type="button"
                                   className="btn btn-xs btn-ghost"
-                                  onClick={() => setRuleDrafts((prev) => ({ ...prev, [ck]: tr(pr.textZh, pr.textEn) }))}
+                                  onClick={() => setConfirmDeleteKey("")}
                                 >
-                                  + {tr(pr.labelZh, pr.labelEn)}
+                                  {tr("取消", "Cancel")}
                                 </button>
-                              ))}
-                            </div>
-                          </div>
-                          <textarea
-                            rows={2}
-                            value={currentRule}
-                            onChange={(e) => setRuleDrafts((prev) => ({ ...prev, [ck]: e.target.value }))}
-                            placeholder={tr("留空用默认规则（仅放行问候与确认）", "Blank = default (greetings & acks only)")}
-                          />
-                          <div className="a2a-handoff-acts">
-                            <button
-                              type="button"
-                              className={`btn btn-xs ${dirty ? "btn-primary" : "btn-ghost"}`}
-                              disabled={updatingContact === ck || !dirty}
-                              onClick={() => handleSaveAllowRule(ck, currentRule)}
-                            >
-                              {updatingContact === ck
-                                ? tr("保存中…", "Saving…")
-                                : dirty
-                                ? tr("保存标准", "Save Rule")
-                                : tr("✓ 已保存", "✓ Saved")}
-                            </button>
+                              </div>
+                            ) : (
+                              <>
+                                {c.reply_mode !== "blocked" && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-xs btn-primary"
+                                    onClick={() => {
+                                      setNewTo(c.address || c.node_id);
+                                      setTab("compose");
+                                    }}
+                                  >
+                                    {tr("✉️ 发信", "✉️ Mail")}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className={`btn btn-xs ${isExpanded ? "btn-accent" : "btn-ghost"}`}
+                                  onClick={() => setExpandedContactKey(isExpanded ? "" : ck)}
+                                >
+                                  {isExpanded ? tr("收起", "Done") : tr("⚙️ 设置", "⚙️ Edit")}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-xs btn-ghost a2a-del-btn"
+                                  title={tr("从通讯录移除（保留历史信件）", "Remove from contacts (keeps mail history)")}
+                                  onClick={() => setConfirmDeleteKey(ck)}
+                                >
+                                  🗑️
+                                </button>
+                              </>
+                            )}
                           </div>
                         </div>
-                      )}
-                    </div>
-                  );
-                })
+
+                        {isExpanded && (
+                          <div className="a2a-contact-drawer">
+                            <div className="a2a-contact-edit-grid">
+                              <div className="a2a-alias-row">
+                                <span className="a2a-edit-label">{tr("策略", "Policy")}</span>
+                                <select
+                                  value={c.reply_mode}
+                                  disabled={updatingContact === ck}
+                                  onChange={(e) => handleChangeContactMode(ck, e.target.value)}
+                                >
+                                  <option value="manual">{tr("先审后发", "Review First")}</option>
+                                  <option value="auto_readonly">{tr("允许自动回复", "Allow Auto-Reply")}</option>
+                                  <option value="blocked">{tr("拉黑拒收", "Blocked")}</option>
+                                </select>
+                              </div>
+
+                              <div className="a2a-alias-row">
+                                <span className="a2a-edit-label">{tr("别名", "Alias")}</span>
+                                <input
+                                  type="text"
+                                  maxLength={48}
+                                  value={currentAlias}
+                                  onChange={(e) => setAliasDrafts((prev) => ({ ...prev, [ck]: e.target.value }))}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" && aliasDirty) {
+                                      e.preventDefault();
+                                      handleSaveAlias(ck, currentAlias);
+                                    }
+                                  }}
+                                  placeholder={tr(`本地备注名（默认 ${c.node_id}）`, `Local alias (default: ${c.node_id})`)}
+                                />
+                                <button
+                                  type="button"
+                                  className={`btn btn-xs ${aliasDirty ? "btn-primary" : "btn-ghost"}`}
+                                  disabled={updatingContact === ck || !aliasDirty}
+                                  onClick={() => handleSaveAlias(ck, currentAlias)}
+                                >
+                                  {aliasDirty ? tr("保存", "Save") : "✓"}
+                                </button>
+                              </div>
+
+                              <div className="a2a-alias-row">
+                                <span className="a2a-edit-label">{tr("备注", "Note")}</span>
+                                <input
+                                  type="text"
+                                  maxLength={200}
+                                  value={currentNote}
+                                  onChange={(e) => setNoteDrafts((prev) => ({ ...prev, [ck]: e.target.value }))}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" && noteDirty) {
+                                      e.preventDefault();
+                                      handleSaveNote(ck, currentNote);
+                                    }
+                                  }}
+                                  placeholder={tr("记录协作关系或用途…", "Add context or notes…")}
+                                />
+                                <button
+                                  type="button"
+                                  className={`btn btn-xs ${noteDirty ? "btn-primary" : "btn-ghost"}`}
+                                  disabled={updatingContact === ck || !noteDirty}
+                                  onClick={() => handleSaveNote(ck, currentNote)}
+                                >
+                                  {noteDirty ? tr("保存", "Save") : "✓"}
+                                </button>
+                              </div>
+                            </div>
+
+                            {c.reply_mode !== "blocked" && (
+                              <div className="a2a-rule-box">
+                                <div className="a2a-rule-head">
+                                  <span>{tr("🛡️ 自动回复放行标准", "🛡️ Auto-Reply Allow Rule")}</span>
+                                  <div className="a2a-preset-row">
+                                    {ALLOW_RULE_PRESETS.map((pr) => (
+                                      <button
+                                        key={pr.key}
+                                        type="button"
+                                        className="btn btn-xs btn-ghost"
+                                        onClick={() => setRuleDrafts((prev) => ({ ...prev, [ck]: tr(pr.textZh, pr.textEn) }))}
+                                      >
+                                        + {tr(pr.labelZh, pr.labelEn)}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                                <textarea
+                                  rows={2}
+                                  value={currentRule}
+                                  onChange={(e) => setRuleDrafts((prev) => ({ ...prev, [ck]: e.target.value }))}
+                                  placeholder={tr("留空用默认规则（仅放行问候与确认）", "Blank = default (greetings & acks only)")}
+                                />
+                                <div className="a2a-handoff-acts">
+                                  <button
+                                    type="button"
+                                    className={`btn btn-xs ${ruleDirty ? "btn-primary" : "btn-ghost"}`}
+                                    disabled={updatingContact === ck || !ruleDirty}
+                                    onClick={() => handleSaveAllowRule(ck, currentRule)}
+                                  >
+                                    {updatingContact === ck
+                                      ? tr("保存中…", "Saving…")
+                                      : ruleDirty
+                                      ? tr("保存标准", "Save Rule")
+                                      : tr("✓ 已保存", "✓ Saved")}
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </div>
           )}
