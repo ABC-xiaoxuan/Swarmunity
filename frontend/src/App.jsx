@@ -63,7 +63,13 @@ export default function App() {
     snapshot ? tr("同步最新状态…", "Syncing latest…") : tr("连接中…", "Connecting…")
   );
 
-  const [theme, setTheme] = useState("dark");
+  const [theme, setTheme] = useState(() => {
+    try {
+      const saved = localStorage.getItem("zl_theme");
+      if (saved === "light" || saved === "dark") return saved;
+    } catch (_) {}
+    return "dark";
+  });
   const [undercover, setUndercover] = useState(() => {
     try {
       return localStorage.getItem("zl_undercover") === "1";
@@ -581,6 +587,8 @@ export default function App() {
           if (prefs.theme) {
             setTheme(prefs.theme);
             document.documentElement.setAttribute("data-theme", prefs.theme);
+            const metaTheme = document.querySelector('meta[name="theme-color"]');
+            if (metaTheme) metaTheme.setAttribute("content", prefs.theme === "light" ? "#f5f2eb" : "#0b0e13");
             try { localStorage.setItem("zl_theme", prefs.theme); } catch (_) {}
           }
           if (typeof prefs.agentic_model === "string") setAgenticModel(prefs.agentic_model);
@@ -1976,6 +1984,8 @@ export default function App() {
     const next = theme === "light" ? "dark" : "light";
     setTheme(next);
     document.documentElement.setAttribute("data-theme", next);
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) metaTheme.setAttribute("content", next === "light" ? "#f5f2eb" : "#0b0e13");
     try { localStorage.setItem("zl_theme", next); } catch (_) {}
     api("/api/preferences", { method: "PATCH", body: JSON.stringify({ theme: next }) }).catch(() => {});
   };
