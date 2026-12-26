@@ -83,6 +83,7 @@ export function MobileApp({
   loadingOlderMessages,
   onLoadOlderMessages,
   onSelectWork,
+  onPrefetchWork,
   onCloseWork,
   onSendPrompt,
   onWake,
@@ -1834,6 +1835,7 @@ export function MobileApp({
               <div
                 key={it.work_id}
                 className={`m-inbox-row ${it.source_type !== "manual" && !hibernated && it.needs_attention ? "is-attn" : ""} ${displayState === "running" ? "is-run" : ""}`}
+                onPointerDown={() => onPrefetchWork?.(it.work_id)}
                 onClick={() => {
                   setRecapOpen(false);
                   onSelectWork(it.work_id);

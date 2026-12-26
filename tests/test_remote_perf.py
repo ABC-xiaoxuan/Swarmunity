@@ -6,14 +6,20 @@ import asyncio
 import base64
 import gzip
 import json
+import os
+import time
+from pathlib import Path
+from unittest.mock import patch
 
 from fastapi import FastAPI, Response
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 
 from zhongling.http_compress import SafeGZipMiddleware, is_compressible_content_type
+from zhongling.models import ChatMessage, ManagedRecord
 from zhongling.relay import _NodeTunnel, _RelayState, _forward_http_via_tunnel, relay_state
-from zhongling.ui_server import _slim_snapshot_payload
+from zhongling.swarm import SwarmManager, _WorkerRuntime, _inspect_agy_turn_transcript
+from zhongling.ui_server import _get_cached_agy_transcript_msgs, _slim_snapshot_payload
 
 
 def _make_gzip_test_app() -> FastAPI:
@@ -159,3 +165,132 @@ def test_forward_http_via_tunnel_decompresses_body_gz():
             assert body == sample
         finally:
             relay_state.tunnels.pop("test_gz_node", None)
+
+
+def _write_transcript(brain_dir: Path, sid: str, steps: list[dict], mtime: float) -> Path:
+    tpath = brain_dir / sid / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath.parent.mkdir(parents=True, exist_ok=True)
+    tpath.write_text("\n".join(json.dumps(s, ensure_ascii=False) for s in steps) + "\n", encoding="utf-8")
+    os.utime(tpath, (mtime, mtime))
+    return tpath
+
+
+def test_inspect_agy_turn_transcript_and_watchdog(tmp_path):
+    now_ts = 1_800_000_000.0
+    sid_active = "sid-active-wait"
+    sid_zombie = "sid-zombie-task"
+    sid_pure = "sid-pure-hang"
+
+    # 1) Legitimate current-cycle background task (like Maya render / active schedule timer)
+    _write_transcript(
+        tmp_path,
+        sid_active,
+        [
+            {"step_index": 1, "source": "USER", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-26T06:00:00Z", "content": "render it"},
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "RUNNING", "created_at": "2026-12-26T06:01:00Z", "content": f"Tool is running as a background task with task id: {sid_active}/task-2"},
+            {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-26T06:01:05Z", "tool_calls": [], "content": "Rendering in background..."},
+        ],
+        mtime=now_ts - 120.0,
+    )
+
+    # 2) Forgotten zombie background task from an earlier cycle (exact 修ci task-210 bug!)
+    _write_transcript(
+        tmp_path,
+        sid_zombie,
+        [
+            {"step_index": 1, "source": "USER", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-26T04:00:00Z", "content": "monitor CI"},
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "RUNNING", "created_at": "2020-01-01T00:00:00Z", "content": f"Tool is running as a background task with task id: {sid_zombie}/task-210"},
+            {"step_index": 3, "source": "MODEL", "type": "GENERIC", "status": "RUNNING", "created_at": "2026-12-26T04:49:46Z", "content": f"Tool is running as a background task with task id: {sid_zombie}/task-231"},
+            {"step_index": 4, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": "2026-12-26T05:01:46Z", "content": f"sender={sid_zombie}/task-231 finished"},
+            {"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-26T05:02:11Z", "tool_calls": [], "content": "Final CI report done!"},
+        ],
+        mtime=now_ts - 150.0,
+    )
+
+    # 3) Pure ACP end-of-turn hang (zero unfinished tasks)
+    _write_transcript(
+        tmp_path,
+        sid_pure,
+        [
+            {"step_index": 1, "source": "USER", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-26T06:00:00Z", "content": "hello"},
+            {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-26T06:00:05Z", "tool_calls": [], "content": "All done."},
+        ],
+        mtime=now_ts - 40.0,
+    )
+
+    info_active = _inspect_agy_turn_transcript(sid_active, brain_dir=tmp_path, now_ts=now_ts)
+    assert info_active["last_step_is_final_done"] is True
+    assert info_active["current_cycle_running_tasks"] == [f"{sid_active}/task-2"]
+    assert info_active["stale_unfinished_tasks"] == []
+
+    info_zombie = _inspect_agy_turn_transcript(sid_zombie, brain_dir=tmp_path, now_ts=now_ts)
+    assert info_zombie["last_step_is_final_done"] is True
+    assert info_zombie["current_cycle_running_tasks"] == []
+    assert len(info_zombie["stale_unfinished_tasks"]) == 1
+    assert info_zombie["stale_unfinished_tasks"][0][0] == f"{sid_zombie}/task-210"
+
+    info_pure = _inspect_agy_turn_transcript(sid_pure, brain_dir=tmp_path, now_ts=now_ts)
+    assert info_pure["last_step_is_final_done"] is True
+    assert info_pure["current_cycle_running_tasks"] == []
+    assert info_pure["stale_unfinished_tasks"] == []
+
+    # Verify SwarmManager watchdog cancels ONLY zombie & pure-hang, NEVER active wait!
+    class _DummyStore:
+        def list_managed(self):
+            return []
+
+        def log_journal(self, _msg: str):
+            pass
+
+        def get(self, _sid: str):
+            return None
+
+    mgr = SwarmManager(store=_DummyStore(), engine="agy")  # type: ignore[arg-type]
+    try:
+        mgr._initialized = True
+        cancelled_sids: list[str] = []
+        mgr.is_alive = lambda: True  # type: ignore[method-assign]
+        mgr._rpc_notify = lambda method, params: cancelled_sids.append(params["sessionId"]) if method == "session/cancel" else None  # type: ignore[method-assign]
+
+        now_mono = 5000.0
+        for sid, idle in ((sid_active, 120.0), (sid_zombie, 150.0), (sid_pure, 40.0)):
+            rec = ManagedRecord(work_id=sid, title=sid, cwd=str(tmp_path), source_type="agy")
+            w = _WorkerRuntime(sid, str(tmp_path), rec)
+            w.connected = True
+            w.status = "running"
+            w.status_detail = "正在流式回复中…"
+            w._in_prompt_turn = True
+            w._last_stream_mono = now_mono - idle
+            w.streaming_message = ChatMessage(id="a1", role="assistant", text="Done", streaming=True)
+            mgr._workers[sid] = w
+
+        reconciled = mgr._reconcile_stale_running_workers_once(now_mono=now_mono, now_ts=now_ts, brain_dir=tmp_path)
+        assert set(reconciled) == {sid_zombie, sid_pure}
+        assert set(cancelled_sids) == {sid_zombie, sid_pure}
+        assert mgr._workers[sid_active]._auto_reconciling is False
+        assert "等待后台任务" in mgr._workers[sid_active].status_detail
+        assert mgr._workers[sid_zombie]._auto_reconciling is True
+        assert mgr._workers[sid_pure]._auto_reconciling is True
+    finally:
+        mgr.shutdown()
+
+
+def test_ui_server_agy_transcript_cache_hits_and_invalidates():
+    calls = 0
+
+    def fake_load(work_id: str, limit: int = 200):
+        nonlocal calls
+        calls += 1
+        return [ChatMessage(id=f"m-{calls}", role="assistant", text="hi")]
+
+    with (
+        patch("zhongling.ui_server._transcript_signature", side_effect=[(100, 500), (100, 500), (200, 600)]),
+        patch("zhongling.ui_server.load_messages_from_transcript", side_effect=fake_load),
+    ):
+        r1 = _get_cached_agy_transcript_msgs("cache-test-wid")
+        r2 = _get_cached_agy_transcript_msgs("cache-test-wid")
+        r3 = _get_cached_agy_transcript_msgs("cache-test-wid")
+        assert calls == 2
+        assert r1[0].id == "m-1"
+        assert r2[0].id == "m-1"
+        assert r3[0].id == "m-2"

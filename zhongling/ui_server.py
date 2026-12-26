@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 import webbrowser
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -70,7 +71,7 @@ from .persona import PersonaManager
 from .plugins import PluginBackendASGI, PluginManager
 from .radar import RadarManager
 from .style_memory import StyleMemoryManager
-from .swarm import load_messages_from_transcript, load_opencode_models_cache, probe_opencode_models_cli
+from .swarm import _transcript_signature, load_messages_from_transcript, load_opencode_models_cache, probe_opencode_models_cli
 from .uploads import MAX_UPLOAD_BYTES, InvalidUploadError, resolve_upload_filename, save_general_upload
 try:
     from .updater import NodeUpdater, OTA_FULL_RESTART_CODE
@@ -1137,6 +1138,29 @@ async def ui_open_local_file(body: LocalOpenReq):
         raise HTTPException(status_code=500, detail=f"打开本地文件失败：{exc}") from exc
 
 
+_agy_transcript_cache: OrderedDict[str, tuple[tuple[int, int], list[Any]]] = OrderedDict()
+_agy_transcript_cache_lock = threading.Lock()
+_AGY_TRANSCRIPT_CACHE_MAX = 48
+
+
+def _get_cached_agy_transcript_msgs(work_id: str) -> list[Any]:
+    sig = _transcript_signature(work_id)
+    if sig == (0, 0):
+        return []
+    with _agy_transcript_cache_lock:
+        hit = _agy_transcript_cache.get(work_id)
+        if hit is not None and hit[0] == sig:
+            _agy_transcript_cache.move_to_end(work_id)
+            return hit[1]
+    disk_msgs = load_messages_from_transcript(work_id, limit=200)
+    with _agy_transcript_cache_lock:
+        _agy_transcript_cache[work_id] = (sig, disk_msgs)
+        _agy_transcript_cache.move_to_end(work_id)
+        while len(_agy_transcript_cache) > _AGY_TRANSCRIPT_CACHE_MAX:
+            _agy_transcript_cache.popitem(last=False)
+    return disk_msgs
+
+
 def _enrich_agy_messages_with_progress(work_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Attach true `progress_logs` split & hydrate `<truncated N bytes>` from transcript_full (zero 3722 restart needed)."""
     mem = payload.get("memory") or {}
@@ -1146,7 +1170,7 @@ def _enrich_agy_messages_with_progress(work_id: str, payload: dict[str, Any]) ->
     if not isinstance(msgs, list) or not msgs:
         return payload
 
-    disk_msgs = load_messages_from_transcript(work_id, limit=200)
+    disk_msgs = _get_cached_agy_transcript_msgs(work_id)
     if not disk_msgs:
         return payload
 
@@ -1236,7 +1260,7 @@ def _enrich_agy_messages_with_progress(work_id: str, payload: dict[str, Any]) ->
 
 
 @app.get("/api/managed/{work_id}/messages")
-async def ui_get_managed_messages(work_id: str, limit: int = 0):
+async def ui_get_managed_messages(request: Request, work_id: str, limit: int = 0):
     assert http_client is not None
     eff_limit = max(0, int(limit or 0))
     params = {"limit": eff_limit} if eff_limit > 0 else None
@@ -1266,7 +1290,7 @@ async def ui_get_managed_messages(work_id: str, limit: int = 0):
                 total_messages=int(raw_total) if raw_total is not None else None,
             )
         data["collab"] = collab_mgr.get_session(work_id)
-    return data
+    return _etag_json_response(request, data)
 
 
 @app.post("/api/managed/{work_id}/send")

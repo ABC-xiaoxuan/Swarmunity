@@ -157,6 +157,130 @@ def _transcript_signature(session_id: str) -> tuple[int, int]:
         return (0, 0)
 
 
+_TASK_ID_START_RE = re.compile(r"task id:\s*([A-Za-z0-9_-]+/task-\d+)", re.IGNORECASE)
+_TASK_ID_DONE_RE = re.compile(
+    r"(?:sender=([A-Za-z0-9_-]+/task-\d+)|Task id \"([A-Za-z0-9_-]+/task-\d+)\" finished)",
+    re.IGNORECASE,
+)
+
+
+def _parse_iso_epoch(ts_str: str) -> float:
+    s = str(ts_str or "").strip()
+    if not s:
+        return 0.0
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _inspect_agy_turn_transcript(
+    session_id: str,
+    *,
+    brain_dir: Path | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Inspect the latest user turn in agy's transcript.jsonl to distinguish active waits from stuck turns."""
+    base_dir = brain_dir or AGY_BRAIN_DIR
+    tf = base_dir / session_id / ".system_generated" / "logs" / "transcript.jsonl"
+    empty = {
+        "exists": False,
+        "last_step_is_final_done": False,
+        "transcript_idle_sec": 0.0,
+        "current_cycle_running_tasks": [],
+        "stale_unfinished_tasks": [],
+    }
+    try:
+        st = tf.stat()
+    except OSError:
+        return empty
+
+    now = time.time() if now_ts is None else float(now_ts)
+    idle_sec = max(0.0, now - float(st.st_mtime))
+    try:
+        raw_bytes = tf.read_bytes()
+    except OSError:
+        return empty
+
+    # Read at most the tail 512 KB for speed on giant sessions
+    if len(raw_bytes) > 512 * 1024:
+        raw_bytes = raw_bytes[-512 * 1024 :]
+        nl = raw_bytes.find(b"\n")
+        if nl >= 0:
+            raw_bytes = raw_bytes[nl + 1 :]
+
+    steps: list[dict[str, Any]] = []
+    for line in raw_bytes.decode("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            steps.append(obj)
+
+    if not steps:
+        return {**empty, "exists": True, "transcript_idle_sec": idle_sec}
+
+    # Slice to the current user turn (from the last USER_INPUT onward)
+    last_user_idx = 0
+    for idx, obj in enumerate(steps):
+        if obj.get("type") == "USER_INPUT" or obj.get("source") == "USER":
+            last_user_idx = idx
+    turn_steps = steps[last_user_idx:]
+
+    last_step = turn_steps[-1]
+    last_step_is_final_done = (
+        last_step.get("type") == "PLANNER_RESPONSE"
+        and str(last_step.get("status") or "").upper() == "DONE"
+        and not (last_step.get("tool_calls") or [])
+    )
+
+    last_wakeup_idx = 0
+    started_tasks: dict[str, tuple[int, float]] = {}
+    completed_tasks: set[str] = set()
+    for idx, obj in enumerate(turn_steps):
+        otype = str(obj.get("type") or "")
+        osrc = str(obj.get("source") or "")
+        ostatus = str(obj.get("status") or "").upper()
+        content = str(obj.get("content") or "")
+        if otype in ("SYSTEM_MESSAGE", "USER_INPUT") or osrc in ("SYSTEM", "USER"):
+            last_wakeup_idx = idx
+            if content:
+                for m in _TASK_ID_DONE_RE.finditer(content):
+                    tid = m.group(1) or m.group(2)
+                    if tid:
+                        completed_tasks.add(tid)
+        elif otype == "GENERIC" and ostatus == "RUNNING" and content:
+            m = _TASK_ID_START_RE.search(content)
+            if m:
+                tid = m.group(1)
+                started_tasks[tid] = (idx, _parse_iso_epoch(str(obj.get("created_at") or "")))
+
+    current_cycle: list[str] = []
+    stale_tasks: list[tuple[str, float]] = []
+    for tid, (s_idx, created_ts) in started_tasks.items():
+        if tid in completed_tasks:
+            continue
+        if s_idx > last_wakeup_idx:
+            current_cycle.append(tid)
+        else:
+            age_sec = max(0.0, now - created_ts) if created_ts > 0 else idle_sec
+            stale_tasks.append((tid, age_sec))
+
+    return {
+        "exists": True,
+        "last_step_is_final_done": last_step_is_final_done,
+        "transcript_idle_sec": idle_sec,
+        "current_cycle_running_tasks": current_cycle,
+        "stale_unfinished_tasks": stale_tasks,
+    }
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -1092,6 +1216,9 @@ class _WorkerRuntime:
         self._transcript_sig: tuple[int, int] = _transcript_signature(session_id) if self.engine == "agy" else (0, 0)
         self.streaming_message: ChatMessage | None = None
         self._in_prompt_turn: bool = False
+        self._last_stream_mono: float = 0.0
+        self._auto_reconciling: bool = False
+        self._auto_reconcile_reason: str = ""
         self.group_turn: GroupTurn | None = None
         self._replaying_history: bool = False
         self._replay_messages: list[ChatMessage] = []
@@ -1179,11 +1306,21 @@ class SwarmManager:
             self._available_efforts = []
         self._last_stderr: list[str] = []
         self._last_notify_ts = 0.0
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
 
         # Pre-populate persisted managed sessions in hibernated state (instant startup, 0 processes spawned!)
         for rec in self._store.list_managed():
             if rec.source_type == self.engine:
                 self._workers[rec.work_id] = _WorkerRuntime(rec.work_id, rec.cwd, rec)
+
+        if self.engine == "agy":
+            self._watchdog_thread = threading.Thread(
+                target=self._stale_running_watchdog_loop,
+                name="agy-stale-running-watchdog",
+                daemon=True,
+            )
+            self._watchdog_thread.start()
 
     def is_alive(self) -> bool:
         with self._lock:
@@ -1397,12 +1534,117 @@ class SwarmManager:
         self._pending_rpc.clear()
 
     def shutdown(self) -> None:
+        self._watchdog_stop.set()
         with self._lock:
             self._cleanup_process_locked()
             for w in self._workers.values():
                 w.connected = False
                 if w.status == "running":
                     w.status = "hibernated"
+
+    def _stale_running_watchdog_loop(self) -> None:
+        while not self._watchdog_stop.wait(15.0):
+            try:
+                self._reconcile_stale_running_workers_once()
+            except Exception:
+                pass
+
+    def _reconcile_stale_running_workers_once(
+        self,
+        *,
+        now_mono: float | None = None,
+        now_ts: float | None = None,
+        brain_dir: Path | None = None,
+    ) -> list[str]:
+        """Detect agy turns that already finished replying but are held open by a hung RPC or zombie background task."""
+        if self.engine != "agy":
+            return []
+        cur_mono = time.monotonic() if now_mono is None else float(now_mono)
+        candidates: list[tuple[str, float]] = []
+        with self._lock:
+            if not self.is_alive():
+                return []
+            for sid, w in self._workers.items():
+                if (
+                    w.status != "running"
+                    or not w._in_prompt_turn
+                    or not w.connected
+                    or w.pending_permission is not None
+                    or w.group_turn is not None
+                    or w._auto_reconciling
+                ):
+                    continue
+                sm = w.streaming_message
+                if sm is None or not str(sm.text or "").strip():
+                    continue
+                if any(str(t.get("status") or "").lower() == "in_progress" for t in (sm.tools or [])):
+                    continue
+                last_m = w._last_stream_mono
+                if last_m <= 0:
+                    continue
+                idle_mono = max(0.0, cur_mono - last_m)
+                if idle_mono >= 20.0:
+                    candidates.append((sid, idle_mono))
+
+        reconciled: list[str] = []
+        any_changed = False
+        for sid, idle_mono in candidates:
+            info = _inspect_agy_turn_transcript(sid, brain_dir=brain_dir, now_ts=now_ts)
+            if not info.get("last_step_is_final_done") or float(info.get("transcript_idle_sec") or 0.0) < 20.0:
+                continue
+
+            cur_tasks = info.get("current_cycle_running_tasks") or []
+            stale_tasks = info.get("stale_unfinished_tasks") or []
+            t_idle = float(info.get("transcript_idle_sec") or 0.0)
+
+            should_cancel = False
+            new_detail = ""
+            reconcile_reason = ""
+            if cur_tasks:
+                new_detail = "等待后台任务/定时器回调…"
+            elif not stale_tasks:
+                if idle_mono >= 25.0 and t_idle >= 25.0:
+                    should_cancel = True
+                    reconcile_reason = "已回复完成（自动同步结束状态）"
+            else:
+                new_detail = "已回复完成，等待遗留后台任务退出…"
+                if idle_mono >= 90.0 and t_idle >= 90.0 and all(age >= 600.0 for _, age in stale_tasks):
+                    should_cancel = True
+                    reconcile_reason = "已回复完成（已自动回收遗留后台任务）"
+
+            with self._lock:
+                w = self._workers.get(sid)
+                if (
+                    w is None
+                    or w.status != "running"
+                    or not w._in_prompt_turn
+                    or w._auto_reconciling
+                    or w.group_turn is not None
+                ):
+                    continue
+                if should_cancel:
+                    w._auto_reconciling = True
+                    w._auto_reconcile_reason = reconcile_reason
+                    w.status_detail = "正在同步结束状态…"
+                    any_changed = True
+                elif new_detail and w.status_detail != new_detail:
+                    w.status_detail = new_detail
+                    any_changed = True
+
+            if should_cancel:
+                reconciled.append(sid)
+                try:
+                    self._store.log_journal(f"[Swarm] {sid[:8]} {reconcile_reason}")
+                except Exception:
+                    pass
+                try:
+                    self._rpc_notify("session/cancel", {"sessionId": sid})
+                except Exception:
+                    pass
+
+        if any_changed:
+            self._notify(force=True)
+        return reconciled
 
     def _send_json(self, payload: dict[str, Any]) -> None:
         proc = self._proc
@@ -1899,6 +2141,15 @@ class SwarmManager:
             # Receiving a live ACP session/update proves the worker is alive & connected:
             # synchronize connection & recover stale hibernated/error state immediately.
             if self.is_alive() and not replaying:
+                if utype in (
+                    "agent_message_chunk",
+                    "agent_thought_chunk",
+                    "tool_call",
+                    "tool_call_update",
+                    "usage_update",
+                    "plan",
+                ):
+                    w._last_stream_mono = time.monotonic()
                 if not w.connected:
                     w.connected = True
                     should_force = True
@@ -2694,6 +2945,9 @@ class SwarmManager:
             w.status_detail = "正在唤醒休眠 Worker…" if needs_wake else "正在思考…"
             w.last_error = None
             w.last_active_at = now
+            w._last_stream_mono = time.monotonic()
+            w._auto_reconciling = False
+            w._auto_reconcile_reason = ""
             w.messages.append(
                 ChatMessage(
                     id=f"u-{uuid.uuid4().hex[:8]}",
@@ -2829,6 +3083,15 @@ class SwarmManager:
 
             with self._lock:
                 w = self._workers.get(session_id)
+                auto_reconcile_reason = ""
+                if w and stop_reason == "cancelled" and w._auto_reconciling:
+                    auto_reconcile_reason = w._auto_reconcile_reason or "已回复完成（自动同步结束状态）"
+                    w._auto_reconciling = False
+                    w._auto_reconcile_reason = ""
+                    stop_reason = "end_turn"
+                elif w:
+                    w._auto_reconciling = False
+                    w._auto_reconcile_reason = ""
                 if group_turn:
                     if not w or w.group_turn is not group_turn:
                         group_turn.finish("unknown")
@@ -2842,6 +3105,7 @@ class SwarmManager:
                     w.turn_count += 1
                     w.last_error = None
                     w.last_active_at = _utc_now_iso()
+                    w._last_stream_mono = 0.0
                     if w.streaming_message is not None:
                         w.streaming_message.streaming = False
                         if w.streaming_message.text or w.streaming_message.tools:
@@ -2851,9 +3115,13 @@ class SwarmManager:
                     w._in_prompt_turn = False
                     w.status = "idle"
                     w.status_detail = (
-                        "已打断，等你下一步输入"
-                        if stop_reason == "cancelled"
-                        else "已回复完成，等你下一步输入"
+                        auto_reconcile_reason
+                        if auto_reconcile_reason
+                        else (
+                            "已打断，等你下一步输入"
+                            if stop_reason == "cancelled"
+                            else "已回复完成，等你下一步输入"
+                        )
                     )
                     should_auto_next = stop_reason != "cancelled"
                     rec = self._store.get(session_id)

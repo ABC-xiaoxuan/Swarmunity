@@ -447,6 +447,7 @@ class CodexSwarmBackend:
         self._next_rpc_id = 1
         self._pending_rpc: dict[int, Future[dict[str, Any]]] = {}
         self._pending_perm_rpc: dict[str, tuple[int, str]] = {}  # perm_id -> (rpc_id, method)
+        self._hibernated_msgs_cache: dict[str, tuple[float, list[ChatMessage]]] = {}
         self._workers: dict[str, _CodexWorkerRuntime] = {}
         self._development: dict[str, _Development] = {}
         self._initialized = False
@@ -1073,6 +1074,9 @@ class CodexSwarmBackend:
                 if w.streaming_message is not None:
                     msgs.append(w.streaming_message.model_copy(deep=True))
                 return msgs
+            cached = self._hibernated_msgs_cache.get(session_id)
+            if cached is not None and (time.monotonic() - cached[0]) < 60.0:
+                return [m.model_copy(deep=True) for m in cached[1]]
 
         # Lazy-hydrate history from `thread/read`
         try:
@@ -1082,6 +1086,10 @@ class CodexSwarmBackend:
             turns = th.get("turns") or []
             msgs = _turns_to_messages(turns)
             with self._lock:
+                self._hibernated_msgs_cache[session_id] = (time.monotonic(), [m.model_copy(deep=True) for m in msgs])
+                if len(self._hibernated_msgs_cache) > 48:
+                    oldest_sid = min(self._hibernated_msgs_cache, key=lambda k: self._hibernated_msgs_cache[k][0])
+                    self._hibernated_msgs_cache.pop(oldest_sid, None)
                 w = self._workers.get(session_id)
                 if w is not None:
                     if not w.messages:
@@ -1425,6 +1433,8 @@ class CodexSwarmBackend:
         group_turn: GroupTurn | None = None,
     ) -> SwarmWorkerState:
         clean_prompt = (prompt or "").strip()
+        with self._lock:
+            self._hibernated_msgs_cache.pop(session_id, None)
         ui_images, codex_image_blocks = ([], []) if group_turn else self._save_uploaded_images(images or [])
         ui_files, resolved_files = ([], []) if group_turn else resolve_session_files(files, uploads_dir=DATA_DIR / "uploads")
         if not clean_prompt and not (codex_image_blocks or (group_turn and images)) and not ui_files:

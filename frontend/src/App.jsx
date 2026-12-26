@@ -169,6 +169,8 @@ export default function App() {
   const lastSnapCountRef = useRef(-1);
   const hadStreamingRef = useRef(false);
   const latestSnapRef = useRef(snapshot);
+  const sessionCacheRef = useRef(new Map());
+  const prefetchInFlightRef = useRef(new Map());
   const a2aEtagRef = useRef("");
   const radarEtagRef = useRef("");
   const predEtagRef = useRef("");
@@ -286,6 +288,38 @@ export default function App() {
     }
   }, [toast]);
 
+  const saveSessionCache = useCallback((workId, detail, etag, limit) => {
+    if (!workId || !detail) return;
+    const cache = sessionCacheRef.current;
+    cache.delete(workId);
+    cache.set(workId, {
+      detail,
+      etag: etag || "",
+      limit: Number(limit || 0),
+      ts: Date.now(),
+    });
+    while (cache.size > 24) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      cache.delete(oldestKey);
+    }
+  }, []);
+
+  const applyDetailToOpenDrawer = useCallback((workId, detail, reqLimit) => {
+    if (selectedWorkIdRef.current !== workId || !detail) return;
+    loadedLimitRef.current = {
+      workId,
+      limit: !detail.has_more ? 0 : reqLimit,
+    };
+    lastFetchedCountRef.current = Number(detail.total_messages ?? (detail.messages || []).length);
+    const snapItem = (latestSnapRef.current?.items || []).find((i) => i.work_id === workId);
+    if (snapItem && typeof snapItem.message_count === "number") {
+      lastSnapCountRef.current = snapItem.message_count;
+    }
+    hadStreamingRef.current = Boolean((detail.messages || []).some((m) => m.streaming));
+    setSessionDetail(detail);
+  }, []);
+
   const fetchSessionMessages = useCallback(async (workId, opts = {}) => {
     if (!workId) return;
     const isLoadingOlder = Boolean(opts?.isLoadingOlder || opts?.loadAll);
@@ -298,6 +332,20 @@ export default function App() {
         ? loadedLimitRef.current.limit
         : 16;
 
+    // Reuse an already in-flight hover/touchstart prefetch instead of firing a duplicate request!
+    if (!isLoadingOlder && reqLimit === 16) {
+      const inflight = prefetchInFlightRef.current.get(workId);
+      if (inflight) {
+        try {
+          const prefetched = await inflight;
+          if (prefetched && selectedWorkIdRef.current === workId) {
+            applyDetailToOpenDrawer(workId, prefetched, 16);
+            return;
+          }
+        } catch (_) {}
+      }
+    }
+
     if (fetchingWorkRef.current === workId && !isLoadingOlder) {
       pendingRefetchWorkRef.current = workId;
       return;
@@ -306,19 +354,20 @@ export default function App() {
     if (isLoadingOlder) setLoadingOlderMessages(true);
     try {
       const qs = reqLimit > 0 ? `?limit=${reqLimit}` : "";
-      const detail = await api(`/api/managed/${encodeURIComponent(workId)}/messages${qs}`);
-      if (selectedWorkIdRef.current !== workId) return;
-      loadedLimitRef.current = {
-        workId,
-        limit: !detail.has_more ? 0 : reqLimit,
-      };
-      lastFetchedCountRef.current = Number(detail.total_messages ?? (detail.messages || []).length);
-      const snapItem = (latestSnapRef.current?.items || []).find((i) => i.work_id === workId);
-      if (snapItem && typeof snapItem.message_count === "number") {
-        lastSnapCountRef.current = snapItem.message_count;
+      const cached = sessionCacheRef.current.get(workId);
+      const etagBox = { current: cached && cached.limit === reqLimit ? cached.etag : "" };
+      const { notModified, data: detail } = await apiConditional(
+        `/api/managed/${encodeURIComponent(workId)}/messages${qs}`,
+        etagBox
+      );
+      if (notModified && cached?.detail) {
+        saveSessionCache(workId, cached.detail, etagBox.current || cached.etag, cached.limit);
+        applyDetailToOpenDrawer(workId, cached.detail, reqLimit);
+        return;
       }
-      hadStreamingRef.current = Boolean((detail.messages || []).some((m) => m.streaming));
-      setSessionDetail(detail);
+      if (!detail) return;
+      saveSessionCache(workId, detail, etagBox.current, !detail.has_more ? 0 : reqLimit);
+      applyDetailToOpenDrawer(workId, detail, reqLimit);
     } catch (err) {
       if (selectedWorkIdRef.current === workId) {
         toast(`加载消息失败: ${err.message}`, "warn");
@@ -333,7 +382,43 @@ export default function App() {
         }, 60);
       }
     }
-  }, [toast]);
+  }, [applyDetailToOpenDrawer, saveSessionCache, toast]);
+
+  const handlePrefetchWork = useCallback(
+    (workId) => {
+      if (!workId || selectedWorkIdRef.current === workId) return;
+      if (prefetchInFlightRef.current.has(workId)) return;
+      const cached = sessionCacheRef.current.get(workId);
+      const snapItem = (latestSnapRef.current?.items || []).find((i) => i.work_id === workId);
+      if (
+        cached?.detail &&
+        Date.now() - cached.ts < 15000 &&
+        snapItem?.state !== "running" &&
+        Number(cached.detail.total_messages ?? -1) === Number(snapItem?.message_count ?? -2)
+      ) {
+        return;
+      }
+      const etagBox = { current: cached && cached.limit === 16 ? cached.etag : "" };
+      const p = apiConditional(`/api/managed/${encodeURIComponent(workId)}/messages?limit=16`, etagBox)
+        .then(({ notModified, data }) => {
+          const finalDetail = notModified ? cached?.detail || null : data || null;
+          if (finalDetail) {
+            const effLim = !finalDetail.has_more ? 0 : 16;
+            saveSessionCache(workId, finalDetail, etagBox.current || cached?.etag || "", effLim);
+            if (selectedWorkIdRef.current === workId) {
+              applyDetailToOpenDrawer(workId, finalDetail, 16);
+            }
+          }
+          return finalDetail;
+        })
+        .catch(() => null)
+        .finally(() => {
+          prefetchInFlightRef.current.delete(workId);
+        });
+      prefetchInFlightRef.current.set(workId, p);
+    },
+    [applyDetailToOpenDrawer, saveSessionCache]
+  );
 
   const handleLoadOlderMessages = useCallback((requestedLimit) => {
     const wid = selectedWorkIdRef.current;
@@ -816,13 +901,29 @@ export default function App() {
     setChatOpen(false);
     setActiveExternalCollab(null);
     setSelectedWorkId(workId);
-    setSessionDetail(null);
-    loadedLimitRef.current = { workId, limit: 16 };
     setLoadingOlderMessages(false);
-    lastFetchedCountRef.current = -1;
-    hadStreamingRef.current = false;
     const snapItem = (latestSnapRef.current?.items || []).find((i) => i.work_id === workId);
     lastSnapCountRef.current = snapItem && typeof snapItem.message_count === "number" ? snapItem.message_count : -1;
+
+    const cached = sessionCacheRef.current.get(workId);
+    if (cached?.detail) {
+      // Instant 0ms open from LRU cache; overlay live streaming_message from snapshot if running
+      let hydrated = cached.detail;
+      const liveStream = snapItem?.worker?.streaming_message;
+      if (liveStream && Array.isArray(hydrated.messages)) {
+        const base = hydrated.messages.filter((m) => !m.streaming);
+        hydrated = { ...hydrated, messages: [...base, liveStream] };
+      }
+      setSessionDetail(hydrated);
+      loadedLimitRef.current = { workId, limit: hydrated.has_more ? (cached.limit || 16) : 0 };
+      lastFetchedCountRef.current = Number(hydrated.total_messages ?? (hydrated.messages || []).length);
+      hadStreamingRef.current = Boolean((hydrated.messages || []).some((m) => m.streaming));
+    } else {
+      setSessionDetail(null);
+      loadedLimitRef.current = { workId, limit: 16 };
+      lastFetchedCountRef.current = -1;
+      hadStreamingRef.current = false;
+    }
     fetchSessionMessages(workId);
   };
 
@@ -1927,6 +2028,8 @@ export default function App() {
 
   const handleLogout = async () => {
     clearCachedSnapshot();
+    sessionCacheRef.current.clear();
+    prefetchInFlightRef.current.clear();
     try {
       await fetch(appUrl("/api/auth/logout"), { method: "POST" });
     } catch (_) {}
@@ -2305,6 +2408,7 @@ export default function App() {
     loadingOlderMessages,
     onLoadOlderMessages: handleLoadOlderMessages,
     onSelectWork: handleSelectWork,
+    onPrefetchWork: handlePrefetchWork,
     onCloseWork: () => {
       setSelectedWorkId(null);
       setSessionDetail(null);

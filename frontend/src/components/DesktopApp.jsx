@@ -51,8 +51,9 @@ function mascotSpeechFromCounts(counts, agentAttnCount, undercover = false) {
   return globalTr("☕ 当前所有对话都稳着呢，有新想法点我聊聊～", "☕ All sessions look steady — click me anytime to chat!");
 }
 
-function WorkCard({ it, snapshot, isCollab = false, onOpen, onWake, onConvertManualToAgent, onOpenHandoff, handoffJob }) {
+function WorkCard({ it, snapshot, isCollab = false, onOpen, onPrefetch, onWake, onConvertManualToAgent, onOpenHandoff, handoffJob }) {
   const { tr } = useI18n();
+  const hoverTimerRef = useRef(null);
   const ideas = it.memory?.ideas || [];
   const queuedIdeas = ideas.filter((i) => i.status === "ready");
   const draftIdeas = ideas.filter((i) => i.status === "draft");
@@ -67,8 +68,32 @@ function WorkCard({ it, snapshot, isCollab = false, onOpen, onWake, onConvertMan
   const handoffHint = getHandoffSuggestion(it);
   const jobRunning = handoffJob?.status === "running";
 
+  useEffect(() => {
+    return () => {
+      if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+    };
+  }, []);
+
   return (
-    <article className={`work-card ${stateCls}`} onClick={() => onOpen(it.work_id)}>
+    <article
+      className={`work-card ${stateCls}`}
+      onMouseEnter={() => {
+        if (!onPrefetch) return;
+        if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+        hoverTimerRef.current = setTimeout(() => {
+          hoverTimerRef.current = null;
+          onPrefetch(it.work_id);
+        }, 100);
+      }}
+      onMouseLeave={() => {
+        if (hoverTimerRef.current) {
+          clearTimeout(hoverTimerRef.current);
+          hoverTimerRef.current = null;
+        }
+      }}
+      onPointerDown={() => onPrefetch?.(it.work_id)}
+      onClick={() => onOpen(it.work_id)}
+    >
       <div className="card-top">
         <h3 className="card-title">{it.title}</h3>
         <span className={`state-badge state-${displayState}`}>
@@ -241,6 +266,7 @@ export function DesktopApp({
   loadingOlderMessages,
   onLoadOlderMessages,
   onSelectWork,
+  onPrefetchWork,
   onCloseWork,
   onSendPrompt,
   onWake,
@@ -1140,6 +1166,7 @@ export function DesktopApp({
                       snapshot={snapshot}
                       isCollab={collabMap?.[it.work_id]?.mode === "collab"}
                       onOpen={onSelectWork}
+                      onPrefetch={onPrefetchWork}
                       onWake={onWake}
                       onConvertManualToAgent={onConvertManualToAgent}
                       onOpenHandoff={onOpenHandoff}
