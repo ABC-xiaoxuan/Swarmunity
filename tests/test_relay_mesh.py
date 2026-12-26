@@ -698,3 +698,88 @@ def test_public_host_sharded_cluster_and_apex_gateway_federation(tmp_path: Path,
             assert r_dl_bob.content == b"hello-bob-attachment"
 
     asyncio.run(scenario())
+
+
+def test_single_relay_public_host_and_local_a2a_apex_convergence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Single relay (mesh disabled) with a2a.public_host accepts legacy shard subdomains and stamps apex addresses."""
+    from zhongling.a2a import A2AManager
+    from zhongling.a2a_proto import format_apex_address, to_apex_domain
+
+    assert to_apex_domain("r1.smucloud.com") == "smucloud.com"
+    assert to_apex_domain("v.smucloud.com") == "smucloud.com"
+    assert to_apex_domain("a.b.com.cn:8721") == "b.com.cn"
+    assert to_apex_domain("192.168.1.10:8721") == "192.168.1.10"
+    assert to_apex_domain("relay-a") == "relay-a"
+    assert format_apex_address("dongwangxing@r1.smucloud.com") == "dongwangxing@smucloud.com"
+
+    transport_ref: list[httpx.AsyncBaseTransport] = []
+    st_r1 = _make_relay_state(
+        tmp_path,
+        relay_id="r1.smucloud.com",
+        url="https://r1.smucloud.com",
+        nodes={"swfly": "pw-swfly", "dongwangxing": "pw-dwx"},
+        mesh_cfg={},
+        a2a_cfg={"policy": "open", "public_host": "smucloud.com"},
+        transport_ref=transport_ref,
+    )
+    assert st_r1.mesh.enabled is False
+    assert st_r1.mesh.public_host == "smucloud.com"
+
+    transport = _MultiRelayTransport({"https://r1.smucloud.com": st_r1})
+    transport_ref.append(transport)
+    monkeypatch.setattr(relay_mod, "relay_state", _ContextRelayStateProxy())
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=transport) as client:
+            # Replying to a legacy shard address dongwangxing@r1.smucloud.com succeeds and stamps smucloud.com!
+            r_send = await client.post(
+                "https://r1.smucloud.com/relay/a2a/send",
+                headers={"X-Swarmunity-Node": "swfly", "X-Swarmunity-Secret": "pw-swfly"},
+                json={
+                    "from": "swfly@r1.smucloud.com",
+                    "to": "dongwangxing@r1.smucloud.com",
+                    "kind": "request",
+                    "summary": "旧线程兼容",
+                    "body": "Testing legacy shard address convergence",
+                },
+            )
+            assert r_send.status_code == 200, r_send.text
+            assert r_send.json()["from"] == "swfly@smucloud.com"
+            assert r_send.json()["to"] == "dongwangxing@smucloud.com"
+
+            r_in = await client.get(
+                "https://r1.smucloud.com/relay/a2a/inbox",
+                headers={"X-Swarmunity-Node": "dongwangxing", "X-Swarmunity-Secret": "pw-dwx"},
+            )
+            assert r_in.status_code == 200
+            assert r_in.json()["relay_host"] == "smucloud.com"
+            assert r_in.json()["messages"][0]["from"] == "swfly@smucloud.com"
+            assert r_in.json()["messages"][0]["to"] == "dongwangxing@smucloud.com"
+
+            r_peers = await client.get(
+                "https://r1.smucloud.com/relay/a2a/peers",
+                headers={"X-Swarmunity-Node": "swfly", "X-Swarmunity-Secret": "pw-swfly"},
+            )
+            assert r_peers.status_code == 200
+            assert r_peers.json()["relay_host"] == "smucloud.com"
+            assert r_peers.json()["peers"][0]["address"] == "dongwangxing@smucloud.com"
+
+    asyncio.run(scenario())
+
+    # Verify local A2AManager exposes self_node as swfly@smucloud.com and converges legacy @r1.smucloud.com contacts
+    mgr = A2AManager(
+        store_path=tmp_path / "a2a_local.json",
+        relay_cfg_fn=lambda: {
+            "relay_url": "https://r1.smucloud.com",
+            "node_id": "swfly",
+            "secret": "pw-swfly",
+        },
+        enable_bg_sync=False,
+    )
+    mgr.add_contact("dongwangxing@r1.smucloud.com", alias="戴玮轩")
+    st = mgr.get_state()
+    assert st["self_node"] == "swfly@smucloud.com"
+    assert st["contacts"][0]["address"] == "dongwangxing@smucloud.com"
+    assert mgr._converge_address("dongwangxing@r1.smucloud.com", "https://r1.smucloud.com") == "dongwangxing@smucloud.com"
+    assert mgr._converge_address("bob@pupla.fun", "https://r1.smucloud.com") == "bob@pupla.fun"
+    mgr.shutdown()

@@ -57,6 +57,62 @@ def normalize_node_id(raw: str) -> str:
     return node
 
 
+_SECOND_LEVEL_TLDS = frozenset(
+    {
+        "com.cn",
+        "net.cn",
+        "org.cn",
+        "gov.cn",
+        "edu.cn",
+        "co.uk",
+        "org.uk",
+        "ac.uk",
+        "co.jp",
+        "ne.jp",
+        "or.jp",
+        "com.hk",
+        "com.tw",
+        "com.au",
+        "com.sg",
+    }
+)
+_IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+
+
+def to_apex_domain(host: str) -> str:
+    """Collapse shard subdomains (e.g. r1.smucloud.com, v.smucloud.com) to their apex domain (smucloud.com)."""
+    clean = str(host or "").strip().lower()
+    if not clean:
+        return ""
+    if "://" in clean:
+        clean = clean.split("://", 1)[1].split("/", 1)[0]
+    if clean.startswith("[") and "]" in clean:
+        return clean
+    if ":" in clean:
+        head, tail = clean.rsplit(":", 1)
+        if tail.isdigit():
+            clean = head
+    if not clean or _IPV4_RE.match(clean) or ":" in clean or "." not in clean:
+        return clean
+    parts = [p for p in clean.split(".") if p]
+    if len(parts) <= 2:
+        return clean
+    last2 = ".".join(parts[-2:])
+    if last2 in _SECOND_LEVEL_TLDS and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return last2
+
+
+def format_apex_address(raw: str) -> str:
+    """Normalize 'user@sub.example.com' -> 'user@example.com' while preserving bare names, IPs, and LAN relay IDs."""
+    node, host = parse_address(raw)
+    if not node:
+        return ""
+    if not host:
+        return node
+    return format_address(node, to_apex_domain(host))
+
+
 def format_address(node_id: str, relay_host: str = "") -> str:
     nid = str(node_id or "").strip()
     host = str(relay_host or "").strip().lower()

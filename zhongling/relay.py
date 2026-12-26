@@ -1887,7 +1887,12 @@ async def relay_a2a_send(request: Request):
 async def relay_a2a_inbox(request: Request):
     nid = _require_a2a_node(request)
     msgs = relay_state.get_a2a_inbox(nid)
-    return {"ok": True, "node_id": nid, "messages": msgs}
+    return {
+        "ok": True,
+        "node_id": nid,
+        "relay_host": relay_state.mesh.display_host(relay_state.a2a_relay_host),
+        "messages": msgs,
+    }
 
 
 @app.post("/relay/a2a/ack")
@@ -1910,6 +1915,7 @@ async def relay_a2a_peers(request: Request):
     return {
         "ok": True,
         "node_id": nid,
+        "relay_host": relay_state.mesh.display_host(relay_state.a2a_relay_host),
         "policy": relay_state.a2a_policy,
         "peers": relay_state.list_a2a_peers(nid),
     }

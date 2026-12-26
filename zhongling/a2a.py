@@ -19,7 +19,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -33,12 +33,16 @@ from .a2a_proto import (
     detect_bulk_payload_abuse,
     extract_audiences,
     extract_mail_content,
+    format_address,
+    format_apex_address,
     has_summary_template_tokens,
     normalize_attachments,
     normalize_envelope,
     normalize_node_id,
+    parse_address,
     render_summary_template,
     sanitize_attachment_filename,
+    to_apex_domain,
     utc_now_iso,
 )
 from .agentic import run_structured_llm
@@ -144,6 +148,7 @@ class A2AManager:
         self._replied_msg_ids: set[str] = set()
         self._last_sync_at: str = ""
         self._last_sync_error: str = ""
+        self._relay_public_host: str = ""
 
         self._load_disk()
 
@@ -490,6 +495,45 @@ class A2AManager:
         secret = str(cfg.get("secret") or "").strip()
         return base, node_id, secret
 
+    def _self_display_host(self, base: str) -> str:
+        with self._lock:
+            learned = self._relay_public_host
+        if learned:
+            return to_apex_domain(learned) or learned
+        if not base:
+            return ""
+        try:
+            host = (urlparse(base).hostname or "").strip().lower()
+        except Exception:
+            host = ""
+        return to_apex_domain(host)
+
+    def _self_canonical_address(self, base: str, node_id: str) -> str:
+        nid = normalize_node_id(node_id) or str(node_id or "").strip()
+        if not nid:
+            return ""
+        host = self._self_display_host(base)
+        return format_address(nid, host) if host else nid
+
+    def _converge_address(self, raw_addr: str, base: str) -> str:
+        """Converge shard subdomain addresses belonging to our own relay (e.g. user@r1.smucloud.com -> user@smucloud.com)."""
+        clean = str(raw_addr or "").strip()
+        if not clean:
+            return ""
+        node, host = parse_address(clean)
+        if not node or not host:
+            return clean
+        self_host = self._self_display_host(base)
+        if self_host and (host == self_host or host.endswith(f".{self_host}") or to_apex_domain(host) == self_host):
+            return format_address(node, self_host)
+        return clean
+
+    def _record_relay_host(self, raw_host: Any) -> None:
+        clean = to_apex_domain(str(raw_host or "").strip().lower())
+        if clean:
+            with self._lock:
+                self._relay_public_host = clean
+
     def _auth_headers(self, node_id: str, secret: str) -> dict[str, str]:
         return {
             "X-Swarmunity-Node": node_id,
@@ -505,10 +549,11 @@ class A2AManager:
                 r = client.get(f"{base}/relay/a2a/peers", headers=self._auth_headers(node_id, secret))
             if r.status_code == 200:
                 data = r.json()
+                self._record_relay_host(data.get("relay_host"))
                 return {
                     "ok": True,
                     "configured": True,
-                    "self_node": node_id,
+                    "self_node": self._self_canonical_address(base, node_id),
                     "policy": str(data.get("policy") or "open"),
                     "peers": list(data.get("peers") or []),
                 }
@@ -528,6 +573,7 @@ class A2AManager:
                         self._last_sync_error = f"HTTP {r.status_code}"
                     return {"ok": False, "configured": True, "pulled": 0, "detail": r.text[:200]}
                 data = r.json()
+                self._record_relay_host(data.get("relay_host"))
                 raw_msgs = list(data.get("messages") or [])
                 ack_ids: list[str] = []
                 ingested = 0
@@ -590,7 +636,8 @@ class A2AManager:
             raise ValueError("来信缺少发件人 from")
 
         contact_key, sender_node = self._contact_key_for_sender(from_addr)
-        _, self_node_raw, _ = self._get_relay_conn()
+        base_url, self_node_raw, _ = self._get_relay_conn()
+        from_addr_clean = self._converge_address(from_addr, base_url) or from_addr
         self_node_key = normalize_node_id(self_node_raw).lower()
         is_self_sender = bool(self_node_key and contact_key == self_node_key)
         now_iso = utc_now_iso()
@@ -613,7 +660,7 @@ class A2AManager:
                 contact = {
                     "contact_key": contact_key,
                     "node_id": sender_node,
-                    "address": from_addr,
+                    "address": from_addr_clean,
                     "assistant_name": peer_asst_name[:64],
                     "alias": "",
                     "reply_mode": "manual",
@@ -625,7 +672,7 @@ class A2AManager:
                 }
                 self._contacts[contact_key] = contact
             else:
-                contact["address"] = from_addr
+                contact["address"] = from_addr_clean
                 if peer_asst_name:
                     contact["assistant_name"] = peer_asst_name[:64]
                 contact["last_seen_at"] = now_iso
@@ -786,7 +833,7 @@ class A2AManager:
         if not base or not node_id or not secret:
             raise RuntimeError("尚未配置中继连接（relay.json），无法发送助理间邮件")
 
-        to_clean = str(to or "").strip()
+        to_clean = self._converge_address(str(to or "").strip(), base)
         if not to_clean:
             raise ValueError("缺少收件人节点 ID")
         to_node = normalize_node_id(to_clean) or to_clean
@@ -886,7 +933,7 @@ class A2AManager:
             meta_out.setdefault("recipient_assistant_name", peer_asst_cached)
 
         envelope = build_envelope(
-            from_addr=node_id,
+            from_addr=self._self_canonical_address(base, node_id) or node_id,
             to_addr=to_clean,
             kind=kind,
             summary=summary,
@@ -919,9 +966,9 @@ class A2AManager:
             raise RuntimeError(f"中继拒收（HTTP {r.status_code}）：{detail}")
 
         resp_data = r.json()
-        # Update envelope with relay-stamped canonical addresses
-        envelope["from"] = str(resp_data.get("from") or envelope["from"])
-        envelope["to"] = str(resp_data.get("to") or envelope["to"])
+        # Update envelope with relay-stamped canonical addresses (converged to apex domain for our own relay)
+        envelope["from"] = self._converge_address(str(resp_data.get("from") or envelope["from"]), base)
+        envelope["to"] = self._converge_address(str(resp_data.get("to") or envelope["to"]), base)
         eff_u, eff_l, has_u = extract_audiences(envelope)
         eff_summary, eff_body = extract_mail_content(envelope)
 
@@ -1537,7 +1584,8 @@ class A2AManager:
         if rm not in VALID_CONTACT_MODES:
             raise ValueError(f"无效的回复模式：{rm}（允许：{', '.join(VALID_CONTACT_MODES)}）")
 
-        _, self_node, _ = self._get_relay_conn()
+        base_url, self_node, _ = self._get_relay_conn()
+        clean_addr = self._converge_address(clean_addr, base_url)
         if self_node and node_id.lower() == normalize_node_id(self_node).lower() and "@" not in clean_addr:
             raise ValueError("不能添加自己为联系人")
 
@@ -1659,9 +1707,12 @@ class A2AManager:
                 raise KeyError(f"未找到线程：{tid}")
             first = matched[0]
             fenv = first.get("envelope") or {}
-            peer_addr = str(fenv.get("from") if first.get("direction") == "in" else fenv.get("to") or "")
+            peer_addr_raw = str(fenv.get("from") if first.get("direction") == "in" else fenv.get("to") or "")
+            peer_addr = format_apex_address(peer_addr_raw) or peer_addr_raw
             peer_key = normalize_node_id(peer_addr).lower()
             contact = dict(self._contacts[peer_key]) if peer_key in self._contacts else None
+            if contact is not None and contact.get("address"):
+                contact["address"] = format_apex_address(str(contact["address"])) or contact["address"]
             peer_asst = str((contact or {}).get("assistant_name") or "").strip()
             peer_alias = str((contact or {}).get("alias") or "").strip()
             for m in reversed(matched):
@@ -1695,6 +1746,7 @@ class A2AManager:
     def get_state(self, *, summary_only: bool = False, include_messages: bool = True) -> dict[str, Any]:
         base, node_id, secret = self._get_relay_conn()
         configured = bool(base and node_id and secret)
+        self_addr = self._self_canonical_address(base, node_id) if configured else node_id
         with self._lock:
             if summary_only:
                 unread_total = 0
@@ -1732,7 +1784,7 @@ class A2AManager:
                     "ok": True,
                     "proto": SAP_PROTO,
                     "configured": configured,
-                    "self_node": node_id,
+                    "self_node": self_addr,
                     "relay_url": base,
                     "unread_count": unread_total,
                     "last_sync_at": self._last_sync_at,
@@ -1742,7 +1794,14 @@ class A2AManager:
                 }
 
             contacts = sorted(
-                (dict(c) for c in self._contacts.values()),
+                (
+                    {
+                        **c,
+                        "address": format_apex_address(str(c.get("address") or c.get("node_id") or ""))
+                        or str(c.get("address") or ""),
+                    }
+                    for c in self._contacts.values()
+                ),
                 key=lambda c: str(c.get("last_seen_at") or c.get("first_seen_at") or ""),
                 reverse=True,
             )
@@ -1757,9 +1816,12 @@ class A2AManager:
                     unread_total += 1
                 t = threads_map.get(tid)
                 if t is None:
-                    peer_addr = str(env.get("from") if m.get("direction") == "in" else env.get("to") or "")
+                    peer_addr_raw = str(env.get("from") if m.get("direction") == "in" else env.get("to") or "")
+                    peer_addr = format_apex_address(peer_addr_raw) or peer_addr_raw
                     peer_key = normalize_node_id(peer_addr).lower()
                     c_dict = dict(self._contacts[peer_key]) if peer_key in self._contacts else None
+                    if c_dict is not None and c_dict.get("address"):
+                        c_dict["address"] = format_apex_address(str(c_dict["address"])) or c_dict["address"]
                     t = {
                         "thread_id": tid,
                         "peer_key": peer_key,
@@ -1824,7 +1886,10 @@ class A2AManager:
 
             threads = sorted(threads_map.values(), key=lambda x: str(x.get("last_at") or ""), reverse=True)
             if include_messages:
-                act_out = list(reversed(self._activity_log[-100:]))
+                act_out = [
+                    {**a, "peer": format_apex_address(str(a.get("peer") or "")) or str(a.get("peer") or "")}
+                    for a in reversed(self._activity_log[-100:])
+                ]
             else:
                 act_out = [
                     {
@@ -1832,7 +1897,7 @@ class A2AManager:
                         "ts": a.get("ts"),
                         "actor": a.get("actor"),
                         "action": a.get("action"),
-                        "peer": a.get("peer"),
+                        "peer": format_apex_address(str(a.get("peer") or "")) or str(a.get("peer") or ""),
                         "thread_id": a.get("thread_id"),
                         "msg_id": a.get("msg_id"),
                         "status": a.get("status"),
@@ -1846,7 +1911,7 @@ class A2AManager:
                 "ok": True,
                 "proto": SAP_PROTO,
                 "configured": configured,
-                "self_node": node_id,
+                "self_node": self_addr,
                 "relay_url": base,
                 "unread_count": unread_total,
                 "last_sync_at": self._last_sync_at,

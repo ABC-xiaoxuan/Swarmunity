@@ -375,7 +375,7 @@ class RelayMesh:
         with self._lock:
             if h == self.relay_id:
                 return True
-            if self.public_host and h == self.public_host:
+            if self.public_host and (h == self.public_host or h.endswith(f".{self.public_host}")):
                 return True
             if extra_local_host and h == extra_local_host.strip().lower():
                 return True
@@ -423,8 +423,13 @@ class RelayMesh:
         # Explicit host provided
         if clean_host:
             if not self.enabled:
-                valid_local = {x for x in (extra_local_host.strip().lower(), self.public_host) if x}
-                if valid_local and clean_host not in valid_local:
+                is_pub_match = bool(
+                    self.public_host
+                    and (clean_host == self.public_host or clean_host.endswith(f".{self.public_host}"))
+                )
+                extra_lc = extra_local_host.strip().lower()
+                has_local_constraint = bool(extra_lc or self.public_host)
+                if has_local_constraint and not (is_pub_match or (extra_lc and clean_host == extra_lc)):
                     return "cross_relay_disabled", None, []
                 if clean_node in local_nodes:
                     return "local", None, []
@@ -432,8 +437,12 @@ class RelayMesh:
             if self.is_local_host(clean_host, extra_local_host=extra_local_host):
                 if clean_node in local_nodes:
                     return "local", None, []
-                # Shared cluster public_host (e.g. alice@smucloud.com): route to sibling cluster shard!
-                if self.public_host and clean_host == self.public_host:
+                # Shared cluster public_host or shard subdomain (e.g. alice@smucloud.com / alice@r1.smucloud.com):
+                # first check if clean_host explicitly names a known peer, then fall back to sibling cluster shards!
+                if self.public_host and (clean_host == self.public_host or clean_host.endswith(f".{self.public_host}")):
+                    explicit_peer = self.get_peer(clean_host)
+                    if explicit_peer is not None:
+                        return "remote", explicit_peer, []
                     now = time.time()
                     cluster_matches: list[PeerRecord] = []
                     with self._lock:
