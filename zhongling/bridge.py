@@ -146,6 +146,7 @@ async def run_bridge_forever(
 
                     relay_caps = ack.get("capabilities")
                     relay_supports_gz = isinstance(relay_caps, list) and "http_resp_gz" in relay_caps
+                    relay_supports_sse_gz = isinstance(relay_caps, list) and "sse_chunk_gz" in relay_caps
 
                     backoff = 1.0
                     print(
@@ -241,16 +242,29 @@ async def run_bridge_forever(
                                 }
                             )
 
-                    async def _pump_sse(stream_id: str) -> None:
+                    async def _pump_sse(stream_id: str, query: str = "") -> None:
                         try:
+                            sse_url = f"{local_base}/api/events" + (f"?{query}" if query else "")
                             async with httpx.AsyncClient(timeout=None, trust_env=False) as sse_client:
-                                async with sse_client.stream("GET", f"{local_base}/api/events") as resp:
+                                async with sse_client.stream("GET", sse_url) as resp:
                                     buf: list[str] = []
                                     async for line in resp.aiter_lines():
                                         if line == "":
                                             if buf:
                                                 chunk = "\n".join(buf) + "\n\n"
                                                 buf.clear()
+                                                if relay_supports_sse_gz and len(chunk) >= 1024:
+                                                    raw_b = chunk.encode("utf-8")
+                                                    gz_b = gzip.compress(raw_b, compresslevel=5)
+                                                    if len(gz_b) + 64 < len(raw_b):
+                                                        await _send_json(
+                                                            {
+                                                                "type": "sse_chunk",
+                                                                "id": stream_id,
+                                                                "data_gz_b64": base64.b64encode(gz_b).decode("ascii"),
+                                                            }
+                                                        )
+                                                        continue
                                                 await _send_json({"type": "sse_chunk", "id": stream_id, "data": chunk})
                                         else:
                                             buf.append(line)
@@ -286,8 +300,9 @@ async def run_bridge_forever(
                             t.add_done_callback(req_tasks.discard)
                         elif mtype == "sse_open":
                             sid = str(msg.get("id") or "")
+                            q = str(msg.get("query") or "")
                             if sid and sid not in sse_tasks:
-                                sse_tasks[sid] = asyncio.create_task(_pump_sse(sid))
+                                sse_tasks[sid] = asyncio.create_task(_pump_sse(sid, q))
                         elif mtype == "sse_close":
                             sid = str(msg.get("id") or "")
                             t = sse_tasks.pop(sid, None)

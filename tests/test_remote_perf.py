@@ -19,7 +19,13 @@ from zhongling.http_compress import SafeGZipMiddleware, is_compressible_content_
 from zhongling.models import ChatMessage, ManagedRecord
 from zhongling.relay import _NodeTunnel, _RelayState, _forward_http_via_tunnel, relay_state
 from zhongling.swarm import SwarmManager, _WorkerRuntime, _inspect_agy_turn_transcript
-from zhongling.ui_server import _get_cached_agy_transcript_msgs, _slim_snapshot_payload
+from zhongling.ui_server import (
+    _cap_streaming_message_for_sse,
+    _compute_snapshot_delta,
+    _get_cached_agy_transcript_msgs,
+    _slim_snapshot_for_sse,
+    _slim_snapshot_payload,
+)
 
 
 def _make_gzip_test_app() -> FastAPI:
@@ -294,3 +300,79 @@ def test_ui_server_agy_transcript_cache_hits_and_invalidates():
         assert r1[0].id == "m-1"
         assert r2[0].id == "m-1"
         assert r3[0].id == "m-2"
+
+
+def test_sse_slim_cap_and_incremental_snapshot_delta():
+    huge_sm = {
+        "id": "a1",
+        "role": "assistant",
+        "text": "hello world",
+        "thinking": "T" * 20000,
+        "progress_logs": [f"log {i}" for i in range(25)],
+        "tools": [{"id": f"t{i}", "title": "cmd " + ("X" * 300), "status": "completed"} for i in range(40)],
+        "streaming": True,
+    }
+    snap1 = {
+        "generated_at": "2026-12-26T09:00:01Z",
+        "counts": {"running": 1, "waiting": 1},
+        "items": [
+            {
+                "work_id": "w-run",
+                "title": "Runner",
+                "state": "running",
+                "waiting_seconds": 0,
+                "updated_at": "2026-12-26T09:00:01.100Z",
+                "worker": {"status": "running", "last_active_at": "2026-12-26T09:00:01.100Z", "streaming_message": huge_sm},
+            },
+            {
+                "work_id": "w-wait",
+                "title": "Waiter",
+                "state": "waiting_input",
+                "waiting_seconds": 65,
+                "updated_at": "2026-12-26T08:50:00Z",
+                "worker": {"status": "idle", "streaming_message": None},
+            },
+        ],
+    }
+
+    # 1) Unwatched: strips streaming_message completely
+    slim_unwatched = _slim_snapshot_for_sse(snap1, set())
+    assert slim_unwatched["items"][0]["worker"]["streaming_message"] is None
+
+    # 2) Watched: keeps text, caps thinking tail (<=6050) & tools (<=28, title <=160)
+    slim_watched = _slim_snapshot_for_sse(snap1, {"w-run"})
+    wsm = slim_watched["items"][0]["worker"]["streaming_message"]
+    assert wsm is not None
+    assert wsm["text"] == "hello world"
+    assert len(wsm["thinking"]) <= 6050
+    assert len(wsm["tools"]) == 28
+    assert len(wsm["tools"][0]["title"]) <= 160
+    assert len(wsm["progress_logs"]) == 12
+
+    # 3) Jitter-only tick (waiting_seconds 65 -> 72, same 10s bucket updated_at, unwatched thinking growth) -> None (0 bytes!)
+    snap2 = json.loads(json.dumps(snap1))
+    snap2["generated_at"] = "2026-12-26T09:00:04Z"
+    snap2["items"][0]["updated_at"] = "2026-12-26T09:00:04.500Z"
+    snap2["items"][0]["worker"]["last_active_at"] = "2026-12-26T09:00:04.500Z"
+    snap2["items"][0]["worker"]["streaming_message"]["thinking"] += "MORE THINKING" * 100
+    snap2["items"][1]["waiting_seconds"] = 72
+    slim2 = _slim_snapshot_for_sse(snap2, set())
+    diff_none, urgent_none = _compute_snapshot_delta(slim_unwatched, slim2, set())
+    assert diff_none is None
+    assert urgent_none is False
+
+    # 4) Real state change on 1 card -> delta upserts ONLY that 1 card and marks urgent=True!
+    snap3 = json.loads(json.dumps(snap2))
+    snap3["counts"] = {"running": 0, "waiting": 2}
+    snap3["items"][0]["state"] = "waiting_input"
+    snap3["items"][0]["worker"]["status"] = "idle"
+    snap3["items"][0]["worker"]["streaming_message"] = None
+    slim3 = _slim_snapshot_for_sse(snap3, set())
+    diff3, urgent3 = _compute_snapshot_delta(slim_unwatched, slim3, set())
+    assert diff3 is not None
+    assert urgent3 is True
+    assert diff3["patch"] == {"counts": {"running": 0, "waiting": 2}}
+    assert len(diff3["upsert"]) == 1
+    assert diff3["upsert"][0]["work_id"] == "w-run"
+    assert "order" not in diff3
+    assert "removed" not in diff3

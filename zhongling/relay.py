@@ -3227,7 +3227,7 @@ async def tunnel_websocket(ws: WebSocket):
                 "type": "auth_ok",
                 "node_id": node_id,
                 "server_version": __version__,
-                "capabilities": ["http_resp_gz"],
+                "capabilities": ["http_resp_gz", "sse_chunk_gz"],
             }
         )
 
@@ -3272,7 +3272,14 @@ async def tunnel_websocket(ws: WebSocket):
                 sid = str(msg.get("id") or "")
                 q = tunnel.sse_queues.get(sid)
                 if q is not None:
-                    chunk = str(msg.get("data") or "")
+                    gz_b64 = msg.get("data_gz_b64")
+                    if gz_b64:
+                        try:
+                            chunk = gzip.decompress(base64.b64decode(str(gz_b64))).decode("utf-8", errors="replace")
+                        except Exception:
+                            chunk = str(msg.get("data") or "")
+                    else:
+                        chunk = str(msg.get("data") or "")
                     if q.full():
                         try:
                             q.get_nowait()
@@ -3440,7 +3447,10 @@ async def relayed_sse(request: Request):
                     stream_id = uuid.uuid4().hex[:10]
                     tunnel.sse_queues[stream_id] = queue
                     try:
-                        await tunnel.send_json({"type": "sse_open", "id": stream_id})
+                        sse_open_msg: dict[str, Any] = {"type": "sse_open", "id": stream_id}
+                        if request.url.query:
+                            sse_open_msg["query"] = request.url.query
+                        await tunnel.send_json(sse_open_msg)
                     except Exception:
                         active_tunnel = None
                         queue = None

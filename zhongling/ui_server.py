@@ -2584,13 +2584,196 @@ async def api_cancel_daemon_drain():
     return await asyncio.to_thread(drain_mgr.cancel)
 
 
-# --- SSE Proxy: Forward Daemon State Events ---
+# --- SSE Proxy: Slimmed + Incremental Diff (`snapshot_delta`) Daemon State Events ---
+
+_SSE_WATCH_TTL_SEC = 300.0
+_SSE_THROTTLE_SEC = 0.45
+_sse_watch_lock = threading.Lock()
+_sse_watch_registry: dict[str, tuple[str, float]] = {}  # client_key -> (work_id, expires_mono)
+_sse_watch_wakers: set[asyncio.Event] = set()
+
+
+class SSEWatchReq(BaseModel):
+    work_id: str = ""
+    client_id: str = ""
+
+
+def _active_watched_work_ids(client_id: str = "") -> set[str]:
+    now = time.monotonic()
+    with _sse_watch_lock:
+        expired = [k for k, (_, exp) in _sse_watch_registry.items() if exp <= now]
+        for k in expired:
+            _sse_watch_registry.pop(k, None)
+        cid = str(client_id or "").strip()
+        if cid and cid in _sse_watch_registry:
+            wid = _sse_watch_registry[cid][0]
+            return {wid} if wid else set()
+        return {wid for wid, _ in _sse_watch_registry.values() if wid}
+
+
+def _cap_streaming_message_for_sse(sm: dict[str, Any]) -> dict[str, Any]:
+    out = dict(sm)
+    thinking = str(out.get("thinking") or "")
+    if len(thinking) > 6000:
+        out["thinking"] = "…(前文思考已省略)\n" + thinking[-6000:]
+    text = str(out.get("text") or "")
+    if len(text) > 65536:
+        out["text"] = text[-65536:]
+    progs = out.get("progress_logs")
+    if isinstance(progs, list) and progs:
+        out["progress_logs"] = [str(p or "")[:800] for p in progs[-12:]]
+    tools = out.get("tools")
+    if isinstance(tools, list) and tools:
+        capped_tools = []
+        for t in tools[-28:]:
+            if isinstance(t, dict):
+                t2 = dict(t)
+                title = str(t2.get("title") or "")
+                if len(title) > 160:
+                    t2["title"] = title[:159] + "…"
+                capped_tools.append(t2)
+        out["tools"] = capped_tools
+    return out
+
+
+def _slim_snapshot_for_sse(data: dict[str, Any], watched_ids: set[str]) -> dict[str, Any]:
+    """Strip heavy streaming_message from non-watched cards and cap watched card streaming payload."""
+    items = data.get("items")
+    if not isinstance(items, list):
+        return data
+    slim_items = []
+    for item in items:
+        if not isinstance(item, dict):
+            slim_items.append(item)
+            continue
+        wid = str(item.get("work_id") or "")
+        worker = item.get("worker")
+        if isinstance(worker, dict) and worker.get("streaming_message") is not None:
+            new_worker = dict(worker)
+            sm = worker.get("streaming_message")
+            if wid and wid in watched_ids and isinstance(sm, dict):
+                new_worker["streaming_message"] = _cap_streaming_message_for_sse(sm)
+            else:
+                new_worker["streaming_message"] = None
+            new_item = dict(item)
+            new_item["worker"] = new_worker
+            slim_items.append(new_item)
+        else:
+            slim_items.append(item)
+    out = dict(data)
+    out["items"] = slim_items
+    return out
+
+
+def _item_canonical_for_diff(item: dict[str, Any], is_watched: bool) -> dict[str, Any]:
+    """Normalize volatile timestamp/timer jitter so unchanged cards are never resent in deltas."""
+    c = dict(item)
+    if "waiting_seconds" in c:
+        try:
+            c["waiting_seconds"] = int(c.get("waiting_seconds") or 0) // 60
+        except (TypeError, ValueError):
+            c["waiting_seconds"] = 0
+    if not is_watched:
+        ua = str(c.get("updated_at") or "")
+        if len(ua) >= 18:
+            c["updated_at"] = ua[:18]
+        w = c.get("worker")
+        if isinstance(w, dict):
+            w2 = dict(w)
+            la = str(w2.get("last_active_at") or "")
+            if len(la) >= 18:
+                w2["last_active_at"] = la[:18]
+            c["worker"] = w2
+    return c
+
+
+def _compute_snapshot_delta(
+    prev: dict[str, Any],
+    curr: dict[str, Any],
+    watched_ids: set[str],
+) -> tuple[dict[str, Any] | None, bool]:
+    """Compute minimal incremental diff between two slimmed snapshots. Returns (delta_or_None, urgent)."""
+    patch: dict[str, Any] = {}
+    urgent = False
+    for k, v in curr.items():
+        if k in ("items", "generated_at"):
+            continue
+        if prev.get(k) != v:
+            patch[k] = v
+            if k in ("recent_alerts", "counts"):
+                urgent = True
+
+    prev_items = [it for it in (prev.get("items") or []) if isinstance(it, dict) and it.get("work_id")]
+    curr_items = [it for it in (curr.get("items") or []) if isinstance(it, dict) and it.get("work_id")]
+    prev_by_id = {str(it["work_id"]): it for it in prev_items}
+    prev_order = [str(it["work_id"]) for it in prev_items]
+    curr_order = [str(it["work_id"]) for it in curr_items]
+    curr_ids = set(curr_order)
+
+    removed = [wid for wid in prev_by_id if wid not in curr_ids]
+    upsert: list[dict[str, Any]] = []
+    for it in curr_items:
+        wid = str(it["work_id"])
+        pit = prev_by_id.get(wid)
+        if pit is None:
+            upsert.append(it)
+            urgent = True
+            continue
+        is_w = wid in watched_ids
+        if _item_canonical_for_diff(pit, is_w) != _item_canonical_for_diff(it, is_w):
+            upsert.append(it)
+            if (
+                pit.get("state") != it.get("state")
+                or (pit.get("worker") or {}).get("pending_permission") != (it.get("worker") or {}).get("pending_permission")
+            ):
+                urgent = True
+
+    order_changed = curr_order != prev_order
+    if not patch and not upsert and not removed and not order_changed:
+        return None, False
+
+    delta: dict[str, Any] = {"generated_at": curr.get("generated_at")}
+    if patch:
+        delta["patch"] = patch
+    if order_changed:
+        delta["order"] = curr_order
+    if removed:
+        delta["removed"] = removed
+    if upsert:
+        delta["upsert"] = upsert
+    return delta, urgent
+
+
+@app.post("/api/events/watch")
+async def sse_set_watch(body: SSEWatchReq):
+    """Register which running session drawer is open so SSE streams live updates ONLY for that session."""
+    key = str(body.client_id or "").strip() or "default"
+    wid = str(body.work_id or "").strip()
+    now = time.monotonic()
+    with _sse_watch_lock:
+        if wid:
+            _sse_watch_registry[key] = (wid, now + _SSE_WATCH_TTL_SEC)
+        else:
+            _sse_watch_registry.pop(key, None)
+        # Keep registry bounded
+        if len(_sse_watch_registry) > 64:
+            oldest = min(_sse_watch_registry, key=lambda k: _sse_watch_registry[k][1])
+            _sse_watch_registry.pop(oldest, None)
+    for evt in list(_sse_watch_wakers):
+        try:
+            evt.set()
+        except Exception:
+            pass
+    return {"ok": True, "watched": sorted(_active_watched_work_ids(key))}
 
 
 @app.get("/api/events")
-async def sse_multiplex(request: Request):
-    out_q: asyncio.Queue[str] = asyncio.Queue(maxsize=16)
+async def sse_multiplex(request: Request, delta: bool = True, client_id: str = ""):
     stop_evt = asyncio.Event()
+    wake_evt = asyncio.Event()
+    _sse_watch_wakers.add(wake_evt)
+    passthrough_q: asyncio.Queue[str] = asyncio.Queue(maxsize=16)
+    latest_raw_holder: dict[str, Any] = {"snap": None, "seq": 0}
 
     async def pump_daemon_sse() -> None:
         base = _get_daemon_url()
@@ -2604,36 +2787,112 @@ async def sse_multiplex(request: Request):
                                 break
                             if line == "":
                                 if buf:
+                                    ev_name = ""
+                                    data_lines: list[str] = []
+                                    for bl in buf:
+                                        if bl.startswith("event:"):
+                                            ev_name = bl[6:].strip()
+                                        elif bl.startswith("data:"):
+                                            data_lines.append(bl[5:].lstrip())
                                     chunk = "\n".join(buf) + "\n\n"
                                     buf.clear()
-                                    if out_q.full():
+                                    if ev_name == "snapshot" and data_lines:
                                         try:
-                                            out_q.get_nowait()
+                                            parsed = json.loads("\n".join(data_lines))
+                                            if isinstance(parsed, dict):
+                                                latest_raw_holder["snap"] = parsed
+                                                latest_raw_holder["seq"] += 1
+                                                wake_evt.set()
+                                                continue
+                                        except Exception:
+                                            pass
+                                    if passthrough_q.full():
+                                        try:
+                                            passthrough_q.get_nowait()
                                         except asyncio.QueueEmpty:
                                             pass
-                                    await out_q.put(chunk)
+                                    await passthrough_q.put(chunk)
+                                    wake_evt.set()
                             else:
                                 buf.append(line)
             except Exception:
                 if stop_evt.is_set():
                     break
-                await out_q.put(
+                if passthrough_q.full():
+                    try:
+                        passthrough_q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                await passthrough_q.put(
                     f"event: daemon_status\ndata: {json.dumps({'alive': False})}\n\n"
                 )
+                wake_evt.set()
                 await asyncio.sleep(2.0)
 
     t_daemon = asyncio.create_task(pump_daemon_sse())
 
     async def gen():
         last_keepalive = time.monotonic()
+        last_sent_slim: dict[str, Any] | None = None
+        last_push_mono = 0.0
+        last_seen_seq = 0
+        last_watched_key: tuple[str, ...] = ()
         try:
             while True:
                 if await request.is_disconnected():
                     break
+
+                # Drain any non-snapshot passthrough events immediately (e.g. daemon_status)
+                while not passthrough_q.empty():
+                    try:
+                        yield passthrough_q.get_nowait()
+                        last_keepalive = time.monotonic()
+                    except asyncio.QueueEmpty:
+                        break
+
+                raw_snap = latest_raw_holder["snap"]
+                cur_seq = int(latest_raw_holder["seq"])
+                watched_ids = _active_watched_work_ids(client_id)
+                watched_key = tuple(sorted(watched_ids))
+                has_new = (raw_snap is not None) and (cur_seq != last_seen_seq or watched_key != last_watched_key)
+
+                if has_new and isinstance(raw_snap, dict):
+                    slim = _slim_snapshot_for_sse(raw_snap, watched_ids)
+                    now_m = time.monotonic()
+                    if last_sent_slim is None or not delta:
+                        payload_str = json.dumps(slim, ensure_ascii=False, separators=(",", ":"))
+                        yield f"event: snapshot\ndata: {payload_str}\n\n"
+                        last_sent_slim = slim
+                        last_seen_seq = cur_seq
+                        last_watched_key = watched_key
+                        last_push_mono = now_m
+                        last_keepalive = now_m
+                    else:
+                        diff, urgent = _compute_snapshot_delta(last_sent_slim, slim, watched_ids)
+                        if diff is None:
+                            last_seen_seq = cur_seq
+                            last_watched_key = watched_key
+                        elif urgent or watched_key != last_watched_key or (now_m - last_push_mono) >= _SSE_THROTTLE_SEC:
+                            payload_str = json.dumps(diff, ensure_ascii=False, separators=(",", ":"))
+                            yield f"event: snapshot_delta\ndata: {payload_str}\n\n"
+                            last_sent_slim = slim
+                            last_seen_seq = cur_seq
+                            last_watched_key = watched_key
+                            last_push_mono = now_m
+                            last_keepalive = now_m
+                        else:
+                            # Coalesce rapid updates cleanly until throttle window expires
+                            wait_s = max(0.05, _SSE_THROTTLE_SEC - (now_m - last_push_mono))
+                            wake_evt.clear()
+                            try:
+                                await asyncio.wait_for(wake_evt.wait(), timeout=wait_s)
+                            except asyncio.TimeoutError:
+                                pass
+                            continue
+
+                wake_evt.clear()
                 try:
-                    chunk = await asyncio.wait_for(out_q.get(), timeout=1.0)
-                    last_keepalive = time.monotonic()
-                    yield chunk
+                    await asyncio.wait_for(wake_evt.wait(), timeout=1.0)
                 except asyncio.TimeoutError:
                     now = time.monotonic()
                     if now - last_keepalive >= 15.0:
@@ -2643,6 +2902,10 @@ async def sse_multiplex(request: Request):
             pass
         finally:
             stop_evt.set()
+            _sse_watch_wakers.discard(wake_evt)
+            if client_id:
+                with _sse_watch_lock:
+                    _sse_watch_registry.pop(client_id.strip(), None)
             t_daemon.cancel()
 
     return StreamingResponse(

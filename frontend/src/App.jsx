@@ -38,6 +38,70 @@ const VoiceCallOverlay = React.lazy(() =>
   import("./components/VoiceCallOverlay").then((m) => ({ default: m.VoiceCallOverlay }))
 );
 
+function mergeSnapshotDelta(prevSnap, delta) {
+  if (!prevSnap || !delta || typeof delta !== "object") return null;
+  const next = {
+    ...prevSnap,
+    ...(delta.patch && typeof delta.patch === "object" ? delta.patch : {}),
+    generated_at: delta.generated_at || prevSnap.generated_at,
+  };
+  const prevItems = Array.isArray(prevSnap.items) ? prevSnap.items : [];
+  const hasItemChanges =
+    Array.isArray(delta.upsert) || Array.isArray(delta.removed) || Array.isArray(delta.order);
+  if (!hasItemChanges) {
+    return next;
+  }
+  const byId = new Map();
+  const prevOrder = [];
+  for (const it of prevItems) {
+    if (it?.work_id) {
+      byId.set(it.work_id, it);
+      prevOrder.push(it.work_id);
+    }
+  }
+  const removedSet = new Set(Array.isArray(delta.removed) ? delta.removed : []);
+  for (const rid of removedSet) byId.delete(rid);
+  const newIds = [];
+  if (Array.isArray(delta.upsert)) {
+    for (const it of delta.upsert) {
+      if (!it?.work_id) continue;
+      if (!byId.has(it.work_id)) newIds.push(it.work_id);
+      byId.set(it.work_id, it);
+    }
+  }
+  let nextItems = [];
+  if (Array.isArray(delta.order)) {
+    const seen = new Set();
+    for (const wid of delta.order) {
+      const it = byId.get(wid);
+      if (it && !seen.has(wid)) {
+        seen.add(wid);
+        nextItems.push(it);
+      }
+    }
+    for (const [wid, it] of byId.entries()) {
+      if (!seen.has(wid)) nextItems.push(it);
+    }
+  } else {
+    const seen = new Set();
+    for (const wid of prevOrder) {
+      if (removedSet.has(wid)) continue;
+      const it = byId.get(wid);
+      if (it) {
+        seen.add(wid);
+        nextItems.push(it);
+      }
+    }
+    for (const wid of newIds) {
+      if (seen.has(wid)) continue;
+      const it = byId.get(wid);
+      if (it) nextItems.push(it);
+    }
+  }
+  next.items = nextItems;
+  return next;
+}
+
 export default function App() {
   const { lang, setLang, tr } = useI18n();
   const isMobile = useIsMobile(768);
@@ -176,6 +240,8 @@ export default function App() {
   const lastSnapCountRef = useRef(-1);
   const hadStreamingRef = useRef(false);
   const latestSnapRef = useRef(snapshot);
+  const sseClientIdRef = useRef(`c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`);
+  const lastWatchedSentRef = useRef("");
   const sessionCacheRef = useRef(new Map());
   const prefetchInFlightRef = useRef(new Map());
   const a2aEtagRef = useRef("");
@@ -232,6 +298,29 @@ export default function App() {
   }, []);
   useEffect(() => {
     selectedWorkIdRef.current = selectedWorkId;
+  }, [selectedWorkId]);
+
+  // Tell 3721 SSE which session drawer is currently open so ONLY that 1 session streams live tokens over SSE
+  useEffect(() => {
+    const wid = selectedWorkId ? String(selectedWorkId) : "";
+    const cid = sseClientIdRef.current;
+    const sendWatch = (targetWid) => {
+      lastWatchedSentRef.current = targetWid;
+      api("/api/events/watch", {
+        method: "POST",
+        body: JSON.stringify({ work_id: targetWid, client_id: cid }),
+      }).catch(() => {});
+    };
+    if (wid !== lastWatchedSentRef.current) {
+      sendWatch(wid);
+    }
+    if (!wid) return;
+    const hb = setInterval(() => {
+      if (!document.hidden && selectedWorkIdRef.current === wid) {
+        sendWatch(wid);
+      }
+    }, 120000);
+    return () => clearInterval(hb);
   }, [selectedWorkId]);
 
   const toast = useCallback((msg, kind = "", opts = null) => {
@@ -668,7 +757,8 @@ export default function App() {
         .catch(() => {});
       void healthPromise;
       void prefsPromise;
-      es = new EventSource(appUrl("/api/events"));
+      const cid = sseClientIdRef.current;
+      es = new EventSource(appUrl(`/api/events?delta=1&client_id=${encodeURIComponent(cid)}`));
       let pendingSnap = null;
       let snapTimer = null;
       let lastSnapTs = 0;
@@ -680,15 +770,29 @@ export default function App() {
         lastSnapTs = Date.now();
         applySnapshot(s, false);
       };
+      const scheduleFlush = () => {
+        const elapsed = Date.now() - lastSnapTs;
+        if (elapsed >= 160 && !snapTimer) {
+          flushSnap();
+        } else if (!snapTimer) {
+          snapTimer = setTimeout(flushSnap, Math.max(40, 160 - elapsed));
+        }
+      };
       es.addEventListener("snapshot", (ev) => {
         setConnected(true);
         try {
           pendingSnap = JSON.parse(ev.data);
-          const elapsed = Date.now() - lastSnapTs;
-          if (elapsed >= 160 && !snapTimer) {
-            flushSnap();
-          } else if (!snapTimer) {
-            snapTimer = setTimeout(flushSnap, Math.max(40, 160 - elapsed));
+          scheduleFlush();
+        } catch (_) {}
+      });
+      es.addEventListener("snapshot_delta", (ev) => {
+        setConnected(true);
+        try {
+          const delta = JSON.parse(ev.data);
+          const merged = mergeSnapshotDelta(pendingSnap || latestSnapRef.current, delta);
+          if (merged) {
+            pendingSnap = merged;
+            scheduleFlush();
           }
         } catch (_) {}
       });
