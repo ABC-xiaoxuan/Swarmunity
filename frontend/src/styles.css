@@ -6707,6 +6707,8 @@ textarea[rows="1"]::placeholder,
   color: var(--text-soft);
 }
 .a2a-policy-inline select {
+  width: auto;
+  flex: 0 0 auto;
   font-size: 12px;
   padding: 3px 8px;
 }
@@ -7028,8 +7030,14 @@ textarea[rows="1"]::placeholder,
   align-items: center;
 }
 .a2a-compose-to-row input {
-  flex: 1;
+  flex: 1 1 200px;
+  width: auto;
   min-width: 0;
+}
+.a2a-compose-to-row select {
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 92px;
 }
 .a2a-peer-chips {
   display: flex;
@@ -7065,6 +7073,7 @@ textarea[rows="1"]::placeholder,
 }
 .a2a-contacts-search {
   flex: 1;
+  width: auto;
   min-width: 0;
 }
 .a2a-add-contact-card {
@@ -7258,8 +7267,10 @@ textarea[rows="1"]::placeholder,
   align-items: center;
   gap: 8px;
 }
-.a2a-alias-row input {
+.a2a-alias-row input,
+.a2a-alias-row select {
   flex: 1;
+  width: auto;
   min-width: 0;
   padding: 4px 8px;
   font-size: 12px;
