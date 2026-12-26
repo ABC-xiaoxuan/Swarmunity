@@ -310,6 +310,36 @@ class PluginManagerTests(unittest.TestCase):
                 ],
             )
 
+    def test_ui_target_parsing_and_api_exposure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = PluginManager(plugins_dir=Path(tmp) / "plugins", data_dir=Path(tmp) / "data")
+            cases = [
+                ("p-default", {}, "all"),
+                ("p-all", {"ui_target": "all"}, "all"),
+                ("p-desk", {"ui_target": "desktop_only"}, "desktop_only"),
+                ("p-desk-case", {"ui_target": " Desktop_Only "}, "desktop_only"),
+                ("p-invalid", {"ui_target": "mobile_only"}, "all"),
+                ("p-non-str", {"ui_target": 123}, "all"),
+            ]
+            for pid, extra, expected in cases:
+                manifest = {"id": pid, "name": pid, **extra}
+                zbytes = _make_plugin_zip(
+                    {
+                        "plugin.json": json.dumps(manifest),
+                        "entry.js": "export const toolbarItems = [];\n",
+                    }
+                )
+                rec = mgr.import_zip(zbytes)
+                self.assertEqual(rec["ui_target"], expected, f"failed for {pid}")
+
+            with mock.patch.object(ui_server, "plugin_mgr", mgr):
+                client = TestClient(ui_server.app, raise_server_exceptions=False)
+                r = client.get("/api/plugins")
+                self.assertEqual(r.status_code, 200)
+                by_id = {p["id"]: p["ui_target"] for p in r.json()["plugins"]}
+                for pid, _, expected in cases:
+                    self.assertEqual(by_id.get(pid), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,25 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, appUrl } from "./api";
 import { CUSTOM_UI_SDK, isCustomUiSafeMode } from "./customUi";
+
+export const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
+export function readPluginOnlyParams() {
+  try {
+    const sp = new URLSearchParams(window.location.search || "");
+    if (!sp.has("plugin_only")) {
+      return { active: false, rawId: "", pluginId: "", forcedTheme: "" };
+    }
+    const rawId = String(sp.get("plugin_only") || "").trim();
+    const normId = rawId.toLowerCase();
+    const pluginId = PLUGIN_ID_RE.test(normId) ? normId : "";
+    const qt = String(sp.get("theme") || "").trim().toLowerCase();
+    const forcedTheme = qt === "light" || qt === "dark" ? qt : "";
+    return { active: true, rawId, pluginId, forcedTheme };
+  } catch (_) {
+    return { active: false, rawId: "", pluginId: "", forcedTheme: "" };
+  }
+}
 
 export function makePluginSdk(pluginId) {
   const pid = encodeURIComponent(String(pluginId || ""));
@@ -49,13 +68,15 @@ export class PluginErrorBoundary extends React.Component {
   }
 }
 
-export function usePlugins() {
+export function usePlugins({ onlyPluginId = "", enabled = true } = {}) {
   const safeMode = isCustomUiSafeMode();
+  const filterId = String(onlyPluginId || "").trim().toLowerCase();
   const [plugins, setPlugins] = useState([]);
   const [pluginsDir, setPluginsDir] = useState("");
   const [loadedMap, setLoadedMap] = useState({});
   const [runtimeErrors, setRuntimeErrors] = useState({});
   const [loading, setLoading] = useState(false);
+  const [ready, setReady] = useState(false);
 
   const cleanupsRef = useRef({});
   const styleElsRef = useRef({});
@@ -83,7 +104,7 @@ export function usePlugins() {
   const syncLoadedPlugins = useCallback(
     async (list) => {
       const arr = Array.isArray(list) ? list : [];
-      if (safeMode) {
+      if (safeMode || !enabled) {
         Object.keys(cleanupsRef.current).forEach(cleanupPlugin);
         Object.keys(styleElsRef.current).forEach(cleanupPlugin);
         setLoadedMap({});
@@ -92,7 +113,9 @@ export function usePlugins() {
 
       const activeIds = new Set();
       for (const p of arr) {
-        if (p?.enabled && !p.manifest_error) activeIds.add(p.id);
+        if (p?.enabled && !p.manifest_error && (!filterId || p.id === filterId)) {
+          activeIds.add(p.id);
+        }
       }
 
       // Unload disabled or removed plugins
@@ -121,6 +144,7 @@ export function usePlugins() {
       // Load or update enabled plugins
       for (const p of arr) {
         if (!p?.enabled || p.manifest_error) continue;
+        if (filterId && p.id !== filterId) continue;
         const pid = p.id;
         const sig = `${p.entry_url || ""}|${p.style_url || ""}`;
         if (loadedUrlsRef.current[pid] === sig) continue;
@@ -174,7 +198,7 @@ export function usePlugins() {
         }
       }
     },
-    [safeMode, cleanupPlugin]
+    [safeMode, enabled, filterId, cleanupPlugin]
   );
 
   const refreshPlugins = useCallback(
@@ -183,6 +207,7 @@ export function usePlugins() {
         setPlugins(overrideList);
         if (typeof overrideDir === "string") setPluginsDir(overrideDir);
         await syncLoadedPlugins(overrideList);
+        setReady(true);
         return overrideList;
       }
       setLoading(true);
@@ -197,6 +222,7 @@ export function usePlugins() {
         return [];
       } finally {
         setLoading(false);
+        setReady(true);
       }
     },
     [syncLoadedPlugins]
@@ -224,6 +250,7 @@ export function usePlugins() {
     loadedMap,
     runtimeErrors,
     loading,
+    ready,
     refreshPlugins,
     reportPluginError,
   };
@@ -332,5 +359,278 @@ export function PluginToolbarSlot({ items = [], compact = false }) {
         </div>
       )}
     </div>
+  );
+}
+
+function PluginOnlyStatusCard({ icon = "🧩", title, detail = "", actionLabel = "", onAction = null }) {
+  return (
+    <main className="plugin-only-shell is-centered">
+      <div className="plugin-only-status-card" role="status">
+        <div className="plugin-only-status-icon" aria-hidden="true">
+          {icon}
+        </div>
+        <h2 className="plugin-only-status-title">{title}</h2>
+        {detail ? <p className="plugin-only-status-detail">{detail}</p> : null}
+        {actionLabel && typeof onAction === "function" ? (
+          <button type="button" className="btn btn-primary" onClick={onAction}>
+            {actionLabel}
+          </button>
+        ) : null}
+      </div>
+    </main>
+  );
+}
+
+function PluginOnlyOverlayHost({ entry, sharedProps, onError }) {
+  const OverlayComp = entry.mod.Overlay;
+  const pluginProps = useMemo(
+    () => ({ ...sharedProps, sdk: entry.sdk, plugin: entry.meta }),
+    [sharedProps, entry]
+  );
+  const latestPropsRef = useRef(pluginProps);
+  latestPropsRef.current = pluginProps;
+
+  // Strictly-once guard: prevents toggle-style toolbarItems[0].onClick from firing twice
+  // across React StrictMode double-mounts or snapshot/usageData re-renders.
+  const autoTriggeredKeyRef = useRef("");
+  const triggerKey = `${entry.meta.id}:${entry.versionKey}`;
+
+  const invokePrimaryToolbar = useCallback(() => {
+    try {
+      const items = resolvePluginToolbarItems([entry], latestPropsRef.current);
+      if (items.length > 0 && typeof items[0].onClick === "function") {
+        items[0].onClick();
+        return true;
+      }
+    } catch (err) {
+      console.error(`[Swarmunity Plugin:${entry.meta.id}] plugin_only auto-open error:`, err);
+      onError?.(entry.meta.id, String(err?.message || err || "打开插件面板失败"));
+    }
+    return false;
+  }, [entry, onError]);
+
+  useEffect(() => {
+    if (autoTriggeredKeyRef.current === triggerKey) return;
+    // Defer 1 macrotask so Overlay's own mount useEffect registers its open handler first,
+    // and StrictMode's first-mount cleanup cancels this timer before it can fire twice.
+    const timer = setTimeout(() => {
+      if (autoTriggeredKeyRef.current === triggerKey) return;
+      autoTriggeredKeyRef.current = triggerKey;
+      invokePrimaryToolbar();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [triggerKey, invokePrimaryToolbar]);
+
+  return (
+    <main className="plugin-only-shell">
+      <div className="plugin-only-backdrop-hint">
+        <div className="plugin-only-status-card is-subtle">
+          <div className="plugin-only-status-icon" aria-hidden="true">
+            🧩
+          </div>
+          <h2 className="plugin-only-status-title">{entry.meta.name || entry.meta.id}</h2>
+          {entry.meta.description ? (
+            <p className="plugin-only-status-detail">{entry.meta.description}</p>
+          ) : null}
+          <button type="button" className="btn btn-primary" onClick={invokePrimaryToolbar}>
+            打开插件面板
+          </button>
+        </div>
+      </div>
+      <PluginErrorBoundary
+        pluginId={entry.meta.id}
+        resetKey={entry.versionKey}
+        fallback={
+          <PluginOnlyStatusCard
+            icon="⚠️"
+            title={`插件「${entry.meta.name || entry.meta.id}」渲染异常`}
+            detail="插件界面发生未捕获异常，已由隔离边界保护。"
+          />
+        }
+        onError={onError}
+      >
+        <OverlayComp {...pluginProps} />
+      </PluginErrorBoundary>
+    </main>
+  );
+}
+
+export function PluginOnlyView({
+  pluginId,
+  rawId,
+  plugins,
+  loadedMap,
+  runtimeErrors,
+  ready,
+  loading,
+  safeMode,
+  sharedProps,
+  reportPluginError,
+  onRetry,
+}) {
+  if (safeMode) {
+    return (
+      <PluginOnlyStatusCard
+        icon="🛡️"
+        title="当前处于安全模式 (?safe=1)"
+        detail="安全模式下已临时停用前端插件加载，请移除 safe=1 参数后重试。"
+      />
+    );
+  }
+
+  if (!pluginId) {
+    return (
+      <PluginOnlyStatusCard
+        icon="⚠️"
+        title="无效的插件标识"
+        detail={rawId ? `参数 plugin_only="${rawId}" 不符合插件 ID 规范。` : "未指定要打开的插件 ID。"}
+      />
+    );
+  }
+
+  if (!ready || loading) {
+    return (
+      <PluginOnlyStatusCard
+        icon="⏳"
+        title="正在载入插件…"
+        detail={`正在准备「${pluginId}」独立视图`}
+      />
+    );
+  }
+
+  const meta = (plugins || []).find((p) => p?.id === pluginId) || null;
+  if (!meta) {
+    return (
+      <PluginOnlyStatusCard
+        icon="📦"
+        title={`未安装插件「${pluginId}」`}
+        detail="请先在 Swarmunity 设置 → 社区插件中导入并启用该插件。"
+        actionLabel="重新检查"
+        onAction={onRetry}
+      />
+    );
+  }
+
+  if (meta.manifest_error) {
+    return (
+      <PluginOnlyStatusCard
+        icon="⚠️"
+        title={`插件「${meta.name || meta.id}」清单异常`}
+        detail={meta.manifest_error}
+      />
+    );
+  }
+
+  if (!meta.enabled) {
+    return (
+      <PluginOnlyStatusCard
+        icon="⏸️"
+        title={`插件「${meta.name || meta.id}」未启用`}
+        detail="请在 Swarmunity 设置 → 社区插件中开启该插件后再访问。"
+        actionLabel="刷新状态"
+        onAction={onRetry}
+      />
+    );
+  }
+
+  if (!meta.has_frontend) {
+    return (
+      <PluginOnlyStatusCard
+        icon="🔌"
+        title={`插件「${meta.name || meta.id}」无前端界面`}
+        detail="该插件仅提供后端接口或助理技能，不支持独立页面展示。"
+      />
+    );
+  }
+
+  const runtimeErr = runtimeErrors?.[pluginId] || "";
+  const entry = loadedMap?.[pluginId] || null;
+  if (runtimeErr && !entry) {
+    return (
+      <PluginOnlyStatusCard
+        icon="⚠️"
+        title={`插件「${meta.name || meta.id}」加载失败`}
+        detail={runtimeErr}
+        actionLabel="重试加载"
+        onAction={onRetry}
+      />
+    );
+  }
+
+  if (!entry || !entry.mod) {
+    return (
+      <PluginOnlyStatusCard
+        icon="⏳"
+        title={`正在载入「${meta.name || meta.id}」…`}
+      />
+    );
+  }
+
+  const mod = entry.mod;
+  const pluginProps = { ...sharedProps, sdk: entry.sdk, plugin: entry.meta };
+  const errFallback = (
+    <PluginOnlyStatusCard
+      icon="⚠️"
+      title={`插件「${meta.name || meta.id}」渲染异常`}
+      detail={runtimeErr || "插件界面发生未捕获异常，已由隔离边界保护。"}
+      actionLabel="重新加载"
+      onAction={onRetry}
+    />
+  );
+
+  if (typeof mod.StandaloneView === "function") {
+    const StandaloneComp = mod.StandaloneView;
+    return (
+      <main className="plugin-only-shell">
+        <PluginErrorBoundary
+          pluginId={entry.meta.id}
+          resetKey={entry.versionKey}
+          fallback={errFallback}
+          onError={reportPluginError}
+        >
+          <StandaloneComp {...pluginProps} />
+        </PluginErrorBoundary>
+      </main>
+    );
+  }
+
+  if (typeof mod.Overlay === "function") {
+    return (
+      <PluginOnlyOverlayHost
+        entry={entry}
+        sharedProps={sharedProps}
+        onError={reportPluginError}
+      />
+    );
+  }
+
+  if (typeof mod.SettingsPanel === "function") {
+    const SettingsComp = mod.SettingsPanel;
+    return (
+      <main className="plugin-only-shell">
+        <div className="plugin-only-settings-wrap">
+          <div className="plugin-only-settings-head">
+            <h2>{meta.name || meta.id}</h2>
+            {meta.version ? <span className="plugin-ver">v{meta.version}</span> : null}
+          </div>
+          <PluginErrorBoundary
+            pluginId={entry.meta.id}
+            resetKey={entry.versionKey}
+            fallback={errFallback}
+            onError={reportPluginError}
+          >
+            <SettingsComp {...pluginProps} />
+          </PluginErrorBoundary>
+        </div>
+      </main>
+    );
+  }
+
+  return (
+    <PluginOnlyStatusCard
+      icon="🧩"
+      title={`插件「${meta.name || meta.id}」暂无独立视图`}
+      detail="该插件未导出 StandaloneView、Overlay 或 SettingsPanel 组件。"
+    />
   );
 }

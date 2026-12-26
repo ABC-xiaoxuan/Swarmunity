@@ -2646,3 +2646,86 @@ select:focus {
     text-align: center;
   }
 }
+
+/* Single-Plugin Standalone Mode (`/?plugin_only=<id>&theme=light|dark`) */
+.plugin-only-shell {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100dvh;
+  min-height: 100dvh;
+  overflow: auto;
+  background: var(--bg);
+  color: var(--text);
+  box-sizing: border-box;
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+}
+
+.plugin-only-shell.is-centered,
+.plugin-only-backdrop-hint {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100%;
+  padding: 24px 16px;
+  box-sizing: border-box;
+}
+
+.plugin-only-status-card {
+  width: min(400px, 100%);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 28px 24px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
+}
+
+.plugin-only-status-card.is-subtle {
+  opacity: 0.92;
+}
+
+.plugin-only-status-icon {
+  font-size: 32px;
+  line-height: 1;
+}
+
+.plugin-only-status-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.plugin-only-status-detail {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted, #8b949e);
+  word-break: break-word;
+}
+
+.plugin-only-settings-wrap {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 20px 16px 32px;
+}
+
+.plugin-only-settings-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.plugin-only-settings-head h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+}

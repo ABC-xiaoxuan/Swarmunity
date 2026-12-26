@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Swarmunity" />
   <meta name="theme-color" content="#0b0e13" />
-  <script>try{var t=localStorage.getItem("zl_theme");if(t==="light"||t==="dark"){document.documentElement.setAttribute("data-theme",t);var m=document.querySelector('meta[name="theme-color"]');if(m)m.setAttribute("content",t==="light"?"#f5f2eb":"#0b0e13");}}catch(e){}</script>
+  <script>try{var sp=new URLSearchParams(location.search);var qt=sp.get("theme");var t=(qt==="light"||qt==="dark")?qt:localStorage.getItem("zl_theme");if(t==="light"||t==="dark"){document.documentElement.setAttribute("data-theme",t);var m=document.querySelector('meta[name="theme-color"]');if(m)m.setAttribute("content",t==="light"?"#f5f2eb":"#0b0e13");}}catch(e){}</script>
   <title>Swarmunity — 多 Agent 托管指挥台</title>
   <link rel="icon" type="image/svg+xml" href="static/assets/swarmunity_avatar.svg" />
   <link rel="apple-touch-icon" href="static/assets/swarmunity_avatar.svg" />

@@ -42,6 +42,7 @@ from starlette.types import Receive, Scope, Send
 from .config import DATA_DIR
 
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+VALID_UI_TARGETS = ("all", "desktop_only")
 MAX_PLUGIN_ZIP_BYTES = 25 * 1024 * 1024
 MAX_PLUGIN_UNCOMPRESSED_BYTES = 40 * 1024 * 1024
 MAX_PLUGIN_FILES = 500
@@ -104,6 +105,9 @@ def _parse_manifest_dict(raw: dict[str, Any], fallback_id: str = "") -> dict[str
         asst_summary = ""
         asst_prompt = ""
 
+    raw_ui_target = str(raw.get("ui_target") or "").strip().lower()
+    ui_target = raw_ui_target if raw_ui_target in VALID_UI_TARGETS else "all"
+
     return {
         "id": pid,
         "name": name,
@@ -111,6 +115,7 @@ def _parse_manifest_dict(raw: dict[str, Any], fallback_id: str = "") -> dict[str
         "author": author,
         "description": description,
         "homepage": homepage,
+        "ui_target": ui_target,
         "frontend_entry": fe_entry,
         "frontend_style": fe_style,
         "backend_entry": be_entry,
@@ -291,6 +296,7 @@ class PluginManager:
                 "author": "",
                 "description": "",
                 "homepage": "",
+                "ui_target": "all",
                 "dir": pdir,
                 "enabled": False,
                 "manifest_error": str(exc),
@@ -382,6 +388,7 @@ class PluginManager:
             "author": rec["author"],
             "description": rec["description"],
             "homepage": rec["homepage"],
+            "ui_target": rec.get("ui_target") if rec.get("ui_target") in VALID_UI_TARGETS else "all",
             "enabled": bool(rec["enabled"]),
             "manifest_error": rec.get("manifest_error") or "",
             "has_frontend": bool(rec.get("has_frontend")),

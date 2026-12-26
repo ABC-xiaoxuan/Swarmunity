@@ -1673,6 +1673,14 @@ export function SettingsModal({
                                 API{plg.backend_loaded ? " ✓" : ""}
                               </span>
                             )}
+                            {plg.ui_target === "desktop_only" && (
+                              <span
+                                className="plugin-tag"
+                                title={tr("该插件仅适配桌面端宽屏界面", "Desktop-only UI plugin")}
+                              >
+                                {tr("仅桌面端", "Desktop Only")}
+                              </span>
+                            )}
                           </div>
                           {plg.description && (
                             <div className="muted-sm" style={{ marginTop: 2 }}>

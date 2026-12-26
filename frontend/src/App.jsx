@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   apiConditional,
@@ -25,7 +25,13 @@ import { ResultViewerModal } from "./components/ResultViewerModal";
 import { UsageModal } from "./components/UsageModal";
 import { CUSTOM_UI_SDK, CustomUiErrorBanner, CustomUiErrorBoundary, useCustomUi } from "./customUi";
 import { useI18n } from "./i18n";
-import { PluginErrorBoundary, resolvePluginToolbarItems, usePlugins } from "./plugins";
+import {
+  PluginErrorBoundary,
+  PluginOnlyView,
+  readPluginOnlyParams,
+  resolvePluginToolbarItems,
+  usePlugins,
+} from "./plugins";
 import { useIsMobile } from "./hooks/useMediaQuery";
 
 const CollabRoomView = React.lazy(() => import("./components/CollabRoomView"));
@@ -105,6 +111,7 @@ function mergeSnapshotDelta(prevSnap, delta) {
 export default function App() {
   const { lang, setLang, tr } = useI18n();
   const isMobile = useIsMobile(768);
+  const pluginOnly = useMemo(() => readPluginOnlyParams(), []);
   const { mod: customUiMod, loadError: customUiLoadErr, safeMode: customUiSafeMode } = useCustomUi();
   const {
     safeMode: pluginsSafeMode,
@@ -114,9 +121,13 @@ export default function App() {
     loadedMap: loadedPluginMap,
     runtimeErrors: pluginRuntimeErrors,
     loading: pluginsLoading,
+    ready: pluginsReady,
     refreshPlugins,
     reportPluginError,
-  } = usePlugins();
+  } = usePlugins({
+    onlyPluginId: pluginOnly.active ? pluginOnly.pluginId : "",
+    enabled: !pluginOnly.active || Boolean(pluginOnly.pluginId),
+  });
   const [customUiRenderErr, setCustomUiRenderErr] = useState("");
   const [customUiErrDismissed, setCustomUiErrDismissed] = useState(false);
   const [snapshot, setSnapshot] = useState(() => loadCachedSnapshot());
@@ -128,12 +139,22 @@ export default function App() {
   );
 
   const [theme, setTheme] = useState(() => {
+    if (pluginOnly.forcedTheme) return pluginOnly.forcedTheme;
     try {
       const saved = localStorage.getItem("zl_theme");
       if (saved === "light" || saved === "dark") return saved;
     } catch (_) {}
     return "dark";
   });
+
+  useEffect(() => {
+    if (!pluginOnly.forcedTheme) return;
+    document.documentElement.setAttribute("data-theme", pluginOnly.forcedTheme);
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute("content", pluginOnly.forcedTheme === "light" ? "#f5f2eb" : "#0b0e13");
+    }
+  }, [pluginOnly.forcedTheme]);
   const [undercover, setUndercover] = useState(() => {
     try {
       return localStorage.getItem("zl_undercover") === "1";
@@ -695,7 +716,7 @@ export default function App() {
         .then((prefs) => {
           if (cancelled || !prefs) return;
           if (typeof prefs.sound_enabled === "boolean") setSoundEnabled(prefs.sound_enabled);
-          if (prefs.theme) {
+          if (prefs.theme && !pluginOnly.forcedTheme) {
             setTheme(prefs.theme);
             document.documentElement.setAttribute("data-theme", prefs.theme);
             const metaTheme = document.querySelector('meta[name="theme-color"]');
@@ -2777,6 +2798,51 @@ export default function App() {
   sharedProps.pluginToolbarItems = pluginsSafeMode
     ? []
     : resolvePluginToolbarItems(loadedPlugins, sharedProps);
+
+  if (pluginOnly.active) {
+    return (
+      <>
+        <PluginOnlyView
+          pluginId={pluginOnly.pluginId}
+          rawId={pluginOnly.rawId}
+          plugins={installedPlugins}
+          loadedMap={loadedPluginMap}
+          runtimeErrors={pluginRuntimeErrors}
+          ready={pluginsReady}
+          loading={pluginsLoading}
+          safeMode={pluginsSafeMode}
+          sharedProps={sharedProps}
+          reportPluginError={reportPluginError}
+          onRetry={() => refreshPlugins()}
+        />
+        {resultViewer?.open && (
+          <ResultViewerModal
+            viewer={resultViewer}
+            remoteMode={remoteMode}
+            onClose={() => setResultViewer({ open: false, path: "", comparePath: "", extraPaths: [] })}
+            onCopyText={handleCopyText}
+            onLocalSystemOpen={openLocalSystem}
+          />
+        )}
+        <div className="toast-stack">
+          {toasts.map((t) => (
+            <div
+              key={t.id}
+              className={`toast ${t.kind} ${t.onClick ? "is-clickable" : ""}`}
+              onClick={() => {
+                if (t.onClick) {
+                  t.onClick();
+                  setToasts((prev) => prev.filter((x) => x.id !== t.id));
+                }
+              }}
+            >
+              {t.msg}
+            </div>
+          ))}
+        </div>
+      </>
+    );
+  }
 
   const defaultShell = isMobile ? <MobileApp {...sharedProps} /> : <DesktopApp {...sharedProps} />;
   const CustomShell = !customUiSafeMode
