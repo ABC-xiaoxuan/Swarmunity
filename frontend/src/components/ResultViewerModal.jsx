@@ -807,15 +807,15 @@ export function ResultViewerModal({
             >
               {tr("复制", "Copy")}
             </button>
-            <button
-              type="button"
-              className="btn btn-xs btn-ghost rv-close-btn"
-              onClick={handleClose}
-              aria-label={tr("关闭", "Close")}
-            >
-              ✕
-            </button>
           </div>
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost rv-close-btn"
+            onClick={handleClose}
+            aria-label={tr("关闭", "Close")}
+          >
+            ✕
+          </button>
         </header>
 
         {/* A/B Compare Toolbar */}
