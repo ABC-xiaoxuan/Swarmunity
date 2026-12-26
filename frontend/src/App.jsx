@@ -1209,7 +1209,7 @@ export default function App() {
     try {
       const etagRef = fetchFull ? a2aEtagRef : a2aSummaryEtagRef;
       if (force) etagRef.current = "";
-      const url = fetchFull ? "/api/a2a/state" : "/api/a2a/state?summary_only=1";
+      const url = fetchFull ? "/api/a2a/state?slim=1" : "/api/a2a/state?summary_only=1";
       const { notModified, data } = await apiConditional(url, etagRef);
       if (notModified || !data) return;
 

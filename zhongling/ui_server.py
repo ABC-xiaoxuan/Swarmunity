@@ -2676,9 +2676,9 @@ async def api_a2a_inbound(request: Request):
 
 
 @app.get("/api/a2a/state")
-async def api_a2a_state(request: Request, summary_only: bool = False):
+async def api_a2a_state(request: Request, summary_only: bool = False, slim: bool = False):
     assert a2a_mgr is not None
-    state = await asyncio.to_thread(a2a_mgr.get_state, summary_only=summary_only)
+    state = await asyncio.to_thread(a2a_mgr.get_state, summary_only=summary_only, include_messages=not slim)
     return _etag_json_response(request, state)
 
 
@@ -2845,10 +2845,11 @@ async def api_a2a_delete_contact(contact_key: str):
 
 
 @app.get("/api/a2a/threads/{thread_id}")
-async def api_a2a_thread(thread_id: str, limit: int = 100):
+async def api_a2a_thread(request: Request, thread_id: str, limit: int = 100):
     assert a2a_mgr is not None
     try:
-        return await asyncio.to_thread(a2a_mgr.get_thread, thread_id, limit)
+        data = await asyncio.to_thread(a2a_mgr.get_thread, thread_id, limit)
+        return _etag_json_response(request, data)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

@@ -1692,7 +1692,7 @@ class A2AManager:
                 "messages": items,
             }
 
-    def get_state(self, *, summary_only: bool = False) -> dict[str, Any]:
+    def get_state(self, *, summary_only: bool = False, include_messages: bool = True) -> dict[str, Any]:
         base, node_id, secret = self._get_relay_conn()
         configured = bool(base and node_id and secret)
         with self._lock:
@@ -1747,6 +1747,7 @@ class A2AManager:
                 reverse=True,
             )
             threads_map: dict[str, dict[str, Any]] = {}
+            last_raw_by_tid: dict[str, dict[str, Any]] = {}
             unread_total = 0
             for m in self._messages:
                 env = m.get("envelope") or {}
@@ -1784,20 +1785,63 @@ class A2AManager:
                 if is_unread:
                     t["unread_count"] += 1
                 t["message_count"] += 1
-                item_copy = self._enrich_message_for_view(
-                    m,
-                    peer_assistant_hint=t.get("peer_assistant_name") or "",
-                    peer_alias_hint=t.get("peer_alias") or "",
-                )
                 t["last_at"] = str(m.get("received_at") or env.get("ts") or "")
-                t["last_preview"] = str(item_copy.get("display_summary") or item_copy.get("summary") or item_copy.get("body") or "")[:180]
                 t["last_kind"] = str(env.get("kind") or "")
                 t["last_hop"] = int(env.get("hop") or 1)
-                t["last_auto_hops"] = int(item_copy.get("auto_hops") or 0)
                 t["max_hops"] = int(env.get("max_hops") or DEFAULT_MAX_HOPS)
-                t["messages"].append(item_copy)
+                if include_messages:
+                    item_copy = self._enrich_message_for_view(
+                        m,
+                        peer_assistant_hint=t.get("peer_assistant_name") or "",
+                        peer_alias_hint=t.get("peer_alias") or "",
+                    )
+                    t["last_preview"] = str(
+                        item_copy.get("display_summary") or item_copy.get("summary") or item_copy.get("body") or ""
+                    )[:180]
+                    t["last_auto_hops"] = int(item_copy.get("auto_hops") or 0)
+                    t["messages"].append(item_copy)
+                else:
+                    last_raw_by_tid[tid] = m
+
+            if not include_messages:
+                for tid, t in threads_map.items():
+                    last_m = last_raw_by_tid.get(tid)
+                    if last_m is not None:
+                        disp_sum, _ = self._render_message_summary(
+                            last_m,
+                            peer_assistant_hint=t.get("peer_assistant_name") or "",
+                            peer_alias_hint=t.get("peer_alias") or "",
+                        )
+                        env_last = last_m.get("envelope") or {}
+                        env_meta = env_last.get("meta") if isinstance(env_last.get("meta"), dict) else {}
+                        t["last_preview"] = str(disp_sum or "")[:180]
+                        if "auto_hops" in env_meta and env_meta.get("auto_hops") is not None:
+                            t["last_auto_hops"] = self._effective_auto_hops(env_last)
+                        elif last_m.get("source") == "auto_assistant":
+                            t["last_auto_hops"] = int(env_last.get("hop") or 1)
+                        else:
+                            t["last_auto_hops"] = 0
 
             threads = sorted(threads_map.values(), key=lambda x: str(x.get("last_at") or ""), reverse=True)
+            if include_messages:
+                act_out = list(reversed(self._activity_log[-100:]))
+            else:
+                act_out = [
+                    {
+                        "id": a.get("id"),
+                        "ts": a.get("ts"),
+                        "actor": a.get("actor"),
+                        "action": a.get("action"),
+                        "peer": a.get("peer"),
+                        "thread_id": a.get("thread_id"),
+                        "msg_id": a.get("msg_id"),
+                        "status": a.get("status"),
+                        "summary": str(a.get("summary") or a.get("for_user") or "")[:240],
+                        "note": str(a.get("note") or "")[:240],
+                        "delivery": a.get("delivery"),
+                    }
+                    for a in reversed(self._activity_log[-50:])
+                ]
             return {
                 "ok": True,
                 "proto": SAP_PROTO,
@@ -1807,7 +1851,8 @@ class A2AManager:
                 "unread_count": unread_total,
                 "last_sync_at": self._last_sync_at,
                 "last_sync_error": self._last_sync_error,
+                "slim": not include_messages,
                 "contacts": contacts,
                 "threads": threads,
-                "activity_log": list(reversed(self._activity_log[-100:])),
+                "activity_log": act_out,
             }

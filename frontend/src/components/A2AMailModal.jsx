@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { api, appUrl, fmtRelative, getBrandAssets } from "../api";
+import { api, apiConditional, appUrl, fmtRelative, getBrandAssets } from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useIsMobile } from "../hooks/useMediaQuery";
 import { tr as trStatic, useI18n } from "../i18n";
@@ -148,6 +148,9 @@ export function A2AMailModal({
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [syncing, setSyncing] = useState(false);
+  const [loadedThreadMsgs, setLoadedThreadMsgs] = useState({});
+  const [loadingThreadId, setLoadingThreadId] = useState("");
+  const threadEtagMapRef = useRef(new Map());
 
   // Formal contacts book state
   const [contactSearch, setContactSearch] = useState("");
@@ -228,8 +231,15 @@ export function A2AMailModal({
 
   const activeThread = useMemo(() => {
     if (!threads.length) return null;
-    return threads.find((t) => t.thread_id === selectedThreadId) || filteredThreads[0] || threads[0];
-  }, [threads, filteredThreads, selectedThreadId]);
+    const base = threads.find((t) => t.thread_id === selectedThreadId) || filteredThreads[0] || threads[0];
+    if (!base) return null;
+    if (Array.isArray(base.messages) && base.messages.length > 0) return base;
+    const cachedMsgs = loadedThreadMsgs[base.thread_id];
+    if (Array.isArray(cachedMsgs)) {
+      return { ...base, messages: cachedMsgs };
+    }
+    return base;
+  }, [threads, filteredThreads, selectedThreadId, loadedThreadMsgs]);
 
   useEffect(() => {
     const justOpened = open && !prevOpenRef.current;
@@ -294,6 +304,34 @@ export function A2AMailModal({
 
   // Only mark thread read when user is actually viewing that thread in the inbox
   const viewingActiveThread = open && tab === "inbox" && Boolean(activeThread) && (!isCompact || mobileDetailOpen);
+
+  // Lazy-fetch only the currently opened thread's messages (with ETag/304 & in-memory cache!)
+  useEffect(() => {
+    if (!viewingActiveThread || !activeThread?.thread_id) return;
+    const tid = activeThread.thread_id;
+    let alive = true;
+    const hasLocal = Array.isArray(loadedThreadMsgs[tid]);
+    if (!hasLocal) setLoadingThreadId(tid);
+    const etagBox = { current: threadEtagMapRef.current.get(tid) || "" };
+    apiConditional(`/api/a2a/threads/${encodeURIComponent(tid)}?limit=60`, etagBox)
+      .then(({ notModified, data }) => {
+        if (!alive) return;
+        if (etagBox.current) threadEtagMapRef.current.set(tid, etagBox.current);
+        if (!notModified && Array.isArray(data?.messages)) {
+          setLoadedThreadMsgs((prev) => ({ ...prev, [tid]: data.messages }));
+          const lastIn = [...data.messages].reverse().find((m) => m.direction === "in");
+          if (lastIn?.id) setReplyTargetMsgId(lastIn.id);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (alive) setLoadingThreadId((cur) => (cur === tid ? "" : cur));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [viewingActiveThread, activeThread?.thread_id, activeThread?.message_count, activeThread?.last_at]);
+
   useEffect(() => {
     if (!viewingActiveThread || !(activeThread.unread_count > 0)) return;
     api(`/api/a2a/threads/${encodeURIComponent(activeThread.thread_id)}/read`, { method: "POST" })
@@ -864,6 +902,11 @@ export function A2AMailModal({
         </div>
 
         <div className="a2a-msg-scroll" ref={msgScrollRef} onClick={handleExternalMailClick}>
+          {loadingThreadId === activeThread.thread_id && !(activeThread.messages || []).length && (
+            <div className="a2a-sub-hint" style={{ padding: "24px 0", textAlign: "center" }}>
+              {tr("正在加载对话内容…", "Loading conversation…")}
+            </div>
+          )}
           {(activeThread.messages || []).map((m) => {
             const env = m.envelope || {};
             const isOut = m.direction === "out";
@@ -1215,17 +1258,16 @@ export function A2AMailModal({
                     <span className="a2a-compose-contacts-label">{tr("从已有联系人选择：", "Pick from contacts:")}</span>
                     <div className="a2a-peer-chips">
                       {selectableContacts.map((c) => {
-                        const targetAddr = c.address || c.node_id;
+                        const targetUser = c.node_id || c.address;
                         const selected =
-                          newTo.trim().toLowerCase() === targetAddr.toLowerCase() ||
-                          newTo.trim().toLowerCase() === String(c.node_id || "").toLowerCase();
+                          newTo.trim().toLowerCase() === String(targetUser || "").toLowerCase();
                         return (
                           <button
                             key={c.contact_key}
                             type="button"
                             className={`btn btn-xs ${selected ? "btn-primary" : "btn-ghost"}`}
-                            onClick={() => setNewTo(targetAddr)}
-                            title={targetAddr}
+                            onClick={() => setNewTo(targetUser)}
+                            title={targetUser}
                           >
                             {c.alias ? `${c.alias} (${c.node_id})` : c.node_id}
                           </button>
@@ -1357,13 +1399,13 @@ export function A2AMailModal({
                   <div className="a2a-add-contact-title">{tr("添加新联系人", "Add New Contact")}</div>
                   <div className="a2a-add-contact-grid">
                     <div>
-                      <label className="field-label">{tr("用户名 / 地址 *", "Username / Address *")}</label>
+                      <label className="field-label">{tr("用户名 *", "Username *")}</label>
                       <input
                         type="text"
                         autoFocus
                         value={newContactAddr}
                         onChange={(e) => setNewContactAddr(e.target.value)}
-                        placeholder={tr("如 alice 或 alice@relay", "e.g., alice or alice@relay")}
+                        placeholder={tr("如 alice", "e.g., alice")}
                       />
                     </div>
                     <div>
@@ -1468,15 +1510,12 @@ export function A2AMailModal({
                           <div className="a2a-contact-main">
                             <div className="a2a-contact-title-line">
                               <span className="a2a-contact-name">{displayName}</span>
-                              {c.alias && <span className="tag-chip mono">{c.address || c.node_id}</span>}
+                              {c.alias && <span className="tag-chip mono">{c.node_id}</span>}
                               <span className={`a2a-mode-pill mode-${c.reply_mode || "manual"}`}>
                                 {tr(modeEntry.zh, modeEntry.en)}
                               </span>
                             </div>
                             <div className="a2a-contact-sub-line">
-                              {!c.alias && c.address && c.address !== c.node_id ? (
-                                <span className="mono">{c.address}</span>
-                              ) : null}
                               {c.assistant_name ? (
                                 <span>{tr(`助理：${c.assistant_name}`, `Assistant: ${c.assistant_name}`)}</span>
                               ) : null}
@@ -1517,7 +1556,7 @@ export function A2AMailModal({
                                     type="button"
                                     className="btn btn-xs btn-primary"
                                     onClick={() => {
-                                      setNewTo(c.address || c.node_id);
+                                      setNewTo(c.node_id || c.address);
                                       setTab("compose");
                                     }}
                                   >

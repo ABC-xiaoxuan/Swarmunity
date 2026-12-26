@@ -669,3 +669,11 @@ def test_a2a_manual_contact_add_and_delete(tmp_path: Path):
     assert "activity_log" not in sum_st
     assert len(sum_st["recent_inbound"]) == 1
     assert sum_st["recent_inbound"][0]["peer_name"] == "bob"
+
+    # Slim mailbox list mode returns thread metadata + contacts without message bodies
+    slim_st = mgr2.get_state(include_messages=False)
+    assert slim_st["slim"] is True
+    assert len(slim_st["threads"]) == 1
+    assert slim_st["threads"][0]["message_count"] == 1
+    assert slim_st["threads"][0]["messages"] == []
+    assert slim_st["threads"][0]["last_preview"]
