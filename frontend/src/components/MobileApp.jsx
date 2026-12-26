@@ -23,6 +23,7 @@ import { renderInlineMd, renderMarkdown } from "../markdown";
 import { useI18n } from "../i18n";
 import { PluginToolbarSlot } from "../plugins";
 import { useBackdropClose } from "../hooks/useBackdropClose";
+import { AskQuestionCard, extractPendingAskQuestions } from "./AskQuestionCard";
 import { AssistantAttachmentsPreview, AssistantChatTimeline, WatchersStrip } from "./AssistantChatBody";
 import { MessageList } from "./MessageList";
 import { PredictionBar } from "./PredictionBar";
@@ -625,23 +626,34 @@ export function MobileApp({
           </div>
         )}
 
-        {/* Interactive Permission Prompt if auto-approve is off */}
+        {/* Interactive Permission Prompt or Codex User-Input Choice Card */}
         {w?.pending_permission && (
-          <div className="m-perm-bar">
-            <div className="pq-item-q">🔐 {tr("等待批准：", "Approval needed: ")}{w.pending_permission.tool_title}</div>
-            <div className="pq-opts">
-              {(w.pending_permission.options || []).map((o) => (
-                <button
-                  key={o.option_id}
-                  type="button"
-                  className="pq-opt-btn"
-                  onClick={() => onResolvePermission(selectedItem.work_id, w.pending_permission.perm_id, o.option_id)}
-                >
-                  {o.name || o.kind}
-                </button>
-              ))}
+          w.pending_permission.kind === "user_input" ? (
+            <AskQuestionCard
+              keyId={`${selectedItem.work_id}:${w.pending_permission.perm_id}`}
+              questions={w.pending_permission.questions}
+              compact={true}
+              onSubmit={({ answers }) =>
+                onResolvePermission(selectedItem.work_id, w.pending_permission.perm_id, "", answers)
+              }
+            />
+          ) : (
+            <div className="m-perm-bar">
+              <div className="pq-item-q">🔐 {tr("等待批准：", "Approval needed: ")}{w.pending_permission.tool_title}</div>
+              <div className="pq-opts">
+                {(w.pending_permission.options || []).map((o) => (
+                  <button
+                    key={o.option_id}
+                    type="button"
+                    className="pq-opt-btn"
+                    onClick={() => onResolvePermission(selectedItem.work_id, w.pending_permission.perm_id, o.option_id)}
+                  >
+                    {o.name || o.kind}
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
+          )
         )}
 
         {/* Main Chat Timeline or Manual Card Convert Panel */}
@@ -714,7 +726,26 @@ export function MobileApp({
         {/* Auto-hiding Mobile Bottom Composer (visible at bottom, slides out smoothly when reading upward) */}
         {selectedItem.source_type !== "manual" && (
           <div ref={setComposerEl} className={`m-composer m-composer-float ${composerVisible ? "is-open" : "is-hidden"}`}>
-            {!isRun && (
+            {(() => {
+              const pendingAsk = !w?.pending_permission
+                ? extractPendingAskQuestions(sessionDetail?.messages, isRun)
+                : null;
+              if (pendingAsk) {
+                return (
+                  <AskQuestionCard
+                    keyId={`${selectedItem.work_id}:${pendingAsk.messageId}`}
+                    questions={pendingAsk.questions}
+                    compact={true}
+                    onSubmit={({ text }) => {
+                      if (!text) return;
+                      return handleSendSession(text, "none");
+                    }}
+                  />
+                );
+              }
+              return null;
+            })()}
+            {!isRun && !extractPendingAskQuestions(sessionDetail?.messages, isRun) && (
               <PredictionBar
                 key={selectedItem.work_id}
                 compact={true}

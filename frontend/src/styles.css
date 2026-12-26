@@ -7469,6 +7469,181 @@ textarea[rows="1"]::placeholder,
 }
 
 /* =========================================================================
+   Interactive Ask-Question / User-Input Choice Card (agy ask_question + Codex)
+   ========================================================================= */
+
+.askq-wrap {
+  padding: 10px 20px 2px;
+  flex-shrink: 0;
+}
+.askq-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--amber-border, rgba(240, 180, 68, 0.35));
+  background: color-mix(in srgb, var(--amber, #f0b444) 6%, var(--bg-card));
+  max-height: min(46vh, 380px);
+  overflow-y: auto;
+}
+.askq-card.is-compact {
+  margin: 8px 12px 2px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  max-height: min(44dvh, 340px);
+}
+.askq-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.askq-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+.askq-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.askq-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.askq-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.askq-question {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.45;
+}
+.askq-header-pill,
+.askq-multi-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-soft);
+}
+.askq-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.askq-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.1s ease;
+  font-family: inherit;
+}
+.askq-opt:hover:not(:disabled) {
+  border-color: var(--amber-border, var(--border-strong));
+  background: var(--bg-card-hover, var(--bg-card));
+}
+.askq-opt.is-selected {
+  border-color: var(--accent, var(--amber));
+  background: color-mix(in srgb, var(--accent, var(--amber)) 14%, var(--bg-card));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent, var(--amber)) 35%, transparent);
+}
+.askq-opt-idx {
+  width: 21px;
+  height: 21px;
+  border-radius: 6px;
+  flex-shrink: 0;
+  margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-soft);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+.askq-opt.is-selected .askq-opt-idx {
+  color: #fff;
+  background: var(--accent, var(--amber));
+  border-color: transparent;
+}
+.askq-opt-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.askq-opt-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.askq-opt-title {
+  font-size: 12.8px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.4;
+  word-break: break-word;
+}
+.askq-opt-desc {
+  font-size: 11.8px;
+  color: var(--text-muted);
+  line-height: 1.45;
+  word-break: break-word;
+}
+.askq-rec-badge {
+  font-size: 10.5px;
+  font-weight: 650;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--jade);
+  background: color-mix(in srgb, var(--jade) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--jade) 38%, transparent);
+  flex-shrink: 0;
+}
+.askq-custom-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  border-radius: 8px;
+}
+.askq-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+}
+.askq-foot-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+/* =========================================================================
    Lightweight Plugin Slots & Settings Plugin Manager
    ========================================================================= */
 

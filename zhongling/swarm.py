@@ -1821,7 +1821,13 @@ class SwarmManager:
                 return str(o["optionId"])
         return "allow_once"
 
-    def resolve_permission(self, session_id: str, perm_id: str, option_id: str) -> bool:
+    def resolve_permission(
+        self,
+        session_id: str,
+        perm_id: str,
+        option_id: str = "",
+        answers: dict[str, list[str]] | None = None,
+    ) -> bool:
         with self._lock:
             rpc_id = self._pending_perm_rpc.pop(perm_id, None)
             w = self._workers.get(session_id)

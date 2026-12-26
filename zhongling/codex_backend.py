@@ -742,6 +742,57 @@ class CodexSwarmBackend:
             self._notify(force=True)
             return
 
+        if method == "item/tool/requestUserInput":
+            raw_qs = params.get("questions") or []
+            questions: list[dict[str, Any]] = []
+            for idx, q in enumerate(raw_qs):
+                if not isinstance(q, dict):
+                    continue
+                qid = str(q.get("id") or f"q{idx + 1}").strip()
+                qtext = str(q.get("question") or "").strip()
+                opts: list[dict[str, str]] = []
+                for o in (q.get("options") or []):
+                    if isinstance(o, dict):
+                        lbl = str(o.get("label") or "").strip()
+                        desc = str(o.get("description") or "").strip()
+                        if lbl:
+                            opts.append({"label": lbl, "description": desc})
+                    elif str(o or "").strip():
+                        opts.append({"label": str(o).strip(), "description": ""})
+                if qtext:
+                    questions.append(
+                        {
+                            "id": qid,
+                            "header": str(q.get("header") or "").strip(),
+                            "question": qtext,
+                            "is_multi_select": bool(q.get("isMultiSelect") or q.get("is_multi_select")),
+                            "is_other": bool(q.get("isOther", True)),
+                            "is_secret": bool(q.get("isSecret", False)),
+                            "options": opts,
+                        }
+                    )
+            perm_id = uuid.uuid4().hex[:10]
+            first_q = questions[0]["question"] if questions else "请回答问题"
+            alert_title = ""
+            with self._lock:
+                self._pending_perm_rpc[perm_id] = (rpc_id, method)
+                if w:
+                    w.status = "waiting_permission"
+                    w.status_detail = f"等待你选择：{first_q[:80]}"
+                    w.pending_permission = {
+                        "perm_id": perm_id,
+                        "kind": "user_input",
+                        "tool_title": first_q[:120],
+                        "questions": questions,
+                        "options": [],
+                    }
+                    rec = self._store.get(tid)
+                    alert_title = (rec.title if rec else w.auto_title) or tid[:8]
+            self._notify(force=True)
+            if self._on_alert and alert_title:
+                self._on_alert(tid, alert_title, "waiting_approval", f"等待你选择：{first_q[:60]}")
+            return
+
         if method == "item/permissions/requestApproval":
             if auto_approve:
                 self._send_json({"jsonrpc": "2.0", "id": rpc_id, "result": {"permissions": params.get("permissions") or {}, "scope": "session"}})
@@ -760,18 +811,32 @@ class CodexSwarmBackend:
             }
         )
 
-    def resolve_permission(self, session_id: str, perm_id: str, option_id: str) -> bool:
+    def resolve_permission(
+        self,
+        session_id: str,
+        perm_id: str,
+        option_id: str = "",
+        answers: dict[str, list[str]] | None = None,
+    ) -> bool:
         with self._lock:
             entry = self._pending_perm_rpc.pop(perm_id, None)
             w = self._workers.get(session_id)
             if w and w.pending_permission and w.pending_permission.get("perm_id") == perm_id:
+                is_user_input = w.pending_permission.get("kind") == "user_input"
                 w.pending_permission = None
                 w.status = "running"
-                w.status_detail = "已批准，继续执行中…"
+                w.status_detail = "已收到你的选择，继续执行中…" if is_user_input else "已批准，继续执行中…"
         if entry is None:
             return False
-        rpc_id, _ = entry
-        self._send_json({"jsonrpc": "2.0", "id": rpc_id, "result": {"decision": option_id}})
+        rpc_id, method = entry
+        if method == "item/tool/requestUserInput":
+            formatted: dict[str, dict[str, list[str]]] = {}
+            for qid, vals in (answers or {}).items():
+                clean_vals = [str(v).strip() for v in (vals or []) if str(v).strip()]
+                formatted[str(qid)] = {"answers": clean_vals}
+            self._send_json({"jsonrpc": "2.0", "id": rpc_id, "result": {"answers": formatted}})
+        else:
+            self._send_json({"jsonrpc": "2.0", "id": rpc_id, "result": {"decision": option_id}})
         self._notify(force=True)
         return True
 

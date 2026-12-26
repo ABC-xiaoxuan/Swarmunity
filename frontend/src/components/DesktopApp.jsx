@@ -23,6 +23,7 @@ import { useI18n, tr as globalTr } from "../i18n";
 import { renderInlineMd, renderMarkdown } from "../markdown";
 import { PluginToolbarSlot } from "../plugins";
 import { useBackdropClose } from "../hooks/useBackdropClose";
+import { AskQuestionCard, extractPendingAskQuestions } from "./AskQuestionCard";
 import { AssistantAttachmentsPreview, AssistantChatTimeline, WatchersStrip } from "./AssistantChatBody";
 import { MessageList } from "./MessageList";
 import { PredictionBar } from "./PredictionBar";
@@ -1459,25 +1460,37 @@ export function DesktopApp({
                 </div>
               )}
 
-              {/* Permission Approval Prompt */}
+              {/* Permission Approval Prompt or Codex User-Input Choice Card */}
               {w?.pending_permission && (
-                <div style={{ padding: "8px 20px 0" }}>
-                  <div className="m-perm-bar" style={{ borderRadius: 10 }}>
-                    <div className="pq-item-q">🔐 等待你批准工具权限：{w.pending_permission.tool_title}</div>
-                    <div className="pq-opts">
-                      {(w.pending_permission.options || []).map((o) => (
-                        <button
-                          key={o.option_id}
-                          type="button"
-                          className="pq-opt-btn"
-                          onClick={() => onResolvePermission(selectedItem.work_id, w.pending_permission.perm_id, o.option_id)}
-                        >
-                          {o.name || o.kind}
-                        </button>
-                      ))}
+                w.pending_permission.kind === "user_input" ? (
+                  <div className="askq-wrap">
+                    <AskQuestionCard
+                      keyId={`${selectedItem.work_id}:${w.pending_permission.perm_id}`}
+                      questions={w.pending_permission.questions}
+                      onSubmit={({ answers }) =>
+                        onResolvePermission(selectedItem.work_id, w.pending_permission.perm_id, "", answers)
+                      }
+                    />
+                  </div>
+                ) : (
+                  <div style={{ padding: "8px 20px 0" }}>
+                    <div className="m-perm-bar" style={{ borderRadius: 10 }}>
+                      <div className="pq-item-q">🔐 等待你批准工具权限：{w.pending_permission.tool_title}</div>
+                      <div className="pq-opts">
+                        {(w.pending_permission.options || []).map((o) => (
+                          <button
+                            key={o.option_id}
+                            type="button"
+                            className="pq-opt-btn"
+                            onClick={() => onResolvePermission(selectedItem.work_id, w.pending_permission.perm_id, o.option_id)}
+                          >
+                            {o.name || o.kind}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   </div>
-                </div>
+                )
               )}
 
               {selectedItem.source_type === "manual" ? (
@@ -1522,6 +1535,35 @@ export function DesktopApp({
                   scrollSignal={selectedItem.work_id}
                 />
               )}
+
+              {/* Interactive ask_question Choice Card (agy / ACP) */}
+              {selectedItem.source_type !== "manual" && !w?.pending_permission && (() => {
+                const drawerRunning = selectedItem.worker?.status === "running" || selectedItem.state === "running";
+                const pendingAsk = extractPendingAskQuestions(sessionDetail?.messages, drawerRunning);
+                if (!pendingAsk) return null;
+                return (
+                  <div className="askq-wrap">
+                    <AskQuestionCard
+                      keyId={`${selectedItem.work_id}:${pendingAsk.messageId}`}
+                      questions={pendingAsk.questions}
+                      onSubmit={({ text }) => {
+                        if (!text) return;
+                        return onSendPrompt(
+                          selectedItem.work_id,
+                          text,
+                          selectedItem.mode || undefined,
+                          selectedItem.model || undefined,
+                          undefined,
+                          selectedItem.auto_approve,
+                          [],
+                          [],
+                          selectedItem.reasoning_effort || undefined
+                        );
+                      }}
+                    />
+                  </div>
+                );
+              })()}
 
               {/* Sticky Desktop Composer */}
               {selectedItem.source_type !== "manual" && (

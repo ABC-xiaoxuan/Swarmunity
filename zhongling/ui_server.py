@@ -71,7 +71,7 @@ from .persona import PersonaManager
 from .plugins import PluginBackendASGI, PluginManager
 from .radar import RadarManager
 from .style_memory import StyleMemoryManager
-from .swarm import _transcript_signature, load_messages_from_transcript, load_opencode_models_cache, probe_opencode_models_cli
+from .swarm import AGY_BRAIN_DIR, _transcript_signature, load_messages_from_transcript, load_opencode_models_cache, probe_opencode_models_cli
 from .uploads import MAX_UPLOAD_BYTES, InvalidUploadError, resolve_upload_filename, save_general_upload
 try:
     from .updater import NodeUpdater, OTA_FULL_RESTART_CODE
@@ -1169,6 +1169,84 @@ def _get_cached_agy_transcript_msgs(work_id: str) -> list[Any]:
     return disk_msgs
 
 
+def _extract_pending_ask_questions(work_id: str, *, brain_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Read structured `ask_question` tool arguments from the tail of agy's transcript.jsonl."""
+    base = brain_dir or AGY_BRAIN_DIR
+    tf = base / work_id / ".system_generated" / "logs" / "transcript.jsonl"
+    try:
+        raw = tf.read_bytes()
+    except OSError:
+        return []
+    if len(raw) > 128 * 1024:
+        raw = raw[-128 * 1024 :]
+        nl = raw.find(b"\n")
+        if nl >= 0:
+            raw = raw[nl + 1 :]
+    steps: list[dict[str, Any]] = []
+    for ln in raw.decode("utf-8", errors="replace").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            obj = json.loads(ln)
+            if isinstance(obj, dict):
+                steps.append(obj)
+        except Exception:
+            continue
+    if not steps:
+        return []
+    # Only consider an unanswered ask_question at the very end of the transcript
+    for obj in reversed(steps[-4:]):
+        if obj.get("type") == "USER_INPUT" or obj.get("source") == "USER":
+            return []
+        if obj.get("type") == "GENERIC" and str(obj.get("status") or "").upper() == "DONE":
+            return []
+        tcalls = obj.get("tool_calls") or []
+        for tc in tcalls:
+            if not isinstance(tc, dict) or tc.get("name") != "ask_question":
+                continue
+            args = tc.get("args") or {}
+            raw_q = args.get("questions") if isinstance(args, dict) else None
+            if isinstance(raw_q, str):
+                try:
+                    raw_q = json.loads(raw_q)
+                except Exception:
+                    raw_q = None
+            if not isinstance(raw_q, list):
+                continue
+            out: list[dict[str, Any]] = []
+            for idx, q in enumerate(raw_q):
+                if not isinstance(q, dict):
+                    continue
+                q_text = str(q.get("question") or "").strip()
+                raw_opts = q.get("options") or []
+                opts: list[dict[str, str]] = []
+                for o in raw_opts:
+                    if isinstance(o, dict):
+                        lbl = str(o.get("label") or o.get("text") or "").strip()
+                        desc = str(o.get("description") or "").strip()
+                        if lbl:
+                            opts.append({"label": lbl, "description": desc})
+                    else:
+                        lbl = str(o or "").strip()
+                        if lbl:
+                            opts.append({"label": lbl, "description": ""})
+                if q_text and opts:
+                    out.append(
+                        {
+                            "id": str(q.get("id") or f"q{idx + 1}"),
+                            "header": str(q.get("header") or "").strip(),
+                            "question": q_text,
+                            "is_multi_select": bool(q.get("is_multi_select")),
+                            "is_other": True,
+                            "options": opts,
+                        }
+                    )
+            if out:
+                return out
+    return []
+
+
 def _enrich_agy_messages_with_progress(work_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Attach true `progress_logs` split & hydrate `<truncated N bytes>` from transcript_full (zero 3722 restart needed)."""
     mem = payload.get("memory") or {}
@@ -1264,6 +1342,23 @@ def _enrich_agy_messages_with_progress(work_id: str, payload: dict[str, Any]) ->
                 if matched_logs:
                     m["progress_logs"] = matched_logs
                     m["text"] = rem
+
+    # Attach exact structured `ask_questions` to an unanswered trailing agy ask_question message
+    last_msg = msgs[-1] if msgs else None
+    worker = payload.get("worker") or {}
+    if isinstance(last_msg, dict) and last_msg.get("role") == "assistant" and worker.get("status") != "running":
+        tools = last_msg.get("tools") or []
+        has_pending_ask = any(
+            isinstance(t, dict)
+            and "ask_question" in str(t.get("title") or "").lower()
+            and str(t.get("status") or "").lower() != "completed"
+            for t in tools
+        )
+        if has_pending_ask:
+            ask_qs = _extract_pending_ask_questions(work_id)
+            if ask_qs:
+                last_msg["ask_questions"] = ask_qs
+
     return payload
 
 

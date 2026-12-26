@@ -172,7 +172,8 @@ class ManualTaskCreateReq(BaseModel):
 
 class PermissionResolveReq(BaseModel):
     perm_id: str
-    option_id: str
+    option_id: str = ""
+    answers: dict[str, list[str]] | None = None
 
 
 class ChatAppendReq(BaseModel):
@@ -1262,7 +1263,7 @@ async def hibernate_managed(work_id: str):
 @app.post("/api/managed/{work_id}/permission")
 async def resolve_managed_permission(work_id: str, body: PermissionResolveReq):
     backend = daemon_runtime.backend_for(work_id)
-    ok = backend.resolve_permission(work_id, body.perm_id, body.option_id)
+    ok = backend.resolve_permission(work_id, body.perm_id, body.option_id, answers=body.answers)
     if not ok:
         raise HTTPException(status_code=404, detail="权限请求已过期")
     daemon_runtime.broadcast_now()

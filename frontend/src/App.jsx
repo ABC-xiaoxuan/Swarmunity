@@ -1671,13 +1671,15 @@ export default function App() {
     }
   };
 
-  const handleResolvePermission = async (workId, permId, optionId) => {
+  const handleResolvePermission = async (workId, permId, optionId = "", answers = null) => {
     try {
+      const payload = { perm_id: permId, option_id: optionId || "" };
+      if (answers && typeof answers === "object") payload.answers = answers;
       await api(`/api/managed/${encodeURIComponent(workId)}/permission`, {
         method: "POST",
-        body: JSON.stringify({ perm_id: permId, option_id: optionId }),
+        body: JSON.stringify(payload),
       });
-      toast("✓ 已提交权限决定");
+      toast(answers ? "✓ 已提交选择" : "✓ 已提交权限决定");
     } catch (err) {
       toast(`提交失败: ${err.message}`, "warn");
     }
