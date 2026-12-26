@@ -195,6 +195,7 @@ export function MobileApp({
   const chatFileInputRef = useRef(null);
   const chatScrollRef = useRef(null);
   const chatStickBottomRef = useRef(true);
+  const lastChatTailIdRef = useRef("");
   const prevNavTabRef = useRef("inbox");
 
   const handleAddChatFilesMobile = async (fileList) => {
@@ -244,6 +245,9 @@ export function MobileApp({
       snap();
       requestAnimationFrame(snap);
     });
+    if (force) {
+      setTimeout(snap, 180);
+    }
   }, []);
 
   const submitChatMessage = (txt, atts = []) => {
@@ -254,12 +258,20 @@ export function MobileApp({
   useEffect(() => {
     const justEntered = navTab === "assistant" && prevNavTabRef.current !== "assistant";
     prevNavTabRef.current = navTab;
+    const list = Array.isArray(chatMessages) ? chatMessages : [];
+    const last = list[list.length - 1];
+    const lastId = String(last?.id || "");
+    const prevId = lastChatTailIdRef.current;
+    lastChatTailIdRef.current = lastId;
+    const isNewUserMsg = Boolean(lastId && lastId !== prevId && last?.role === "user");
     if (navTab !== "assistant") return;
-    if (justEntered) {
+    if (justEntered || isNewUserMsg) {
       chatStickBottomRef.current = true;
+      scrollChatToBottom(true);
+      return;
     }
-    if (justEntered || chatStickBottomRef.current) {
-      scrollChatToBottom(justEntered);
+    if (chatStickBottomRef.current) {
+      scrollChatToBottom(false);
     }
   }, [
     navTab,
@@ -458,7 +470,7 @@ export function MobileApp({
         }
         pickedPredRef.current = "";
 
-        await onSendPrompt(selectedItem.work_id, {
+        const sendPayload = {
           prompt: finalPrompt,
           images: pendingImages.map((i) => ({ mime_type: i.mime_type, data: i.base64 || "", url: i.url || "", name: i.name })),
           files: pendingFiles.map((f) => ({
@@ -474,10 +486,25 @@ export function MobileApp({
           reasoning_effort: selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null,
           idea_id: null,
           auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
-        });
-        setPromptText("");
-        setPendingImages([]);
-        setPendingFiles([]);
+        };
+        const prevPrompt = promptText;
+        const prevImages = pendingImages;
+        const prevFiles = pendingFiles;
+        if (overrideText === null) {
+          setPromptText("");
+          setPendingImages([]);
+          setPendingFiles([]);
+        }
+        setScrollBottomTick((n) => n + 1);
+        try {
+          await onSendPrompt(selectedItem.work_id, sendPayload);
+        } catch (err) {
+          if (overrideText === null) {
+            setPromptText((cur) => (cur ? cur : prevPrompt));
+            setPendingImages((cur) => (cur.length ? cur : prevImages));
+            setPendingFiles((cur) => (cur.length ? cur : prevFiles));
+          }
+        }
       }
     } finally {
       setSending(false);
@@ -844,6 +871,7 @@ export function MobileApp({
                           type="button"
                           className="btn btn-xs btn-primary"
                           onClick={async () => {
+                            setScrollBottomTick((n) => n + 1);
                             await onSendPrompt(selectedItem.work_id, {
                               prompt: q.text || "",
                               images: (q.images || []).map((im) => ({

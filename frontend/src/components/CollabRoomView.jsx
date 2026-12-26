@@ -20,6 +20,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
   const [errMsg, setErrMsg] = useState("");
   const [promptText, setPromptText] = useState("");
   const [sending, setSending] = useState(false);
+  const [scrollBottomTick, setScrollBottomTick] = useState(0);
   const [showSheet, setShowSheet] = useState(false);
   const [nick, setNick] = useState(() => {
     try {
@@ -31,6 +32,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
   const [toastMsg, setToastMsg] = useState("");
   const pollTimerRef = useRef(null);
   const pollNowRef = useRef(null);
+  const inFlightOptRef = useRef(null);
   const mountedRef = useRef(true);
   const closedRef = useRef(false);
   const trRef = useRef(tr);
@@ -89,6 +91,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
     let effectCancelled = false;
     let inFlight = false;
     closedRef.current = false;
+    inFlightOptRef.current = null;
     setClosedMsg("");
     setErrMsg("");
 
@@ -123,7 +126,22 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
           setErrMsg(body.detail || trRef.current(`连接失败 (HTTP ${res.status})`, `Connection error (HTTP ${res.status})`));
         } else {
           setErrMsg("");
-          setData(body);
+          const inflight = inFlightOptRef.current;
+          if (inflight?.optMsg && Array.isArray(body?.messages)) {
+            const nonStream = body.messages.filter((m) => !m.streaming);
+            const streamTail = body.messages.filter((m) => m.streaming);
+            const caughtUp =
+              nonStream.length > inflight.baseCount &&
+              nonStream.slice(-3).some((m) => m.role === "user");
+            if (caughtUp) {
+              inFlightOptRef.current = null;
+              setData(body);
+            } else {
+              setData({ ...body, messages: [...nonStream, inflight.optMsg, ...streamTail] });
+            }
+          } else {
+            setData(body);
+          }
         }
         const running = body?.worker_status === "running" || body?.state === "running";
         pollTimerRef.current = setTimeout(poll, running ? 1200 : 2800);
@@ -212,6 +230,27 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
     if (!text || sending || isRunning || closedMsg || !token) return;
     setSending(true);
     setErrMsg("");
+    const prevText = promptText;
+    const optId = `opt-collab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const optMsg = {
+      id: optId,
+      role: "user",
+      text: `${effectiveSpeaker}: ${text}`,
+      created_at: new Date().toISOString(),
+      streaming: false,
+      _optimistic: true,
+    };
+    const baseCount = Array.isArray(data?.messages)
+      ? data.messages.filter((m) => !m.streaming && !m._optimistic).length
+      : 0;
+    inFlightOptRef.current = { optId, optMsg, baseCount };
+    setPromptText("");
+    setData((prev) => {
+      if (!prev) return prev;
+      const nonStream = (Array.isArray(prev.messages) ? prev.messages : []).filter((m) => !m.streaming);
+      return { ...prev, messages: [...nonStream, optMsg] };
+    });
+    setScrollBottomTick((n) => n + 1);
     try {
       const res = await fetch(appUrl(`/api/room/${encodeURIComponent(token)}/send`), {
         method: "POST",
@@ -226,13 +265,20 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
       if (!res.ok) {
         throw new Error(body.detail || tr(`发送失败 (HTTP ${res.status})`, `Send failed (HTTP ${res.status})`));
       }
-      setPromptText("");
       setSending(false);
       // Trigger an immediate refresh on the active poll loop
       if (pollNowRef.current) {
         pollNowRef.current();
       }
     } catch (err) {
+      if (inFlightOptRef.current?.optId === optId) {
+        inFlightOptRef.current = null;
+      }
+      setData((prev) => {
+        if (!prev || !Array.isArray(prev.messages)) return prev;
+        return { ...prev, messages: prev.messages.filter((m) => m.id !== optId) };
+      });
+      setPromptText((cur) => (cur ? cur : prevText));
       setErrMsg(err?.message || tr("发送失败", "Send failed"));
     } finally {
       if (mountedRef.current) setSending(false);
@@ -282,6 +328,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
         <MessageList
           messages={messages}
           scrollSignal={token}
+          scrollBottomTick={scrollBottomTick}
           emptyText={
             data
               ? tr("多人协作已就绪，直接在下方发言即可。", "Collab session ready. Type below to join the conversation.")
@@ -570,6 +617,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
         <MessageList
           messages={messages}
           scrollSignal={token}
+          scrollBottomTick={scrollBottomTick}
           emptyText={
             data
               ? tr("多人协作已就绪，直接在下方发言即可。", "Collab session ready. Type below to join the conversation.")

@@ -348,6 +348,7 @@ export function DesktopApp({
   const [sending, setSending] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [sessionScrollTick, setSessionScrollTick] = useState(0);
   const pickedPredRef = useRef("");
   const promptInputRef = useRef(null);
   const fileInputRef = useRef(null);
@@ -362,6 +363,7 @@ export function DesktopApp({
   const [chatAtts, setChatAtts] = useState([]);
   const [chatUploading, setChatUploading] = useState(false);
   const chatStickBottomRef = useRef(true);
+  const lastChatTailIdRef = useRef("");
   const chatFileInputRef = useRef(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef(null);
@@ -440,6 +442,9 @@ export function DesktopApp({
       snap();
       requestAnimationFrame(snap);
     });
+    if (force) {
+      setTimeout(snap, 180);
+    }
   }, []);
 
   const submitChatMessage = (txt, atts = []) => {
@@ -454,7 +459,18 @@ export function DesktopApp({
   }, [chatOpen]);
 
   useEffect(() => {
-    if (!chatOpen || !chatStickBottomRef.current) return;
+    const list = Array.isArray(chatMessages) ? chatMessages : [];
+    const last = list[list.length - 1];
+    const lastId = String(last?.id || "");
+    const prevId = lastChatTailIdRef.current;
+    lastChatTailIdRef.current = lastId;
+    const isNewUserMsg = Boolean(lastId && lastId !== prevId && last?.role === "user");
+    if (!chatOpen) return;
+    if (isNewUserMsg) {
+      scrollChatToBottom(true);
+      return;
+    }
+    if (!chatStickBottomRef.current) return;
     scrollChatToBottom(false);
   }, [
     chatMessages,
@@ -678,7 +694,7 @@ export function DesktopApp({
         }
         pickedPredRef.current = "";
 
-        await onSendPrompt(selectedItem.work_id, {
+        const sendPayload = {
           prompt: finalPrompt,
           images: pendingImages.map((i) => ({ mime_type: i.mime_type, data: i.base64 || "", url: i.url || "", name: i.name })),
           files: pendingFiles.map((f) => ({
@@ -694,10 +710,25 @@ export function DesktopApp({
           reasoning_effort: selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null,
           idea_id: null,
           auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
-        });
-        setPromptText("");
-        setPendingImages([]);
-        setPendingFiles([]);
+        };
+        const prevPrompt = promptText;
+        const prevImages = pendingImages;
+        const prevFiles = pendingFiles;
+        if (overrideText === null) {
+          setPromptText("");
+          setPendingImages([]);
+          setPendingFiles([]);
+        }
+        setSessionScrollTick((n) => n + 1);
+        try {
+          await onSendPrompt(selectedItem.work_id, sendPayload);
+        } catch (err) {
+          if (overrideText === null) {
+            setPromptText((cur) => (cur ? cur : prevPrompt));
+            setPendingImages((cur) => (cur.length ? cur : prevImages));
+            setPendingFiles((cur) => (cur.length ? cur : prevFiles));
+          }
+        }
       }
     } finally {
       setSending(false);
@@ -1533,6 +1564,7 @@ export function DesktopApp({
                   onLocalLink={onLocalLink}
                   onPreviewMedia={onPreviewMedia}
                   scrollSignal={selectedItem.work_id}
+                  scrollBottomTick={sessionScrollTick}
                 />
               )}
 
@@ -1548,17 +1580,18 @@ export function DesktopApp({
                       questions={pendingAsk.questions}
                       onSubmit={({ text }) => {
                         if (!text) return;
-                        return onSendPrompt(
-                          selectedItem.work_id,
-                          text,
-                          selectedItem.mode || undefined,
-                          selectedItem.model || undefined,
-                          undefined,
-                          selectedItem.auto_approve,
-                          [],
-                          [],
-                          selectedItem.reasoning_effort || undefined
-                        );
+                        setSessionScrollTick((n) => n + 1);
+                        return onSendPrompt(selectedItem.work_id, {
+                          prompt: text,
+                          images: [],
+                          files: [],
+                          model: selectedItem.model || null,
+                          mode: selectedItem.mode || "auto",
+                          reasoning_effort:
+                            selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null,
+                          idea_id: null,
+                          auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
+                        });
                       }}
                     />
                   </div>
@@ -1681,6 +1714,7 @@ export function DesktopApp({
                                 type="button"
                                 className="btn btn-xs btn-primary"
                                 onClick={async () => {
+                                  setSessionScrollTick((n) => n + 1);
                                   await onSendPrompt(selectedItem.work_id, {
                                     prompt: q.text || "",
                                     images: (q.images || []).map((im) => ({

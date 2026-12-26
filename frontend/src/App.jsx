@@ -244,6 +244,8 @@ export default function App() {
   const lastWatchedSentRef = useRef("");
   const sessionCacheRef = useRef(new Map());
   const prefetchInFlightRef = useRef(new Map());
+  const inFlightSendRef = useRef(new Map());
+  const chatSendingRef = useRef(false);
   const a2aEtagRef = useRef("");
   const a2aSummaryEtagRef = useRef("");
   const radarEtagRef = useRef("");
@@ -413,8 +415,26 @@ export default function App() {
     if (snapItem && typeof snapItem.message_count === "number") {
       lastSnapCountRef.current = snapItem.message_count;
     }
-    hadStreamingRef.current = Boolean((detail.messages || []).some((m) => m.streaming));
-    setSessionDetail(detail);
+    // Preserve an in-flight optimistic user message if a stale pre-send fetch just resolved
+    let nextDetail = detail;
+    const inflight = inFlightSendRef.current.get(workId);
+    if (inflight?.optMsg && Array.isArray(detail.messages)) {
+      const msgs = detail.messages;
+      const nonStream = msgs.filter((m) => !m.streaming);
+      const streamTail = msgs.filter((m) => m.streaming);
+      const serverTotal = Number(detail.total_messages ?? nonStream.length);
+      const alreadyHasOpt = msgs.some((m) => m.id === inflight.optId);
+      const serverCaughtUp =
+        serverTotal > inflight.baseTotal &&
+        nonStream.slice(-3).some((m) => m.role === "user");
+      if (serverCaughtUp) {
+        inFlightSendRef.current.delete(workId);
+      } else if (!alreadyHasOpt) {
+        nextDetail = { ...detail, messages: [...nonStream, inflight.optMsg, ...streamTail] };
+      }
+    }
+    hadStreamingRef.current = Boolean((nextDetail.messages || []).some((m) => m.streaming));
+    setSessionDetail(nextDetail);
   }, []);
 
   const fetchSessionMessages = useCallback(async (workId, opts = {}) => {
@@ -1243,7 +1263,7 @@ export default function App() {
     chatStreamEtagRef.current = "";
     const intervalMs = voiceCallOpen ? 300 : !isChatTimerSleeping && (chatOpen || isMobile) ? 650 : 2500;
     const poll = async () => {
-      if (pollingInFlight || (document.hidden && !voiceCallOpen)) return;
+      if (pollingInFlight || chatSendingRef.current || (document.hidden && !voiceCallOpen)) return;
       pollingInFlight = true;
       try {
         const { notModified, data } = await apiConditional("/api/chat?stream_only=1", chatStreamEtagRef);
@@ -1476,7 +1496,19 @@ export default function App() {
     const interruptIfRunning = Boolean(opts?.interruptIfRunning);
     if (!clean && atts.length === 0) return;
     const wasBusy = chatBusy;
-    if (!wasBusy || interruptIfRunning) {
+    const showOptimistic = !wasBusy || interruptIfRunning;
+    const optId = showOptimistic ? `opt-chat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}` : "";
+    if (showOptimistic) {
+      const optMsg = {
+        id: optId,
+        role: "user",
+        content: clean,
+        attachments: atts,
+        created_at: new Date().toISOString(),
+        _optimistic: true,
+      };
+      lastChatMsgsSigRef.current = "";
+      setChatMessages((prev) => [...(Array.isArray(prev) ? prev : []), optMsg]);
       setChatBusy(true);
       prevChatBusyRef.current = true;
       setChatStatusDetail(
@@ -1491,6 +1523,7 @@ export default function App() {
           : `${getBrandAssets(false).name}正在思考…`
       );
     }
+    chatSendingRef.current = true;
     try {
       const res = await api("/api/chat", {
         method: "POST",
@@ -1501,11 +1534,19 @@ export default function App() {
           interrupt_if_running: interruptIfRunning,
         }),
       });
+      lastChatMsgsSigRef.current = "";
       applyChatState(res);
       if (res?.queued) {
+        if (optId) {
+          setChatMessages((prev) => (Array.isArray(prev) ? prev.filter((m) => m.id !== optId) : prev));
+        }
         toast(`⏳ 已加入排队（第 ${res.queue_pos || 1} 条），上一条完成后自动顺延执行`, "info");
       }
     } catch (err) {
+      if (optId) {
+        lastChatMsgsSigRef.current = "";
+        setChatMessages((prev) => (Array.isArray(prev) ? prev.filter((m) => m.id !== optId) : prev));
+      }
       if (!wasBusy) {
         setChatBusy(false);
         prevChatBusyRef.current = false;
@@ -1514,6 +1555,8 @@ export default function App() {
       }
       toast(`发送失败: ${err.message}`, "warn");
       if (voiceMode) throw err;
+    } finally {
+      chatSendingRef.current = false;
     }
   };
 
@@ -1586,12 +1629,71 @@ export default function App() {
   };
 
   const handleSendPrompt = async (workId, payload) => {
+    const optId = `opt-u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const optImages = Array.isArray(payload?.images)
+      ? payload.images
+          .map((im) => {
+            const url = im?.url || (im?.data ? `data:${im.mime_type || "image/png"};base64,${im.data}` : "");
+            return url ? { url, mime_type: im.mime_type || "image/png", name: im.name || "image" } : null;
+          })
+          .filter(Boolean)
+      : [];
+    const optFiles = Array.isArray(payload?.files) ? payload.files : [];
+    const optMsg = {
+      id: optId,
+      role: "user",
+      text: String(payload?.prompt || "").trim(),
+      images: optImages,
+      files: optFiles,
+      created_at: new Date().toISOString(),
+      streaming: false,
+      _optimistic: true,
+    };
+
+    const appendOpt = (detail) => {
+      if (!detail || !Array.isArray(detail.messages)) return detail;
+      const nonStream = detail.messages.filter((m) => !m.streaming);
+      return { ...detail, messages: [...nonStream, optMsg] };
+    };
+    const removeOpt = (detail) => {
+      if (!detail || !Array.isArray(detail.messages)) return detail;
+      return { ...detail, messages: detail.messages.filter((m) => m.id !== optId) };
+    };
+
+    // Immediately show the user's message BEFORE any SSE "thinking..." bubble can arrive!
+    const cachedEntry = sessionCacheRef.current.get(workId);
+    const snapItemBefore = (latestSnapRef.current?.items || []).find((i) => i.work_id === workId);
+    const baseTotal = Math.max(
+      0,
+      Number(
+        cachedEntry?.detail?.total_messages ??
+          (Array.isArray(cachedEntry?.detail?.messages)
+            ? cachedEntry.detail.messages.filter((m) => !m.streaming && !m._optimistic).length
+            : undefined) ??
+          snapItemBefore?.message_count ??
+          lastFetchedCountRef.current ??
+          0
+      )
+    );
+    inFlightSendRef.current.set(workId, { optId, optMsg, baseTotal });
+    if (selectedWorkIdRef.current === workId) {
+      setSessionDetail((prev) => appendOpt(prev));
+    }
+    if (cachedEntry?.detail) {
+      saveSessionCache(workId, appendOpt(cachedEntry.detail), "", cachedEntry.limit);
+    }
+
     try {
-      const cur = (snapshot?.items || []).find((i) => i.work_id === workId);
+      const cur = (latestSnapRef.current?.items || []).find((i) => i.work_id === workId);
       await api(`/api/managed/${encodeURIComponent(workId)}/send`, {
         method: "POST",
         body: JSON.stringify(payload),
       });
+      // Invalidate ETag so fetchSessionMessages gets authoritative server messages
+      const latestCached = sessionCacheRef.current.get(workId);
+      if (latestCached?.detail) {
+        saveSessionCache(workId, latestCached.detail, "", latestCached.limit);
+      }
       if (cur && (cur.memory?.user_stage || "active") !== "active") {
         await api(`/api/managed/${encodeURIComponent(workId)}/memory`, {
           method: "PATCH",
@@ -1600,7 +1702,20 @@ export default function App() {
         await refreshSnapshot();
       }
       await fetchSessionMessages(workId);
+      if (inFlightSendRef.current.get(workId)?.optId === optId) {
+        inFlightSendRef.current.delete(workId);
+      }
     } catch (err) {
+      if (inFlightSendRef.current.get(workId)?.optId === optId) {
+        inFlightSendRef.current.delete(workId);
+      }
+      if (selectedWorkIdRef.current === workId) {
+        setSessionDetail((prev) => removeOpt(prev));
+      }
+      const latestCached = sessionCacheRef.current.get(workId);
+      if (latestCached?.detail) {
+        saveSessionCache(workId, removeOpt(latestCached.detail), "", latestCached.limit);
+      }
       toast(`发送失败: ${err.message}`, "warn");
       throw err;
     }

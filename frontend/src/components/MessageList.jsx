@@ -386,6 +386,7 @@ export function MessageList({
   const didInitialScrollRef = useRef(false);
   const lastSignalRef = useRef(null);
   const lastTailKeyRef = useRef("");
+  const lastTailIdRef = useRef("");
   const lastScrollTopRef = useRef(0);
   const lastAutoLoadAtRef = useRef(0);
   const scrollAnchorRef = useRef(null);
@@ -426,6 +427,7 @@ export function MessageList({
       nearBottomReportedRef.current = true;
       onNearBottomChange?.(true);
       lastTailKeyRef.current = "";
+      lastTailIdRef.current = "";
       lastScrollTopRef.current = 0;
       lastAutoLoadAtRef.current = 0;
       scrollAnchorRef.current = null;
@@ -482,15 +484,25 @@ export function MessageList({
     }
   };
 
-  // Imperative jump-to-bottom trigger (e.g. mobile floating "↓ 回复" pill)
+  // Imperative jump-to-bottom trigger (e.g. mobile floating "↓ 回复" pill or user just sent a message)
   useEffect(() => {
     if (!scrollBottomTick) return;
-    const el = scrollerRef.current;
-    if (!el) return;
     stickToBottomRef.current = true;
     nearBottomReportedRef.current = true;
+    scrollAnchorRef.current = null;
     onNearBottomChange?.(true);
-    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    const pin = () => {
+      const el = scrollerRef.current;
+      if (!el) return;
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+    };
+    requestAnimationFrame(() => {
+      pin();
+      requestAnimationFrame(pin);
+    });
+    const t = setTimeout(pin, 180);
+    return () => clearTimeout(t);
   }, [scrollBottomTick, onNearBottomChange]);
 
   const handleScroll = () => {
@@ -538,18 +550,28 @@ export function MessageList({
     if (!el || list.length === 0) return;
 
     const last = list[list.length - 1];
+    const lastId = String(last?.id || "");
+    const prevTailId = lastTailIdRef.current;
+    lastTailIdRef.current = lastId;
+
     // Track ONLY the tail message so prepending older history at the head NEVER yanks scroll back to bottom
-    const tailKey = `${last?.id || ""}:${(last?.text || "").length}:${last?.streaming ? 1 : 0}:${(last?.progress_logs || []).length}:${(last?.tools || []).length}`;
+    const tailKey = `${lastId}:${(last?.text || "").length}:${last?.streaming ? 1 : 0}:${(last?.progress_logs || []).length}:${(last?.tools || []).length}`;
     const isInitialLoad = !didInitialScrollRef.current;
     const tailChanged = tailKey !== lastTailKeyRef.current;
     lastTailKeyRef.current = tailKey;
+
+    const pinToBottom = () => {
+      if (scrollerRef.current && stickToBottomRef.current && !scrollAnchorRef.current) {
+        scrollerRef.current.scrollTop = scrollerRef.current.scrollHeight;
+        lastScrollTopRef.current = scrollerRef.current.scrollTop;
+      }
+    };
 
     if (isInitialLoad) {
       didInitialScrollRef.current = true;
       requestAnimationFrame(() => {
         if (scrollerRef.current) {
-          const top = scrollerRef.current.scrollHeight;
-          scrollerRef.current.scrollTop = top;
+          scrollerRef.current.scrollTop = scrollerRef.current.scrollHeight;
           lastScrollTopRef.current = scrollerRef.current.scrollTop;
           stickToBottomRef.current = true;
           nearBottomReportedRef.current = true;
@@ -559,14 +581,29 @@ export function MessageList({
       return;
     }
 
-    // Only follow new output if the user is ALREADY at the bottom; never fight upward scrolling!
-    if (tailChanged && stickToBottomRef.current && !scrollAnchorRef.current) {
+    // If a brand-new user message was just appended (including optimistic send), ALWAYS scroll to it
+    // even if the user had previously scrolled up reading older history!
+    const isNewUserSend =
+      tailChanged &&
+      last?.role === "user" &&
+      (Boolean(last?._optimistic) || (Boolean(lastId) && lastId !== prevTailId));
+
+    if (isNewUserSend) {
+      scrollAnchorRef.current = null;
+      stickToBottomRef.current = true;
+      nearBottomReportedRef.current = true;
+      onNearBottomChange?.(true);
       requestAnimationFrame(() => {
-        if (scrollerRef.current && stickToBottomRef.current && !scrollAnchorRef.current) {
-          scrollerRef.current.scrollTop = scrollerRef.current.scrollHeight;
-          lastScrollTopRef.current = scrollerRef.current.scrollTop;
-        }
+        pinToBottom();
+        requestAnimationFrame(pinToBottom);
       });
+      const t = setTimeout(pinToBottom, 180);
+      return () => clearTimeout(t);
+    }
+
+    // Only follow new agent output if the user is ALREADY at the bottom; never fight upward scrolling!
+    if (tailChanged && stickToBottomRef.current && !scrollAnchorRef.current) {
+      requestAnimationFrame(pinToBottom);
     }
   }, [messages, scrollSignal, onNearBottomChange]);
 
