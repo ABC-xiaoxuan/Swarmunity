@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Icon, stripUiEmoji } from "./components/Icons";
 import {
   api,
   apiConditional,
@@ -389,9 +390,9 @@ export default function App() {
           icon: brand.avatar,
           tag: "swarmunity-test-notif",
         });
-        toast("🔔 已开启浏览器通知");
+ toast("已开启浏览器通知");
       } else {
-        toast("🔕 已关闭浏览器通知（本机随时可再开启）");
+ toast("已关闭浏览器通知（本机随时可再开启）");
       }
       return;
     }
@@ -408,7 +409,7 @@ export default function App() {
         icon: brand.avatar,
         tag: "swarmunity-test-notif",
       });
-      toast("🔔 已开启浏览器系统通知");
+ toast("已开启浏览器系统通知");
     } else if (perm === "denied") {
       toast("你拒绝了浏览器通知权限，后续可在浏览器站点设置中重新开启", "warn");
     }
@@ -600,7 +601,7 @@ export default function App() {
           seenAlertIdsRef.current.add(al.id);
           if (!isInitial && Date.now() - Date.parse(al.at) < 15000) {
             playBellChime(soundEnabledRef.current);
-            toast(`🔔 「${al.title}」${al.reason}`, "warn");
+ toast(`「${al.title}」${al.reason}`, "warn");
             notifyDesktop(
               browserNotifEnabledRef.current,
               `${getBrandAssets(undercoverRef.current).name}提醒：${al.title}`,
@@ -714,7 +715,7 @@ export default function App() {
           setHealthInfo(h);
           if (h?.remote_mode) {
             setRemoteMode(true);
-            if (h.node_online === false) setSyncText(`🌐 家里主机（${h.node_id || ""}）离线，等待重连…`);
+            if (h.node_online === false) setSyncText(`家里主机（${h.node_id || ""}）离线，等待重连…`);
           }
         })
         .catch(() => {});
@@ -848,7 +849,7 @@ export default function App() {
           const st = JSON.parse(ev.data);
           if (st.alive === false) {
             setConnected(false);
-            setSyncText(st.remote_offline ? `🌐 家里主机（${st.node_id || ""}）离线，等待重连…` : "底层 Daemon 连接断开，重连中…");
+            setSyncText(st.remote_offline ? `家里主机（${st.node_id || ""}）离线，等待重连…` : "底层 Daemon 连接断开，重连中…");
           }
         } catch (_) {}
       });
@@ -880,14 +881,14 @@ export default function App() {
         const newPending = rd?.counts?.pending || 0;
         if (wasScanningRef.current && !rd?.scanning) {
           if (rd?.last_error) {
-            toast(`📡 巡检未完成：${rd.last_error}`, "warn");
+ toast(`巡检未完成：${rd.last_error}`, "warn");
           } else {
             const added = Math.max(0, newPending - prevPendingRadarRef.current);
             if (added > 0) {
               playBellChime(soundEnabledRef.current);
-              toast(`📡 巡检完成，提示板新增 ${added} 条待办`);
+ toast(`巡检完成，提示板新增 ${added} 条待办`);
             } else {
-              toast(`📡 ${rd?.last_summary || "巡检完成，暂无新工作安排"}`);
+ toast(`${rd?.last_summary || "巡检完成，暂无新工作安排"}`);
             }
           }
         }
@@ -956,9 +957,9 @@ export default function App() {
         const nowActive = Boolean(dr?.armed || dr?.phase === "restarting");
         if (prevDrainActiveRef.current && !nowActive) {
           if (dr?.last_error) {
-            toast(`⚠️ ${dr.last_error}`, "warn");
+ toast(`${dr.last_error}`, "warn");
           } else if (dr?.last_result) {
-            toast(`✅ ${dr.last_result}`);
+ toast(`${dr.last_result}`);
             try {
               const snap = await api("/api/snapshot");
               applySnapshot(snap, false);
@@ -1161,9 +1162,9 @@ export default function App() {
   }, []);
 
   const formatAssistantEngineLabel = useCallback((eng) => {
-    if (eng === "codex") return "⚡ Codex";
-    if (eng === "opencode") return "🧩 OpenCode";
-    return "🐝 agy";
+    if (eng === "codex") return "Codex";
+    if (eng === "opencode") return "OpenCode";
+    return "agy";
   }, []);
 
   const refreshOpenCodeModels = useCallback(
@@ -1217,13 +1218,13 @@ export default function App() {
         });
         setAssistantEngineCfg(res);
         if (patch && Object.prototype.hasOwnProperty.call(patch, "engine")) {
-          toast(`✓ 助理引擎已切换为 ${formatAssistantEngineLabel(res.effective_engine)}`);
+ toast(`助理引擎已切换为 ${formatAssistantEngineLabel(res.effective_engine)}`);
         } else if (patch && Object.prototype.hasOwnProperty.call(patch, "opencode_model")) {
-          toast(`✓ OpenCode 助理模型已更新${res.opencode_model ? `：${res.opencode_model}` : "（跟随默认）"}`);
+ toast(`OpenCode 助理模型已更新${res.opencode_model ? `：${res.opencode_model}`: "（跟随默认）"}`);
         } else if (patch && Object.prototype.hasOwnProperty.call(patch, "codex_model")) {
-          toast(`✓ Codex 助理模型已更新${res.codex_model ? `：${res.codex_model}` : "（跟随默认）"}`);
+ toast(`Codex 助理模型已更新${res.codex_model ? `：${res.codex_model}`: "（跟随默认）"}`);
         } else {
-          toast(`✓ 助理引擎已切换为 ${formatAssistantEngineLabel(res.effective_engine)}`);
+ toast(`助理引擎已切换为 ${formatAssistantEngineLabel(res.effective_engine)}`);
         }
       } catch (err) {
         toast(`切换助理引擎失败: ${err.message}`, "warn");
@@ -1413,11 +1414,11 @@ export default function App() {
         const countTag = newlyArrived.length > 1 ? `（共 ${newlyArrived.length} 封）` : "";
         const brand = getBrandAssets(undercoverRef.current);
         playBellChime(soundEnabledRef.current);
-        toast(`✉️ 收到来自 ${latest.peerName} 的新站内信${countTag}：${latest.preview}`, "warn", {
+ toast(`收到来自 ${latest.peerName} 的新站内信${countTag}：${latest.preview}`, "warn", {
           onClick: () => openA2AThread(latest.threadId),
           duration: 7000,
         });
-        notifyDesktop(browserNotifEnabledRef.current, `✉️ ${latest.peerName} 发来新站内信${countTag}`, latest.preview, {
+ notifyDesktop(browserNotifEnabledRef.current, `${latest.peerName} 发来新站内信${countTag}`, latest.preview, {
           icon: brand.avatar,
           tag: `a2a-${latest.id}`,
           onClick: () => openA2AThread(latest.threadId),
@@ -1541,10 +1542,10 @@ export default function App() {
       setChatStatusDetail(
         atts.some((a) => a.kind === "audio")
           ? voiceMode
-            ? "🎧 正在听你的语音…"
-            : "🎧 准备解析音频…"
+            ? "正在听你的语音…"
+            : "准备解析音频…"
           : voiceMode
-          ? "🎙 正在组织回复…"
+          ? "正在组织回复…"
           : undercoverRef.current
           ? "系统正在思考…"
           : `${getBrandAssets(false).name}正在思考…`
@@ -1567,7 +1568,7 @@ export default function App() {
         if (optId) {
           setChatMessages((prev) => (Array.isArray(prev) ? prev.filter((m) => m.id !== optId) : prev));
         }
-        toast(`⏳ 已加入排队（第 ${res.queue_pos || 1} 条），上一条完成后自动顺延执行`, "info");
+ toast(`已加入排队（第 ${res.queue_pos || 1} 条），上一条完成后自动顺延执行`, "info");
       }
     } catch (err) {
       if (optId) {
@@ -1612,13 +1613,13 @@ export default function App() {
     if (!wasBusy) {
       setChatBusy(true);
       prevChatBusyRef.current = true;
-      setChatStatusDetail("✨ 正在盘点托管与未托管工作…");
+      setChatStatusDetail("正在盘点托管与未托管工作…");
     }
     try {
       const res = await api("/api/briefing", { method: "POST", body: JSON.stringify({}) });
       applyChatState(res);
       if (res?.queued) {
-        toast(`⏳ 巡检简报已加入排队（第 ${res.queue_pos || 1} 条）`, "info");
+ toast(`巡检简报已加入排队（第 ${res.queue_pos || 1} 条）`, "info");
       }
     } catch (err) {
       if (!wasBusy) {
@@ -1637,7 +1638,7 @@ export default function App() {
       applyChatState(res);
       const oldK = res?.old_used_tokens ? `${Math.round(res.old_used_tokens / 1000)}k` : "原上下文";
       toast(
-        `🪶 已无损瘦身（${oldK} → 0 tokens）：保留全部 ${res?.retained_messages ?? 0} 条文字记忆，下轮发消息自动轻装续接`,
+        `已无损瘦身（${oldK} → 0 tokens）：保留全部 ${res?.retained_messages ?? 0} 条文字记忆，下轮发消息自动轻装续接`,
         "info"
       );
     } catch (err) {
@@ -1751,7 +1752,7 @@ export default function App() {
   const handleWake = async (workId) => {
     const cur = (snapshot?.items || []).find((i) => i.work_id === workId);
     const isManual = cur?.source_type === "manual";
-    toast(isManual ? "⚡ 正在恢复到活跃区…" : "⚡ 正在唤醒休眠会话…");
+ toast(isManual ? "正在恢复到活跃区…": "正在唤醒休眠会话…");
     try {
       if (!isManual) {
         await api(`/api/managed/${encodeURIComponent(workId)}/wake`, { method: "POST" });
@@ -1764,7 +1765,7 @@ export default function App() {
       }
       await refreshSnapshot();
       if (selectedWorkIdRef.current === workId) await fetchSessionMessages(workId);
-      toast(isManual ? "✓ 已恢复到活跃区" : "✓ 已唤醒并回到活跃区");
+ toast(isManual ? "已恢复到活跃区": "已唤醒并回到活跃区");
     } catch (err) {
       toast(`唤醒失败: ${err.message}`, "warn");
     }
@@ -1785,9 +1786,9 @@ export default function App() {
           )
         );
         await refreshSnapshot();
-        toast("⏹ 已打断，排队消息已安全退回草稿");
+ toast("已打断，排队消息已安全退回草稿");
       } else {
-        toast("⏹ 已发送打断信号");
+ toast("已发送打断信号");
       }
     } catch (err) {
       toast(`打断失败: ${err.message}`, "warn");
@@ -1804,7 +1805,7 @@ export default function App() {
         method: "PATCH",
         body: JSON.stringify({ user_stage: "paused" }),
       });
-      toast("💤 已休眠并移出活跃区（随时发消息或点唤醒即可回来）");
+ toast("已休眠并移出活跃区（随时发消息或点唤醒即可回来）");
       await refreshSnapshot();
       if (selectedWorkIdRef.current === workId) await fetchSessionMessages(workId);
     } catch (err) {
@@ -1827,7 +1828,7 @@ export default function App() {
   const handleForkManaged = async (item) => {
     if (!item?.work_id || item.source_type === "manual" || forkingWorkId) return;
     setForkingWorkId(item.work_id);
-    toast("🔀 正在从当前会话分叉独立分支…");
+ toast("正在从当前会话分叉独立分支…");
     try {
       const rec = await api("/api/managed/fork", {
         method: "POST",
@@ -1844,7 +1845,7 @@ export default function App() {
       if (rec?.work_id) {
         await handleSelectWork(rec.work_id);
       }
-      toast(`🔀 已分叉出新会话「${rec?.title || "Fork"}」`);
+ toast(`已分叉出新会话「${rec?.title || "Fork"}」`);
     } catch (err) {
       toast(`Fork 失败: ${err.message}`, "warn");
     } finally {
@@ -1882,8 +1883,8 @@ export default function App() {
             const isCross = Boolean(srcEng && tgtEng && srcEng !== tgtEng);
             const fbSuffix = job.fallback_used ? "（本地历史兜底）" : "";
             const doneMsg = isCross
-              ? `✓ 已从 ${engineDisplayName(srcEng)} 切换至 ${engineDisplayName(tgtEng)} 接棒${fbSuffix}`
-              : `✨ 交接完成！已开启新会话「${job.new_title || "新对话"}」${fbSuffix}`;
+              ? `已从 ${engineDisplayName(srcEng)} 切换至 ${engineDisplayName(tgtEng)} 接棒${fbSuffix}`
+              : `交接完成，已开启新会话「${job.new_title || "新对话"}」${fbSuffix}`;
             toast(doneMsg, "", {
               duration: 7000,
               onClick: job.new_work_id ? () => handleSelectWork(job.new_work_id) : undefined,
@@ -1934,12 +1935,12 @@ export default function App() {
       const tgtEng = String(targetEngine || srcEng).toLowerCase();
       if (tgtEng !== srcEng) {
         toast(
-          `🔀 已启动跨引擎切换：正从 ${engineDisplayName(srcEng)} 切至 ${engineDisplayName(tgtEng)} 接棒…`,
+          `已启动跨引擎切换：正从 ${engineDisplayName(srcEng)} 切至 ${engineDisplayName(tgtEng)} 接棒…`,
           "",
           { duration: 5000 }
         );
       } else {
-        toast(`🔁 已启动标准交接：正在请「${item.title}」整理交接文档…`, "", { duration: 5000 });
+ toast(`已启动标准交接：正在请「${item.title}」整理交接文档…`, "", { duration: 5000 });
       }
     } catch (err) {
       toast(`启动交接失败: ${err.message}`, "warn");
@@ -1953,7 +1954,7 @@ export default function App() {
       setSelectedWorkId(null);
       setSessionDetail(null);
       await refreshSnapshot();
-      toast("🗑 已永久删除该会话");
+ toast("已永久删除该会话");
     } catch (err) {
       toast(`永久删除失败: ${err.message}`, "warn");
     }
@@ -1967,7 +1968,7 @@ export default function App() {
         method: "POST",
         body: JSON.stringify(payload),
       });
-      toast(answers ? "✓ 已提交选择" : "✓ 已提交权限决定");
+ toast(answers ? "已提交选择": "已提交权限决定");
     } catch (err) {
       toast(`提交失败: ${err.message}`, "warn");
     }
@@ -2035,11 +2036,11 @@ export default function App() {
       await refreshSnapshot();
       const attSummary = formatAttachmentSummary(imgPayload.length, filePayload.length);
       if (imgPayload.length > 0 && !(res?.idea?.images?.length)) {
-        toast("⚠ 文字已存草稿，但后台(3722)尚未重启，带图草稿需重启后生效", "warn");
+ toast("文字已存草稿，但后台(3722)尚未重启，带图草稿需重启后生效", "warn");
       } else if (filePayload.length > 0 && !(res?.idea?.files?.length)) {
-        toast("⚠ 文字已存草稿，但后台(3722)尚未重启，带文件草稿需重启后生效", "warn");
+ toast("文字已存草稿，但后台(3722)尚未重启，带文件草稿需重启后生效", "warn");
       } else {
-        toast(attSummary ? `💡 已存为草稿（含 ${attSummary}）` : "💡 已存为草稿");
+ toast(attSummary ? `已存为草稿（含 ${attSummary}）`: "已存为草稿");
       }
       return true;
     } catch (err) {
@@ -2100,11 +2101,11 @@ export default function App() {
       await refreshSnapshot();
       const attSummary = formatAttachmentSummary(imgPayload.length, filePayload.length);
       if (imgPayload.length > 0 && !(res?.idea?.images?.length)) {
-        toast("⚠ 文字已排队，但后台(3722)尚未重启，带图排队需重启后生效", "warn");
+ toast("文字已排队，但后台(3722)尚未重启，带图排队需重启后生效", "warn");
       } else if (filePayload.length > 0 && !(res?.idea?.files?.length)) {
-        toast("⚠ 文字已排队，但后台(3722)尚未重启，带文件排队需重启后生效", "warn");
+ toast("文字已排队，但后台(3722)尚未重启，带文件排队需重启后生效", "warn");
       } else {
-        toast(attSummary ? `⏳ 已排队（含 ${attSummary}），本轮跑完自动发` : "⏳ 已排队，本轮跑完自动发");
+ toast(attSummary ? `已排队（含 ${attSummary}），本轮跑完自动发`: "已排队，本轮跑完自动发");
       }
       return true;
     } catch (err) {
@@ -2123,7 +2124,7 @@ export default function App() {
       body: JSON.stringify({ status: "ready" }),
     });
     await refreshSnapshot();
-    toast("⏳ 已排入队列，本轮跑完自动发");
+ toast("已排入队列，本轮跑完自动发");
   };
 
   const handleRecallQueued = async (workId, ideaId) => {
@@ -2147,7 +2148,7 @@ export default function App() {
       wasScanningRef.current = Boolean(rd?.scanning);
       prevPendingRadarRef.current = rd?.counts?.pending || 0;
       setRadar(rd);
-      toast("📡 已拉起一次性 Codex 巡逻，完成后自动清理临时会话");
+ toast("已拉起一次性 Codex 巡逻，完成后自动清理临时会话");
     } catch (err) {
       toast(`启动巡检失败: ${err.message}`, "warn");
     }
@@ -2158,7 +2159,7 @@ export default function App() {
       const res = await api("/api/radar/cancel", { method: "POST" });
       if (res?.radar) setRadar(res.radar);
       wasScanningRef.current = false;
-      toast("⏹ 已中止本次巡检");
+ toast("已中止本次巡检");
     } catch (err) {
       toast(`中止失败: ${err.message}`, "warn");
     }
@@ -2168,7 +2169,7 @@ export default function App() {
     try {
       const rd = await api("/api/radar/config", { method: "PATCH", body: JSON.stringify(cfgPatch) });
       setRadar(rd);
-      toast("✓ 提示板巡逻设置已保存");
+ toast("提示板巡逻设置已保存");
     } catch (err) {
       toast(`保存失败: ${err.message}`, "warn");
     }
@@ -2178,7 +2179,7 @@ export default function App() {
     try {
       const rd = await api("/api/radar/clear-watermarks", { method: "POST" });
       setRadar(rd);
-      toast("🔄 已重置聊天水位线");
+ toast("已重置聊天水位线");
     } catch (err) {
       toast(`重置失败: ${err.message}`, "warn");
     }
@@ -2217,7 +2218,7 @@ export default function App() {
       });
       if (res?.radar) setRadar(res.radar);
       await refreshSnapshot();
-      toast("📝 已转为手动任务卡");
+ toast("已转为手动任务卡");
     } catch (err) {
       toast(`转换失败: ${err.message}`, "warn");
     }
@@ -2230,7 +2231,7 @@ export default function App() {
         body: JSON.stringify({ status: "dismissed" }),
       });
       if (res?.radar) setRadar(res.radar);
-      toast("✓ 已忽略（后续不会重复提示）");
+ toast("已忽略（后续不会重复提示）");
     } catch (err) {
       toast(`操作失败: ${err.message}`, "warn");
     }
@@ -2292,7 +2293,7 @@ export default function App() {
     try {
       await api("/api/preferences", { method: "PATCH", body: JSON.stringify({ agentic_model: val }) });
       const lbl = getBrandAssets(undercoverRef.current).name;
-      toast(val ? `✓ ${lbl}总结模型已切换为 ${val}` : `✓ ${lbl}总结模型已恢复默认`);
+ toast(val ? `${lbl}总结模型已切换为 ${val}`: `${lbl}总结模型已恢复默认`);
     } catch (err) {
       toast(`切换失败: ${err.message}`, "warn");
     }
@@ -2340,7 +2341,7 @@ export default function App() {
     async (txt) => {
       try {
         await navigator.clipboard.writeText(txt);
-        toast("📋 已复制到剪贴板");
+ toast("已复制到剪贴板");
       } catch (_) {
         toast("复制失败", "warn");
       }
@@ -2371,11 +2372,11 @@ export default function App() {
           try {
             await navigator.clipboard.writeText(res.path || url);
           } catch (_) {}
-          toast(`📋 远程模式：已复制路径 ${res.name}`);
-        } else if (res.action === "browser") toast(`🌐 已在浏览器打开 ${res.name}`);
-        else if (res.action === "vscode") toast(`📂 已在 VS Code 打开 ${loc}`);
-        else if (res.action === "explorer") toast(`📂 已在资源管理器定位 ${res.name}`);
-        else toast(`📂 已打开 ${loc}`);
+ toast(`远程模式：已复制路径 ${res.name}`);
+        } else if (res.action === "browser") toast(`已在浏览器打开 ${res.name}`);
+ else if (res.action === "vscode") toast(`已在 VS Code 打开 ${loc}`);
+ else if (res.action === "explorer") toast(`已在资源管理器定位 ${res.name}`);
+ else toast(`已打开 ${loc}`);
       } catch (err) {
         toast(`无法打开链接：${err.message}`, "warn");
       }
@@ -2438,7 +2439,7 @@ export default function App() {
       const full = await api("/api/style/learn", { method: "POST", body: JSON.stringify({ force_full: forceFull }) });
       setStyleData(full);
       setPredictionsState((prev) => ({ ...prev, learning: Boolean(full.learning), learn_status: full.learn_status || "" }));
-      toast(forceFull ? "🔄 已开始分批全量重学所有会话（不截断）…" : "🧠 已开始分批增量提炼与复盘…");
+ toast(forceFull ? "已开始分批全量重学所有会话（不截断）…": "已开始分批增量提炼与复盘…");
     } catch (err) {
       toast(`触发学习失败: ${err.message}`, "warn");
     }
@@ -2449,7 +2450,7 @@ export default function App() {
       const full = await api("/api/style/rollup", { method: "POST" });
       setStyleData(full);
       setPredictionsState((prev) => ({ ...prev, learning: Boolean(full.learning), learn_status: full.learn_status || "" }));
-      toast("📚 已启动跨会话深度总复盘与规则归并…");
+ toast("已启动跨会话深度总复盘与规则归并…");
     } catch (err) {
       toast(`触发深度复盘失败: ${err.message}`, "warn");
     }
@@ -2459,7 +2460,7 @@ export default function App() {
     try {
       const res = await api(`/api/style/rules/${encodeURIComponent(ruleId)}/restore`, { method: "POST" });
       if (res?.style) setStyleData(res.style);
-      toast("✓ 已从归档恢复该风格规则");
+ toast("已从归档恢复该风格规则");
     } catch (err) {
       toast(`恢复失败: ${err.message}`, "warn");
     }
@@ -2469,7 +2470,7 @@ export default function App() {
     try {
       const full = await api("/api/style/config", { method: "PATCH", body: JSON.stringify(patch) });
       setStyleData(full);
-      toast("✓ 长效风格设置已保存");
+ toast("长效风格设置已保存");
     } catch (err) {
       toast(`保存失败: ${err.message}`, "warn");
     }
@@ -2481,9 +2482,9 @@ export default function App() {
       const full = await api("/api/style/summary", { method: "PATCH", body: JSON.stringify(body) });
       setStyleData(full);
       if (body.text !== undefined) {
-        toast(full?.profile?.identity_summary_locked ? "🔒 已保存并锁定总体风格（自动复盘不再覆写）" : "✓ 风格总览已更新");
+ toast(full?.profile?.identity_summary_locked ? "已保存并锁定总体风格（自动复盘不再覆写）": "风格总览已更新");
       } else {
-        toast(full?.profile?.identity_summary_locked ? "🔒 已锁定总体办事风格" : "🔓 已解锁总体风格（总复盘仅高门槛微调）");
+ toast(full?.profile?.identity_summary_locked ? "已锁定总体办事风格": "已解锁总体风格（总复盘仅高门槛微调）");
       }
     } catch (err) {
       toast(`保存失败: ${err.message}`, "warn");
@@ -2494,7 +2495,7 @@ export default function App() {
     try {
       const res = await api("/api/style/rules", { method: "POST", body: JSON.stringify(payload) });
       if (res?.style) setStyleData(res.style);
-      toast("🔒 已写入风格铁律");
+ toast("已写入风格铁律");
     } catch (err) {
       toast(`添加失败: ${err.message}`, "warn");
     }
@@ -2572,7 +2573,7 @@ export default function App() {
     try {
       const res = await api("/api/persona", { method: "PUT", body: JSON.stringify(payload) });
       setPersonaData(res);
-      toast("✓ 回复风格已保存并生效");
+ toast("回复风格已保存并生效");
     } catch (err) {
       toast(`保存失败: ${err.message}`, "warn");
     }
@@ -2611,7 +2612,7 @@ export default function App() {
       if (u?.cooldown_remaining_sec) {
         toast(`刚刷新过，${u.cooldown_remaining_sec} 秒后再试`);
       } else {
-        toast("✓ 用量数据已刷新");
+ toast("用量数据已刷新");
       }
     } catch (err) {
       toast(`刷新用量失败: ${err.message}`, "warn");
@@ -2629,9 +2630,9 @@ export default function App() {
       prevDrainActiveRef.current = Boolean(dr?.armed || dr?.phase === "restarting");
       setDrainState(dr);
       if (dr?.busy_count > 0 || dr?.queued_count > 0) {
-        toast(`🕒 已预约空闲重启：等当前 ${dr.busy_count} 个运行中任务结束自动重启 3722`);
+ toast(`已预约空闲重启：等当前 ${dr.busy_count} 个运行中任务结束自动重启 3722`);
       } else {
-        toast("🕒 已预约空闲重启：12 秒内无新任务即自动重启 3722");
+ toast("已预约空闲重启：12 秒内无新任务即自动重启 3722");
       }
     } catch (err) {
       toast(`预约重启失败: ${err.message}`, "warn");
@@ -2981,9 +2982,9 @@ export default function App() {
               await fetchSessionMessages(item.work_id);
             }
             if (rec?.mode === "collab") {
-              toast(rec.share_url ? "👥 已转换为协作 Session，可复制链接邀请好友" : "👥 已转换为协作 Session", "ok");
+ toast(rec.share_url ? "已转换为协作 Session，可复制链接邀请好友": "已转换为协作 Session", "ok");
             } else {
-              toast("👤 已转换回普通 Session（原协作链接已失效）", "ok");
+ toast("已转换回普通 Session（原协作链接已失效）", "ok");
               setCollabModalItem(null);
             }
           } catch (err) {
@@ -3034,7 +3035,7 @@ export default function App() {
                 }).catch(() => {});
               }
               await api(`/api/managed/${encodeURIComponent(manualItem.work_id)}`, { method: "DELETE" });
-              toast("🚀 已将手动卡就地转为 Agent 会话（记忆与草稿已保留）");
+ toast("已将手动卡就地转为 Agent 会话（记忆与草稿已保留）");
             } catch (err) {
               toast(`已创建新会话，但迁移原手动卡时出错: ${err.message}`, "warn");
             }
@@ -3109,7 +3110,7 @@ export default function App() {
             setPersonaData(res.persona);
           }
           if (res?.summary) {
-            toast(`🎭 ${res.summary}`);
+ toast(`${res.summary}`);
           }
         }}
       />
@@ -3241,7 +3242,13 @@ export default function App() {
               }
             }}
           >
-            {t.msg}
+            <span className="ui-inline">
+              <Icon
+                name={t.kind === "warn" ? "alert" : t.kind === "error" ? "x-circle" : "check-circle"}
+                size={14}
+              />
+              <span>{stripUiEmoji(t.msg)}</span>
+            </span>
           </div>
         ))}
       </div>

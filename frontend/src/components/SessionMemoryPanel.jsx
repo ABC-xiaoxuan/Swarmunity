@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { Icon, fileTypeIconName } from "./Icons";
 import { appUrl, fileKindIcon, formatFileSize, IDEA_STATUS_LABELS } from "../api";
 import { useI18n } from "../i18n";
 
@@ -60,7 +61,7 @@ export function SessionMemoryPanel({
     <div className="memory-panel">
       <div className="card-block">
         <div className="block-head">
-          <h3>{tr("💡 草稿便签", "💡 Draft Notes")}</h3>
+          <h3><Icon name="bulb" size={14} /> {tr("草稿便签", " Draft Notes")}</h3>
           <span className="muted-sm">{tr("草稿永不自动发送；点「取出」即移回输入框", "Drafts never auto-send; click \"Pop\" to move to composer")}</span>
         </div>
         <form className="idea-add-form" onSubmit={handleAddIdeaSubmit}>
@@ -98,7 +99,7 @@ export function SessionMemoryPanel({
                         className="msg-file-card"
                         title={f.name}
                       >
-                        <span className="msg-file-ico">{fileKindIcon(f.name, f.mime_type)}</span>
+                        <span className="msg-file-ico"><Icon name={fileTypeIconName(f.name, f.mime_type)} size={14} /></span>
                         <span className="msg-file-name">{f.name}</span>
                         {f.size ? <span className="msg-file-size">{formatFileSize(f.size)}</span> : null}
                       </a>
@@ -118,7 +119,7 @@ export function SessionMemoryPanel({
                 </div>
                 <div className="idea-row-foot">
                   <span className={`tag-chip ${idea.status === "ready" ? "queue-tag" : ""}`}>
-                    {idea.status === "ready" ? tr("⏳ 排队待发", "⏳ Queued") : IDEA_STATUS_LABELS[idea.status] || idea.status}
+                    {idea.status === "ready" ? <><Icon name="hourglass" size={12} /> {tr("排队待发", "Queued")}</> : IDEA_STATUS_LABELS[idea.status] || idea.status}
                   </span>
                   <div className="card-quick-actions">
                     {idea.status === "ready" ? (
@@ -132,7 +133,7 @@ export function SessionMemoryPanel({
                         </button>
                         {isRunning && (
                           <button type="button" className="btn btn-xs btn-accent" onClick={() => onPushDraftToQueue?.(item.work_id, idea.id)}>
-                            {tr("⏳ 排队发", "⏳ Queue")}
+                            <Icon name="hourglass" size={14} /> {tr("排队发", " Queue")}
                           </button>
                         )}
                       </>
@@ -170,7 +171,7 @@ export function SessionMemoryPanel({
 
       <div className="card-block">
         <div className="block-head">
-          <h3>{tr("📌 卡片战报 & 手动备忘", "📌 Card Recap & Manual Memo")}</h3>
+          <h3><Icon name="pin" size={14} /> {tr("卡片战报 & 手动备忘", " Card Recap & Manual Memo")}</h3>
           <span className="muted-sm">
             {mem.last_distilled_at
               ? tr("当前由后台随预判自动更新", "Auto-updated in background")
@@ -201,7 +202,7 @@ export function SessionMemoryPanel({
         <input type="text" value={nextStep} onChange={(e) => setNextStep(e.target.value)} />
         <div className="block-actions">
           <button type="button" className="btn btn-primary btn-sm" disabled={saving} onClick={handleSave}>
-            {saving ? tr("保存中…", "Saving…") : tr("💾 保存备忘", "💾 Save Memo")}
+            {saving ? tr("保存中…", "Saving…") : <><Icon name="save" size={14} /> {tr("保存备忘", "Save Memo")}</>}
           </button>
         </div>
       </div>

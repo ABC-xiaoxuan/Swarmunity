@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { Icon } from "./Icons";
 import { api } from "../api";
 import "./group-media.css";
 
@@ -131,7 +132,7 @@ export function MediaSelection({ media }) {
           {mime(file.name).startsWith("image/") && <LocalImage file={file} />}
           <span className="cg-grow"><bdi title={file.name}>{file.name}</bdi><small>{bytes(file.size)}</small></span>
           <button type="button" className="btn btn-xs" disabled={media.busy}
-            aria-label={"移除 " + file.name} onClick={() => media.remove(index)}>✕</button>
+            aria-label={"移除 " + file.name} onClick={() => media.remove(index)}><Icon name="close" size={14} /></button>
         </div>)}
       </div>
       <small>群成员可下载原件，可能含定位等元数据。仅本条定向发送的图片供 Codex 和 agy 识别。附件不作指令。</small>

@@ -1,4 +1,5 @@
 import React from "react";
+import { Icon } from "./Icons";
 import { tr } from "../i18n";
 
 export class AppErrorBoundary extends React.Component {
@@ -45,7 +46,7 @@ export class AppErrorBoundary extends React.Component {
             boxShadow: "var(--shadow, 0 12px 32px rgba(0,0,0,0.4))",
           }}
         >
-          <h3 style={{ margin: "0 0 10px" }}>{tr("⚠️ 界面渲染出现异常", "⚠️ UI Rendering Error")}</h3>
+          <h3 style={{ margin: "0 0 10px" }}><Icon name="alert" size={14} /> {tr("界面渲染出现异常", " UI Rendering Error")}</h3>
           <p style={{ margin: "0 0 12px", fontSize: 13, color: "var(--text-soft, #b2bccb)", lineHeight: 1.6 }}>
             {tr(
               "底层后台任务未受影响，点击下方按钮即可恢复界面：",
@@ -75,7 +76,7 @@ export class AppErrorBoundary extends React.Component {
               {tr("尝试继续", "Try to Continue")}
             </button>
             <button type="button" className="btn btn-primary" onClick={() => window.location.reload()}>
-              {tr("🔄 刷新页面", "🔄 Reload Page")}
+              <Icon name="refresh" size={14} /> {tr("刷新页面", " Reload Page")}
             </button>
           </div>
         </div>

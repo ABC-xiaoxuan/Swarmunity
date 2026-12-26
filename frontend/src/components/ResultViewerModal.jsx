@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Icon } from "./Icons";
 import { api, appUrl } from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { tr as trStatic, useI18n } from "../i18n";
@@ -404,7 +405,7 @@ export function ResultViewerModal({
         if (txt) {
           onCopyText?.(txt);
           const orig = copyBtn.textContent;
-          copyBtn.textContent = trStatic("✓ 已复制", "✓ Copied");
+          copyBtn.textContent = trStatic("已复制", "Copied");
           setTimeout(() => {
             copyBtn.textContent = orig || trStatic("复制", "Copy");
           }, 1400);
@@ -654,7 +655,7 @@ export function ResultViewerModal({
               {kind === "image" && <span className="rv-badge img">IMG</span>}
               {kind === "html" && <span className="rv-badge html">HTML</span>}
               {kind === "video" && <span className="rv-badge video">VIDEO</span>}
-              {kind === "dir" && <span className="rv-badge dir">{tr("📁 目录", "📁 Folder")}</span>}
+              {kind === "dir" && <span className="rv-badge dir"><Icon name="folder" size={14} /> {tr("目录", " Folder")}</span>}
               {isMarkdown && <span className="rv-badge md">MD</span>}
               <span className="rv-title" title={info?.path || curPath}>
                 {compareMode ? tr("A / B 对比", "A / B Compare") : info?.name || shortName(curPath)}
@@ -665,7 +666,7 @@ export function ResultViewerModal({
                 <span>
                   {info.width}×{info.height} · {fmtBytes(info.size)}
                   {stats && kind === "hdr" ? ` · p50 ${fmtNum(stats.p50)} · p95 ${fmtNum(stats.p95)} · max ${fmtNum(stats.max)}` : ""}
-                  {hasNanOrInf ? ` · ⚠ NaN:${stats.nan_count} Inf:${stats.inf_count}` : ""}
+                  {hasNanOrInf ? <> · <Icon name="alert" size={12} /> NaN:{stats.nan_count} Inf:{stats.inf_count}</> : ""}
                 </span>
               ) : isMarkdown && info?.size ? (
                 <span>
@@ -686,7 +687,7 @@ export function ResultViewerModal({
                   onClick={() => setMdRawMode((v) => !v)}
                   title={mdRawMode ? tr("切换回渲染阅读视图", "Switch to rendered reader view") : tr("查看 Markdown 源码", "View Markdown source")}
                 >
-                  {mdRawMode ? tr("📖 阅读", "📖 Read") : tr("源码", "Raw")}
+                  {mdRawMode ? <><Icon name="book" size={13} /> {tr("阅读", "Read")}</> : tr("源码", "Raw")}
                 </button>
                 <button
                   type="button"
@@ -698,7 +699,7 @@ export function ResultViewerModal({
                       : tr("切换柔和纸白阅读背景", "Switch to soft paper-white reading background")
                   }
                 >
-                  {mdReaderTheme === "light" ? tr("🌙 暗色", "🌙 Dark") : tr("☀️ 纸白", "☀️ Light")}
+                  {mdReaderTheme === "light" ? <><Icon name="moon" size={13} /> {tr("暗色", "Dark")}</> : <><Icon name="sun" size={13} /> {tr("纸白", "Light")}</>}
                 </button>
               </>
             )}
@@ -713,7 +714,7 @@ export function ResultViewerModal({
                     : tr("当前为轻量 WebP 预览（省流秒开），点击切换原图 1:1 无损查看", "Viewing fast WebP preview — click for 1:1 original")
                 }
               >
-                {pixelMode ? tr("✓ 原图 1:1", "✓ Original 1:1") : tr("原图 1:1", "Original 1:1")}
+                {pixelMode ? <><Icon name="check" size={13} /> {tr("原图 1:1", "Original 1:1")}</> : tr("原图 1:1", "Original 1:1")}
               </button>
             )}
             {isImageLike && !compareMode && imageSiblings.length >= 2 && (
@@ -733,7 +734,7 @@ export function ResultViewerModal({
                 onClick={openParentGallery}
                 title={tr("打开所在目录画廊", "Open parent folder gallery")}
               >
-                {tr("📁 画廊", "📁 Gallery")}
+                <Icon name="folder" size={14} /> {tr("画廊", " Gallery")}
               </button>
             )}
             {kind !== "dir" && info?.path && (
@@ -744,7 +745,7 @@ export function ResultViewerModal({
                 style={{ textDecoration: "none" }}
                 title={tr("下载原文件到本地", "Download original file")}
               >
-                {tr("⬇ 下载", "⬇ Download")}
+                <Icon name="download" size={14} /> {tr("下载", " Download")}
               </a>
             )}
             {kind === "html" && info?.site_url && (
@@ -774,7 +775,7 @@ export function ResultViewerModal({
                     : tr("当前为原片播放，点击切换 720p faststart 轻量预览以加速外网加载", "Playing original video — click for faststart preview")
                 }
               >
-                {videoPreviewMode ? tr("⚡ 轻量预览", "⚡ Fast Preview") : tr("🎬 原片播放", "🎬 Original")}
+                {videoPreviewMode ? <><Icon name="bolt" size={13} /> {tr("轻量预览", "Fast Preview")}</> : <><Icon name="video" size={13} /> {tr("原片播放", "Original")}</>}
               </button>
             )}
             {kind === "video" && info?.path && (
@@ -796,7 +797,7 @@ export function ResultViewerModal({
                 onClick={() => onLocalSystemOpen(info?.path || curPath, false)}
                 title={tr("用本机软件打开", "Open with local system app")}
               >
-                {tr("💻 本地开", "💻 Open Locally")}
+                <Icon name="laptop" size={14} /> {tr("本地开", " Open Locally")}
               </button>
             )}
             <button
@@ -814,7 +815,7 @@ export function ResultViewerModal({
             onClick={handleClose}
             aria-label={tr("关闭", "Close")}
           >
-            ✕
+            <Icon name="close" size={15} />
           </button>
         </header>
 
@@ -858,9 +859,9 @@ export function ResultViewerModal({
 
             <div className="rv-compare-tabs">
               {[
-                { id: "swipe", label: tr("◫ 卷帘", "◫ Swipe") },
-                { id: "blink", label: tr("👁 瞬切", "👁 Blink") },
-                { id: "diff", label: tr("🔥 误差图", "🔥 Diff") },
+                { id: "swipe", icon: "layers", label: tr("卷帘", "Swipe") },
+                { id: "blink", icon: "eye", label: tr("瞬切", "Blink") },
+                { id: "diff", icon: "flame", label: tr("误差图", "Diff") },
               ].map((t) => (
                 <button
                   key={t.id}
@@ -868,7 +869,7 @@ export function ResultViewerModal({
                   className={`rv-pill ${compareSub === t.id ? "active" : ""}`}
                   onClick={() => setCompareSub(t.id)}
                 >
-                  {t.label}
+                  <Icon name={t.icon} size={13} /> {t.label}
                 </button>
               ))}
               {compareSub === "diff" && (
@@ -910,9 +911,9 @@ export function ResultViewerModal({
         {/* Main Viewport */}
         <div className="rv-body">
           {loading && !info ? (
-            <div className="rv-center-msg">{tr("⚡ 正在通过隧道加载结果…", "⚡ Loading result through tunnel…")}</div>
+            <div className="rv-center-msg"><Icon name="bolt" size={14} /> {tr("正在通过隧道加载结果…", " Loading result through tunnel…")}</div>
           ) : errMsg ? (
-            <div className="rv-center-msg err">⚠️ {errMsg}</div>
+            <div className="rv-center-msg err"><Icon name="alert" size={14} /> {errMsg}</div>
           ) : compareMode ? (
             compareSub === "swipe" ? (
               <div
@@ -1046,7 +1047,7 @@ export function ResultViewerModal({
                   onClick={() => setPixelMode((v) => !v)}
                   title={tr("原图无损像素放大（查噪点/firefly）", "Lossless 1:1 pixel zoom (inspect noise / fireflies)")}
                 >
-                  {pixelMode ? tr("✓ 原图 1:1", "✓ 1:1 Orig") : tr("原图 1:1", "1:1 Orig")}
+                  {pixelMode ? <><Icon name="check" size={13} /> {tr("原图 1:1", "1:1 Orig")}</> : tr("原图 1:1", "1:1 Orig")}
                 </button>
                 {kind === "image" && (
                   <button
@@ -1054,7 +1055,7 @@ export function ResultViewerModal({
                     className={`rv-pill sm ${showLdrControls ? "active" : ""}`}
                     onClick={() => setShowLdrControls((v) => !v)}
                   >
-                    {tr("🎚 曝光", "🎚 Exposure")}
+                    <Icon name="sliders" size={14} /> {tr("曝光", " Exposure")}
                   </button>
                 )}
               </div>
@@ -1099,7 +1100,7 @@ export function ResultViewerModal({
                 <div className="rv-dir-chips">
                   {info.listing.dirs.map((d) => (
                     <button key={d.path} type="button" className="rv-dir-chip" onClick={() => setCurPath(d.path)}>
-                      📁 {d.name}
+                      <Icon name="folder" size={14} /> {d.name}
                     </button>
                   ))}
                 </div>
@@ -1130,7 +1131,7 @@ export function ResultViewerModal({
                             />
                           ) : (
                             <div className="rv-gal-icon">
-                              {f.kind === "html" ? "🌐" : f.kind === "video" ? "🎬" : f.kind === "pdf" ? "📕" : "🖼"}
+                              <Icon name={f.kind === "html" ? "network" : f.kind === "video" ? "video" : f.kind === "pdf" ? "file-text" : "image"} size={28} />
                             </div>
                           )}
                           <span className={`rv-badge sm ${f.kind}`}>
@@ -1172,7 +1173,7 @@ export function ResultViewerModal({
                     pointerEvents: "none",
                   }}
                 >
-                  {tr("⚡ 正在准备轻量 faststart 预览流（首次需数秒，后续秒开）…", "⚡ Preparing faststart preview stream…")}
+                  <Icon name="bolt" size={14} /> {tr("正在准备轻量 faststart 预览流（首次需数秒，后续秒开）…", " Preparing faststart preview stream…")}
                 </div>
               )}
               <div style={{ flex: 1, minHeight: 0, display: "flex" }}>
@@ -1217,7 +1218,7 @@ export function ResultViewerModal({
                     className="btn btn-sm btn-primary"
                     style={{ textDecoration: "none" }}
                   >
-                    {tr("⬇ 下载原文件", "⬇ Download File")}
+                    <Icon name="download" size={14} /> {tr("下载原文件", " Download File")}
                   </a>
                 )}
                 <button
@@ -1225,7 +1226,7 @@ export function ResultViewerModal({
                   className="btn btn-sm btn-ghost"
                   onClick={() => onCopyText?.(info?.path || curPath)}
                 >
-                  {tr("📋 复制文件路径", "📋 Copy File Path")}
+                  <Icon name="copy" size={14} /> {tr("复制文件路径", " Copy File Path")}
                 </button>
               </div>
             </div>

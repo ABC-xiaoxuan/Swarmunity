@@ -1,4 +1,5 @@
 import React, { useMemo, useRef, useState } from "react";
+import { Icon, fileTypeIconName } from "./Icons";
 import { appUrl, fileKindIcon, formatFileSize, getBrandAssets } from "../api";
 import { tr, useI18n } from "../i18n";
 import { renderInlineMd, renderMarkdown } from "../markdown";
@@ -15,11 +16,11 @@ function summarizeTools(tools, t = tr) {
   });
   const hasCtl = tools.some((tl) => String(tl.title || "").toLowerCase().includes("zhongling.ctl"));
   if (hasAudio && hasCtl) {
-    return t(`🎧 已听音频并查询了实时状态（${tools.length} 步）`, `🎧 Listened to audio & checked live status (${tools.length} steps)`);
+    return <><Icon name="headphones" size={13} /> {t(`已听音频并查询了实时状态（${tools.length} 步）`, `Listened to audio & checked live status (${tools.length} steps)`)}</>;
   }
-  if (hasAudio) return t("🎧 已聆听音频", "🎧 Listened to audio");
-  if (hasCtl) return t(`⚡ 已查询/操作实时状态（${tools.length} 步）`, `⚡ Queried/updated live status (${tools.length} steps)`);
-  return t(`🛠 已执行 ${tools.length} 步工具`, `🛠 Ran ${tools.length} tool steps`);
+  if (hasAudio) return <><Icon name="headphones" size={13} /> {t("已聆听音频", "Listened to audio")}</>;
+  if (hasCtl) return <><Icon name="bolt" size={13} /> {t(`已查询/操作实时状态（${tools.length} 步）`, `Queried/updated live status (${tools.length} steps)`)}</>;
+  return <><Icon name="wrench" size={13} /> {t(`已执行 ${tools.length} 步工具`, `Ran ${tools.length} tool steps`)}</>;
 }
 
 export const AssistantAttachmentsPreview = React.memo(function AssistantAttachmentsPreview({ attachments, onRemove }) {
@@ -36,7 +37,7 @@ export const AssistantAttachmentsPreview = React.memo(function AssistantAttachme
             <img src={appUrl(att.url)} alt={att.name} className="chat-att-thumb" />
           ) : (
             <span className="chat-att-ico">
-              {att.kind === "audio" ? "🎵" : fileKindIcon(att.name, att.mime_type)}
+              <Icon name={att.kind === "audio" ? "music" : fileTypeIconName(att.name, att.mime_type)} size={14} />
             </span>
           )}
           <span className="chat-att-name" title={att.name}>
@@ -162,9 +163,9 @@ export const AssistantMessageBubble = React.memo(function AssistantMessageBubble
   const handoffTitle =
     handoff?.kind === "a2a_instruct"
       ? handoff.action === "reply"
-        ? tr("✉️ 指示回复", "✉️ Reply Instruction")
-        : tr("✉️ 指示发信", "✉️ Compose Instruction")
-      : tr("✉️ 转交站内信", "✉️ Forwarded Peer Mail");
+        ? <><Icon name="mail" size={13} /> {tr("指示回复", "Reply Instruction")}</>
+        : <><Icon name="mail" size={13} /> {tr("指示发信", "Compose Instruction")}</>
+      : <><Icon name="mail" size={13} /> {tr("转交站内信", "Forwarded Peer Mail")}</>;
 
   return (
     <div className={`chat-bubble ${msg.role} ${msg.error ? "is-error" : ""} ${msg.streaming ? "is-streaming" : ""}`}>
@@ -174,7 +175,7 @@ export const AssistantMessageBubble = React.memo(function AssistantMessageBubble
             att.kind === "audio" ? (
               <div key={att.id || ai} className="chat-audio-card">
                 <div className="chat-audio-meta">
-                  <span>🎵 {att.name || tr("音频", "Audio")}</span>
+                  <span><Icon name="music" size={14} /> {att.name || tr("音频", "Audio")}</span>
                   {att.size ? <span className="muted-sm">{fmtSize(att.size)}</span> : null}
                 </div>
                 <audio controls preload="metadata" src={appUrl(att.url)} className="chat-audio-player" />
@@ -188,7 +189,7 @@ export const AssistantMessageBubble = React.memo(function AssistantMessageBubble
                 className="chat-file-card"
                 title={att.name || tr("下载附件", "Download file")}
               >
-                <span className="msg-file-ico">{fileKindIcon(att.name, att.mime_type)}</span>
+                <span className="msg-file-ico"><Icon name={fileTypeIconName(att.name, att.mime_type)} size={14} /></span>
                 <span className="msg-file-name">{att.name || tr("附件", "File")}</span>
                 {att.size ? <span className="msg-file-size">{fmtSize(att.size)}</span> : null}
               </a>
@@ -213,7 +214,7 @@ export const AssistantMessageBubble = React.memo(function AssistantMessageBubble
           <div className="chat-tools-mini-list">
             {tools.map((t, ti) => (
               <div key={t.id || ti} className="chat-tools-mini-row">
-                {t.status === "completed" ? "✓" : "⚡"} {String(t.title || "tool").slice(0, 120)}
+                <Icon name={t.status === "completed" ? "check" : "bolt"} size={13} /> {String(t.title || "tool").slice(0, 120)}
               </div>
             ))}
           </div>
@@ -247,7 +248,7 @@ export const AssistantMessageBubble = React.memo(function AssistantMessageBubble
             const isErr = String(a.type || "").endsWith("_error");
             return (
               <div key={ai} className={`action-pill ${isErr ? "error" : ""}`}>
-                {isErr ? "✗" : "✓"} {a.label}
+                <Icon name={isErr ? "close" : "check"} size={13} /> {a.label}
                 {a.detail ? `${tr("：", ": ")}${a.detail.slice(0, 70)}` : ""}
               </div>
             );
@@ -276,7 +277,7 @@ export const WatchersStrip = React.memo(function WatchersStrip({ watchers = [], 
     <div className={`watchers-strip ${compact ? "compact" : ""}`}>
       <div className="watchers-strip-head">
         <button type="button" className="watchers-strip-toggle" onClick={() => setExpanded((v) => !v)}>
-          <span className="watchers-badge">{tr(`👁 盯盘中 (${list.length})`, `👁 Watching (${list.length})`)}</span>
+          <span className="watchers-badge"><Icon name="eye" size={13} /> {tr(`盯盘中 (${list.length})`, `Watching (${list.length})`)}</span>
           <span className="watchers-summary">{summary}</span>
           <span className="watchers-chev">{expanded ? "▴" : "▾"}</span>
         </button>
@@ -502,7 +503,7 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
             }}
           >
             <div className="muted-sm" style={{ fontWeight: 600 }}>
-              ⏳ {tr(`排队待顺延（${chatQueue.length}）`, `Queued (${chatQueue.length})`)}
+              <Icon name="hourglass" size={14} /> {tr(`排队待顺延（${chatQueue.length}）`, `Queued (${chatQueue.length})`)}
             </div>
             {chatQueue.map((q, idx) => (
               <div
@@ -517,7 +518,7 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
                   className="btn btn-xs btn-ghost"
                   onClick={() => onRemoveChatQueue?.(q.id)}
                 >
-                  ✕
+                  <Icon name="close" size={15} />
                 </button>
               </div>
             ))}
@@ -546,7 +547,7 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
             title="上传图片、音频或文档/表格"
             aria-label="上传图片、音频或文件"
           >
-            {chatUploading ? "…" : "📎"}
+            {chatUploading ? <Icon name="hourglass" size={14} /> : <Icon name="paperclip" size={14} />}
           </button>
           <textarea
             className="m-input"
@@ -557,7 +558,7 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
           />
           {chatBusy && (
             <button type="button" className="btn btn-danger m-send-btn" onClick={onCancelChat} title="停止当前生成/等待">
-              ⏹
+              <Icon name="stop" size={15} />
             </button>
           )}
           {(!chatBusy || chatInput.trim() || chatAtts.length > 0) && (
@@ -603,7 +604,7 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
           }}
         >
           <div className="muted-sm" style={{ fontWeight: 600 }}>
-            ⏳ {tr(`已排队待顺延执行（${chatQueue.length}）`, `Queued next (${chatQueue.length})`)}
+            <Icon name="hourglass" size={14} /> {tr(`已排队待顺延执行（${chatQueue.length}）`, `Queued next (${chatQueue.length})`)}
           </div>
           {chatQueue.map((q, idx) => (
             <div
@@ -628,7 +629,7 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
                 onClick={() => onRemoveChatQueue?.(q.id)}
                 title={tr("移出排队", "Remove from queue")}
               >
-                ✕
+                <Icon name="close" size={15} />
               </button>
             </div>
           ))}
@@ -656,7 +657,7 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
           onClick={() => chatFileInputRef.current?.click()}
           title={undercover ? "上传图片、音频或文档/表格文件" : `发图片、音频或文档/表格给${brandName}`}
         >
-          {chatUploading ? "…" : "📎"}
+          <Icon name={chatUploading ? "hourglass" : "paperclip"} size={14} />
         </button>
         <textarea
           rows={2}
@@ -685,7 +686,7 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
         />
         {chatBusy && (
           <button type="button" className="btn btn-danger" onClick={onCancelChat} title={tr("停止当前生成/等待", "Stop generating")}>
-            ⏹ {tr("停止", "Stop")}
+            <Icon name="stop" size={14} /> {tr("停止", "Stop")}
           </button>
         )}
         {(!chatBusy || chatInput.trim() || chatAtts.length > 0) && (
@@ -695,7 +696,7 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
             disabled={chatUploading || (!chatInput.trim() && chatAtts.length === 0)}
             title={chatBusy ? tr("加入排队，上一条完成后自动顺延执行", "Queue to run right after current turn") : tr("发送", "Send")}
           >
-            {chatBusy ? tr("⏳ 排队发", "⏳ Queue") : tr("发送", "Send")}
+            {chatBusy ? <><Icon name="hourglass" size={13} /> {tr("排队发", "Queue")}</> : tr("发送", "Send")}
           </button>
         )}
       </div>

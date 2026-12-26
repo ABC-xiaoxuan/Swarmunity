@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Icon } from "./Icons";
 import { Avatar, agentSource, label, statuses } from "./GroupPanels";
 import { roundLabels } from "./GroupRounds";
 import { unfinished } from "./GroupPolicy";
@@ -224,7 +225,7 @@ function Composer({ room, byId, members, act, pending, mention, reference, setRe
       )}
       {reference && <div className="cg-row cg-preview">
         <span className="cg-grow">{reply ? "回复" : "引用"} {label(byId.get(reference.message.author))} · {reference.message.text}</span>
-        <button className="btn btn-xs" aria-label="取消回复或引用" type="button" onClick={() => setReference(null)}>✕</button>
+        <button className="btn btn-xs" aria-label="取消回复或引用" type="button" onClick={() => setReference(null)}><Icon name="close" size={14} /></button>
       </div>}
       {!!selected.length && <div className="cg-targets">
         {selected.map(id => <button key={id} type="button" className="cg-pill" onClick={() => {

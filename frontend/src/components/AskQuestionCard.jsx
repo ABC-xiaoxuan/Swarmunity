@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { Icon } from "./Icons";
 import { useI18n } from "../i18n";
 
 const OPTION_LINE_RE = /^\s*[-*]\s*\[(\d+)\]\s+(.+)$/;
@@ -224,7 +225,7 @@ export function AskQuestionCard({
     <form className={`askq-card ${compact ? "is-compact" : ""}`} onSubmit={handleSubmit}>
       <div className="askq-head">
         <span className="askq-title">
-          ❓ {tr("需要你的选择", "Your Choice Needed")}
+          <Icon name="help" size={14} /> {tr("需要你的选择", "Your Choice Needed")}
           {safeQuestions.length > 1 ? ` (${answeredCount}/${safeQuestions.length})` : ""}
         </span>
         <span className="askq-sub">
@@ -265,7 +266,7 @@ export function AskQuestionCard({
                         onClick={() => toggleOption(q.id, oIdx, isMulti)}
                       >
                         <span className="askq-opt-idx">
-                          {isMulti ? (checked ? "☑" : "☐") : checked ? "●" : oIdx + 1}
+                          {isMulti ? <Icon name={checked ? "check-box" : "square"} size={14} /> : checked ? "●" : oIdx + 1}
                         </span>
                         <span className="askq-opt-body">
                           <span className="askq-opt-title-row">
@@ -314,7 +315,7 @@ export function AskQuestionCard({
             : tr("Ctrl+Enter 可快捷提交", "Press Ctrl+Enter to submit")}
         </span>
         <button type="submit" className="btn btn-sm btn-primary" disabled={!canSubmit}>
-          {submitting ? tr("发送中…", "Sending…") : tr("✨ 提交选择", "✨ Submit Choice")}
+          {submitting ? tr("发送中…", "Sending…") : <><Icon name="sparkle" size={14} /> {tr("提交选择", "Submit Choice")}</>}
         </button>
       </div>
     </form>

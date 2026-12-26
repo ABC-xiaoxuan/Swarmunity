@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { Icon } from "./Icons";
 import { api, appUrl, engineDisplayName, fmtRelative, getBrandAssets, getCodexEfforts, getEngineEfforts, getEngineModels, getEngineModes, hasKiroSupport } from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useI18n } from "../i18n";
@@ -192,12 +193,12 @@ export function NewSessionModal({
       await onCreated(rec.work_id);
       toast(
         engine === "codex"
-          ? tr("⚡ Codex 新对话已就绪", "⚡ New Codex session ready")
+ ? tr("Codex 新对话已就绪", "New Codex session ready")
           : engine === "opencode"
-          ? tr("🧩 OpenCode 新对话已就绪", "🧩 New OpenCode session ready")
+ ? tr("OpenCode 新对话已就绪", "New OpenCode session ready")
           : engine === "kiro"
-          ? tr("👻 Kiro 新对话已就绪", "👻 New Kiro session ready")
-          : tr("🐝 新对话已创建", "🐝 New session created")
+ ? tr("Kiro 新对话已就绪", "New Kiro session ready")
+ : tr("新对话已创建", "New session created")
       );
     } catch (err) {
       toast(tr(`创建失败: ${err.message}`, `Creation failed: ${err.message}`), "warn");
@@ -243,8 +244,8 @@ export function NewSessionModal({
       await onCreated(rec.work_id);
       toast(
         releasePid
-          ? tr(`🐝 已关闭旧终端 PID ${releasePid} 并接入`, `🐝 Closed old terminal PID ${releasePid} and adopted`)
-          : tr("✓ 已接入托管列表", "✓ Adopted into workspace")
+ ? tr(`已关闭旧终端 PID ${releasePid} 并接入`, `Closed old terminal PID ${releasePid} and adopted`)
+ : tr("已接入托管列表", "Adopted into workspace")
       );
     } catch (err) {
       toast(tr(`接入失败: ${err.message}`, `Adopt failed: ${err.message}`), "warn");
@@ -270,7 +271,7 @@ export function NewSessionModal({
       });
       onClose();
       await onCreated(rec.work_id);
-      toast(tr("🔀 已 Fork 独立会话并接入托管", "🔀 Forked independent session & adopted"));
+ toast(tr("已 Fork 独立会话并接入托管", "Forked independent session & adopted"));
     } catch (err) {
       toast(tr(`Fork 失败: ${err.message}`, `Fork failed: ${err.message}`), "warn");
     } finally {
@@ -290,7 +291,7 @@ export function NewSessionModal({
         method: "DELETE",
       });
       setDiscovered((prev) => prev.filter((x) => x.session_id !== s.session_id));
-      toast(tr("🗑 已永久删除该会话", "🗑 Session permanently deleted"));
+ toast(tr("已永久删除该会话", "Session permanently deleted"));
     } catch (err) {
       toast(tr(`删除失败: ${err.message}`, `Delete failed: ${err.message}`), "warn");
     } finally {
@@ -311,9 +312,9 @@ export function NewSessionModal({
     <div className="modal-backdrop" {...newBackdrop}>
       <div className="modal modal-wide">
         <div className="modal-head">
-          <h3>{prefill?.convertManualItem ? tr("🚀 转为 AI 对话", "🚀 Convert to AI Session") : tr("+ 新建对话", "+ New Session")}</h3>
+          <h3>{prefill?.convertManualItem ? <><Icon name="rocket" size={13} /> {tr("转为 AI 对话", " Convert to AI Session")}</> : tr("+ 新建对话", "+ New Session")}</h3>
           <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
-            ✕
+            <Icon name="close" size={15} />
           </button>
         </div>
         {prefill?.convertManualItem && (
@@ -328,13 +329,13 @@ export function NewSessionModal({
         )}
         <div className="modal-tabs">
           <button type="button" className={`mtab ${tab === "fresh" ? "active" : ""}`} onClick={() => setTab("fresh")}>
-            {tr("✨ 新建对话", "✨ New Session")}
+            <Icon name="sparkle" size={14} /> {tr("新建对话", " New Session")}
           </button>
           <button type="button" className={`mtab ${tab === "adopt" ? "active" : ""}`} onClick={() => setTab("adopt")}>
-            {tr("📂 继续历史对话", "📂 Resume Existing")}
+            <Icon name="folder-open" size={14} /> {tr("继续历史对话", " Resume Existing")}
           </button>
           <button type="button" className={`mtab ${tab === "group" ? "active" : ""}`} onClick={() => setTab("group")}>
-            {tr("👥 多人群聊", "👥 Group Room")}
+            <Icon name="users" size={14} /> {tr("多人群聊", " Group Room")}
           </button>
         </div>
 
@@ -399,7 +400,7 @@ export function NewSessionModal({
                       padding: "2px 4px",
                     }}
                   >
-                    ✕
+                    <Icon name="close" size={15} />
                   </button>
                 )}
               </div>
@@ -412,7 +413,7 @@ export function NewSessionModal({
                   if (next) loadDir(cwd);
                 }}
               >
-                {tr("📁 选择文件夹", "📁 Browse")}
+                <Icon name="folder" size={14} /> {tr("选择文件夹", " Browse")}
               </button>
             </div>
 
@@ -426,7 +427,7 @@ export function NewSessionModal({
                     onClick={() => setCwd((cur) => (cur === p ? "" : p))}
                     title={p}
                   >
-                    📁 {p.split(/[\\/]/).filter(Boolean).pop() || p}
+                    <Icon name="folder" size={14} /> {p.split(/[\\/]/).filter(Boolean).pop() || p}
                   </button>
                 ))}
               </div>
@@ -448,7 +449,7 @@ export function NewSessionModal({
                           loadDir(dirData.home);
                         }}
                       >
-                        {tr("🏠 主目录", "🏠 Home")}
+                        <Icon name="home" size={14} /> {tr("主目录", " Home")}
                       </button>
                     )}
                     <button
@@ -461,7 +462,7 @@ export function NewSessionModal({
                         loadDir(target);
                       }}
                     >
-                      {tr("⬆ 上一级", "⬆ Up")}
+                      <Icon name="upload" size={14} /> {tr("上一级", " Up")}
                     </button>
                     <button
                       type="button"
@@ -472,7 +473,7 @@ export function NewSessionModal({
                         setShowBrowser(false);
                       }}
                     >
-                      {tr("✓ 选定", "✓ Select")}
+                      <Icon name="check" size={14} /> {tr("选定", " Select")}
                     </button>
                   </div>
                 </div>
@@ -488,7 +489,7 @@ export function NewSessionModal({
                           loadDir(p);
                         }}
                       >
-                        ⭐ {p}
+                        <Icon name="star" size={14} /> {p}
                       </button>
                     ))}
                   </div>
@@ -496,7 +497,7 @@ export function NewSessionModal({
                 <div className="dir-entries">
                   {(dirData.entries || []).length === 0 ? (
                     <div className="muted-sm" style={{ padding: "10px 12px" }}>
-                      {tr("当前目录下无子文件夹，可直接点右上角「✓ 选定」使用此路径。", "No subfolders here. Click \"✓ Select\" above to use this directory.")}
+                      {tr("当前目录下无子文件夹，可直接点右上角「选定」使用此路径。", "No subfolders here. Click \"Select\" above to use this directory.")}
                     </div>
                   ) : (
                     (dirData.entries || []).map((p) => {
@@ -511,7 +512,7 @@ export function NewSessionModal({
                             loadDir(p);
                           }}
                         >
-                          📁 {label}
+                          <Icon name="folder" size={14} /> {label}
                         </div>
                       );
                     })
@@ -545,7 +546,7 @@ export function NewSessionModal({
                       setEffort("");
                     }}
                   >
-                    🐝 agy
+                    <Icon name="swarm" size={14} /> agy
                   </button>
                   <button
                     type="button"
@@ -557,7 +558,7 @@ export function NewSessionModal({
                       setEffort("");
                     }}
                   >
-                    ⚡ Codex
+                    <Icon name="bolt" size={14} /> Codex
                   </button>
                   <button
                     type="button"
@@ -569,7 +570,7 @@ export function NewSessionModal({
                       setEffort("");
                     }}
                   >
-                    🧩 OpenCode
+                    <Icon name="plug" size={14} /> OpenCode
                   </button>
                   {hasKiroSupport(snapshot) && (
                     <button
@@ -582,7 +583,7 @@ export function NewSessionModal({
                         setEffort("");
                       }}
                     >
-                      👻 Kiro
+                      <Icon name="ghost" size={14} /> Kiro
                     </button>
                   )}
                 </div>
@@ -665,8 +666,8 @@ export function NewSessionModal({
                 {submitting
                   ? tr("启动中…", "Starting…")
                   : prefill?.convertManualItem
-                  ? tr("🚀 转换并打开", "🚀 Convert & Open")
-                  : tr("✨ 开始对话", "✨ Start Session")}
+                  ? <><Icon name="rocket" size={13} /> {tr("转换并打开", " Convert & Open")}</>
+                  : <><Icon name="sparkle" size={13} /> {tr("开始对话", " Start Session")}</>}
               </button>
             </div>
           </form>
@@ -718,7 +719,7 @@ export function NewSessionModal({
               )}
               <div style={{ display: "flex", justifyContent: "flex-end" }}>
                 <button type="submit" className="btn btn-primary btn-sm" disabled={groupBusy || !groupTitle.trim()}>
-                  {groupBusy ? tr("创建中…", "Creating…") : tr("✨ 创建并进入房间", "✨ Create & Enter")}
+                  {groupBusy ? tr("创建中…", "Creating…") : <><Icon name="sparkle" size={13} /> {tr("创建并进入房间", " Create & Enter")}</>}
                 </button>
               </div>
             </form>
@@ -774,10 +775,10 @@ export function NewSessionModal({
               />
               <select value={discEngine} onChange={(e) => setDiscEngine(e.target.value)} style={{ width: "auto", minWidth: 108 }}>
                 <option value="all">{tr("全部引擎", "All Engines")}</option>
-                <option value="agy">🐝 agy</option>
-                <option value="codex">⚡ Codex</option>
-                <option value="opencode">🧩 OpenCode</option>
-                {hasKiroSupport(snapshot) && <option value="kiro">👻 Kiro</option>}
+                <option value="agy">agy</option>
+                <option value="codex">Codex</option>
+                <option value="opencode">OpenCode</option>
+                {hasKiroSupport(snapshot) && <option value="kiro">Kiro</option>}
               </select>
               <button type="button" className="btn btn-sm btn-ghost" onClick={() => loadDiscovered(discEngine)}>
                 ↻
@@ -798,15 +799,15 @@ export function NewSessionModal({
                       <div className="discover-info">
                         <div className="discover-title">
                           <span className={`tag-chip ${sEng === "codex" ? "engine-codex" : sEng === "opencode" ? "engine-opencode" : sEng === "kiro" ? "engine-kiro" : "engine-agy"}`}>
-                            {sEng === "codex" ? "⚡ Codex" : sEng === "opencode" ? "🧩 OpenCode" : sEng === "kiro" ? "👻 Kiro" : "🐝 agy"}
+                            {sEng === "codex" ? <><Icon name="bolt" size={12} /> Codex</> : sEng === "opencode" ? <><Icon name="plug" size={12} /> OpenCode</> : sEng === "kiro" ? <><Icon name="ghost" size={12} /> Kiro</> : <><Icon name="swarm" size={12} /> agy</>}
                           </span>
-                          {s.is_subagent ? <span className="tag-chip">{tr("🤖 子Agent", "🤖 Subagent")}</span> : null}
+                          {s.is_subagent ? <span className="tag-chip"><Icon name="bot" size={14} /> {tr("子Agent", " Subagent")}</span> : null}
                           <span>{s.title}</span>
                           {s.external_pid ? (
                             <span className={`discover-ext-badge ${s.external_active ? "hot" : ""}`}>
                               {s.external_active
-                                ? tr(`⚡ PID ${s.external_pid} 运行中`, `⚡ PID ${s.external_pid} Running`)
-                                : tr(`💻 PID ${s.external_pid} 待机`, `💻 PID ${s.external_pid} Idle`)}
+                                ? <><Icon name="bolt" size={13} /> {tr(`PID ${s.external_pid} 运行中`, ` PID ${s.external_pid} Running`)}</>
+                                : <><Icon name="laptop" size={13} /> {tr(`PID ${s.external_pid} 待机`, ` PID ${s.external_pid} Idle`)}</>}
                             </span>
                           ) : null}
                         </div>
@@ -822,7 +823,7 @@ export function NewSessionModal({
                       </div>
                       <div className="card-quick-actions">
                         <button type="button" className="btn btn-xs btn-ghost" onClick={() => handlePreview(s)}>
-                          {tr("👁 预览", "👁 Preview")}
+                          <Icon name="eye" size={14} /> {tr("预览", " Preview")}
                         </button>
                         {s.already_managed ? (
                           <button
@@ -838,7 +839,7 @@ export function NewSessionModal({
                         ) : s.external_pid && s.external_active ? (
                           <>
                             <button type="button" className="btn btn-xs btn-primary" disabled={busy} onClick={() => handleFork(s)}>
-                              🔀 Fork
+                              <Icon name="branch" size={14} /> Fork
                             </button>
                             <button
                               type="button"
@@ -860,7 +861,7 @@ export function NewSessionModal({
                               {tr("关旧终端接管", "Close Old & Adopt")}
                             </button>
                             <button type="button" className="btn btn-xs btn-ghost" disabled={busy} onClick={() => handleFork(s)}>
-                              🔀 Fork
+                              <Icon name="branch" size={14} /> Fork
                             </button>
                           </>
                         ) : (
@@ -869,12 +870,12 @@ export function NewSessionModal({
                               {tr("接入继续", "Adopt")}
                             </button>
                             <button type="button" className="btn btn-xs btn-ghost" disabled={busy} onClick={() => handleFork(s)}>
-                              🔀 Fork
+                              <Icon name="branch" size={14} /> Fork
                             </button>
                           </>
                         )}
                         <button type="button" className="btn btn-xs btn-danger" disabled={busy} onClick={() => handleDelete(s)}>
-                          {confirmDelSid === s.session_id ? tr("确认删除?", "Confirm?") : "🗑"}
+                          {confirmDelSid === s.session_id ? tr("确认删除?", "Confirm?") : <Icon name="trash" size={13} />}
                         </button>
                       </div>
                     </div>
@@ -891,9 +892,9 @@ export function NewSessionModal({
         <div className="modal-backdrop" style={{ zIndex: 75 }} {...previewBackdrop}>
           <div className="modal modal-wide">
             <div className="modal-head">
-              <h3>👁 {previewData.title || previewData.session_id?.slice(0, 8)}</h3>
+              <h3><Icon name="eye" size={14} /> {previewData.title || previewData.session_id?.slice(0, 8)}</h3>
               <button type="button" className="btn btn-sm btn-icon" onClick={() => setPreviewData(null)}>
-                ✕
+                <Icon name="close" size={15} />
               </button>
             </div>
             <div className="modal-body">
@@ -905,9 +906,9 @@ export function NewSessionModal({
                 <>
                   <div className="card-meta-tags">
                     <span className={`tag-chip ${previewData.engine === "codex" ? "engine-codex" : previewData.engine === "opencode" ? "engine-opencode" : previewData.engine === "kiro" ? "engine-kiro" : "engine-agy"}`}>
-                      {previewData.engine === "codex" ? "⚡ Codex" : previewData.engine === "opencode" ? "🧩 OpenCode" : previewData.engine === "kiro" ? "👻 Kiro" : "🐝 agy"}
+                      {previewData.engine === "codex" ? <><Icon name="bolt" size={12} /> Codex</> : previewData.engine === "opencode" ? <><Icon name="plug" size={12} /> OpenCode</> : previewData.engine === "kiro" ? <><Icon name="ghost" size={12} /> Kiro</> : <><Icon name="swarm" size={12} /> agy</>}
                     </span>
-                    {previewData.is_subagent ? <span className="tag-chip">{tr("🤖 子Agent", "🤖 Subagent")}</span> : null}
+                    {previewData.is_subagent ? <span className="tag-chip"><Icon name="bot" size={14} /> {tr("子Agent", " Subagent")}</span> : null}
                     <span className="tag-chip">{previewData.project || tr("未归类", "Uncategorized")}</span>
                     {previewData.cwd ? <span className="tag-chip mono">{previewData.cwd}</span> : null}
                     <span className="tag-chip">
@@ -975,7 +976,7 @@ export function ManualTaskModal({ open, onClose, onCreated, toast }) {
       setIdea("");
       onClose();
       await onCreated(rec.work_id);
-      toast(tr("📝 已新建手动任务卡", "📝 Manual task card created"));
+ toast(tr("已新建手动任务卡", "Manual task card created"));
     } catch (err) {
       toast(tr(`创建失败: ${err.message}`, `Creation failed: ${err.message}`), "warn");
     }
@@ -985,9 +986,9 @@ export function ManualTaskModal({ open, onClose, onCreated, toast }) {
     <div className="modal-backdrop" {...manualBackdrop}>
       <div className="modal">
         <div className="modal-head">
-          <h3>{tr("📝 新建手动任务卡（无 Agent）", "📝 New Manual Task Card (No Agent)")}</h3>
+          <h3><Icon name="file-text" size={14} /> {tr("新建手动任务卡（无 Agent）", " New Manual Task Card (No Agent)")}</h3>
           <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
-            ✕
+            <Icon name="close" size={15} />
           </button>
         </div>
         <form className="modal-body" onSubmit={handleSubmit}>
@@ -1360,24 +1361,24 @@ export function SettingsModal({
   const drainArmed = Boolean(drainState?.armed);
   const drainRestarting = drainState?.phase === "restarting";
   const effEng = assistantEngineCfg?.effective_engine || "agy";
-  const effEngLabel = effEng === "codex" ? "⚡ Codex" : effEng === "opencode" ? "🧩 OpenCode" : "🐝 agy";
+  const effEngLabel = effEng === "codex" ? "Codex" : effEng === "opencode" ? "OpenCode" : "agy";
   const availEng = assistantEngineCfg?.available_engines || {};
   return (
     <div className="modal-backdrop" {...settingsBackdrop}>
       <div className="modal">
         <div className="modal-head">
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <h3>{tr(`⚙️ ${brand.name}设置`, `⚙️ ${brand.name} Settings`)}</h3>
+            <h3><Icon name="settings" size={13} /> {tr(`${brand.name}设置`, ` ${brand.name} Settings`)}</h3>
             {appVersion && <span className="tag-chip mono">{appVersion}</span>}
           </div>
           <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
-            ✕
+            <Icon name="close" size={15} />
           </button>
         </div>
         <div className="modal-body">
           <div className="card-block subtle" style={{ marginBottom: 4 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
-              <span style={{ fontWeight: 600, fontSize: 13 }}>🌐 界面语言 / Language</span>
+              <span style={{ fontWeight: 600, fontSize: 13 }}><Icon name="network" size={14} /> 界面语言 / Language</span>
               <div style={{ display: "flex", gap: 6 }}>
                 <button
                   type="button"
@@ -1398,12 +1399,12 @@ export function SettingsModal({
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               {onToggleTheme && (
                 <button type="button" className="btn btn-xs btn-ghost" onClick={onToggleTheme}>
-                  {theme === "light" ? tr("🌙 深色主题", "🌙 Dark Theme") : tr("☀️ 浅色主题", "☀️ Light Theme")}
+                  {theme === "light" ? <><Icon name="moon" size={13} /> {tr("深色主题", " Dark Theme")}</> : <><Icon name="sun" size={13} /> {tr("浅色主题", " Light Theme")}</>}
                 </button>
               )}
               {onReloadUi && (
                 <button type="button" className="btn btn-xs btn-ghost" onClick={onReloadUi}>
-                  {tr("🔄 重新加载", "🔄 Reload UI")}
+                  <Icon name="refresh" size={14} /> {tr("重新加载", " Reload UI")}
                 </button>
               )}
               {browserNotifPerm !== "unsupported" && onRequestBrowserNotif && (
@@ -1425,16 +1426,16 @@ export function SettingsModal({
                 >
                   {browserNotifPerm === "granted"
                     ? browserNotifEnabled
-                      ? tr("🔔 通知已开", "🔔 Notifs On")
-                      : tr("🔕 通知已关", "🔕 Notifs Off")
+                      ? <><Icon name="bell" size={13} /> {tr("通知已开", " Notifs On")}</>
+                      : <><Icon name="bell-off" size={13} /> {tr("通知已关", " Notifs Off")}</>
                     : browserNotifPerm === "denied"
-                    ? tr("🚫 通知被拒", "🚫 Blocked")
-                    : tr("🔔 开启通知", "🔔 Enable Notifs")}
+                    ? <><Icon name="ban" size={13} /> {tr("通知被拒", " Blocked")}</>
+                    : <><Icon name="bell" size={13} /> {tr("开启通知", " Enable Notifs")}</>}
                 </button>
               )}
               {remoteMode && onLogout && (
                 <button type="button" className="btn btn-xs btn-ghost" onClick={onLogout}>
-                  {tr("🚪 退出登录", "🚪 Sign Out")}
+                  <Icon name="logout" size={14} /> {tr("退出登录", " Sign Out")}
                 </button>
               )}
             </div>
@@ -1449,9 +1450,9 @@ export function SettingsModal({
             <option value="auto">
               {tr(`自动选择（当前生效：${effEngLabel}）`, `Auto (Active: ${effEngLabel})`)}
             </option>
-            <option value="agy">{tr("🐝 agy（支持原生听歌与直传语音）", "🐝 agy (Native audio & voice support)")}</option>
-            <option value="codex">{tr("⚡ Codex（无 agy 环境也能开箱即用）", "⚡ Codex (Works out of the box without agy)")}</option>
-            <option value="opencode">{tr("🧩 OpenCode（接入 OpenCode ACP 多模型生态）", "🧩 OpenCode (OpenCode ACP multi-model ecosystem)")}</option>
+ <option value="agy">{tr("agy（支持原生听歌与直传语音）", "agy (Native audio & voice support)")}</option>
+ <option value="codex">{tr("Codex（无 agy 环境也能开箱即用）", "Codex (Works out of the box without agy)")}</option>
+ <option value="opencode">{tr("OpenCode（接入 OpenCode ACP 多模型生态）", "OpenCode (OpenCode ACP multi-model ecosystem)")}</option>
           </select>
 
           {effEng === "codex" ? (
@@ -1559,7 +1560,7 @@ export function SettingsModal({
                   style={{ width: 34, height: 34, borderRadius: 8, objectFit: "cover", flexShrink: 0 }}
                 />
                 <div>
-                  <strong>{tr(`🎭 角色包（${brand.name}）`, `🎭 Character Pack (${brand.name})`)}</strong>
+                  <strong><Icon name="mask" size={13} /> {tr(`角色包（${brand.name}）`, ` Character Pack (${brand.name})`)}</strong>
                   <div className="muted-sm" style={{ marginTop: 2 }}>
                     {tr(
                       "打包名称、立绘/头像、卧底皮肤、说话风格与音色（零密钥零聊天记录，可一键分享）",
@@ -1570,7 +1571,7 @@ export function SettingsModal({
               </div>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", flexShrink: 0 }}>
                 <button type="button" className="btn btn-xs btn-ghost" disabled={packBusy} onClick={handleExportPack}>
-                  {tr("📤 导出", "📤 Export")}
+                  <Icon name="upload" size={14} /> {tr("导出", " Export")}
                 </button>
                 <button
                   type="button"
@@ -1578,7 +1579,7 @@ export function SettingsModal({
                   disabled={packBusy}
                   onClick={() => packInputRef.current?.click()}
                 >
-                  {packBusy ? tr("导入中…", "Importing…") : tr("📥 导入", "📥 Import")}
+                  {packBusy ? tr("导入中…", "Importing…") : <><Icon name="download" size={13} /> {tr("导入", " Import")}</>}
                 </button>
                 <button type="button" className="btn btn-xs btn-ghost" disabled={packBusy} onClick={handleResetPack}>
                   {tr("↺ 恢复纯净", "↺ Reset")}
@@ -1600,7 +1601,7 @@ export function SettingsModal({
                   color: packMsg.ok ? "var(--green, #4ade80)" : "var(--red, #f87171)",
                 }}
               >
-                {packMsg.ok ? "✓ " : "⚠ "}
+                <Icon name={packMsg.ok ? "check" : "alert"} size={13} /> 
                 {packMsg.text}
               </div>
             )}
@@ -1609,7 +1610,7 @@ export function SettingsModal({
           <div className="card-block subtle" style={{ marginTop: 4 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
               <div style={{ flex: 1, minWidth: 180 }}>
-                <strong>{tr("🧩 社区插件（.swarmplugin.zip）", "🧩 Community Plugins (.swarmplugin.zip)")}</strong>
+                <strong><Icon name="plug" size={14} /> {tr("社区插件（.swarmplugin.zip）", " Community Plugins (.swarmplugin.zip)")}</strong>
                 <div className="muted-sm" style={{ marginTop: 2 }}>
                   {tr("按需安装趣味扩展与小工具，存放于私有 ", "Install optional extensions in private ")}
                   <code>data/plugins/</code>
@@ -1642,7 +1643,7 @@ export function SettingsModal({
                   disabled={pluginBusy}
                   onClick={() => pluginInputRef.current?.click()}
                 >
-                  {pluginBusy ? tr("处理中…", "Working…") : tr("📦 导入插件", "📦 Import Plugin")}
+                  {pluginBusy ? tr("处理中…", "Working…") : <><Icon name="package" size={13} /> {tr("导入插件", " Import Plugin")}</>}
                 </button>
               </div>
             </div>
@@ -1670,7 +1671,7 @@ export function SettingsModal({
                             {plg.author && <span className="muted-sm">by {plg.author}</span>}
                             {plg.has_backend && (
                               <span className={`plugin-tag ${plg.backend_loaded ? "ok" : ""}`}>
-                                API{plg.backend_loaded ? " ✓" : ""}
+                                API{plg.backend_loaded ? <> <Icon name="check" size={11} /></> : ""}
                               </span>
                             )}
                             {plg.ui_target === "desktop_only" && (
@@ -1689,7 +1690,7 @@ export function SettingsModal({
                           )}
                           {errTxt && (
                             <div className="muted-sm" style={{ marginTop: 3, color: "var(--red, #f87171)" }}>
-                              ⚠ {errTxt}
+                              <Icon name="alert" size={14} /> {errTxt}
                             </div>
                           )}
                         </div>
@@ -1758,7 +1759,7 @@ export function SettingsModal({
                   color: pluginMsg.ok ? "var(--green, #4ade80)" : "var(--red, #f87171)",
                 }}
               >
-                {pluginMsg.ok ? "✓ " : "⚠ "}
+                <Icon name={pluginMsg.ok ? "check" : "alert"} size={13} /> 
                 {pluginMsg.text}
               </div>
             )}
@@ -1766,7 +1767,7 @@ export function SettingsModal({
 
           <div className="card-block subtle" style={{ marginTop: 4 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <span>{tr("🧠 个人思维镜像与静默预测", "🧠 Mind Mirror & Silent Predictions")}</span>
+              <span><Icon name="brain" size={14} /> {tr("个人思维镜像与静默预测", " Mind Mirror & Silent Predictions")}</span>
               <button type="button" className="btn btn-xs btn-accent" onClick={onOpenStyleMirror}>
                 {tr("打开思维镜像", "Open Mind Mirror")}
               </button>
@@ -1776,7 +1777,7 @@ export function SettingsModal({
           <div className="card-block subtle" style={{ marginTop: 4 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <div>
-                <strong>{tr("🕒 跑完自动重启底层（3722）", "🕒 Graceful Daemon Restart (3722)")}</strong>
+                <strong><Icon name="clock" size={14} /> {tr("跑完自动重启底层（3722）", " Graceful Daemon Restart (3722)")}</strong>
                 <div className="muted-sm" style={{ marginTop: 2 }}>
                   {drainRestarting
                     ? tr("正在无感重启 3722 Daemon…", "Restarting 3722 Daemon gracefully…")
@@ -1792,12 +1793,12 @@ export function SettingsModal({
                 </div>
                 {drainState?.last_result && !drainArmed && !drainRestarting && (
                   <div className="muted-sm" style={{ marginTop: 3, color: "var(--green, #4ade80)" }}>
-                    ✓ {drainState.last_result}
+                    <Icon name="check" size={14} /> {drainState.last_result}
                   </div>
                 )}
                 {drainState?.last_error && (
                   <div className="muted-sm" style={{ marginTop: 3, color: "var(--red, #f87171)" }}>
-                    ⚠ {drainState.last_error}
+                    <Icon name="alert" size={14} /> {drainState.last_error}
                   </div>
                 )}
               </div>
@@ -1816,7 +1817,7 @@ export function SettingsModal({
             <div className="card-block subtle" style={{ marginTop: 4 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                 <div style={{ flex: 1, minWidth: 180 }}>
-                  <strong>{tr("📦 公网代码包热更新", "📦 OTA Code Updates")}</strong>
+                  <strong><Icon name="package" size={14} /> {tr("公网代码包热更新", " OTA Code Updates")}</strong>
                   <div className="muted-sm" style={{ marginTop: 2 }}>
                     {tr("当前版本：", "Current: ")}
                     <code>{otaInfo?.current?.version || tr("本地开发版", "local dev")}</code>
@@ -1862,7 +1863,7 @@ export function SettingsModal({
                       disabled={otaBusy}
                       onClick={handleApplyUpdate}
                     >
-                      {tr("⬇️ 立即更新", "⬇️ Update Now")}
+                      <Icon name="download" size={13} /> {tr("立即更新", " Update Now")}
                     </button>
                   )}
                 </div>
@@ -1875,7 +1876,7 @@ export function SettingsModal({
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <div>
                   <strong>
-                    {tr("🛡️ 中继审批与邀请码", "🛡️ Relay Admin & Invite Codes")}
+                    <Icon name="shield" size={14} /> {tr("中继审批与邀请码", " Relay Admin & Invite Codes")}
                     {Number(relayAuthMe.pending_registrations || 0) > 0 && (
                       <span
                         style={{
@@ -1911,7 +1912,7 @@ export function SettingsModal({
             <div className="card-block subtle" style={{ marginTop: 4 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <div>
-                  <strong>{tr("🔐 远程连接密码", "🔐 Remote Access Password")}</strong>
+                  <strong><Icon name="key" size={14} /> {tr("远程连接密码", " Remote Access Password")}</strong>
                   <div className="muted-sm" style={{ marginTop: 2 }}>
                     {tr(
                       "仅修改网页登录密码（不影响后台隧道连接）；修改后其他旧设备需重新登录",
@@ -1961,7 +1962,7 @@ export function SettingsModal({
                       {tr("取消", "Cancel")}
                     </button>
                     <button type="submit" className="btn btn-xs btn-primary" disabled={pwBusy}>
-                      {pwBusy ? tr("保存中…", "Saving…") : tr("💾 保存新密码", "💾 Save Password")}
+                      {pwBusy ? tr("保存中…", "Saving…") : <><Icon name="save" size={13} /> {tr("保存新密码", " Save Password")}</>}
                     </button>
                   </div>
                 </form>
@@ -1974,7 +1975,7 @@ export function SettingsModal({
                     color: pwMsg.ok ? "var(--green, #4ade80)" : "var(--red, #f87171)",
                   }}
                 >
-                  {pwMsg.ok ? "✓ " : "⚠ "}
+                  <Icon name={pwMsg.ok ? "check" : "alert"} size={13} /> 
                   {pwMsg.text}
                 </div>
               )}
@@ -1986,10 +1987,10 @@ export function SettingsModal({
               <strong>{tr("运行状态", "Runtime Status")}</strong>
               {tr("：", ": ")}
               {remoteMode
-                ? tr(
-                    `🌐 远程接入 (${healthInfo?.node_id || ""}) · ${healthInfo?.node_online ? "家里主机在线" : "离线"}`,
-                    `🌐 Remote (${healthInfo?.node_id || ""}) · ${healthInfo?.node_online ? "Host Online" : "Offline"}`
-                  )
+                ? <><Icon name="network" size={13} /> {tr(
+                    `远程接入 (${healthInfo?.node_id || ""}) · ${healthInfo?.node_online ? "家里主机在线" : "离线"}`,
+                    `Remote (${healthInfo?.node_id || ""}) · ${healthInfo?.node_online ? "Host Online" : "Offline"}`
+                  )}</>
                 : healthInfo?.daemon_ok
                 ? tr(
                     `在线 (Daemon PID ${d.pid || "?"} · agy ${d.acp_alive ? "在线" : "待机"} · Codex ${d.codex_alive ? "在线" : "待机"})`,
@@ -2077,12 +2078,12 @@ export function HandoffModal({
 
   const engineLabel = (eng) => engineDisplayName(eng);
   const engineOptions = [
-    { value: "agy", label: "🐝 agy" },
-    { value: "codex", label: "⚡ Codex" },
-    { value: "opencode", label: "🧩 OpenCode" },
+    { value: "agy", icon: "swarm", label: "agy" },
+    { value: "codex", icon: "bolt", label: "Codex" },
+    { value: "opencode", icon: "plug", label: "OpenCode" },
   ];
   if (hasKiroSupport(snapshot) || sourceEngine === "kiro") {
-    engineOptions.push({ value: "kiro", label: "👻 Kiro" });
+    engineOptions.push({ value: "kiro", icon: "ghost", label: "Kiro" });
   }
 
   const availableTargetModels = getEngineModels(snapshot, effectiveEngine, null, ocModels);
@@ -2112,11 +2113,11 @@ export function HandoffModal({
         <div className="modal-head">
           <h3>
             {isCrossEngine
-              ? tr("🔀 跨引擎切换接力（Handoff）", "🔀 Cross-Engine Handoff")
-              : tr("🔁 标准交接开新（Handoff）", "🔁 Standard Session Handoff")}
+              ? <><Icon name="branch" size={13} /> {tr("跨引擎切换接力（Handoff）", " Cross-Engine Handoff")}</>
+              : <><Icon name="repeat" size={13} /> {tr("标准交接开新（Handoff）", " Standard Session Handoff")}</>}
           </h3>
           <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
-            ✕
+            <Icon name="close" size={15} />
           </button>
         </div>
         <form className="modal-body" onSubmit={handleSubmit}>
@@ -2146,25 +2147,25 @@ export function HandoffModal({
 
           {isRunning && (
             <div className="card-block" style={{ borderColor: "var(--amber-border)", background: "var(--amber-bg)", fontSize: 12.5 }}>
-              {tr(
-                "⚠ 该会话当前正在运行中，请等本轮回复完成后再发起交接，以免打断当前工作。",
-                "⚠ This session is currently running. Wait for the turn to finish before starting a handoff."
+              <Icon name="alert" size={14} /> {tr(
+                "该会话当前正在运行中，请等本轮回复完成后再发起交接，以免打断当前工作。",
+                "This session is currently running. Wait for the turn to finish before starting a handoff."
               )}
             </div>
           )}
 
           {isErrorState && (
             <div className="card-block" style={{ borderColor: "var(--coral-border)", background: "var(--coral-bg)", fontSize: 12.5 }}>
-              {tr(
-                `⚠️ 原会话当前处于异常/报错状态${item.worker?.last_error ? `（${String(item.worker.last_error).slice(0, 90)}）` : ""}，将自动改用本地历史兜底提取上下文，无需旧引擎响应即可切换接力。`,
-                `⚠️ Original session is in an error state${item.worker?.last_error ? ` (${String(item.worker.last_error).slice(0, 90)})` : ""}. Local history fallback will extract context automatically without needing the old engine.`
+              <Icon name="alert" size={14} /> {tr(
+                `原会话当前处于异常/报错状态${item.worker?.last_error ? `（${String(item.worker.last_error).slice(0, 90)}）` : ""}，将自动改用本地历史兜底提取上下文，无需旧引擎响应即可切换接力。`,
+                `Original session is in an error state${item.worker?.last_error ? ` (${String(item.worker.last_error).slice(0, 90)})` : ""}. Local history fallback will extract context automatically without needing the old engine.`
               )}
             </div>
           )}
 
           {jobRunning && (
             <div className="card-block" style={{ borderColor: "var(--amber-border)", background: "var(--amber-bg)", fontSize: 12.5 }}>
-              ⏳ {activeJob.phase_label || tr("正在执行交接中…", "Handoff in progress…")}
+              <Icon name="hourglass" size={14} /> {activeJob.phase_label || tr("正在执行交接中…", "Handoff in progress…")}
             </div>
           )}
 
@@ -2187,7 +2188,7 @@ export function HandoffModal({
                     }
                   }}
                 >
-                  <span>{opt.label}</span>
+                  <span className="ui-inline">{opt.icon ? <Icon name={opt.icon} size={13} /> : null} {opt.label}</span>
                   {isCurrentSame && <span className="muted-sm">{tr("（当前）", " (Current)")}</span>}
                 </button>
               );
@@ -2311,8 +2312,8 @@ export function HandoffModal({
               {submitting
                 ? tr("启动中…", "Starting…")
                 : isCrossEngine
-                ? tr(`🔀 切换至 ${engineLabel(effectiveEngine)} 接棒`, `🔀 Hand Off to ${engineLabel(effectiveEngine)}`)
-                : tr("🔁 开始标准交接", "🔁 Start Handoff")}
+                ? <><Icon name="branch" size={13} /> {tr(`切换至 ${engineLabel(effectiveEngine)} 接棒`, ` Hand Off to ${engineLabel(effectiveEngine)}`)}</>
+                : <><Icon name="repeat" size={13} /> {tr("开始标准交接", " Start Handoff")}</>}
             </button>
           </div>
         </form>
@@ -2364,9 +2365,9 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
     <div className="modal-backdrop" {...backdrop}>
       <div className="modal" style={{ maxWidth: 480 }}>
         <div className="modal-head">
-          <h3>{isCollab ? tr("👥 协作 Session 设置", "👥 Collab Session Settings") : tr("👤 转换为协作 Session", "👤 Convert to Collab Session")}</h3>
+          <h3>{isCollab ? <><Icon name="users" size={13} /> {tr("协作 Session 设置", " Collab Session Settings")}</> : <><Icon name="user" size={13} /> {tr("转换为协作 Session", " Convert to Collab Session")}</>}</h3>
           <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
-            ✕
+            <Icon name="close" size={15} />
           </button>
         </div>
         <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -2374,7 +2375,7 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
             <div>
               <strong>{tr("当前会话", "Current Session")}</strong>
               {tr("：", ": ")}
-              {item.title} · <strong>{isCollab ? tr("👥 协作 Session", "👥 Collab Session") : tr("👤 普通 Session", "👤 Solo Session")}</strong>
+              {item.title} · <strong>{isCollab ? <><Icon name="users" size={13} /> {tr("协作 Session", " Collab Session")}</> : <><Icon name="user" size={13} /> {tr("普通 Session", " Solo Session")}</>}</strong>
             </div>
             <div className="muted-sm" style={{ marginTop: 4 }}>
               {tr(
@@ -2387,7 +2388,7 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
           {isCollab && collabInfo?.share_url && (
             <div className="card-block" style={{ borderColor: "var(--amber-border)", background: "var(--amber-bg)", fontSize: 12.5 }}>
               <div style={{ fontWeight: 600, marginBottom: 6 }}>
-                {tr("🔗 协作房间链接（发给中继好友即可加入）", "🔗 Collab Room Link (share with relay peers to join)")}
+                <Icon name="link" size={14} /> {tr("协作房间链接（发给中继好友即可加入）", " Collab Room Link (share with relay peers to join)")}
               </div>
               <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                 <input
@@ -2402,7 +2403,7 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
                   className="btn btn-xs btn-primary"
                   onClick={() => onCopyText?.(collabInfo.share_url, tr("协作链接", "Collab link"))}
                 >
-                  {tr("📋 复制", "📋 Copy")}
+                  <Icon name="copy" size={14} /> {tr("复制", " Copy")}
                 </button>
               </div>
             </div>
@@ -2411,7 +2412,7 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
           {!isCollab && item.source_type !== "manual" && (
             <div className="card-block" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <a className="btn btn-accent btn-sm" style={{ alignSelf: "flex-start" }} href={appUrl(`?chatgroup=#work=${encodeURIComponent(item.work_id)}`)}>
-                🏛️ {tr("将此 Agent 接入多 Agent 群聊", "Attach Agent to Multi-Agent Room")}
+                <Icon name="building" size={14} /> {tr("将此 Agent 接入多 Agent 群聊", "Attach Agent to Multi-Agent Room")}
               </a>
               <p className="muted-sm" style={{ margin: 0 }}>
                 {tr(
@@ -2424,7 +2425,7 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
 
           {isCollab && collabInfo?.relay_error && (
             <div className="muted-sm" style={{ color: "var(--coral)", fontSize: 12 }}>
-              ⚠ {collabInfo.relay_error}
+              <Icon name="alert" size={14} /> {collabInfo.relay_error}
             </div>
           )}
 
@@ -2461,14 +2462,14 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
                   disabled={busy}
                   onClick={() => submitMode("solo")}
                 >
-                  {busy ? tr("切换中…", "Switching…") : tr("👤 转为普通 Session", "👤 Switch to Solo")}
+                  {busy ? tr("切换中…", "Switching…") : <><Icon name="user" size={13} /> {tr("转为普通 Session", " Switch to Solo")}</>}
                 </button>
                 <div style={{ display: "flex", gap: 8 }}>
                   <button type="button" className="btn btn-ghost" onClick={onClose}>
                     {tr("关闭", "Close")}
                   </button>
                   <button type="button" className="btn btn-primary" disabled={busy} onClick={() => submitMode("collab")}>
-                    {busy ? tr("保存中…", "Saving…") : tr("💾 保存设置", "💾 Save Settings")}
+                    {busy ? tr("保存中…", "Saving…") : <><Icon name="save" size={13} /> {tr("保存设置", " Save Settings")}</>}
                   </button>
                 </div>
               </>
@@ -2478,7 +2479,7 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
                   {tr("取消", "Cancel")}
                 </button>
                 <button type="button" className="btn btn-primary" disabled={busy} onClick={() => submitMode("collab")}>
-                  {busy ? tr("转换中…", "Converting…") : tr("👥 转换为协作 Session", "👥 Enable Collab Mode")}
+                  {busy ? tr("转换中…", "Converting…") : <><Icon name="users" size={13} /> {tr("转换为协作 Session", " Enable Collab Mode")}</>}
                 </button>
               </>
             )}

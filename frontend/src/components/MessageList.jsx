@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Icon, fileTypeIconName } from "./Icons";
 import { appUrl, fileKindIcon, fmtRelative, formatFileSize } from "../api";
 import { useI18n } from "../i18n";
 import { renderMarkdown } from "../markdown";
@@ -111,7 +112,7 @@ const ResultStrip = React.memo(function ResultStrip({ items, onPreviewMedia }) {
               </div>
             ) : (
               <div className="msg-res-thumb is-file">
-                <span className="msg-res-ico">{it.kind === "html" ? "🌐" : it.kind === "video" ? "🎬" : "🖼"}</span>
+                <span className="msg-res-ico"><Icon name={it.kind === "html" ? "network" : it.kind === "video" ? "video" : "image"} size={22} /></span>
                 <span className={`rv-badge sm ${it.kind}`}>{it.kind.toUpperCase()}</span>
               </div>
             )}
@@ -144,7 +145,7 @@ const ToolRow = React.memo(function ToolRow({ tool }) {
   const [expanded, setExpanded] = useState(false);
   const full = String(tool.title || "").trim();
   const isLong = full.length > 90 || full.includes("\n");
-  const ico = tool.status === "completed" ? "✓" : tool.status === "failed" ? "✗" : "⚡";
+  const icoName = tool.status === "completed" ? "check" : tool.status === "failed" ? "close" : "bolt";
   const stCls = tool.status === "in_progress" ? "running" : tool.status === "failed" ? "failed" : "";
 
   return (
@@ -153,7 +154,7 @@ const ToolRow = React.memo(function ToolRow({ tool }) {
       onClick={() => isLong && setExpanded((v) => !v)}
       title={isLong ? (expanded ? "点击收起完整命令" : "点击展开完整命令") : full}
     >
-      <span className="tool-row-ico">{ico}</span>
+      <span className="tool-row-ico"><Icon name={icoName} size={13} /></span>
       <span className="tool-row-text">{expanded ? full : shortToolLabel(full, 96)}</span>
     </div>
   );
@@ -256,8 +257,8 @@ export const SingleMessage = React.memo(function SingleMessage({ msg, onCopyText
       <div className={`msg-mode-switch ${msg.to_mode === "collab" ? "is-collab" : "is-solo"}`}>
         <div className="msg-mode-switch-title">
           {msg.to_mode === "collab"
-            ? tr(msg.title || "🔀 已转换为协作 Session", "🔀 Switched to Collaborative Session")
-            : tr(msg.title || "👤 已转换为普通 Session", "👤 Switched to Solo Session")}
+            ? <><Icon name="branch" size={13} /> {tr(msg.title || "已转换为协作 Session", "Switched to Collaborative Session")}</>
+            : <><Icon name="user" size={13} /> {tr(msg.title || "已转换为普通 Session", "Switched to Solo Session")}</>}
         </div>
         <div className="msg-mode-switch-detail">
           {msg.to_mode === "collab"
@@ -307,7 +308,7 @@ export const SingleMessage = React.memo(function SingleMessage({ msg, onCopyText
                     className="msg-file-card"
                     title={f.name || tr("打开或下载文件", "Open or download file")}
                   >
-                    <span className="msg-file-ico">{fileKindIcon(f.name, f.mime_type)}</span>
+                    <span className="msg-file-ico"><Icon name={fileTypeIconName(f.name, f.mime_type)} size={14} /></span>
                     <span className="msg-file-name">{f.name || tr("附件", "File")}</span>
                     {sizeText ? <span className="msg-file-size">{sizeText}</span> : null}
                   </a>
@@ -325,7 +326,7 @@ export const SingleMessage = React.memo(function SingleMessage({ msg, onCopyText
     return (
       <div className="msg-row error">
         <div className="msg-role-head">
-          <span>⚠️ {tr("错误", "Error")} · {fmtRelative(msg.created_at)}</span>
+          <span><Icon name="alert" size={14} /> {tr("错误", "Error")} · {fmtRelative(msg.created_at)}</span>
         </div>
         <div className="msg-bubble-error">{msg.text}</div>
       </div>
@@ -356,7 +357,7 @@ export const SingleMessage = React.memo(function SingleMessage({ msg, onCopyText
       <div className={`msg-bubble-assistant ${msg.streaming ? "streaming" : ""}`}>
         {msg.thinking ? (
           <details className="msg-thinking">
-            <summary>💭 {tr("思考过程", "Thinking")}</summary>
+            <summary><Icon name="chat" size={14} /> {tr("思考过程", "Thinking")}</summary>
             <div className="msg-thinking-body">{msg.thinking}</div>
           </details>
         ) : null}
@@ -365,13 +366,13 @@ export const SingleMessage = React.memo(function SingleMessage({ msg, onCopyText
             <summary className="msg-tools-summary">
               {runningTool ? (
                 <>
-                  <span>⚡ {tr(`执行中（${doneCount}/${tools.length}）：`, `Running (${doneCount}/${tools.length}): `)}</span>
+                  <span><Icon name="bolt" size={14} /> {tr(`执行中（${doneCount}/${tools.length}）：`, `Running (${doneCount}/${tools.length}): `)}</span>
                   <span className="msg-tools-preview">{shortToolLabel(runningTool.title, 64)}</span>
                 </>
               ) : (
                 <>
                   <span>
-                    🛠 {tr(`已执行 ${tools.length} 步工具调用`, `Ran ${tools.length} tool call${tools.length > 1 ? "s" : ""}`)}
+                    <Icon name="wrench" size={14} /> {tr(`已执行 ${tools.length} 步工具调用`, `Ran ${tools.length} tool call${tools.length > 1 ? "s" : ""}`)}
                     {failedCount ? tr(`（${failedCount} 步失败）`, ` (${failedCount} failed)`) : ""}
                   </span>
                 </>
@@ -387,7 +388,7 @@ export const SingleMessage = React.memo(function SingleMessage({ msg, onCopyText
         {effectiveProgress.length > 0 ? (
           <details className="msg-progress-box">
             <summary className="msg-progress-summary">
-              <span className="msg-progress-badge">📋 {tr(`过程输出（${effectiveProgress.length} 段）`, `Progress (${effectiveProgress.length})`)}</span>
+              <span className="msg-progress-badge"><Icon name="copy" size={13} /> {tr(`过程输出（${effectiveProgress.length} 段）`, `Progress (${effectiveProgress.length})`)}</span>
               <span className="msg-progress-preview">{latestProgressPreview}</span>
             </summary>
             <div className="msg-progress-list">
@@ -399,7 +400,7 @@ export const SingleMessage = React.memo(function SingleMessage({ msg, onCopyText
         ) : null}
         {effectiveProgress.length > 0 && effectiveText && !msg.streaming ? (
           <div className="msg-final-divider">
-            <span>📌 {tr("最终汇报", "Final Report")}</span>
+            <span><Icon name="pin" size={14} /> {tr("最终汇报", "Final Report")}</span>
           </div>
         ) : null}
         {effectiveText ? (
@@ -407,8 +408,8 @@ export const SingleMessage = React.memo(function SingleMessage({ msg, onCopyText
         ) : msg.streaming ? (
           <div className="streaming-dots">
             {effectiveProgress.length > 0
-              ? tr(`⚡ 最新进展：${shortToolLabel(effectiveProgress[effectiveProgress.length - 1], 110)}`, `⚡ Latest: ${shortToolLabel(effectiveProgress[effectiveProgress.length - 1], 110)}`)
-              : tr("⚡ 正在思考并生成回复…", "⚡ Thinking and generating reply…")}
+              ? <><Icon name="bolt" size={13} /> {tr(`最新进展：${shortToolLabel(effectiveProgress[effectiveProgress.length - 1], 110)}`, `Latest: ${shortToolLabel(effectiveProgress[effectiveProgress.length - 1], 110)}`)}</>
+              : <><Icon name="bolt" size={13} /> {tr("正在思考并生成回复…", "Thinking and generating reply…")}</>}
           </div>
         ) : null}
         {resultItems.length > 0 && <ResultStrip items={resultItems} onPreviewMedia={onPreviewMedia} />}

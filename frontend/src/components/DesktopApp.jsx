@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Icon, IconText, fileTypeIconName } from "./Icons";
 import {
   STATE_LABELS,
   appUrl,
@@ -49,11 +50,11 @@ function mascotSpeechFromCounts(counts, agentAttnCount, undercover = false) {
     if (ideas > 0) return globalTr(`各任务状态正常，草稿箱中有 ${ideas} 条待办记录。`, `All clear. ${ideas} draft note(s) saved.`);
     return globalTr("所有任务运行正常，点击此处可打开系统助理。", "All tasks look healthy. Click here to open Assistant.");
   }
-  if (total === 0) return globalTr("👋 这里还空着呢，点右上角「+ 新建」开始第一个对话吧～", "👋 Nothing here yet — click \"+ New\" to start your first session!");
-  if (attn > 0) return globalTr(`🔔 有 ${attn} 个对话等你回复，琥珀高亮卡片就是哦，点「等你输入」可一键筛选～`, `🔔 ${attn} session(s) waiting for your reply — highlighted in amber!`);
-  if (run > 0) return globalTr(`⚡ ${run} 个任务正在后台跑着，我帮你盯着，跑完叫你。`, `⚡ ${run} task(s) running in the background. I'll watch them for you.`);
-  if (ideas > 0) return globalTr(`💡 当前都挺稳，还有 ${ideas} 条未发想法存在草稿箱里。`, `💡 Everything's smooth. You have ${ideas} unsent draft(s).`);
-  return globalTr("☕ 当前所有对话都稳着呢，有新想法点我聊聊～", "☕ All sessions look steady — click me anytime to chat!");
+  if (total === 0) return globalTr("这里还空着呢，点右上角「+ 新建」开始第一个对话吧～", "Nothing here yet — click \"+ New\" to start your first session!");
+  if (attn > 0) return globalTr(`有 ${attn} 个对话等你回复，琥珀高亮卡片就是哦，点「等你输入」可一键筛选～`, `${attn} session(s) waiting for your reply — highlighted in amber!`);
+  if (run > 0) return globalTr(`${run} 个任务正在后台跑着，我帮你盯着，跑完叫你。`, `${run} task(s) running in the background. I'll watch them for you.`);
+  if (ideas > 0) return globalTr(`当前都挺稳，还有 ${ideas} 条未发想法存在草稿箱里。`, `Everything's smooth. You have ${ideas} unsent draft(s).`);
+  return globalTr("当前所有对话都稳着呢，有新想法点我聊聊～", "All sessions look steady — click me anytime to chat!");
 }
 
 const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isCollab = false, onOpen, onPrefetch, onWake, onConvertManualToAgent, onOpenHandoff, handoffJob }) {
@@ -108,45 +109,45 @@ const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isColla
       </div>
       <div className="card-meta-tags">
         {it.source_type === "opencode" ? (
-          <span className="tag-chip engine-opencode">🧩 OpenCode</span>
+          <span className="tag-chip engine-opencode"><Icon name="plug" size={13} /> OpenCode</span>
         ) : it.source_type === "kiro" ? (
-          <span className="tag-chip engine-kiro">👻 Kiro</span>
+          <span className="tag-chip engine-kiro"><Icon name="ghost" size={13} /> Kiro</span>
         ) : it.source_type === "codex" ? (
-          <span className="tag-chip engine-codex">⚡ Codex</span>
+          <span className="tag-chip engine-codex"><Icon name="bolt" size={13} /> Codex</span>
         ) : it.source_type === "agy" ? (
-          <span className="tag-chip engine-agy">🐝 agy</span>
+          <span className="tag-chip engine-agy"><Icon name="swarm" size={13} /> agy</span>
         ) : (
-          <span className="tag-chip">📝 {tr("手动", "Manual")}</span>
+          <span className="tag-chip"><Icon name="file-text" size={13} /> {tr("手动", "Manual")}</span>
         )}
         <span className="tag-chip">{it.project}</span>
-        {isCollab ? <span className="tag-chip collab-chip">👥 {tr("协作", "Collab")}</span> : null}
+        {isCollab ? <span className="tag-chip collab-chip"><Icon name="users" size={13} /> {tr("协作", "Collab")}</span> : null}
         {it.connected && !hibernated ? (
           <span className="tag-chip swarm">{tr("在线", "Live")}</span>
         ) : hibernated ? (
-          <span className="tag-chip offline">💤 {tr("已休眠", "Hibernated")}</span>
+          <span className="tag-chip offline"><Icon name="sleep" size={13} /> {tr("已休眠", "Hibernated")}</span>
         ) : null}
         {it.cwd ? <span className="tag-chip mono">{it.cwd}</span> : null}
       </div>
-      {it.memory?.recap_one_line ? <div className="card-memory">📌 {it.memory.recap_one_line}</div> : null}
+      {it.memory?.recap_one_line ? <div className="card-memory"><Icon name="pin" size={14} /> {it.memory.recap_one_line}</div> : null}
       <div className="card-snippet">{snippet}</div>
       {queuedIdeas.length > 0 ? (
         <div className="card-idea-preview is-queue">
           <span>
-            <strong>⏳ {tr(`排队待发（${queuedIdeas.length}）：`, `Queued (${queuedIdeas.length}): `)}</strong>
+            <strong><Icon name="hourglass" size={14} /> {tr(`排队待发（${queuedIdeas.length}）：`, `Queued (${queuedIdeas.length}): `)}</strong>
             {queuedIdeas[0].text.slice(0, 52)}
           </span>
         </div>
       ) : draftIdeas.length > 0 ? (
         <div className="card-idea-preview">
           <span>
-            <strong>💡 {tr(`${draftIdeas.length} 条草稿：`, `${draftIdeas.length} draft(s): `)}</strong>
+            <strong><Icon name="bulb" size={14} /> {tr(`${draftIdeas.length} 条草稿：`, `${draftIdeas.length} draft(s): `)}</strong>
             {draftIdeas[0].text.slice(0, 56)}
           </span>
         </div>
       ) : null}
       {jobRunning ? (
         <div className="card-handoff-hint is-running" onClick={(e) => e.stopPropagation()}>
-          <span>⏳ {handoffJob.phase_label || tr("正在执行标准交接…", "Running handoff…")}</span>
+          <span><Icon name="hourglass" size={14} /> {handoffJob.phase_label || tr("正在执行标准交接…", "Running handoff…")}</span>
         </div>
       ) : it.source_type !== "manual" && (it.state === "error" || it.worker?.status === "error") ? (
         <div
@@ -162,7 +163,7 @@ const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isColla
             });
           }}
         >
-          <span>⚠️ {tr("会话报错 / 额度受限", "Error / Quota Limit")}</span>
+          <span><Icon name="alert" size={14} /> {tr("会话报错 / 额度受限", "Error / Quota Limit")}</span>
           <span className="card-handoff-cta">{tr("换其他引擎接力 →", "Switch Engine →")}</span>
         </div>
       ) : handoffHint ? (
@@ -176,7 +177,7 @@ const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isColla
             onOpenHandoff?.(it);
           }}
         >
-          <span>🔁 {handoffHint.reason}</span>
+          <span><Icon name="repeat" size={14} /> {handoffHint.reason}</span>
           <span className="card-handoff-cta">{tr("交接开新 →", "Handoff →")}</span>
         </div>
       ) : null}
@@ -192,7 +193,7 @@ const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isColla
               onClick={() => onConvertManualToAgent?.(it)}
               title={tr("将此手动卡就地转为 agy / Codex 会话", "Convert manual card in-place into a live agent session")}
             >
-              🚀 {tr("转 Agent", "To Agent")}
+              <Icon name="rocket" size={14} /> {tr("转 Agent", "To Agent")}
             </button>
           )}
           {hibernated && (
@@ -202,7 +203,7 @@ const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isColla
               onClick={() => onWake(it.work_id)}
               title={it.source_type === "manual" ? tr("恢复到活跃区", "Restore to active") : tr("唤醒并回到活跃区", "Wake to active")}
             >
-              {it.source_type === "manual" ? tr("⚡ 恢复", "⚡ Restore") : tr("⚡ 唤醒", "⚡ Wake")}
+              <Icon name="bolt" size={13} /> {it.source_type === "manual" ? tr("恢复", "Restore") : tr("唤醒", "Wake")}
             </button>
           )}
         </div>
@@ -346,9 +347,9 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
       await handleAttachFiles(files);
       const imgNum = files.filter((f) => isImageFile(f)).length;
       const docNum = files.length - imgNum;
-      if (imgNum > 0 && docNum > 0) toast(`📎 已粘贴 ${imgNum} 张图片与 ${docNum} 个文件`);
-      else if (imgNum > 0) toast(`🖼 已粘贴 ${imgNum} 张图片`);
-      else toast(`📎 已附带 ${docNum} 个文件`);
+ if (imgNum > 0 && docNum > 0) toast(`已粘贴 ${imgNum} 张图片与 ${docNum} 个文件`);
+ else if (imgNum > 0) toast(`已粘贴 ${imgNum} 张图片`);
+ else toast(`已附带 ${docNum} 个文件`);
     }
   };
 
@@ -481,7 +482,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
         return (
           <div className={`composer-live-status ${isErr ? "error has-action" : ""}`}>
             <span className="composer-live-status-text">
-              {isErr ? "✗" : w?.status === "waiting_permission" ? "🔐" : "⚡"}{" "}
+              <Icon name={isErr ? "close" : w?.status === "waiting_permission" ? "key" : "bolt"} size={13} />{" "}
               {w?.status_detail || w?.last_error || (isErr ? "当前会话异常或额度受限" : w?.status)}
             </span>
             {isErr && (
@@ -496,7 +497,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
                   })
                 }
               >
-                🔀 换其他引擎接力
+                <Icon name="branch" size={14} /> 换其他引擎接力
               </button>
             )}
           </div>
@@ -539,7 +540,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
       {queuedIdeas.length > 0 && (
         <div className="queue-strip">
           <div className="queue-strip-head">
-            <span>{isSelectedRunning ? "⏳ 本轮跑完自动发" : "⏳ 待发队列（空闲中，不会自动发）"}</span>
+            <span><Icon name="hourglass" size={13} /> {isSelectedRunning ? "本轮跑完自动发" : "待发队列（空闲中，不会自动发）"}</span>
           </div>
           {queuedIdeas.map((q, idx) => (
             <div key={q.id} className="queue-strip-row">
@@ -554,7 +555,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
               )}
               {(q.files || []).length > 0 && (
                 <span className="queue-files-badge" title={q.files.map((f) => f.name).join(", ")}>
-                  📎×{q.files.length}
+                  <Icon name="paperclip" size={12} />×{q.files.length}
                 </span>
               )}
               <span
@@ -637,8 +638,8 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
                 title="点一下取出到输入框（同时从此处移除）"
                 onClick={() => handlePopDraftClick(idea)}
               >
-                💡 {(idea.images || []).length > 0 ? `🖼×${idea.images.length} ` : ""}
-                {(idea.files || []).length > 0 ? `📎×${idea.files.length} ` : ""}
+                <Icon name="bulb" size={14} /> {(idea.images || []).length > 0 ? <><Icon name="image" size={12} />×{idea.images.length} </> : null}
+                {(idea.files || []).length > 0 ? <><Icon name="paperclip" size={12} />×{idea.files.length} </> : null}
                 {idea.text
                   ? idea.text.slice(0, 34)
                   : (idea.files || []).length > 0
@@ -652,7 +653,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
                   title="排入队列，本轮跑完自动发"
                   onClick={() => onPushDraftToQueue(selectedItem.work_id, idea.id)}
                 >
-                  ⏳
+                  <Icon name="hourglass" size={15} />
                 </button>
               )}
               <button
@@ -689,7 +690,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
         <div className="composer-files-bar">
           {pendingFiles.map((f) => (
             <div key={f.id || f.url} className="file-chip" title={f.name}>
-              <span className="file-chip-ico">{fileKindIcon(f.name, f.mime_type)}</span>
+              <span className="file-chip-ico"><Icon name={fileTypeIconName(f.name, f.mime_type)} size={14} /></span>
               <span className="file-chip-name">{f.name}</span>
               {f.size ? <span className="file-chip-size">{formatFileSize(f.size)}</span> : null}
               <button
@@ -703,7 +704,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
             </div>
           ))}
           {uploadingFiles && (
-            <span className="file-chip is-uploading">⏳ {tr("正在上传文件…", "Uploading…")}</span>
+            <span className="file-chip is-uploading"><Icon name="hourglass" size={13} /> {tr("正在上传文件…", "Uploading…")}</span>
           )}
         </div>
       )}
@@ -803,7 +804,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
             onClick={() => fileInputRef.current?.click()}
             title={tr("上传图片或通用文件（表格 / PDF / Word / 代码 / 压缩包）", "Attach images or files (Excel / PDF / Word / code / zip)")}
           >
-            {uploadingFiles ? "⏳" : "📎"} {tr("附件", "Attach")}
+            <Icon name={uploadingFiles ? "hourglass" : "paperclip"} size={14} /> {tr("附件", "Attach")}
           </button>
           <button
             type="button"
@@ -819,7 +820,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
               }
             }}
           >
-            💡 {tr("存草稿", "Draft")}
+            <Icon name="bulb" size={14} /> {tr("存草稿", "Draft")}
           </button>
           <button
             type="button"
@@ -827,7 +828,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
             disabled={sending || uploadingFiles || (!promptText.trim() && pendingImages.length === 0 && pendingFiles.length === 0)}
             onClick={() => handleSend()}
           >
-            {sending ? tr("发送中…", "Sending…") : isSelectedRunning ? tr("⏳ 排队发", "⏳ Queue") : tr("⚡ 发送", "⚡ Send")}
+            {sending ? tr("发送中…", "Sending…") : isSelectedRunning ? <><Icon name="hourglass" size={14} /> {tr("排队发", "Queue")}</> : <><Icon name="send" size={14} /> {tr("发送", "Send")}</>}
           </button>
         </div>
       </div>
@@ -1256,13 +1257,13 @@ export function DesktopApp({
           </button>
 
           <button type="button" className="topbar-flat-btn" onClick={onOpenChat} title={`${brand.assistantName} (Ctrl+K)`}>
-            💬 {tr("助理", "Assistant")}
+            <Icon name="chat" size={14} /> {tr("助理", "Assistant")}
           </button>
           <button type="button" className="topbar-flat-btn" onClick={onOpenA2A} title={tr("SAP/1 助理间通信信箱", "SAP/1 Assistant Mail")}>
-            ✉️ {tr("外联", "Mail")}{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
+            <Icon name="mail" size={14} /> {tr("外联", "Mail")}{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
           </button>
           <button type="button" className="topbar-flat-btn" onClick={onOpenStyleMirror} title={tr("思维镜像：个人办事风格与预测", "Style Mirror & Next-Move Predictor")}>
-            🧠 {tr("镜像", "Mirror")}{predictionsState?.profile_version ? <span className="topbar-ver">v{predictionsState.profile_version}</span> : null}
+            <Icon name="brain" size={14} /> {tr("镜像", "Mirror")}{predictionsState?.profile_version ? <span className="topbar-ver">v{predictionsState.profile_version}</span> : null}
           </button>
           <button
             type="button"
@@ -1296,10 +1297,10 @@ export function DesktopApp({
                 : tr("安全重新加载 Web UI（不打断底层 3722 任务）", "Safely reload Web UI (does not interrupt 3722 workers)")
             }
           >
-            {reloadingUi ? "…" : "🔄"}
+            <Icon name="refresh" size={15} spin={reloadingUi} />
           </button>
           <button type="button" className="topbar-icon-btn" onClick={onToggleTheme} title={tr("切换深色 / 宣纸浅色主题", "Toggle Dark / Light theme")}>
-            {theme === "light" ? "🌙" : "🌓"}
+            <Icon name={theme === "light" ? "moon" : "sun"} size={15} />
           </button>
           <button
             type="button"
@@ -1308,7 +1309,7 @@ export function DesktopApp({
             title={undercover ? tr("卧底模式已开启（点击恢复正常模式）", "Undercover mode ON (click to restore)") : tr("开启卧底模式（严肃职场形象并隐藏名称）", "Enable Undercover mode (office-safe skin)")}
             aria-label={tr("卧底模式", "Undercover mode")}
           >
-            {undercover ? "👓" : "🕶️"}
+            <Icon name={undercover ? "glasses" : "eye-off"} size={15} />
           </button>
 
           <div className="topbar-more-wrap" ref={moreMenuRef}>
@@ -1331,7 +1332,7 @@ export function DesktopApp({
                     onOpenManualModal();
                   }}
                 >
-                  <span>📝 {tr("新建手动任务卡", "New Manual Card")}</span>
+                  <span><Icon name="file-text" size={14} /> {tr("新建手动任务卡", "New Manual Card")}</span>
                 </button>
                 <button
                   type="button"
@@ -1341,7 +1342,7 @@ export function DesktopApp({
                     onRunBriefing();
                   }}
                 >
-                  <span>✨ {tr("生成巡检简报", "Run Status Briefing")}</span>
+                  <span><Icon name="sparkle" size={14} /> {tr("生成巡检简报", "Run Status Briefing")}</span>
                 </button>
                 <div className="topbar-menu-row">
                   <button
@@ -1350,7 +1351,7 @@ export function DesktopApp({
                     style={{ flex: 1 }}
                     onClick={() => onToggleSound()}
                   >
-                    <span>{soundEnabled ? tr("🔔 提醒音：已开启", "🔔 Sound: On") : tr("🔕 提醒音：已静音", "🔕 Sound: Muted")}</span>
+                    <span><Icon name={soundEnabled ? "bell" : "bell-off"} size={14} /> {soundEnabled ? tr("提醒音：已开启", "Sound: On") : tr("提醒音：已静音", "Sound: Muted")}</span>
                   </button>
                   <button
                     type="button"
@@ -1373,11 +1374,11 @@ export function DesktopApp({
                     <span>
                       {browserNotifPerm === "granted"
                         ? browserNotifEnabled
-                          ? tr("🖥️ 浏览器通知：已开启（点此关闭）", "🖥️ Desktop Alerts: On (click to mute)")
-                          : tr("🔕 浏览器通知：已关闭（点此开启）", "🔕 Desktop Alerts: Off (click to enable)")
+                          ? <><Icon name="monitor" size={14} /> {tr("浏览器通知：已开启（点此关闭）", "Desktop Alerts: On (click to mute)")}</>
+                          : <><Icon name="bell-off" size={14} /> {tr("浏览器通知：已关闭（点此开启）", "Desktop Alerts: Off (click to enable)")}</>
                         : browserNotifPerm === "denied"
-                        ? tr("🚫 浏览器通知：已被拦截", "🚫 Desktop Alerts: Blocked")
-                        : tr("🖥️ 浏览器通知：点击开启", "🖥️ Desktop Alerts: Enable")}
+                        ? <><Icon name="ban" size={14} /> {tr("浏览器通知：已被拦截", "Desktop Alerts: Blocked")}</>
+                        : <><Icon name="monitor" size={14} /> {tr("浏览器通知：点击开启", "Desktop Alerts: Enable")}</>}
                     </span>
                   </button>
                 )}
@@ -1389,7 +1390,7 @@ export function DesktopApp({
                     onOpenPersona?.();
                   }}
                 >
-                  <span>{undercover ? tr("🎙 回复语气设置", "🎙 Assistant Tone") : tr(`🎙 ${brand.name}说话风格`, `🎙 ${brand.name} Persona`)}</span>
+                  <span><Icon name="mic" size={14} /> {undercover ? tr("回复语气设置", "Assistant Tone") : tr(`${brand.name}说话风格`, `${brand.name} Persona`)}</span>
                 </button>
                 <button
                   type="button"
@@ -1402,10 +1403,10 @@ export function DesktopApp({
                 >
                   <span>
                     {drainState?.phase === "restarting"
-                      ? tr("🔄 正在重启 3722…", "🔄 Restarting 3722…")
+                      ? <><Icon name="refresh" size={14} spin /> {tr("正在重启 3722…", "Restarting 3722…")}</>
                       : drainState?.armed
-                      ? tr("⏹ 取消预约空闲重启", "⏹ Cancel Idle Restart")
-                      : tr("🕒 跑完自动重启 3722", "🕒 Restart 3722 When Idle")}
+                      ? <><Icon name="stop" size={14} /> {tr("取消预约空闲重启", "Cancel Idle Restart")}</>
+                      : <><Icon name="clock" size={14} /> {tr("跑完自动重启 3722", "Restart 3722 When Idle")}</>}
                   </span>
                 </button>
                 <div className="topbar-menu-div" />
@@ -1417,7 +1418,7 @@ export function DesktopApp({
                     onOpenSettings();
                   }}
                 >
-                  <span>⚙️ {tr("系统设置", "Settings")}</span>
+                  <span><Icon name="settings" size={14} /> {tr("系统设置", "Settings")}</span>
                 </button>
                 {remoteMode && (
                   <button
@@ -1428,7 +1429,7 @@ export function DesktopApp({
                       onLogout();
                     }}
                   >
-                    <span>🚪 {tr("退出远程登录", "Sign Out")}</span>
+                    <span><Icon name="logout" size={14} /> {tr("退出远程登录", "Sign Out")}</span>
                   </button>
                 )}
               </div>
@@ -1449,7 +1450,7 @@ export function DesktopApp({
                 {mascotSpeechFromCounts(counts, attnItems.length, undercover)}
               </div>
               <div className="mascot-foot">
-                <span className="mascot-name-tag">{brand.railTag}</span>
+                <span className="mascot-name-tag"><IconText text={brand.railTag} icon={undercover ? "briefcase" : "swarm"} size={13} /></span>
                 <button type="button" className="btn btn-xs btn-ghost" onClick={() => toggleMascot(true)} title="收起立绘栏">
                   ◀
                 </button>
@@ -1469,14 +1470,14 @@ export function DesktopApp({
             <div className={`drain-banner ${drainState.phase === "countdown" ? "is-countdown" : ""}`}>
               <div className="drain-banner-text">
                 {drainState.phase === "restarting" ? (
-                  <span>🔄 正在无感重启底层 3722 Daemon（Web 与远程隧道保持在线）…</span>
+                  <span><Icon name="refresh" size={14} /> 正在无感重启底层 3722 Daemon（Web 与远程隧道保持在线）…</span>
                 ) : drainState.phase === "countdown" ? (
                   <span>
-                    🕒 全部任务已空闲，<strong>{Math.max(1, (drainState.quiet_window_sec || 12) - (drainState.idle_elapsed_sec || 0))} 秒</strong>后自动重启 3722 Daemon…
+                    <Icon name="clock" size={14} /> 全部任务已空闲，<strong>{Math.max(1, (drainState.quiet_window_sec || 12) - (drainState.idle_elapsed_sec || 0))} 秒</strong>后自动重启 3722 Daemon…
                   </span>
                 ) : (
                   <span>
-                    🕒 已预约空闲自动重启 · 等待{" "}
+                    <Icon name="clock" size={14} /> 已预约空闲自动重启 · 等待{" "}
                     <strong>
                       {drainState.busy_count || 0} 个运行中
                       {drainState.queued_count > 0 ? ` + ${drainState.queued_count} 条排队` : ""}
@@ -1528,10 +1529,10 @@ export function DesktopApp({
               </p>
               <div className="empty-hero-actions">
                 <button type="button" className="btn btn-primary btn-lg" onClick={() => onOpenNewModal("fresh")}>
-                  ✨ {tr("新建对话", "New Session")}
+                  <Icon name="sparkle" size={14} /> {tr("新建对话", "New Session")}
                 </button>
                 <button type="button" className="btn btn-accent btn-lg" onClick={() => onOpenNewModal("adopt")}>
-                  📂 {tr("继续历史对话", "Adopt Existing")}
+                  <Icon name="folder-open" size={14} /> {tr("继续历史对话", "Adopt Existing")}
                 </button>
               </div>
             </section>
@@ -1541,20 +1542,20 @@ export function DesktopApp({
               <section className="toolbar">
                 <div className="tab-group">
                   {[
-                    ["active", tr(`全部活跃 (${activeItemsCount})`, `Active (${activeItemsCount})`)],
-                    ["attention", tr(`🔔 等你输入 (${attnItems.length})`, `🔔 Needs You (${attnItems.length})`), attnItems.length > 0 ? "tab-warn" : ""],
-                    ["running", tr(`⚡ 运行中 (${counts.running ?? 0})`, `⚡ Running (${counts.running ?? 0})`)],
-                    ["collab", tr(`👥 多人 (${collabItemsCount})`, `👥 Collab (${collabItemsCount})`)],
-                    ["ideas", tr("💡 有草稿", "💡 Drafts")],
-                    ["hibernated", tr(`💤 已休眠 (${hibernatedItemsCount})`, `💤 Hibernated (${hibernatedItemsCount})`)],
-                  ].map(([k, lbl, extraCls]) => (
+                    ["active", "", tr(`全部活跃 (${activeItemsCount})`, `Active (${activeItemsCount})`), ""],
+                    ["attention", "bell", tr(`等你输入 (${attnItems.length})`, `Needs You (${attnItems.length})`), attnItems.length > 0 ? "tab-warn" : ""],
+                    ["running", "bolt", tr(`运行中 (${counts.running ?? 0})`, `Running (${counts.running ?? 0})`), ""],
+                    ["collab", "users", tr(`多人 (${collabItemsCount})`, `Collab (${collabItemsCount})`), ""],
+                    ["ideas", "bulb", tr("有草稿", "Drafts"), ""],
+                    ["hibernated", "sleep", tr(`已休眠 (${hibernatedItemsCount})`, `Hibernated (${hibernatedItemsCount})`), ""],
+                  ].map(([k, ic, lbl, extraCls]) => (
                     <button
                       key={k}
                       type="button"
                       className={`tab ${extraCls || ""} ${activeTab === k ? "active" : ""}`}
                       onClick={() => setActiveTab(k)}
                     >
-                      {lbl}
+                      {ic ? <Icon name={ic} size={13} /> : null} {lbl}
                     </button>
                   ))}
                   <button
@@ -1563,7 +1564,7 @@ export function DesktopApp({
                     onClick={toggleShowManual}
                     title={showManual ? tr("点击隐藏手动任务卡", "Hide manual cards") : tr("点击显示手动任务卡", "Show manual cards")}
                   >
-                    {showManual ? "✓ " : ""}📝 {tr("显示手动", "Manual")}{manualCount > 0 ? ` (${manualCount})` : ""}
+                    {showManual ? <Icon name="check" size={12} /> : <Icon name="file-text" size={13} />} {tr("显示手动", "Manual")}{manualCount > 0 ? ` (${manualCount})` : ""}
                   </button>
                 </div>
                 <div className="search-wrap">
@@ -1606,7 +1607,7 @@ export function DesktopApp({
                       </div>
                     </div>
                     <div className="card-meta-tags">
-                      <span className="tag-chip collab-chip">👥 {tr("多人群聊", "Group Room")}</span>
+                      <span className="tag-chip collab-chip"><Icon name="users" size={13} /> {tr("多人群聊", "Group Room")}</span>
                       <span className="tag-chip">{tr(`房主：${rm.host_node_id}`, `Host: ${rm.host_node_id}`)}</span>
                     </div>
                     <div className="card-snippet">
@@ -1634,11 +1635,11 @@ export function DesktopApp({
                               onRemoveJoinedCollab?.(rm.token);
                             }}
                           >
-                            ✕
+                            <Icon name="close" size={15} />
                           </button>
                         </div>
                         <div className="card-meta-tags">
-                          <span className="tag-chip collab-chip">👥 {tr("外部协作", "External Collab")}</span>
+                          <span className="tag-chip collab-chip"><Icon name="users" size={13} /> {tr("外部协作", "External Collab")}</span>
                           <span className="tag-chip">{tr(`房主：${rm.host_node_id}`, `Host: ${rm.host_node_id}`)}</span>
                           {!rm.active ? (
                             <span className="tag-chip offline">{tr("已结束", "Closed")}</span>
@@ -1651,7 +1652,7 @@ export function DesktopApp({
                         <div className="card-snippet">
                           {rm.active
                             ? tr(`你参与过的 ${rm.host_node_id} 协作 Session · 点击直接进入继续对话`, `Joined collab session from ${rm.host_node_id} · Click to resume`)
-                            : tr("房主已切回普通 Session（协作已结束，可点右上角 ✕ 移出）", "Host switched back to Solo mode (click ✕ to remove)")}
+                            : tr("房主已切回普通 Session（协作已结束，可点右上角关闭按钮移出）", "Host switched back to Solo mode (click close to remove)")}
                         </div>
                       </article>
                     ))}
@@ -1719,7 +1720,7 @@ export function DesktopApp({
                     : selectedItem.state === "error"
                     ? "▲ ERR"
                     : selectedItem.source_type === "manual"
-                    ? "✎ NOTE"
+                    ? <><Icon name="edit" size={12} /> NOTE</>
                     : "● WAIT"}
                 </span>
               </div>
@@ -1752,15 +1753,15 @@ export function DesktopApp({
             <div className="drawer-title-col">
               <div className="drawer-badges">
                 {selectedItem.source_type === "opencode" ? (
-                  <span className="tag-chip engine-opencode">🧩 OpenCode</span>
+                  <span className="tag-chip engine-opencode"><Icon name="plug" size={13} /> OpenCode</span>
                 ) : selectedItem.source_type === "kiro" ? (
-                  <span className="tag-chip engine-kiro">👻 Kiro</span>
+                  <span className="tag-chip engine-kiro"><Icon name="ghost" size={13} /> Kiro</span>
                 ) : selectedItem.source_type === "codex" ? (
-                  <span className="tag-chip engine-codex">⚡ Codex</span>
+                  <span className="tag-chip engine-codex"><Icon name="bolt" size={13} /> Codex</span>
                 ) : selectedItem.source_type === "agy" ? (
-                  <span className="tag-chip engine-agy">🐝 agy</span>
+                  <span className="tag-chip engine-agy"><Icon name="swarm" size={13} /> agy</span>
                 ) : (
-                  <span className="tag-chip">📝 手动</span>
+                  <span className="tag-chip"><Icon name="file-text" size={13} /> 手动</span>
                 )}
                 <span className={`state-badge state-${isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state}`}>
                   {STATE_LABELS[isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state] || selectedItem.state}
@@ -1769,7 +1770,7 @@ export function DesktopApp({
                   <span className="tag-chip swarm">在线</span>
                 ) : isHibernatedItem(selectedItem) ? (
                   <span className="tag-chip offline">
-                    {selectedItem.source_type === "manual" ? "💤 已休眠（点恢复回活跃区）" : "💤 已休眠（发消息或唤醒自动回活跃区）"}
+                    <Icon name="sleep" size={13} /> {selectedItem.source_type === "manual" ? "已休眠（点恢复回活跃区）" : "已休眠（发消息或唤醒自动回活跃区）"}
                   </span>
                 ) : null}
                 {selectedItem.cwd ? <span className="tag-chip mono">{selectedItem.cwd}</span> : null}
@@ -1818,7 +1819,7 @@ export function DesktopApp({
                   onClick={() => onPreviewMedia?.(selectedItem.cwd)}
                   title={tr("浏览该项目目录里的图片 / EXR / HTML 报告", "Browse images / EXR / HTML reports in workspace")}
                 >
-                  🖼 {tr("画廊", "Gallery")}
+                  <Icon name="image" size={14} /> {tr("画廊", "Gallery")}
                 </button>
               )}
               {selectedItem.source_type !== "manual" && (
@@ -1829,7 +1830,7 @@ export function DesktopApp({
                   onClick={() => onForkManaged?.(selectedItem)}
                   title={tr("保留完整对话上下文，分支出一个独立并行对话（Fork，不干扰当前对话）", "Fork into an independent parallel session")}
                 >
-                  {forkingWorkId === selectedItem.work_id ? tr("🔀 分支中…", "🔀 Forking…") : tr("🔀 分支新聊", "🔀 Fork")}
+                  <Icon name="branch" size={13} /> {forkingWorkId === selectedItem.work_id ? tr("分支中…", "Forking…") : tr("分支新聊", "Fork")}
                 </button>
               )}
               {selectedItem.source_type !== "manual" && (
@@ -1841,7 +1842,7 @@ export function DesktopApp({
                   onClick={() => onOpenCollab?.(selectedItem)}
                   title={tr("切换普通 Session / 协作 Session（协作模式支持通过中继链接多人共同参与，发言自动带署名）", "Toggle Solo / Collaborative session")}
                 >
-                  {collabMap?.[selectedItem.work_id]?.mode === "collab" ? tr("👥 协作中", "👥 Collab") : tr("👤 普通", "👤 Solo")}
+                  {collabMap?.[selectedItem.work_id]?.mode === "collab" ? <><Icon name="users" size={13} /> {tr("协作中", "Collab")}</> : <><Icon name="user" size={13} /> {tr("普通", "Solo")}</>}
                 </button>
               )}
               {selectedItem.source_type !== "manual" && (
@@ -1860,20 +1861,20 @@ export function DesktopApp({
                   title={tr("标准交接开新（Handoff）：同引擎开新或切换至其他可用引擎接力，继承目录与草稿（报错自动本地兜底）", "Handoff to a fresh session or switch engine")}
                 >
                   {handoffJobs?.[selectedItem.work_id]?.status === "running"
-                    ? tr("⏳ 交接中…", "⏳ Handoff…")
+                    ? <><Icon name="hourglass" size={13} /> {tr("交接中…", "Handoff…")}</>
                     : getHandoffSuggestion(selectedItem)
-                    ? tr("🔁 建议交接", "🔁 Handoff Suggested")
-                    : tr("🔁 交接开新", "🔁 Handoff")}
+                    ? <><Icon name="repeat" size={13} /> {tr("建议交接", "Handoff Suggested")}</>
+                    : <><Icon name="repeat" size={13} /> {tr("交接开新", "Handoff")}</>}
                 </button>
               )}
               {selectedItem.source_type === "manual" && (
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => onConvertManualToAgent(selectedItem)}>
-                  🚀 {tr("转为 Agent 会话", "Convert to Agent")}
+                  <Icon name="rocket" size={14} /> {tr("转为 Agent 会话", "Convert to Agent")}
                 </button>
               )}
               {w?.status === "running" && (
                 <button type="button" className="btn btn-sm btn-danger" onClick={() => onCancel(selectedItem.work_id)}>
-                  ⏹ {tr("打断", "Stop")}
+                  <Icon name="stop" size={14} /> {tr("打断", "Stop")}
                 </button>
               )}
               {isHibernatedItem(selectedItem) ? (
@@ -1883,7 +1884,7 @@ export function DesktopApp({
                   onClick={() => onWake(selectedItem.work_id)}
                   title={tr("拉回活跃区继续推进", "Restore to active workspace")}
                 >
-                  {selectedItem.source_type === "manual" ? tr("⚡ 恢复活跃", "⚡ Restore") : tr("⚡ 唤醒", "⚡ Wake")}
+                  <Icon name="bolt" size={13} /> {selectedItem.source_type === "manual" ? tr("恢复活跃", "Restore") : tr("唤醒", "Wake")}
                 </button>
               ) : (
                 <button
@@ -1892,7 +1893,7 @@ export function DesktopApp({
                   onClick={() => onHibernate(selectedItem.work_id)}
                   title={tr("先放一放：休眠释放进程并移出活跃区（随时发消息或点唤醒即可回来）", "Hibernate to release process (send a message anytime to wake)")}
                 >
-                  💤 {tr("休眠", "Hibernate")}
+                  <Icon name="sleep" size={14} /> {tr("休眠", "Hibernate")}
                 </button>
               )}
               <button type="button" className="btn btn-sm btn-ghost" onClick={() => onRemoveManaged(selectedItem.work_id)}>
@@ -1910,20 +1911,20 @@ export function DesktopApp({
                   onDeletePermanent(selectedItem);
                 }}
               >
-                {confirmDel ? tr("确认删?", "Confirm?") : tr("🗑 删", "🗑 Del")}
+                {confirmDel ? tr("确认删?", "Confirm?") : <><Icon name="trash" size={13} /> {tr("删", "Del")}</>}
               </button>
               <button type="button" className="btn btn-sm btn-icon" onClick={onCloseWork}>
-                ✕
+                <Icon name="close" size={15} />
               </button>
             </div>
           </div>
 
           <div className="drawer-tabs">
             <button type="button" className={`dtab ${drawerTab === "session" ? "active" : ""}`} onClick={() => setDrawerTab("session")}>
-              💬 {tr("对话", "Chat")}
+              <Icon name="chat" size={14} /> {tr("对话", "Chat")}
             </button>
             <button type="button" className={`dtab ${drawerTab === "memory" ? "active" : ""}`} onClick={() => setDrawerTab("memory")}>
-              🧠 {tr("记忆 & 草稿箱", "Memory & Drafts")}
+              <Icon name="brain" size={14} /> {tr("记忆 & 草稿箱", "Memory & Drafts")}
             </button>
           </div>
 
@@ -1977,7 +1978,7 @@ export function DesktopApp({
                 ) : (
                   <div style={{ padding: "8px 20px 0" }}>
                     <div className="m-perm-bar" style={{ borderRadius: 10 }}>
-                      <div className="pq-item-q">🔐 等待你批准工具权限：{w.pending_permission.tool_title}</div>
+                      <div className="pq-item-q"><Icon name="key" size={14} /> 等待你批准工具权限：{w.pending_permission.tool_title}</div>
                       <div className="pq-opts">
                         {(w.pending_permission.options || []).map((o) => (
                           <button
@@ -1998,7 +1999,7 @@ export function DesktopApp({
               {selectedItem.source_type === "manual" ? (
                 <div className="manual-convert-wrap">
                   <div className="manual-convert-card">
-                    <h3>📝 这是一张手动任务卡</h3>
+                    <h3><Icon name="file-text" size={14} /> 这是一张手动任务卡</h3>
                     <p className="muted-sm">
                       当前还没有绑定 agy 或 Codex 进程。准备好开干时，点下面按钮就能<strong>就地转为活跃 Agent 会话</strong>（自动继承标题、现状备注、前情提要与所有草稿，并清理原手动卡）。
                     </p>
@@ -2016,10 +2017,10 @@ export function DesktopApp({
                     )}
                     <div className="card-quick-actions" style={{ marginTop: 6 }}>
                       <button type="button" className="btn btn-primary" onClick={() => onConvertManualToAgent(selectedItem)}>
-                        🚀 就地转为 agy / Codex 会话
+                        <Icon name="rocket" size={14} /> 就地转为 agy / Codex 会话
                       </button>
                       <button type="button" className="btn btn-ghost" onClick={() => setDrawerTab("memory")}>
-                        ✏️ 编辑备注与草稿
+                        <Icon name="edit" size={14} /> 编辑备注与草稿
                       </button>
                     </div>
                   </div>
@@ -2127,15 +2128,15 @@ export function DesktopApp({
                     <option value="auto">
                       自动 (
                       {assistantEngineCfg?.effective_engine === "codex"
-                        ? "⚡ Codex"
+                        ? "Codex"
                         : assistantEngineCfg?.effective_engine === "opencode"
-                        ? "🧩 OpenCode"
-                        : "🐝 agy"}
+                        ? "OpenCode"
+                        : "agy"}
                       )
                     </option>
-                    <option value="agy">🐝 agy</option>
-                    <option value="codex">⚡ Codex</option>
-                    <option value="opencode">🧩 OpenCode</option>
+                    <option value="agy">agy</option>
+                    <option value="codex">Codex</option>
+                    <option value="opencode">OpenCode</option>
                   </select>
                   {assistantEngineCfg?.effective_engine === "codex" ? (
                     <>
@@ -2223,11 +2224,11 @@ export function DesktopApp({
             <div className="drawer-header-actions">
               {(assistantEngineCfg?.effective_engine || "agy") === "agy" && (
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => onOpenVoiceCall?.()} title={tr("免提/车载语音聊天", "Hands-free voice call")}>
-                  📞 {tr("语音聊", "Voice")}
+                  <Icon name="phone" size={14} /> {tr("语音聊", "Voice")}
                 </button>
               )}
               <button type="button" className="btn btn-sm btn-ghost" onClick={() => onOpenPersona?.()} title={tr("定义助理回复风格", "Customize assistant persona")}>
-                🎙 {tr("风格", "Tone")}
+                <Icon name="mic" size={14} /> {tr("风格", "Tone")}
               </button>
               <button
                 type="button"
@@ -2237,7 +2238,7 @@ export function DesktopApp({
                   onRunBriefing?.();
                 }}
               >
-                ✨ {tr("巡检简报", "Briefing")}
+                <Icon name="sparkle" size={14} /> {tr("巡检简报", "Briefing")}
               </button>
               <button
                 type="button"
@@ -2249,14 +2250,14 @@ export function DesktopApp({
                   "Lossless slim: keep all text dialogue memory, strip video frames & tool bloat, refresh persona"
                 )}
               >
-                🪶 {tr("瘦身", "Slim")}
-                {(chatUsage?.used || 0) >= 10000 ? ` ${Math.round(chatUsage.used / 1000)}k` : chatUsage?.slimPending ? " ✓" : ""}
+                <Icon name="feather" size={14} /> {tr("瘦身", "Slim")}
+                {(chatUsage?.used || 0) >= 10000 ? ` ${Math.round(chatUsage.used / 1000)}k` : chatUsage?.slimPending ? <> <Icon name="check" size={12} /></> : ""}
               </button>
               <button type="button" className="btn btn-sm btn-ghost" onClick={onClearChat}>
                 {tr("清空", "Clear")}
               </button>
               <button type="button" className="btn btn-sm btn-icon" onClick={onCloseChat}>
-                ✕
+                <Icon name="close" size={15} />
               </button>
             </div>
           </div>

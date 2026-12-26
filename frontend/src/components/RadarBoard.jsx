@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { Icon } from "./Icons";
 import { useI18n } from "../i18n";
 
 const PRESET_TARGETS = ["微信", "QQ", "飞书", "企业微信", "钉钉"];
@@ -105,7 +106,7 @@ export function RadarBoard({
       <div className="radar-head">
         <div className="radar-title-group">
           <span className={`radar-dot ${scanning ? "scanning" : pendingCount > 0 ? "active" : ""}`} />
-          <h2>{tr("📡 聊天提示板", "📡 Chat Radar")}</h2>
+          <h2><Icon name="radar" size={14} /> {tr("聊天提示板", " Chat Radar")}</h2>
           <span className="radar-targets-chip">
             {(cfg.targets || ["微信", "QQ"]).map((t) => targetLabel(t, tr)).join(" · ")}
           </span>
@@ -123,11 +124,11 @@ export function RadarBoard({
         <div className="radar-head-actions">
           {scanning ? (
             <button type="button" className="btn btn-sm btn-danger" onClick={onCancelScan}>
-              {tr("⏹ 停止巡检", "⏹ Stop Scan")}
+              <Icon name="stop" size={14} /> {tr("停止巡检", " Stop Scan")}
             </button>
           ) : (
             <button type="button" className="btn btn-sm btn-primary" onClick={() => onTriggerScan()}>
-              {tr("📡 扫一下", "📡 Scan Now")}
+              <Icon name="radar" size={14} /> {tr("扫一下", " Scan Now")}
             </button>
           )}
           <button
@@ -136,7 +137,7 @@ export function RadarBoard({
             onClick={() => setShowSettings((v) => !v)}
             title={tr("巡逻设置", "Radar settings")}
           >
-            {tr("⚙ 设置", "⚙ Settings")}
+            <Icon name="settings" size={14} /> {tr("设置", " Settings")}
           </button>
         </div>
       </div>
@@ -145,13 +146,13 @@ export function RadarBoard({
       {scanning && (
         <div className="radar-live-bar">
           <span className="streaming-dots">
-            ⚡ {radar?.status_text || tr("临时 Codex 巡逻工正在检查聊天窗口…", "Temporary Codex scout is checking chat windows…")}
+            <Icon name="bolt" size={14} /> {radar?.status_text || tr("临时 Codex 巡逻工正在检查聊天窗口…", "Temporary Codex scout is checking chat windows…")}
           </span>
         </div>
       )}
       {!scanning && radar?.last_error && (
         <div className="radar-live-bar error">
-          {tr(`⚠️ 上次巡检异常：${radar.last_error}`, `⚠️ Last scan error: ${radar.last_error}`)}
+          <Icon name="alert" size={14} /> {tr(`上次巡检异常：${radar.last_error}`, `Last scan error: ${radar.last_error}`)}
         </div>
       )}
       {!scanning && !radar?.last_error && radar?.last_summary && (hasContent || !compact) && (
@@ -180,7 +181,7 @@ export function RadarBoard({
                   className={`proj-pill ${targets.includes(t) ? "active" : ""}`}
                   onClick={() => toggleTarget(t)}
                 >
-                  {targets.includes(t) ? "✓ " : ""}
+                  {targets.includes(t) ? <><Icon name="check" size={12} /> </> : null}
                   {targetLabel(t, tr)}
                 </button>
               ))}
@@ -252,8 +253,8 @@ export function RadarBoard({
               }}
             >
               {tr(
-                `🔄 重置水位线（已记 ${radar?.watermarks_count || 0} 个窗口）`,
-                `🔄 Reset Watermarks (${radar?.watermarks_count || 0} chats tracked)`
+                `重置水位线（已记 ${radar?.watermarks_count || 0} 个窗口）`,
+                `Reset Watermarks (${radar?.watermarks_count || 0} chats tracked)`
               )}
             </button>
             <div className="card-quick-actions">
@@ -261,7 +262,7 @@ export function RadarBoard({
                 {tr("取消", "Cancel")}
               </button>
               <button type="button" className="btn btn-sm btn-primary" disabled={savingCfg} onClick={handleSaveCfg}>
-                {savingCfg ? tr("保存中…", "Saving…") : tr("💾 保存设置", "💾 Save Settings")}
+                {savingCfg ? tr("保存中…", "Saving…") : <><Icon name="save" size={14} /> {tr("保存设置", "Save Settings")}</>}
               </button>
             </div>
           </div>
@@ -315,8 +316,8 @@ export function RadarBoard({
             <div className="radar-empty">
               {viewFilter === "pending"
                 ? tr(
-                    "✨ 提示板清爽无积压。点右上角「📡 扫一下」，系统会拉起一次性 Codex 检查微信 / QQ 新消息，用完即删不留历史。",
-                    "✨ Radar board is clear. Click \"📡 Scan Now\" in the top right to launch a one-shot Codex scout to check WeChat / QQ messages — auto-cleaned after each run."
+                    "提示板清爽无积压。点右上角「扫一下」，系统会拉起一次性 Codex 检查微信 / QQ 新消息，用完即删不留历史。",
+                    "Radar board is clear. Click \"Scan Now\" in the top right to launch a one-shot Codex scout to check WeChat / QQ messages — auto-cleaned after each run."
                   )
                 : tr("当前分类下暂无记录。", "No items in this category.")}
             </div>
@@ -342,19 +343,19 @@ export function RadarBoard({
                     {it.status === "pending" ? (
                       <>
                         <button type="button" className="btn btn-xs btn-primary" onClick={() => onDispatchAgent(it)}>
-                          {tr("🚀 派给 Agent", "🚀 Dispatch to Agent")}
+                          <Icon name="rocket" size={14} /> {tr("派给 Agent", " Dispatch to Agent")}
                         </button>
                         <button type="button" className="btn btn-xs btn-accent" onClick={() => onConvertManual(it)}>
-                          {tr("📝 转手动卡", "📝 Convert to Manual")}
+                          <Icon name="file-text" size={14} /> {tr("转手动卡", " Convert to Manual")}
                         </button>
                         <button type="button" className="btn btn-xs btn-ghost" onClick={() => onDismissItem(it)}>
-                          {tr("✓ 忽略", "✓ Dismiss")}
+                          <Icon name="check" size={14} /> {tr("忽略", " Dismiss")}
                         </button>
                       </>
                     ) : (
                       <>
                         <button type="button" className="btn btn-xs btn-ghost" onClick={() => onDispatchAgent(it)}>
-                          {tr("🚀 重新派发", "🚀 Re-dispatch")}
+                          <Icon name="rocket" size={14} /> {tr("重新派发", " Re-dispatch")}
                         </button>
                         <button type="button" className="btn btn-xs btn-danger" onClick={() => onDeleteItem(it)}>
                           {tr("删", "Delete")}

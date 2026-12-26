@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { Icon, fileTypeIconName } from "./Icons";
 import {
   STATE_LABELS,
   appUrl,
@@ -310,7 +311,7 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
         <div className="composer-files-bar compact">
           {pendingFiles.map((f) => (
             <div key={f.id || f.url} className="file-chip" title={f.name}>
-              <span className="file-chip-ico">{fileKindIcon(f.name, f.mime_type)}</span>
+              <span className="file-chip-ico"><Icon name={fileTypeIconName(f.name, f.mime_type)} size={14} /></span>
               <span className="file-chip-name">{f.name}</span>
               {f.size ? <span className="file-chip-size">{formatFileSize(f.size)}</span> : null}
               <button
@@ -324,7 +325,7 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
             </div>
           ))}
           {uploadingFiles && (
-            <span className="file-chip is-uploading">⏳ {tr("上传中…", "Uploading…")}</span>
+            <span className="file-chip is-uploading"><Icon name="hourglass" size={13} /> {tr("上传中…", "Uploading…")}</span>
           )}
         </div>
       )}
@@ -333,7 +334,7 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
         <div className="queue-strip compact">
           {queuedIdeas.map((q) => (
             <div key={q.id} className="queue-strip-row">
-              <span className="queue-idx">{isRun ? `⏳ 跑完发` : `⏳ 待发`}</span>
+              <span className="queue-idx"><Icon name="hourglass" size={12} /> {isRun ? "跑完发" : "待发"}</span>
               {(q.images || []).length > 0 && (
                 <span className="queue-imgs">
                   {q.images.slice(0, 2).map((im, ii) => (
@@ -343,7 +344,7 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
                 </span>
               )}
               {(q.files || []).length > 0 && (
-                <span className="queue-files-badge">📎×{q.files.length}</span>
+                <span className="queue-files-badge"><Icon name="paperclip" size={12} />×{q.files.length}</span>
               )}
               <span className="queue-text">
                 {q.text ||
@@ -421,8 +422,8 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
                 className="draft-chip-main"
                 onClick={() => handlePopDraftMobile(idea)}
               >
-                💡 {(idea.images || []).length > 0 ? `🖼×${idea.images.length} ` : ""}
-                {(idea.files || []).length > 0 ? `📎×${idea.files.length} ` : ""}
+                <Icon name="bulb" size={14} /> {(idea.images || []).length > 0 ? <><Icon name="image" size={12} />×{idea.images.length} </> : null}
+                {(idea.files || []).length > 0 ? <><Icon name="paperclip" size={12} />×{idea.files.length} </> : null}
                 {idea.text
                   ? idea.text.slice(0, 22)
                   : (idea.files || []).length > 0
@@ -436,7 +437,7 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
                   onClick={() => onPushDraftToQueue(selectedItem.work_id, idea.id)}
                   title="排队发"
                 >
-                  ⏳
+                  <Icon name="hourglass" size={15} />
                 </button>
               )}
               <button
@@ -541,7 +542,7 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
           title="上传图片或文件"
           aria-label="上传图片或文件"
         >
-          {uploadingFiles ? "…" : "📎"}
+          <Icon name={uploadingFiles ? "hourglass" : "paperclip"} size={15} />
         </button>
         <textarea
           className="m-input"
@@ -558,7 +559,7 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
           onClick={() => setShowOptSheet((v) => !v)}
           title="模型与选项"
         >
-          ⚙
+          <Icon name="settings" size={15} />
         </button>
         <button
           type="button"
@@ -566,7 +567,7 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
           disabled={sending || uploadingFiles || (!promptText.trim() && pendingImages.length === 0 && pendingFiles.length === 0)}
           onClick={() => handleSendSession()}
         >
-          {sending ? "…" : isRun ? "⏳ 排队" : "发送"}
+          {sending ? "…" : isRun ? <><Icon name="hourglass" size={13} /> 排队</> : "发送"}
         </button>
       </div>
     </div>
@@ -951,20 +952,20 @@ export function MobileApp({
                 title={tr("浏览目录结果画廊（图片/EXR/HTML）", "Browse media gallery")}
                 aria-label={tr("结果画廊", "Gallery")}
               >
-                🖼
+                <Icon name="image" size={15} />
               </button>
             )}
             {selectedItem.source_type === "manual" ? (
               <button type="button" className="btn btn-xs btn-primary" onClick={() => onConvertManualToAgent(selectedItem)}>
-                🚀 {tr("转 Agent", "To Agent")}
+                <Icon name="rocket" size={14} /> {tr("转 Agent", "To Agent")}
               </button>
             ) : isAgentSource(selectedItem) && isHibernatedItem(selectedItem) ? (
               <button type="button" className="btn btn-xs btn-primary" onClick={() => onWake(selectedItem.work_id)}>
-                ⚡ {tr("唤醒", "Wake")}
+                <Icon name="bolt" size={14} /> {tr("唤醒", "Wake")}
               </button>
             ) : w?.status === "running" ? (
               <button type="button" className="btn btn-xs btn-danger" onClick={() => onCancel(selectedItem.work_id)}>
-                ⏹
+                <Icon name="stop" size={15} />
               </button>
             ) : null}
             <button
@@ -986,7 +987,7 @@ export function MobileApp({
         {selectedItem.source_type !== "manual" && (selectedItem.state === "error" || w?.status === "error") && (
           <div className="m-error-handoff-bar">
             <span className="m-error-handoff-text">
-              ✗ {w?.last_error || w?.status_detail || tr("当前会话异常或额度受限", "Session error or quota limit")}
+              <Icon name="close" size={14} /> {w?.last_error || w?.status_detail || tr("当前会话异常或额度受限", "Session error or quota limit")}
             </span>
             <button
               type="button"
@@ -999,7 +1000,7 @@ export function MobileApp({
                 })
               }
             >
-              🔀 {tr("换其他引擎接力", "Switch Engine")}
+              <Icon name="branch" size={14} /> {tr("换其他引擎接力", "Switch Engine")}
             </button>
           </div>
         )}
@@ -1029,7 +1030,7 @@ export function MobileApp({
             />
           ) : (
             <div className="m-perm-bar">
-              <div className="pq-item-q">🔐 {tr("等待批准：", "Approval needed: ")}{w.pending_permission.tool_title}</div>
+              <div className="pq-item-q"><Icon name="key" size={14} /> {tr("等待批准：", "Approval needed: ")}{w.pending_permission.tool_title}</div>
               <div className="pq-opts">
                 {(w.pending_permission.options || []).map((o) => (
                   <button
@@ -1050,7 +1051,7 @@ export function MobileApp({
         {selectedItem.source_type === "manual" ? (
           <div className="manual-convert-wrap" style={{ padding: 14 }}>
             <div className="manual-convert-card">
-              <h3>📝 手动任务卡</h3>
+              <h3><Icon name="file-text" size={14} /> 手动任务卡</h3>
               <p className="muted-sm">
                 准备好交给 AI 时，点下方即可<strong>就地转为 agy / Codex 会话</strong>，自动继承现状备注与所有草稿。
               </p>
@@ -1068,7 +1069,7 @@ export function MobileApp({
               )}
               <div className="card-quick-actions" style={{ marginTop: 6 }}>
                 <button type="button" className="btn btn-primary" onClick={() => onConvertManualToAgent(selectedItem)}>
-                  🚀 转为 agy / Codex 会话
+                  <Icon name="rocket" size={14} /> 转为 agy / Codex 会话
                 </button>
                 <button
                   type="button"
@@ -1078,7 +1079,7 @@ export function MobileApp({
                     setShowMoreSheet(true);
                   }}
                 >
-                  ✏️ 编辑草稿
+                  <Icon name="edit" size={14} /> 编辑草稿
                 </button>
               </div>
             </div>
@@ -1150,15 +1151,15 @@ export function MobileApp({
               <div className="modal-head">
                 <h3>{tr("会话管理", "Session Options")}</h3>
                 <button type="button" className="btn btn-sm btn-icon" onClick={() => setShowMoreSheet(false)}>
-                  ✕
+                  <Icon name="close" size={15} />
                 </button>
               </div>
               <div className="modal-tabs">
                 <button type="button" className={`mtab ${moreTab === "actions" ? "active" : ""}`} onClick={() => setMoreTab("actions")}>
-                  ⚙️ {tr("操作与信息", "Actions")}
+                  <Icon name="settings" size={14} /> {tr("操作与信息", "Actions")}
                 </button>
                 <button type="button" className={`mtab ${moreTab === "memory" ? "active" : ""}`} onClick={() => setMoreTab("memory")}>
-                  🧠 {tr("记忆 & 草稿箱", "Memory & Drafts")}
+                  <Icon name="brain" size={14} /> {tr("记忆 & 草稿箱", "Memory & Drafts")}
                 </button>
               </div>
               <div className="modal-body" style={{ maxHeight: "68dvh", overflowY: "auto" }}>
@@ -1260,7 +1261,7 @@ export function MobileApp({
                             onPreviewMedia?.(selectedItem.cwd);
                           }}
                         >
-                          🖼 {tr("浏览目录结果画廊", "Browse Media Gallery")}
+                          <Icon name="image" size={14} /> {tr("浏览目录结果画廊", "Browse Media Gallery")}
                         </button>
                       )}
                       {selectedItem.source_type !== "manual" && (
@@ -1273,7 +1274,7 @@ export function MobileApp({
                             onForkManaged?.(selectedItem);
                           }}
                         >
-                          {forkingWorkId === selectedItem.work_id ? tr("🔀 正在分支…", "🔀 Forking…") : tr("🔀 分支新聊 (Fork)", "🔀 Fork Session")}
+                          <Icon name="branch" size={14} /> {forkingWorkId === selectedItem.work_id ? tr("正在分支…", "Forking…") : tr("分支新聊 (Fork)", "Fork Session")}
                         </button>
                       )}
                       {selectedItem.source_type !== "manual" && (
@@ -1288,8 +1289,8 @@ export function MobileApp({
                           }}
                         >
                           {collabMap?.[selectedItem.work_id]?.mode === "collab"
-                            ? tr("👥 协作设置（当前：协作 Session）", "👥 Collab Settings (Active)")
-                            : tr("👥 转换为协作 Session", "👥 Switch to Collab Session")}
+                            ? <><Icon name="users" size={14} /> {tr("协作设置（当前：协作 Session）", "Collab Settings (Active)")}</>
+                            : <><Icon name="users" size={14} /> {tr("转换为协作 Session", "Switch to Collab Session")}</>}
                         </button>
                       )}
                       {selectedItem.source_type !== "manual" && (
@@ -1309,8 +1310,8 @@ export function MobileApp({
                           }}
                         >
                           {handoffJobs?.[selectedItem.work_id]?.status === "running"
-                            ? tr("⏳ 正在交接…", "⏳ Handoff running…")
-                            : tr("🔁 交接开新（支持换引擎）", "🔁 Handoff / Switch Engine")}
+                            ? <><Icon name="hourglass" size={14} /> {tr("正在交接…", "Handoff running…")}</>
+                            : <><Icon name="repeat" size={14} /> {tr("交接开新（支持换引擎）", "Handoff / Switch Engine")}</>}
                         </button>
                       )}
                       {selectedItem.source_type === "manual" && (
@@ -1322,7 +1323,7 @@ export function MobileApp({
                             onConvertManualToAgent(selectedItem);
                           }}
                         >
-                          🚀 {tr("转为 Agent 会话", "Convert to Agent")}
+                          <Icon name="rocket" size={14} /> {tr("转为 Agent 会话", "Convert to Agent")}
                         </button>
                       )}
                       {isHibernatedItem(selectedItem) ? (
@@ -1334,7 +1335,7 @@ export function MobileApp({
                             onWake(selectedItem.work_id);
                           }}
                         >
-                          {selectedItem.source_type === "manual" ? tr("⚡ 恢复活跃", "⚡ Restore Active") : tr("⚡ 唤醒回活跃区", "⚡ Wake Session")}
+                          <Icon name="bolt" size={14} /> {selectedItem.source_type === "manual" ? tr("恢复活跃", "Restore Active") : tr("唤醒回活跃区", "Wake Session")}
                         </button>
                       ) : (
                         <button
@@ -1345,7 +1346,7 @@ export function MobileApp({
                             onHibernate(selectedItem.work_id);
                           }}
                         >
-                          💤 {tr("休眠（放一放）", "Hibernate")}
+                          <Icon name="sleep" size={14} /> {tr("休眠（放一放）", "Hibernate")}
                         </button>
                       )}
                       <button
@@ -1370,7 +1371,7 @@ export function MobileApp({
                           onDeletePermanent(selectedItem);
                         }}
                       >
-                        {confirmDel ? "再点确认永久删除" : "🗑 永久删除"}
+                        {confirmDel ? "再点确认永久删除" : <><Icon name="trash" size={14} /> 永久删除</>}
                       </button>
                     </div>
                   </>
@@ -1401,18 +1402,18 @@ export function MobileApp({
           <div className="m-brand">
             <img src={brand.avatar} alt={brand.name} className="brand-avatar sm" />
             <div>
-              <div className="m-brand-name">📡 聊天提示板</div>
+              <div className="m-brand-name"><Icon name="radar" size={14} /> 聊天提示板</div>
               <div className="m-brand-sub">远程触发家里电脑 Codex 扫微信 / QQ</div>
             </div>
           </div>
           <div className="m-top-actions">
             {radar?.scanning ? (
               <button type="button" className="btn btn-xs btn-danger" onClick={onCancelRadarScan}>
-                ⏹ 停止
+                <Icon name="stop" size={14} /> 停止
               </button>
             ) : (
               <button type="button" className="btn btn-xs btn-primary" onClick={() => onTriggerRadarScan()}>
-                📡 扫一下
+                <Icon name="radar" size={14} /> 扫一下
               </button>
             )}
           </div>
@@ -1456,7 +1457,7 @@ export function MobileApp({
   if (navTab === "assistant") {
     const effAsstEng = assistantEngineCfg?.effective_engine || "agy";
     const asstEngLabel =
-      effAsstEng === "codex" ? "⚡ Codex" : effAsstEng === "opencode" ? "🧩 OpenCode" : "🐝 agy";
+      effAsstEng === "codex" ? <><Icon name="bolt" size={12} /> Codex</> : effAsstEng === "opencode" ? <><Icon name="plug" size={12} /> OpenCode</> : <><Icon name="swarm" size={12} /> agy</>;
     const activeOcModel = assistantEngineCfg?.opencode_model || "";
     return (
       <div className="m-screen">
@@ -1474,7 +1475,7 @@ export function MobileApp({
           <div className="m-top-actions">
             {effAsstEng === "agy" && (
               <button type="button" className="btn btn-xs btn-primary" onClick={() => onOpenVoiceCall?.()} title="车载/免提语音聊">
-                📞 语音
+                <Icon name="phone" size={14} /> 语音
               </button>
             )}
             <button
@@ -1483,7 +1484,7 @@ export function MobileApp({
               onClick={onOpenA2A}
               title="助理间通信 (SAP/1)"
             >
-              ✉️{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
+              <Icon name="mail" size={15} />{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
             </button>
           </div>
         </header>
@@ -1496,9 +1497,9 @@ export function MobileApp({
             onChange={(e) => onChangeAssistantEngine?.({ engine: e.target.value })}
           >
             <option value="auto">自动 ({asstEngLabel})</option>
-            <option value="agy">🐝 agy</option>
-            <option value="codex">⚡ Codex</option>
-            <option value="opencode">🧩 OpenCode</option>
+            <option value="agy">agy</option>
+            <option value="codex">Codex</option>
+            <option value="opencode">OpenCode</option>
           </select>
           {effAsstEng === "codex" ? (
             <>
@@ -1574,27 +1575,27 @@ export function MobileApp({
               onRunBriefing?.();
             }}
           >
-            ✨ 巡检简报
+            <Icon name="sparkle" size={14} /> 巡检简报
           </button>
           <button
             type="button"
             className="m-chip-btn"
             onClick={() => submitChatMessage("看看我还有哪些未托管的 agy / Codex / OpenCode session")}
           >
-            📂 查未托管
+            <Icon name="folder-open" size={14} /> 查未托管
           </button>
           <button
             type="button"
             className="m-chip-btn"
             onClick={() => submitChatMessage("现在哪些会话在等我回复？给我排个优先级")}
           >
-            🔔 谁在等我
+            <Icon name="bell" size={14} /> 谁在等我
           </button>
           <button type="button" className="m-chip-btn" onClick={() => onOpenPersona?.()}>
-            🎙 语气
+            <Icon name="mic" size={14} /> 语气
           </button>
           <button type="button" className="m-chip-btn" onClick={onOpenStyleMirror}>
-            🧠 镜像
+            <Icon name="brain" size={14} /> 镜像
           </button>
           <button
             type="button"
@@ -1603,10 +1604,10 @@ export function MobileApp({
             onClick={onSlimChat}
             title="保留全部文字记忆，剔除历史视频帧与冗余日志"
           >
-            🪶 瘦身{(chatUsage?.used || 0) >= 10000 ? ` ${Math.round(chatUsage.used / 1000)}k` : chatUsage?.slimPending ? " ✓" : ""}
+            <Icon name="feather" size={14} /> 瘦身{(chatUsage?.used || 0) >= 10000 ? ` ${Math.round(chatUsage.used / 1000)}k` : chatUsage?.slimPending ? <> <Icon name="check" size={12} /></> : ""}
           </button>
           <button type="button" className="m-chip-btn" onClick={onClearChat}>
-            🧹 清空
+            <Icon name="broom" size={14} /> 清空
           </button>
         </div>
 
@@ -1701,7 +1702,7 @@ export function MobileApp({
             onClick={onOpenA2A}
             title={tr("站内信", "Mail")}
           >
-            ✉️{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
+            <Icon name="mail" size={15} />{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
           </button>
           <button
             type="button"
@@ -1718,7 +1719,7 @@ export function MobileApp({
             onClick={onToggleUndercover}
             title={undercover ? tr("卧底模式已开启（点击恢复）", "Undercover ON") : tr("开启卧底模式", "Undercover Mode")}
           >
-            {undercover ? "👓" : "🕶️"}
+            <Icon name={undercover ? "glasses" : "eye-off"} size={15} />
           </button>
         </div>
       </header>
@@ -1727,14 +1728,14 @@ export function MobileApp({
         <div className={`drain-banner compact ${drainState.phase === "countdown" ? "is-countdown" : ""}`}>
           <div className="drain-banner-text">
             {drainState.phase === "restarting" ? (
-              <span>🔄 {tr("正在无感重启 3722 Daemon…", "Restarting 3722 Daemon…")}</span>
+              <span><Icon name="refresh" size={14} /> {tr("正在无感重启 3722 Daemon…", "Restarting 3722 Daemon…")}</span>
             ) : drainState.phase === "countdown" ? (
               <span>
-                🕒 {tr("全员空闲，", "All idle, restarting in ")}<strong>{Math.max(1, (drainState.quiet_window_sec || 12) - (drainState.idle_elapsed_sec || 0))}s</strong>{tr(" 后自动重启…", "…")}
+                <Icon name="clock" size={14} /> {tr("全员空闲，", "All idle, restarting in ")}<strong>{Math.max(1, (drainState.quiet_window_sec || 12) - (drainState.idle_elapsed_sec || 0))}s</strong>{tr(" 后自动重启…", "…")}
               </span>
             ) : (
               <span>
-                🕒 {tr(`已预约跑完重启 · 等 ${drainState.busy_count || 0} 个任务`, `Restart scheduled · waiting on ${drainState.busy_count || 0} task(s)`)}
+                <Icon name="clock" size={14} /> {tr(`已预约跑完重启 · 等 ${drainState.busy_count || 0} 个任务`, `Restart scheduled · waiting on ${drainState.busy_count || 0} task(s)`)}
                 {drainState.queued_count > 0 ? tr(` + ${drainState.queued_count} 排队`, ` + ${drainState.queued_count} queued`) : ""}
               </span>
             )}
@@ -1752,20 +1753,20 @@ export function MobileApp({
       {/* Clean single-row filter pills */}
       <div className="m-filter-bar">
         {[
-          ["attention", tr(`🔔 待处理${visibleAttnCount ? ` (${visibleAttnCount})` : ""}`, `🔔 Waiting${visibleAttnCount ? ` (${visibleAttnCount})` : ""}`)],
-          ["all", tr(`活跃 (${activeCount})`, `Active (${activeCount})`)],
-          ["running", tr(`⚡ 运行中${counts.running ? ` (${counts.running})` : ""}`, `⚡ Running${counts.running ? ` (${counts.running})` : ""}`)],
-          ["collab", tr(`👥 多人${collabCount ? ` (${collabCount})` : ""}`, `👥 Collab${collabCount ? ` (${collabCount})` : ""}`)],
-          ["ideas", tr("💡 有草稿", "💡 Drafts")],
-          ["hibernated", tr(`💤 已休眠${hibernatedCount ? ` (${hibernatedCount})` : ""}`, `💤 Hibernated${hibernatedCount ? ` (${hibernatedCount})` : ""}`)],
-        ].map(([key, label]) => (
+          ["attention", "bell", tr(`待处理${visibleAttnCount ? ` (${visibleAttnCount})` : ""}`, `Waiting${visibleAttnCount ? ` (${visibleAttnCount})` : ""}`)],
+          ["all", "", tr(`活跃 (${activeCount})`, `Active (${activeCount})`)],
+          ["running", "bolt", tr(`运行中${counts.running ? ` (${counts.running})` : ""}`, `Running${counts.running ? ` (${counts.running})` : ""}`)],
+          ["collab", "users", tr(`多人${collabCount ? ` (${collabCount})` : ""}`, `Collab${collabCount ? ` (${collabCount})` : ""}`)],
+          ["ideas", "bulb", tr("有草稿", "Drafts")],
+          ["hibernated", "sleep", tr(`已休眠${hibernatedCount ? ` (${hibernatedCount})` : ""}`, `Hibernated${hibernatedCount ? ` (${hibernatedCount})` : ""}`)],
+        ].map(([key, ic, label]) => (
           <button
             key={key}
             type="button"
             className={`m-filter-pill ${filterTab === key ? "active" : ""} ${key === "attention" && visibleAttnCount > 0 ? "warn" : ""}`}
             onClick={() => setFilterTab(key)}
           >
-            {label}
+            {ic ? <Icon name={ic} size={13} /> : null} {label}
           </button>
         ))}
         <button
@@ -1773,7 +1774,7 @@ export function MobileApp({
           className={`m-filter-pill m-filter-toggle ${showManual ? "is-on" : ""}`}
           onClick={toggleShowManual}
         >
-          {showManual ? "✓ " : ""}📝 {tr("显示手动", "Manual")}{manualCount > 0 ? ` (${manualCount})` : ""}
+          {showManual ? <Icon name="check" size={12} /> : <Icon name="file-text" size={13} />} {tr("显示手动", "Manual")}{manualCount > 0 ? ` (${manualCount})` : ""}
         </button>
       </div>
 
@@ -1824,7 +1825,7 @@ export function MobileApp({
                     onRemoveJoinedCollab?.(rm.token);
                   }}
                 >
-                  ✕
+                  <Icon name="close" size={15} />
                 </button>
               </div>
               <div className="m-inbox-meta">
@@ -1835,7 +1836,7 @@ export function MobileApp({
                 </span>
               </div>
               <div className="m-inbox-snippet">
-                {rm.active ? tr("点击直接回到该协作 Session 继续对话", "Tap to rejoin this collab session") : tr("房主已结束协作，点右侧 ✕ 移出", "Host ended collab — tap ✕ to remove")}
+                {rm.active ? tr("点击直接回到该协作 Session 继续对话", "Tap to rejoin this collab session") : tr("房主已结束协作，点右侧关闭按钮移出", "Host ended collab — tap close to remove")}
               </div>
             </div>
             <span className="m-chev">›</span>
@@ -1847,12 +1848,12 @@ export function MobileApp({
             <h3>{tr(`${brand.name}已就位`, `${brand.name} Ready`)}</h3>
             <p className="muted-sm">{tr("还没有进行中的对话，点下方「新建」开始吧。", "No active sessions yet — tap New below to start.")}</p>
             <button type="button" className="btn btn-primary" onClick={() => onOpenNewModal("fresh")}>
-              ✨ {tr("新建对话", "New Session")}
+              <Icon name="sparkle" size={14} /> {tr("新建对话", "New Session")}
             </button>
           </div>
         ) : filteredItems.length === 0 && visibleExternalCollab.length === 0 && visibleChatgroupRooms.length === 0 ? (
           <div className="empty-state" style={{ margin: 16 }}>
-            {filterTab === "attention" ? tr("✨ 当前没有等待你输入的会话", "✨ No sessions waiting for you") : tr("当前筛选下没有会话", "No sessions match this filter")}
+            {filterTab === "attention" ? <><Icon name="sparkle" size={14} /> {tr("当前没有等待你输入的会话", "No sessions waiting for you")}</> : tr("当前筛选下没有会话", "No sessions match this filter")}
           </div>
         ) : (
           filteredItems.map((it) => {
@@ -1890,7 +1891,7 @@ export function MobileApp({
                   <div className="m-inbox-snippet">{snippet}</div>
                   {hRunning ? (
                     <div className="m-handoff-hint is-running" onClick={(e) => e.stopPropagation()}>
-                      ⏳ {hJob.phase_label || tr("正在交接…", "Handoff running…")}
+                      <Icon name="hourglass" size={14} /> {hJob.phase_label || tr("正在交接…", "Handoff running…")}
                     </div>
                   ) : it.source_type !== "manual" && (it.state === "error" || it.worker?.status === "error") ? (
                     <button
@@ -1904,7 +1905,7 @@ export function MobileApp({
                         });
                       }}
                     >
-                      ⚠️ {tr("会话异常 · 换其他引擎接力 →", "Error · Switch Engine →")}
+                      <Icon name="alert" size={14} /> {tr("会话异常 · 换其他引擎接力 →", "Error · Switch Engine →")}
                     </button>
                   ) : handoffHint ? (
                     <button
@@ -1915,7 +1916,7 @@ export function MobileApp({
                         onOpenHandoff?.(it);
                       }}
                     >
-                      🔁 {tr(`对话较长（${handoffHint.short}）· 可交接开新`, `Long (${handoffHint.short}) · Handoff`)}
+                      <Icon name="repeat" size={14} /> {tr(`对话较长（${handoffHint.short}）· 可交接开新`, `Long (${handoffHint.short}) · Handoff`)}
                     </button>
                   ) : null}
                 </div>
@@ -1929,7 +1930,7 @@ export function MobileApp({
                       onWake(it.work_id);
                     }}
                   >
-                    ⚡
+                    <Icon name="bolt" size={15} />
                   </button>
                 ) : it.source_type === "manual" ? (
                   <button
@@ -1941,7 +1942,7 @@ export function MobileApp({
                       onConvertManualToAgent(it);
                     }}
                   >
-                    🚀
+                    <Icon name="rocket" size={15} />
                   </button>
                 ) : (
                   <span className="m-chev">›</span>
@@ -1976,14 +1977,14 @@ function MobileBottomDock({ navTab, attnCount, radarCount, radarScanning, a2aUnr
     <nav className="m-bottom-dock five-cols" aria-label={tr("移动端导航", "Mobile navigation")}>
       <button type="button" className={`mnav-btn ${navTab === "inbox" ? "active" : ""}`} onClick={() => onSwitchTab("inbox")}>
         <span className="mnav-ico">
-          💬
+          <Icon name="chat" size={15} />
           {attnCount > 0 && <em className="mnav-badge">{attnCount > 99 ? "99+" : attnCount}</em>}
         </span>
         <span>{tr("会话", "Sessions")}</span>
       </button>
       <button type="button" className={`mnav-btn ${navTab === "radar" ? "active" : ""}`} onClick={() => onSwitchTab("radar")}>
         <span className="mnav-ico">
-          📡
+          <Icon name="radar" size={15} />
           {radarScanning ? (
             <em className="mnav-badge live">…</em>
           ) : radarCount > 0 ? (
@@ -1993,7 +1994,7 @@ function MobileBottomDock({ navTab, attnCount, radarCount, radarScanning, a2aUnr
         <span>{tr("提示板", "Radar")}</span>
       </button>
       <button type="button" className="mnav-btn mnav-primary" onClick={onNew}>
-        <span className="mnav-ico">➕</span>
+        <span className="mnav-ico"><Icon name="plus" size={14} /></span>
         <span>{tr("新建", "New")}</span>
       </button>
       <button
@@ -2002,13 +2003,13 @@ function MobileBottomDock({ navTab, attnCount, radarCount, radarScanning, a2aUnr
         onClick={() => onSwitchTab("assistant")}
       >
         <span className="mnav-ico">
-          ✨
+          <Icon name="sparkle" size={15} />
           {a2aUnreadCount > 0 && <em className="mnav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</em>}
         </span>
         <span>{assistantTabLabel}</span>
       </button>
       <button type="button" className="mnav-btn" onClick={onSettings}>
-        <span className="mnav-ico">⚙️</span>
+        <span className="mnav-ico"><Icon name="settings" size={14} /></span>
         <span>{tr("设置", "Settings")}</span>
       </button>
     </nav>

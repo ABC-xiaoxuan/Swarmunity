@@ -1,4 +1,5 @@
 import React, { useMemo } from "react";
+import { Icon } from "./Icons";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { tr, useI18n } from "../i18n";
 
@@ -25,7 +26,9 @@ function pctLevelClass(pct) {
 
 export function formatUsagePillText(usage, compact = false) {
   const s = usage?.summary;
-  if (!s) return compact ? tr("用量", "Usage") : tr("📊 用量", "📊 Usage");
+  if (!s) {
+    return compact ? tr("用量", "Usage") : <><Icon name="chart" size={13} /> {tr("用量", "Usage")}</>;
+  }
   const parts = [];
   const gemPct =
     s.gemini_weekly_pct !== null && s.gemini_weekly_pct !== undefined
@@ -38,8 +41,10 @@ export function formatUsagePillText(usage, compact = false) {
     const bal = Number(s.codex_balance);
     parts.push(compact ? `$${Math.round(bal)}` : `$${bal.toFixed(1)}`);
   }
-  if (parts.length === 0) return compact ? tr("用量", "Usage") : tr("📊 用量", "📊 Usage");
-  return compact ? parts.join("·") : `📊 ${parts.join(" · ")}`;
+  if (parts.length === 0) {
+    return compact ? tr("用量", "Usage") : <><Icon name="chart" size={13} /> {tr("用量", "Usage")}</>;
+  }
+  return compact ? parts.join("·") : <><Icon name="chart" size={13} /> {parts.join(" · ")}</>;
 }
 
 export function formatUsagePillTitle(usage) {
@@ -124,7 +129,7 @@ export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh 
       <div className="modal modal-lg usage-modal">
         <div className="modal-head">
           <div>
-            <h3>{tr("📊 额度与用量监控", "📊 Quota & Usage Monitor")}</h3>
+            <h3><Icon name="chart" size={14} /> {tr("额度与用量监控", " Quota & Usage Monitor")}</h3>
             <div className="muted-sm" style={{ marginTop: 2 }}>
               {usage?.fetched_local
                 ? tr(
@@ -136,10 +141,10 @@ export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh 
           </div>
           <div className="usage-head-acts">
             <button type="button" className="btn btn-sm btn-ghost" disabled={loading} onClick={onRefresh}>
-              {loading ? tr("刷新中…", "Refreshing…") : tr("🔄 刷新", "🔄 Refresh")}
+              {loading ? <><Icon name="refresh" size={13} spin /> {tr("刷新中…", "Refreshing…")}</> : <><Icon name="refresh" size={13} /> {tr("刷新", "Refresh")}</>}
             </button>
             <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
-              ✕
+              <Icon name="close" size={15} />
             </button>
           </div>
         </div>
@@ -152,7 +157,7 @@ export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh 
               {/* Section 1: agy Account Quota */}
               <section className="usage-sec">
                 <div className="usage-sec-head">
-                  <span className="usage-sec-title">{tr("🐝 agy 账号配额", "🐝 agy Account Quota")}</span>
+                  <span className="usage-sec-title"><Icon name="swarm" size={14} /> {tr("agy 账号配额", " agy Account Quota")}</span>
                   <span className="muted-sm">{tr("5 小时 + 周窗口", "5h + Weekly windows")}</span>
                 </div>
                 {agy?.ok ? (
@@ -195,7 +200,7 @@ export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh 
               {/* Section 2: Codex Balance & Spend */}
               <section className="usage-sec">
                 <div className="usage-sec-head">
-                  <span className="usage-sec-title">{tr("⚡ Codex 账单余额", "⚡ Codex Billing & Balance")}</span>
+                  <span className="usage-sec-title"><Icon name="bolt" size={14} /> {tr("Codex 账单余额", " Codex Billing & Balance")}</span>
                   {codex?.ok && (
                     <span className="muted-sm">
                       {codex.provider}
@@ -286,7 +291,7 @@ export function UsageModal({ open, usage, loading, snapshot, onClose, onRefresh 
               {activeContexts.length > 0 && (
                 <section className="usage-sec">
                   <div className="usage-sec-head">
-                    <span className="usage-sec-title">{tr("🧠 活跃会话上下文水位", "🧠 Active Session Context Usage")}</span>
+                    <span className="usage-sec-title"><Icon name="brain" size={14} /> {tr("活跃会话上下文水位", " Active Session Context Usage")}</span>
                     <span className="muted-sm">{tr("来自当前快照，零额外请求", "From live snapshot, zero extra requests")}</span>
                   </div>
                   <div className="usage-card">

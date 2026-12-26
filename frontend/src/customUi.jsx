@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useState } from "react";
+import { Icon } from "./components/Icons";
 import htm from "htm";
 import {
   BASE_PATH,
@@ -353,7 +354,7 @@ export function CustomUiErrorBanner({ error, onDismiss, onCopy }) {
   return (
     <div className="custom-ui-err-banner" role="alert">
       <div className="custom-ui-err-text">
-        <strong>⚠️ 自定义 UI（data/custom_ui）运行异常，已自动回落官方默认界面：</strong>
+        <strong><Icon name="alert" size={14} /> 自定义 UI（data/custom_ui）运行异常，已自动回落官方默认界面：</strong>
         <span>{firstLine}</span>
       </div>
       <div className="custom-ui-err-acts">
@@ -364,7 +365,7 @@ export function CustomUiErrorBanner({ error, onDismiss, onCopy }) {
           刷新重试
         </button>
         <button type="button" className="btn btn-xs btn-icon" onClick={onDismiss} aria-label="关闭提示">
-          ✕
+          <Icon name="close" size={15} />
         </button>
       </div>
     </div>

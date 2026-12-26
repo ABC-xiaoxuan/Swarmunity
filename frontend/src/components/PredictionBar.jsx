@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { Icon } from "./Icons";
 import { useI18n } from "../i18n";
 
 export function PredictionBar({
@@ -46,7 +47,7 @@ export function PredictionBar({
     if (!predicting) return null;
     return (
       <div className={`pred-bar is-loading ${compact ? "compact" : ""}`}>
-        <span className="pred-tag">🔮</span>
+        <span className="pred-tag"><Icon name="orb" size={14} /></span>
         <span className="muted-sm">{tr("正在判断是否需要推进…", "Checking if a follow-up is needed…")}</span>
       </div>
     );
@@ -66,7 +67,7 @@ export function PredictionBar({
               onClick={() => setExpanded(true)}
               title={tr("展开查看休眠建议与操作", "Expand to view hibernate suggestion & actions")}
             >
-              <span className="pred-park-tag">{tr("💤 建议先休眠", "💤 Suggest Hibernate")}</span>
+              <span className="pred-park-tag"><Icon name="sleep" size={14} /> {tr("建议先休眠", " Suggest Hibernate")}</span>
               <span className="pred-collapsed-preview">{parkReason}</span>
             </button>
             <div className="pred-acts">
@@ -77,7 +78,7 @@ export function PredictionBar({
                   onClick={onParkSession}
                   title={tr("先休眠放一放，随时发消息或点唤醒即可回来", "Hibernate for now; resume anytime by sending a message or clicking Wake")}
                 >
-                  {tr("💤 休眠", "💤 Hibernate")}
+                  <Icon name="sleep" size={14} /> {tr("休眠", " Hibernate")}
                 </button>
               )}
               <button
@@ -98,7 +99,7 @@ export function PredictionBar({
       <div ref={barRef} className={`pred-bar is-park ${compact ? "compact" : ""}`}>
         <div className="pred-top">
           <div className="pred-meta">
-            <span className="pred-park-tag">{tr("💤 建议先休眠", "💤 Suggest Hibernate")}</span>
+            <span className="pred-park-tag"><Icon name="sleep" size={14} /> {tr("建议先休眠", " Suggest Hibernate")}</span>
           </div>
           <div className="pred-acts">
             {onParkSession && (
@@ -108,7 +109,7 @@ export function PredictionBar({
                 onClick={onParkSession}
                 title={tr("先休眠放一放，随时发消息或点唤醒即可回来", "Hibernate for now; resume anytime by sending a message or clicking Wake")}
               >
-                {tr("💤 休眠", "💤 Hibernate")}
+                <Icon name="sleep" size={14} /> {tr("休眠", " Hibernate")}
               </button>
             )}
             <button type="button" className="btn btn-xs btn-ghost" onClick={onRefresh} title={tr("重新评估", "Re-evaluate")}>
@@ -151,7 +152,7 @@ export function PredictionBar({
             onClick={() => setExpanded(true)}
             title={tr("展开查看完整猜测回复", "Expand to view full suggested reply")}
           >
-            <span className="pred-tag">{tr("🔮 猜你会说", "🔮 Suggested Reply")}</span>
+            <span className="pred-tag"><Icon name="orb" size={14} /> {tr("猜你会说", " Suggested Reply")}</span>
             {suggestions.length > 1 && <span className="pred-count-pill">{suggestions.length}</span>}
             {prediction.based_on_notes && <span className="pred-note-pill">{tr("含笔记", "With Notes")}</span>}
             <span className="pred-collapsed-preview">{cur.text}</span>
@@ -175,7 +176,7 @@ export function PredictionBar({
     <div ref={barRef} className={`pred-bar ${compact ? "compact" : ""}`}>
       <div className="pred-top">
         <div className="pred-meta">
-          <span className="pred-tag">{tr("🔮 猜你会说", "🔮 Suggested Reply")}</span>
+          <span className="pred-tag"><Icon name="orb" size={14} /> {tr("猜你会说", " Suggested Reply")}</span>
           {prediction.based_on_notes && <span className="pred-note-pill">{tr("含笔记", "With Notes")}</span>}
           <span className="muted-sm">{confPct}%</span>
           {cur.reason && !compact && <span className="pred-reason">· {cur.reason}</span>}
@@ -225,7 +226,7 @@ export function PredictionBar({
             {tr("填入", "Fill")}
           </button>
           <button type="button" className="btn btn-xs btn-primary" onClick={() => onSendDirect(cur.text)}>
-            {tr("⚡ 直接发", "⚡ Send")}
+            <Icon name="bolt" size={14} /> {tr("直接发", " Send")}
           </button>
         </div>
       </div>

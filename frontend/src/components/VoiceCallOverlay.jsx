@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Icon } from "./Icons";
 import { api, appUrl, getBrandAssets } from "../api";
 import { tr as trStatic, useI18n } from "../i18n";
 
@@ -763,8 +764,8 @@ export function VoiceCallOverlay({
               if (ttsGenRef.current === myGen && openRef.current) {
                 setErrorNote(
                   trStatic(
-                    `浏览器拦截自动播放 (${playErr?.name || "blocked"})，点「🔊 重播」即可听`,
-                    `Browser blocked autoplay (${playErr?.name || "blocked"}) — tap "🔊 Replay" to listen`
+                    `浏览器拦截自动播放 (${playErr?.name || "blocked"})，点「重播」即可听`,
+                    `Browser blocked autoplay (${playErr?.name || "blocked"}) — tap "Replay" to listen`
                   )
                 );
               }
@@ -901,7 +902,7 @@ export function VoiceCallOverlay({
       activeTurnRef.current = true;
       lastSentUtteranceRef.current = "";
       lastSentAtRef.current = Date.now();
-      setLastUserLine(trStatic("🎙 语音已发出", "🎙 Voice sent"));
+ setLastUserLine(trStatic("语音已发出", "Voice sent"));
       setLiveTranscript("");
       setAiCaption("");
       setPhase("thinking");
@@ -1136,7 +1137,7 @@ export function VoiceCallOverlay({
         .then((res) => {
           if (res?.chat) onApplyChatState?.(res.chat);
           if (res?.summarizing) {
-            toast?.(trStatic("📞 通话已结束，正在生成一段话小结…", "📞 Call ended — generating a brief summary…"));
+            toast?.(trStatic("通话已结束，正在生成一段话小结…", "Call ended — generating a brief summary…"));
             onRefreshAfterCall?.();
           }
         })
@@ -1461,15 +1462,15 @@ export function VoiceCallOverlay({
 
   const statusHeadline =
     undercover && !undercoverConfirmed
-      ? tr("🕶️ 卧底模式已静音保护", "🕶️ Undercover Mode — Audio Muted")
+      ? <><Icon name="glasses" size={13} /> {tr("卧底模式已静音保护", " Undercover Mode — Audio Muted")}</>
       : phase === "listening"
       ? inputMode === "handsfree"
         ? vadSpeaking
-          ? tr("🎙 正在收音中…", "🎙 Capturing voice…")
-          : tr("👂 免提监听中，直接开口说", "👂 Hands-free listening — just speak")
+          ? <><Icon name="mic" size={13} /> {tr("正在收音中…", " Capturing voice…")}</>
+          : <><Icon name="headphones" size={13} /> {tr("免提监听中，直接开口说", " Hands-free listening — just speak")}</>
         : inputMode === "sr"
-        ? tr("🔤 实时转写中…", "🔤 Live transcribing…")
-        : tr("🎙 录音中，说完点下方发送", "🎙 Recording — tap below to send")
+        ? <><Icon name="type" size={13} /> {tr("实时转写中…", " Live transcribing…")}</>
+        : <><Icon name="mic" size={13} /> {tr("录音中，说完点下方发送", " Recording — tap below to send")}</>
       : phase === "thinking"
       ? voiceStatusDetail || tr("正在想怎么回你…", "Thinking…")
       : phase === "speaking"
@@ -1482,16 +1483,16 @@ export function VoiceCallOverlay({
 
   const mainPadLabel =
     undercover && !undercoverConfirmed
-      ? tr("🔊 确认环境安全，开启语音", "🔊 Safe to speak — enable audio")
+      ? <><Icon name="volume" size={13} /> {tr("确认环境安全，开启语音", " Safe to speak — enable audio")}</>
       : phase === "speaking"
-      ? tr("✋ 点一下打断并说话", "✋ Tap to interrupt & speak")
+      ? <><Icon name="hand" size={13} /> {tr("点一下打断并说话", " Tap to interrupt & speak")}</>
       : phase === "thinking"
-      ? tr("✋ 点一下打断重说", "✋ Tap to interrupt & retry")
+      ? <><Icon name="hand" size={13} /> {tr("点一下打断重说", " Tap to interrupt & retry")}</>
       : phase === "listening"
-      ? tr("📤 说完了 · 立刻发送", "📤 Done · Send Now")
+      ? <><Icon name="upload" size={13} /> {tr("说完了 · 立刻发送", " Done · Send Now")}</>
       : inputMode === "handsfree"
-      ? tr("🎙 点一下开启免提", "🎙 Tap to Start Hands-Free")
-      : tr("🎙 点一下开始说话", "🎙 Tap to Start Speaking");
+      ? <><Icon name="mic" size={13} /> {tr("点一下开启免提", " Tap to Start Hands-Free")}</>
+      : <><Icon name="mic" size={13} /> {tr("点一下开始说话", " Tap to Start Speaking")}</>;
 
   return (
     <div className="vc-overlay" role="dialog" aria-modal="true" aria-label={tr("语音通话", "Voice Call")}>
@@ -1515,7 +1516,7 @@ export function VoiceCallOverlay({
             className={`btn btn-xs ${showSettings ? "btn-primary" : "btn-ghost"}`}
             onClick={() => setShowSettings((v) => !v)}
           >
-            {tr("⚙ 音色", "⚙ Voice")}
+            <Icon name="settings" size={14} /> {tr("音色", " Voice")}
           </button>
           <button type="button" className="btn btn-xs btn-danger" onClick={handleHangup}>
             {tr("挂断", "Hang Up")}
@@ -1526,17 +1527,17 @@ export function VoiceCallOverlay({
       {/* Mode Switcher: Car Blind-Tap (default) | Hands-Free Native VAD | Browser SR */}
       <div className="vc-mode-bar">
         {[
-          ["tap", tr("👆 车载点按", "👆 Tap to Talk")],
-          ["handsfree", tr("🎙 智能免提", "🎙 Hands-Free")],
-          ["sr", tr("🔤 实时字幕", "🔤 Live Captions")],
-        ].map(([k, lbl]) => (
+          ["tap", "hand", tr("车载点按", "Tap to Talk")],
+          ["handsfree", "mic", tr("智能免提", "Hands-Free")],
+          ["sr", "type", tr("实时字幕", "Live Captions")],
+        ].map(([k, ic, lbl]) => (
           <button
             key={k}
             type="button"
             className={`vc-mode-pill ${inputMode === k ? "active" : ""}`}
             onClick={() => handleSwitchMode(k)}
           >
-            {lbl}
+            <Icon name={ic} size={13} /> {lbl}
           </button>
         ))}
       </div>
@@ -1569,7 +1570,7 @@ export function VoiceCallOverlay({
                         handlePreviewVoice(v);
                       }}
                     >
-                      {previewingVoice === v.id ? "🔊…" : tr("试听", "Preview")}
+                      {previewingVoice === v.id ? <Icon name="volume" size={13} /> : tr("试听", "Preview")}
                     </button>
                   </div>
                 );
@@ -1748,7 +1749,7 @@ export function VoiceCallOverlay({
                       stt_model: advDraft.stt_model.trim() || "whisper-large-v3-turbo",
                     });
                     setAdvDraft((p) => ({ ...p, stt_api_key: "", tts_api_key: "" }));
-                    toast?.(tr("✓ 已保存云端语音接口设置", "✓ Cloud voice API settings saved"));
+                    toast?.(tr("已保存云端语音接口设置", "Cloud voice API settings saved"));
                   }}
                 >
                   {tr("保存接口", "Save API")}
@@ -1782,7 +1783,7 @@ export function VoiceCallOverlay({
         </div>
         <div className="vc-status-line">{statusHeadline}</div>
         {waitHint && <div className="vc-wait-hint">{waitHint}</div>}
-        {errorNote && <div className="vc-err-note">⚠ {errorNote}</div>}
+        {errorNote && <div className="vc-err-note"><Icon name="alert" size={14} /> {errorNote}</div>}
 
         <div className="vc-captions">
           {(liveTranscript || lastUserLine) && (
@@ -1839,7 +1840,7 @@ export function VoiceCallOverlay({
               }
             }}
           >
-            <span>{muted ? "🔇" : "🎙"}</span>
+            <span><Icon name={muted ? "volume-off" : "mic"} size={14} /></span>
             <small>{muted ? tr("已静音", "Muted") : tr("麦克风", "Mic")}</small>
           </button>
 
@@ -1854,7 +1855,7 @@ export function VoiceCallOverlay({
               enqueueTtsSentence(aiCaption);
             }}
           >
-            <span>🔊</span>
+            <span><Icon name="volume" size={14} /></span>
             <small>{tr("重播", "Replay")}</small>
           </button>
 
@@ -1864,12 +1865,12 @@ export function VoiceCallOverlay({
             disabled={phase !== "speaking" && phase !== "thinking"}
             onClick={() => handleInterrupt(false)}
           >
-            <span>⏹</span>
+            <span><Icon name="stop" size={14} /></span>
             <small>{tr("闭嘴", "Stop")}</small>
           </button>
 
           <button type="button" className="vc-round-btn is-hangup" onClick={handleHangup}>
-            <span>📞</span>
+            <span><Icon name="phone" size={14} /></span>
             <small>{tr("挂断", "Hang Up")}</small>
           </button>
         </div>

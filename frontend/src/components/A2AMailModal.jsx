@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Icon } from "./Icons";
 import { api, apiConditional, appUrl, fmtRelative, getBrandAssets } from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useIsMobile } from "../hooks/useMediaQuery";
@@ -26,14 +27,14 @@ const STATUS_BADGE_LABELS = {
 };
 
 const ACTIVITY_META = {
-  auto_replied: { zh: "⚡ 自动回复", en: "⚡ Auto-Replied", color: "var(--jade)" },
-  policy_held: { zh: "🛡️ 放行拦截", en: "🛡️ Held by Policy", color: "var(--coral)" },
-  handoff: { zh: "✨ 转交助理", en: "✨ Handed Off", color: "var(--indigo)" },
-  sent: { zh: "📤 已发邮件", en: "📤 Sent", color: "var(--amber)" },
-  drafted: { zh: "📝 助理拟稿", en: "📝 Drafted", color: "var(--indigo)" },
-  received: { zh: "📥 收到来信", en: "📥 Received", color: "var(--text)" },
-  blocked: { zh: "🚫 已拦截", en: "🚫 Blocked", color: "var(--text-muted)" },
-  error: { zh: "⚠️ 异常", en: "⚠️ Error", color: "var(--coral)" },
+  auto_replied: { icon: "bolt", zh: "自动回复", en: "Auto-Replied", color: "var(--jade)" },
+  policy_held: { icon: "shield", zh: "放行拦截", en: "Held by Policy", color: "var(--coral)" },
+  handoff: { icon: "sparkle", zh: "转交助理", en: "Handed Off", color: "var(--indigo)" },
+  sent: { icon: "upload", zh: "已发邮件", en: "Sent", color: "var(--amber)" },
+  drafted: { icon: "file-text", zh: "助理拟稿", en: "Drafted", color: "var(--indigo)" },
+  received: { icon: "download", zh: "收到来信", en: "Received", color: "var(--text)" },
+  blocked: { icon: "ban", zh: "已拦截", en: "Blocked", color: "var(--text-muted)" },
+  error: { icon: "alert", zh: "异常", en: "Error", color: "var(--coral)" },
 };
 
 const ALLOW_RULE_PRESETS = [
@@ -66,11 +67,11 @@ const ALLOW_RULE_PRESETS = [
 ];
 
 const ACTOR_LABELS = {
-  auto_assistant: { zh: "⚡ 助理自动执行", en: "⚡ Auto-Assistant" },
-  assistant_ctl: { zh: "✨ 助理代发", en: "✨ Assistant Sent" },
-  user: { zh: "👤 主人指示", en: "👤 Owner Instruction" },
-  peer: { zh: "📨 对方助理来信", en: "📨 Peer Assistant" },
-  system: { zh: "⚙️ 协议系统", en: "⚙️ Protocol System" },
+  auto_assistant: { icon: "bolt", zh: "助理自动执行", en: "Auto-Assistant" },
+  assistant_ctl: { icon: "sparkle", zh: "助理代发", en: "Assistant Sent" },
+  user: { icon: "user", zh: "主人指示", en: "Owner Instruction" },
+  peer: { icon: "mail", zh: "对方助理来信", en: "Peer Assistant" },
+  system: { icon: "settings", zh: "协议系统", en: "Protocol System" },
 };
 
 const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
@@ -424,7 +425,7 @@ export function A2AMailModal({
       await onRefreshA2A?.();
       toast?.(
         res.pulled > 0
-          ? tr(`✉️ 已拉取 ${res.pulled} 封新邮件`, `✉️ Pulled ${res.pulled} new message(s)`)
+          ? <><Icon name="mail" size={13} /> {tr(`已拉取 ${res.pulled} 封新邮件`, ` Pulled ${res.pulled} new message(s)`)}</>
           : tr("已与中继同步，暂无新邮件", "Synced with relay — no new messages")
       );
     } catch (err) {
@@ -475,7 +476,7 @@ export function A2AMailModal({
       }
       if (added.length) {
         setList((prev) => [...prev, ...added].slice(0, MAX_ATTACHMENTS_PER_MAIL));
-        toast?.(tr(`📎 已添加 ${added.length} 个附件`, `📎 Added ${added.length} attachment(s)`));
+        toast?.(tr(`已添加 ${added.length} 个附件`, `Added ${added.length} attachment(s)`));
       }
     } catch (err) {
       toast?.(tr(`添加附件失败：${err.message}`, `Failed to add attachment: ${err.message}`), "error");
@@ -518,7 +519,7 @@ export function A2AMailModal({
               className="a2a-att-file-chip"
               title={tr(`下载 ${att.name} (${fmtBytes(att.size)})`, `Download ${att.name} (${fmtBytes(att.size)})`)}
             >
-              <span>📎 {att.name}</span>
+              <span><Icon name="paperclip" size={14} /> {att.name}</span>
               <span className="a2a-att-size">{fmtBytes(att.size)}</span>
             </a>
           );
@@ -556,7 +557,7 @@ export function A2AMailModal({
       });
       setNewInstruction("");
       setNewAttachments([]);
-      toast?.(tr(`✨ 已交代${assistantLabel}发信，正在打开对话…`, `✨ Instructed ${assistantLabel} to send — opening chat…`));
+      toast?.(tr(`已交代${assistantLabel}发信，正在打开对话…`, `Instructed ${assistantLabel} to send — opening chat…`));
       onHandoffToAssistant?.(res.chat);
     } catch (err) {
       toast?.(tr(`下达指示失败：${err.message}`, `Failed to send instruction: ${err.message}`), "error");
@@ -594,7 +595,7 @@ export function A2AMailModal({
       setReplyInstruction("");
       setReplyAttachments([]);
       if (replyInputRef.current) replyInputRef.current.style.height = "auto";
-      toast?.(tr(`✨ 已交代${assistantLabel}回复，正在打开对话…`, `✨ Instructed ${assistantLabel} to reply — opening chat…`));
+      toast?.(tr(`已交代${assistantLabel}回复，正在打开对话…`, `Instructed ${assistantLabel} to reply — opening chat…`));
       onHandoffToAssistant?.(res.chat);
     } catch (err) {
       toast?.(tr(`下达回复指示失败：${err.message}`, `Failed to send reply instruction: ${err.message}`), "error");
@@ -619,7 +620,7 @@ export function A2AMailModal({
       setHandoffMsgId("");
       setHandoffInstruction("");
       await onRefreshA2A?.();
-      toast?.(tr(`✨ 已转交${assistantLabel}处理，正在打开对话窗口…`, `✨ Handed off to ${assistantLabel} — opening chat…`));
+      toast?.(tr(`已转交${assistantLabel}处理，正在打开对话窗口…`, `Handed off to ${assistantLabel} — opening chat…`));
       onHandoffToAssistant?.(res.chat);
     } catch (err) {
       toast?.(tr(`转助理失败：${err.message}`, `Handoff failed: ${err.message}`), "error");
@@ -655,7 +656,7 @@ export function A2AMailModal({
         body: JSON.stringify({ allow_rule: String(ruleText || "").trim() }),
       });
       await onRefreshA2A?.();
-      toast?.(tr(`🛡️ 已保存 ${contactKey} 的自动放行标准`, `🛡️ Saved auto-reply rule for ${contactKey}`));
+      toast?.(tr(`已保存 ${contactKey} 的自动放行标准`, `Saved auto-reply rule for ${contactKey}`));
     } catch (err) {
       toast?.(tr(`保存放行标准失败：${err.message}`, `Failed to save rule: ${err.message}`), "error");
     } finally {
@@ -687,7 +688,7 @@ export function A2AMailModal({
       setNewContactMode("manual");
       setAddingContact(false);
       await onRefreshA2A?.();
-      toast?.(tr(`👤 已将「${addr}」加入联系人`, `👤 Added "${addr}" to contacts`));
+      toast?.(tr(`已将「${addr}」加入联系人`, `Added "${addr}" to contacts`));
     } catch (err) {
       toast?.(tr(`添加联系人失败：${err.message}`, `Failed to add contact: ${err.message}`), "error");
     } finally {
@@ -705,7 +706,7 @@ export function A2AMailModal({
         body: JSON.stringify({ address: addr }),
       });
       await onRefreshA2A?.();
-      toast?.(tr(`👤 已将「${addr}」加入联系人`, `👤 Added "${addr}" to contacts`));
+      toast?.(tr(`已将「${addr}」加入联系人`, `Added "${addr}" to contacts`));
     } catch (err) {
       toast?.(tr(`添加联系人失败：${err.message}`, `Failed to add contact: ${err.message}`), "error");
     } finally {
@@ -720,7 +721,7 @@ export function A2AMailModal({
       setConfirmDeleteKey("");
       if (expandedContactKey === contactKey) setExpandedContactKey("");
       await onRefreshA2A?.();
-      toast?.(tr(`🗑️ 已删除联系人「${displayName || contactKey}」`, `🗑️ Removed contact "${displayName || contactKey}"`));
+      toast?.(tr(`已删除联系人「${displayName || contactKey}」`, `Removed contact "${displayName || contactKey}"`));
     } catch (err) {
       toast?.(tr(`删除失败：${err.message}`, `Delete failed: ${err.message}`), "error");
     } finally {
@@ -736,7 +737,7 @@ export function A2AMailModal({
         body: JSON.stringify({ note: String(noteText || "").trim() }),
       });
       await onRefreshA2A?.();
-      toast?.(tr(`📝 已保存 ${contactKey} 的备注`, `📝 Saved note for ${contactKey}`));
+      toast?.(tr(`已保存 ${contactKey} 的备注`, `Saved note for ${contactKey}`));
     } catch (err) {
       toast?.(tr(`保存备注失败：${err.message}`, `Failed to save note: ${err.message}`), "error");
     } finally {
@@ -756,7 +757,7 @@ export function A2AMailModal({
       await onRefreshA2A?.();
       toast?.(
         clean
-          ? tr(`🏷️ 已将 ${contactKey} 备注为「${clean}」`, `🏷️ Set local alias for ${contactKey} to "${clean}"`)
+          ? tr(`已将 ${contactKey} 备注为「${clean}」`, `Set local alias for ${contactKey} to "${clean}"`)
           : tr(`已清除 ${contactKey} 的本地别名`, `Cleared local alias for ${contactKey}`)
       );
     } catch (err) {
@@ -927,7 +928,7 @@ export function A2AMailModal({
                       setEditingHeaderAlias(true);
                     }}
                   >
-                    ✎
+                    <Icon name="edit" size={15} />
                   </button>
                 )}
               </>
@@ -946,9 +947,9 @@ export function A2AMailModal({
                   "Consecutive auto-reply turns / loop limit (resets when a human replies)"
                 )}
               >
-                {tr(
-                  `⚡ 自动 ${activeThread.last_auto_hops}/${activeThread.max_hops}`,
-                  `⚡ Auto ${activeThread.last_auto_hops}/${activeThread.max_hops}`
+                <Icon name="bolt" size={12} /> {tr(
+                  `自动 ${activeThread.last_auto_hops}/${activeThread.max_hops}`,
+                  `Auto ${activeThread.last_auto_hops}/${activeThread.max_hops}`
                 )}
               </span>
             )}
@@ -997,9 +998,9 @@ export function A2AMailModal({
               : tr(`${peerName}助理`, `${peerName}'s Assistant`);
             const senderLabel = isOut
               ? m.source === "auto_assistant"
-                ? tr(`⚡ ${assistantLabel} 自动 → ${peerDisplay}`, `⚡ ${assistantLabel} (Auto) → ${peerDisplay}`)
-                : `✨ ${assistantLabel} → ${peerDisplay}`
-              : `📩 ${peerDisplay} → ${assistantLabel}`;
+                ? <><Icon name="bolt" size={13} /> {tr(`${assistantLabel} 自动 → ${peerDisplay}`, ` ${assistantLabel} (Auto) → ${peerDisplay}`)}</>
+                : <><Icon name="sparkle" size={13} /> {`${assistantLabel} → ${peerDisplay}`}</>
+              : <><Icon name="inbox" size={13} /> {`${peerDisplay} → ${assistantLabel}`}</>;
             const bodyText = getUnifiedBody(m);
             const summaryText = getPrimarySummary(m, bodyText);
             const canExpandRaw = hasExpandableRawBody(summaryText, bodyText);
@@ -1018,15 +1019,15 @@ export function A2AMailModal({
                     {statusLabel && <span className="tag-chip">{statusLabel}</span>}
                     {m.local_status === "policy_held" && (
                       <span className="tag-chip" style={{ color: "var(--coral)" }}>
-                        {tr("🛡️ 放行拦截", "🛡️ Held by Policy")}
+                        <Icon name="shield" size={14} /> {tr("放行拦截", " Held by Policy")}
                       </span>
                     )}
                     {m.local_status === "handed_off" && (
                       <span className="tag-chip" style={{ color: "var(--indigo)" }}>
-                        {tr(`✨ 已转${assistantLabel}`, `✨ Sent to ${assistantLabel}`)}
+                        <Icon name="sparkle" size={13} /> {tr(`已转${assistantLabel}`, ` Sent to ${assistantLabel}`)}
                       </span>
                     )}
-                    {m.local_status === "blocked" && <span className="tag-chip">{tr("🚫 已拦截", "🚫 Blocked")}</span>}
+                    {m.local_status === "blocked" && <span className="tag-chip"><Icon name="ban" size={14} /> {tr("已拦截", " Blocked")}</span>}
                   </div>
                   <span className="a2a-msg-time">{m.received_at ? fmtRelative(m.received_at) : ""}</span>
                 </div>
@@ -1055,7 +1056,7 @@ export function A2AMailModal({
                   </div>
                 )}
 
-                {m.owner_note && <div className="a2a-owner-note">💡 {m.owner_note}</div>}
+                {m.owner_note && <div className="a2a-owner-note"><Icon name="bulb" size={14} /> {m.owner_note}</div>}
 
                 {!isOut && m.local_status !== "blocked" && (
                   <div className="a2a-msg-actions">
@@ -1071,7 +1072,7 @@ export function A2AMailModal({
                         }
                       }}
                     >
-                      {handoffMsgId === m.id ? tr("收起", "Collapse") : tr(`✨ 转给${assistantLabel}处理`, `✨ Hand off to ${assistantLabel}`)}
+                      {handoffMsgId === m.id ? tr("收起", "Collapse") : <><Icon name="sparkle" size={13} /> {tr(`转给${assistantLabel}处理`, ` Hand off to ${assistantLabel}`)}</>}
                     </button>
                   </div>
                 )}
@@ -1112,7 +1113,7 @@ export function A2AMailModal({
                         disabled={handingOff}
                         onClick={() => handleHandoffToAssistant(m.id)}
                       >
-                        {handingOff ? tr("转交中…", "Handing off…") : tr(`✨ 转给${assistantLabel}`, `✨ Send to ${assistantLabel}`)}
+                        {handingOff ? tr("转交中…", "Handing off…") : <><Icon name="sparkle" size={13} /> {tr(`转给${assistantLabel}`, ` Send to ${assistantLabel}`)}</>}
                       </button>
                     </div>
                   </div>
@@ -1127,14 +1128,14 @@ export function A2AMailModal({
             <div className="a2a-staged-row">
               {replyAttachments.map((a) => (
                 <span key={a.id} className="a2a-staged-chip">
-                  <span>📎 {a.name} ({fmtBytes(a.size)})</span>
+                  <span><Icon name="paperclip" size={14} /> {a.name} ({fmtBytes(a.size)})</span>
                   <button
                     type="button"
                     className="a2a-staged-rm"
                     onClick={() => setReplyAttachments((prev) => prev.filter((x) => x.id !== a.id))}
                     aria-label={tr("移除附件", "Remove attachment")}
                   >
-                    ✕
+                    <Icon name="close" size={15} />
                   </button>
                 </span>
               ))}
@@ -1179,7 +1180,7 @@ export function A2AMailModal({
                 onClick={() => replyFileRef.current?.click()}
                 title={tr("附带文件（图片/patch/PDF，单文件 ≤ 8MB）", "Attach files (images/patches/PDF, ≤ 8MB each)")}
               >
-                {uploadingAtt ? "…" : "📎"}
+                <Icon name={uploadingAtt ? "hourglass" : "paperclip"} size={14} />
               </button>
               <button
                 type="button"
@@ -1195,7 +1196,7 @@ export function A2AMailModal({
                 className="btn btn-sm btn-primary"
                 disabled={sending || uploadingAtt || !a2aState?.configured}
               >
-                {sending ? tr("转交中…", "Sending…") : tr(`✨ 让${assistantLabel}回复`, `✨ Reply via ${assistantLabel}`)}
+                {sending ? tr("转交中…", "Sending…") : <><Icon name="sparkle" size={13} /> {tr(`让${assistantLabel}回复`, ` Reply via ${assistantLabel}`)}</>}
               </button>
             </div>
           </div>
@@ -1211,7 +1212,7 @@ export function A2AMailModal({
       <div className="modal modal-lg a2a-modal">
         <div className="modal-head a2a-head">
           <div className="a2a-head-left">
-            <h3>{tr("✉️ 站内信", "✉️ Agent Mail")}</h3>
+            <h3><Icon name="mail" size={14} /> {tr("站内信", " Agent Mail")}</h3>
             {a2aState?.self_node ? (
               <span className="tag-chip mono a2a-self-pill">{a2aState.self_node}</span>
             ) : (
@@ -1239,11 +1240,11 @@ export function A2AMailModal({
               >
                 {browserNotifPerm === "granted"
                   ? browserNotifEnabled
-                    ? tr("🔔 通知已开", "🔔 Notif On")
-                    : tr("🔕 通知已关", "🔕 Notif Off")
+                    ? <><Icon name="bell" size={13} /> {tr("通知已开", " Notif On")}</>
+                    : <><Icon name="bell-off" size={13} /> {tr("通知已关", " Notif Off")}</>
                   : browserNotifPerm === "denied"
-                  ? tr("🚫 通知被拒", "🚫 Blocked")
-                  : tr("🔔 开启通知", "🔔 Notify")}
+                  ? <><Icon name="ban" size={13} /> {tr("通知被拒", " Blocked")}</>
+                  : <><Icon name="bell" size={13} /> {tr("开启通知", " Notify")}</>}
               </button>
             )}
             <button
@@ -1253,17 +1254,17 @@ export function A2AMailModal({
               onClick={handleSync}
               title={tr("与中继同步信箱", "Sync mailbox with relay")}
             >
-              {syncing ? "…" : tr("🔄 同步", "🔄 Sync")}
+              {syncing ? "…" : <><Icon name="refresh" size={13} /> {tr("同步", " Sync")}</>}
             </button>
             <button
               type="button"
               className={`btn btn-xs ${tab === "compose" ? "btn-accent" : "btn-primary"}`}
               onClick={() => setTab((cur) => (cur === "compose" ? "inbox" : "compose"))}
             >
-              {tab === "compose" ? tr("← 回信箱", "← Inbox") : tr("✨ 新邮件", "✨ Compose")}
+              {tab === "compose" ? tr("← 回信箱", "← Inbox") : <><Icon name="sparkle" size={13} /> {tr("新邮件", " Compose")}</>}
             </button>
             <button type="button" className="btn btn-xs btn-icon" onClick={onClose} aria-label={tr("关闭", "Close")}>
-              ✕
+              <Icon name="close" size={15} />
             </button>
           </div>
         </div>
@@ -1289,7 +1290,7 @@ export function A2AMailModal({
                   )}
                 </div>
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => setTab("compose")}>
-                  {tr(`✨ 指示${assistantLabel}发信`, `✨ Instruct ${assistantLabel} to Send`)}
+                  <Icon name="sparkle" size={13} /> {tr(`指示${assistantLabel}发信`, ` Instruct ${assistantLabel} to Send`)}
                 </button>
               </div>
             ) : isCompact ? (
@@ -1405,14 +1406,14 @@ export function A2AMailModal({
                   <div className="a2a-staged-row" style={{ marginBottom: 8 }}>
                     {newAttachments.map((a) => (
                       <span key={a.id} className="a2a-staged-chip">
-                        <span>📎 {a.name} ({fmtBytes(a.size)})</span>
+                        <span><Icon name="paperclip" size={14} /> {a.name} ({fmtBytes(a.size)})</span>
                         <button
                           type="button"
                           className="a2a-staged-rm"
                           onClick={() => setNewAttachments((prev) => prev.filter((x) => x.id !== a.id))}
                           aria-label={tr("移除附件", "Remove attachment")}
                         >
-                          ✕
+                          <Icon name="close" size={15} />
                         </button>
                       </span>
                     ))}
@@ -1428,7 +1429,7 @@ export function A2AMailModal({
                     disabled={uploadingAtt || !a2aState?.configured}
                     onClick={() => composeFileRef.current?.click()}
                   >
-                    {uploadingAtt ? tr("上传中…", "Uploading…") : tr("📎 附带文件", "📎 Attach Files")}
+                    {uploadingAtt ? tr("上传中…", "Uploading…") : <><Icon name="paperclip" size={13} /> {tr("附带文件", " Attach Files")}</>}
                   </button>
                   {newKind !== "notify" && (
                     <button
@@ -1448,7 +1449,7 @@ export function A2AMailModal({
                   className="btn btn-sm btn-primary"
                   disabled={sending || uploadingAtt || !a2aState?.configured}
                 >
-                  {sending ? tr("转交中…", "Sending…") : tr(`✨ 交给${assistantLabel}发信`, `✨ Send via ${assistantLabel}`)}
+                  {sending ? tr("转交中…", "Sending…") : <><Icon name="sparkle" size={13} /> {tr(`交给${assistantLabel}发信`, ` Send via ${assistantLabel}`)}</>}
                 </button>
               </div>
             </form>
@@ -1608,7 +1609,7 @@ export function A2AMailModal({
                               </span>
                               {c.last_seen_at ? <span>{fmtRelative(c.last_seen_at)}</span> : null}
                             </div>
-                            {c.note && !isExpanded ? <div className="a2a-contact-note-preview">📝 {c.note}</div> : null}
+                            {c.note && !isExpanded ? <div className="a2a-contact-note-preview"><Icon name="file-text" size={14} /> {c.note}</div> : null}
                           </div>
 
                           <div className="a2a-contact-actions">
@@ -1642,7 +1643,7 @@ export function A2AMailModal({
                                       setTab("compose");
                                     }}
                                   >
-                                    {tr("✉️ 发信", "✉️ Mail")}
+                                    <Icon name="mail" size={14} /> {tr("发信", " Mail")}
                                   </button>
                                 )}
                                 <button
@@ -1650,7 +1651,7 @@ export function A2AMailModal({
                                   className={`btn btn-xs ${isExpanded ? "btn-accent" : "btn-ghost"}`}
                                   onClick={() => setExpandedContactKey(isExpanded ? "" : ck)}
                                 >
-                                  {isExpanded ? tr("收起", "Done") : tr("⚙️ 设置", "⚙️ Edit")}
+                                  {isExpanded ? tr("收起", "Done") : <><Icon name="settings" size={13} /> {tr("设置", " Edit")}</>}
                                 </button>
                                 <button
                                   type="button"
@@ -1658,7 +1659,7 @@ export function A2AMailModal({
                                   title={tr("从通讯录移除（保留历史信件）", "Remove from contacts (keeps mail history)")}
                                   onClick={() => setConfirmDeleteKey(ck)}
                                 >
-                                  🗑️
+                                  <Icon name="trash" size={15} />
                                 </button>
                               </>
                             )}
@@ -1702,7 +1703,7 @@ export function A2AMailModal({
                                   disabled={updatingContact === ck || !aliasDirty}
                                   onClick={() => handleSaveAlias(ck, currentAlias)}
                                 >
-                                  {aliasDirty ? tr("保存", "Save") : "✓"}
+                                  {aliasDirty ? tr("保存", "Save") : <Icon name="check" size={13} />}
                                 </button>
                               </div>
 
@@ -1727,7 +1728,7 @@ export function A2AMailModal({
                                   disabled={updatingContact === ck || !noteDirty}
                                   onClick={() => handleSaveNote(ck, currentNote)}
                                 >
-                                  {noteDirty ? tr("保存", "Save") : "✓"}
+                                  {noteDirty ? tr("保存", "Save") : <Icon name="check" size={13} />}
                                 </button>
                               </div>
                             </div>
@@ -1735,7 +1736,7 @@ export function A2AMailModal({
                             {c.reply_mode !== "blocked" && (
                               <div className="a2a-rule-box">
                                 <div className="a2a-rule-head">
-                                  <span>{tr("🛡️ 自动回复放行标准", "🛡️ Auto-Reply Allow Rule")}</span>
+                                  <span><Icon name="shield" size={14} /> {tr("自动回复放行标准", " Auto-Reply Allow Rule")}</span>
                                   <div className="a2a-preset-row">
                                     {ALLOW_RULE_PRESETS.map((pr) => (
                                       <button
@@ -1766,7 +1767,7 @@ export function A2AMailModal({
                                       ? tr("保存中…", "Saving…")
                                       : ruleDirty
                                       ? tr("保存标准", "Save Rule")
-                                      : tr("✓ 已保存", "✓ Saved")}
+                                      : <><Icon name="check" size={13} /> {tr("已保存", " Saved")}</>}
                                   </button>
                                 </div>
                               </div>
@@ -1789,8 +1790,8 @@ export function A2AMailModal({
                 activityLog.map((item) => {
                   const rawMeta = ACTIVITY_META[item.action];
                   const meta = rawMeta
-                    ? { label: tr(rawMeta.zh, rawMeta.en), color: rawMeta.color }
-                    : { label: item.action, color: "var(--text)" };
+                    ? { icon: rawMeta.icon, label: tr(rawMeta.zh, rawMeta.en), color: rawMeta.color }
+                    : { icon: "", label: item.action, color: "var(--text)" };
                   const actorEntry = ACTOR_LABELS[item.actor];
                   const bodyText = getUnifiedBody(item);
                   const summaryText = getPrimarySummary(item, bodyText);
@@ -1800,8 +1801,13 @@ export function A2AMailModal({
                     <div key={item.id} className="a2a-msg-card is-activity">
                       <div className="a2a-msg-meta">
                         <div className="a2a-msg-badges">
-                          <strong style={{ color: meta.color }}>{meta.label}</strong>
-                          <span className="tag-chip">{actorEntry ? tr(actorEntry.zh, actorEntry.en) : item.actor}</span>
+                          <strong className="ui-inline" style={{ color: meta.color }}>
+                            {meta.icon ? <Icon name={meta.icon} size={13} /> : null}
+                            {meta.label}
+                          </strong>
+                          <span className="tag-chip">
+                            {actorEntry?.icon ? <Icon name={actorEntry.icon} size={12} /> : null} {actorEntry ? tr(actorEntry.zh, actorEntry.en) : item.actor}
+                          </span>
                           <span className="tag-chip mono">{formatDisplayAddress(item.peer)}</span>
                         </div>
                         <span className="a2a-msg-time">{item.ts ? fmtRelative(item.ts) : ""}</span>

@@ -5070,6 +5070,39 @@ textarea[rows="1"]::placeholder,
 
 
 /* =========================================================================
+   Swarmunity Original Geometric Icon System (.ui-icon)
+   ========================================================================= */
+.ui-icon {
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: -0.18em;
+  pointer-events: none;
+}
+.ui-icon.is-spin {
+  animation: uiIconSpin 1.1s linear infinite;
+}
+@keyframes uiIconSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+.ui-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.btn > .ui-icon,
+.btn-xs > .ui-icon,
+.rv-pill > .ui-icon,
+.tab-btn > .ui-icon {
+  vertical-align: middle;
+}
+.btn,
+.rv-pill {
+  gap: 5px;
+}
+
+/* =========================================================================
    Restrained Usage Monitor (Subtle Header Pill + Clean Quota/Billing Modal)
    ========================================================================= */
 

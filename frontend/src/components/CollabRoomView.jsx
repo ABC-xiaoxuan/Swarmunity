@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Icon } from "./Icons";
 import { api, appUrl } from "../api";
 import { useIsMobile } from "../hooks/useMediaQuery";
 import { useI18n } from "../i18n";
@@ -60,7 +61,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
       }
       try {
         await navigator.clipboard.writeText(text || "");
-        showToast(tr("✓ 已复制", "✓ Copied"));
+        showToast(tr("已复制", "Copied"));
       } catch (_) {}
     },
     [onCopyText, showToast, tr]
@@ -301,7 +302,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
               <span>{title}</span>
             </div>
             <div className="m-chat-sub">
-              👥 {hostLabel ? `${hostLabel} · ` : ""}
+              <Icon name="users" size={14} /> {hostLabel ? `${hostLabel} · ` : ""}
               {engineLabel} · {statusText}
             </div>
           </div>
@@ -320,7 +321,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
         {(closedMsg || errMsg || data?.last_error) && (
           <div className="m-error-handoff-bar">
             <span className="m-error-handoff-text">
-              {closedMsg ? `👤 ${closedMsg}` : `⚠ ${errMsg || data?.last_error}`}
+              {closedMsg ? <><Icon name="user" size={14} /> {closedMsg}</> : <><Icon name="alert" size={14} /> {errMsg || data?.last_error}</>}
             </span>
           </div>
         )}
@@ -373,9 +374,9 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
           >
             <div className="modal m-sheet">
               <div className="modal-head">
-                <h3>👥 {tr("协作 Session 信息", "Collab Session Info")}</h3>
+                <h3><Icon name="users" size={14} /> {tr("协作 Session 信息", "Collab Session Info")}</h3>
                 <button type="button" className="btn btn-sm btn-icon" onClick={() => setShowSheet(false)}>
-                  ✕
+                  <Icon name="close" size={15} />
                 </button>
               </div>
               <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -401,7 +402,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
                     className="btn btn-sm btn-ghost"
                     onClick={() => setLang(lang === "en" ? "zh" : "en")}
                   >
-                    🌐 {lang === "en" ? "切换中文" : "Switch to EN"}
+                    <Icon name="network" size={14} /> {lang === "en" ? "切换中文" : "Switch to EN"}
                   </button>
                   <button type="button" className="btn btn-sm btn-primary" onClick={() => setShowSheet(false)}>
                     {tr("完成", "Done")}
@@ -424,7 +425,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
         <div className="drawer-header">
           <div className="drawer-title-col">
             <div className="drawer-badges">
-              <span className="tag-chip collab-chip">👥 {tr("外部协作", "External Collab")}</span>
+              <span className="tag-chip collab-chip"><Icon name="users" size={13} /> {tr("外部协作", "External Collab")}</span>
               <span className="tag-chip">{engineLabel}</span>
               <span className={`state-badge state-${displayState}`}>{statusText}</span>
               {hostLabel && (
@@ -448,7 +449,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
               />
             </label>
             <button type="button" className="btn btn-sm btn-icon" onClick={handleBack} aria-label={tr("关闭", "Close")}>
-              ✕
+              <Icon name="close" size={15} />
             </button>
           </div>
         </div>
@@ -463,7 +464,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
               borderBottom: "1px solid var(--border)",
             }}
           >
-            {closedMsg ? `👤 ${closedMsg}` : `⚠ ${errMsg || data?.last_error}`}
+            {closedMsg ? <><Icon name="user" size={14} /> {closedMsg}</> : <><Icon name="alert" size={14} /> {errMsg || data?.last_error}</>}
           </div>
         )}
 
@@ -510,7 +511,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
                 className="btn btn-primary"
                 disabled={sending || isRunning || Boolean(closedMsg) || !promptText.trim()}
               >
-                {sending ? tr("发送中…", "Sending…") : tr("⚡ 发送", "⚡ Send")}
+                {sending ? tr("发送中…", "Sending…") : <><Icon name="send" size={14} /> {tr("发送", "Send")}</>}
               </button>
             </div>
           </form>
@@ -555,7 +556,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
                 {title}
               </strong>
               <span className="pill-badge" style={{ borderColor: "var(--amber-border)", color: "var(--amber)" }}>
-                👥 {tr("协作 Session", "Collab Session")}
+                <Icon name="users" size={14} /> {tr("协作 Session", "Collab Session")}
               </span>
               <span className="pill-badge">{engineLabel}</span>
             </div>
@@ -584,7 +585,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
             className="btn btn-xs btn-ghost"
             onClick={() => setLang(lang === "en" ? "zh" : "en")}
           >
-            🌐 {lang === "en" ? "中文" : "EN"}
+            <Icon name="network" size={14} /> {lang === "en" ? "中文" : "EN"}
           </button>
         </div>
       </div>
@@ -599,7 +600,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
             borderBottom: "1px solid var(--border)",
           }}
         >
-          {closedMsg ? `👤 ${closedMsg}` : `⚠ ${errMsg || data?.last_error}`}
+          {closedMsg ? <><Icon name="user" size={14} /> {closedMsg}</> : <><Icon name="alert" size={14} /> {errMsg || data?.last_error}</>}
         </div>
       )}
 

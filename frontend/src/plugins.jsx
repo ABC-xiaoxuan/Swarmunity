@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { EMOJI_TO_ICON, Icon } from "./components/Icons";
 import { api, appUrl } from "./api";
 import { CUSTOM_UI_SDK, isCustomUiSafeMode } from "./customUi";
 
@@ -275,7 +276,7 @@ export function resolvePluginToolbarItems(loadedPlugins, sharedProps) {
           key: `${meta.id}:${item.id || i}`,
           pluginId: meta.id,
           pluginName: meta.name || meta.id,
-          icon: item.icon || "🧩",
+          icon: item.icon || "plug",
           label: item.label || meta.name || meta.id,
           title: item.title || item.label || meta.name || meta.id,
           badge: item.badge ?? null,
@@ -312,6 +313,15 @@ export function PluginToolbarSlot({ items = [], compact = false }) {
 
   if (!items || items.length === 0) return null;
 
+  const renderPluginIcon = (rawIcon, size = 14) => {
+    if (React.isValidElement(rawIcon)) return rawIcon;
+    const s = String(rawIcon || "").trim();
+    const mapped = EMOJI_TO_ICON[s] || EMOJI_TO_ICON[s.replace(/\uFE0F$/, "")];
+    if (mapped) return <Icon name={mapped} size={size} />;
+    if (/^[a-z][a-z0-9-]*$/.test(s)) return <Icon name={s} size={size} />;
+    return <Icon name="plug" size={size} />;
+  };
+
   if (items.length === 1) {
     const it = items[0];
     return (
@@ -321,8 +331,8 @@ export function PluginToolbarSlot({ items = [], compact = false }) {
         onClick={it.onClick}
         title={it.title}
       >
-        {it.icon}
-        {!compact && ` ${it.label}`}
+        {renderPluginIcon(it.icon, 14)}
+        {!compact && <> {it.label}</>}
         {it.badge ? <span className="a2a-nav-badge">{it.badge}</span> : null}
       </button>
     );
@@ -336,7 +346,7 @@ export function PluginToolbarSlot({ items = [], compact = false }) {
         onClick={() => setOpen((v) => !v)}
         title="已启用的扩展插件"
       >
-        🧩{!compact ? ` 插件` : ""}
+        <Icon name="plug" size={14} />{!compact ? " 插件" : ""}
       </button>
       {open && (
         <div className="plugin-toolbar-menu">
@@ -350,8 +360,8 @@ export function PluginToolbarSlot({ items = [], compact = false }) {
                 it.onClick();
               }}
             >
-              <span>
-                {it.icon} {it.label}
+              <span className="ui-inline">
+                {renderPluginIcon(it.icon, 14)} {it.label}
               </span>
               {it.badge ? <span className="a2a-nav-badge">{it.badge}</span> : null}
             </button>
@@ -362,12 +372,13 @@ export function PluginToolbarSlot({ items = [], compact = false }) {
   );
 }
 
-function PluginOnlyStatusCard({ icon = "🧩", title, detail = "", actionLabel = "", onAction = null }) {
+function PluginOnlyStatusCard({ icon = "plug", title, detail = "", actionLabel = "", onAction = null }) {
+  const iconName = EMOJI_TO_ICON[icon] || EMOJI_TO_ICON[String(icon || "").replace(/\uFE0F$/, "")] || (typeof icon === "string" && /^[a-z-]+$/.test(icon) ? icon : "plug");
   return (
     <main className="plugin-only-shell is-centered">
       <div className="plugin-only-status-card" role="status">
         <div className="plugin-only-status-icon" aria-hidden="true">
-          {icon}
+          <Icon name={iconName} size={32} />
         </div>
         <h2 className="plugin-only-status-title">{title}</h2>
         {detail ? <p className="plugin-only-status-detail">{detail}</p> : null}
@@ -426,7 +437,7 @@ function PluginOnlyOverlayHost({ entry, sharedProps, onError }) {
       <div className="plugin-only-backdrop-hint">
         <div className="plugin-only-status-card is-subtle">
           <div className="plugin-only-status-icon" aria-hidden="true">
-            🧩
+            <Icon name="plug" size={15} />
           </div>
           <h2 className="plugin-only-status-title">{entry.meta.name || entry.meta.id}</h2>
           {entry.meta.description ? (
@@ -442,7 +453,7 @@ function PluginOnlyOverlayHost({ entry, sharedProps, onError }) {
         resetKey={entry.versionKey}
         fallback={
           <PluginOnlyStatusCard
-            icon="⚠️"
+            icon="alert"
             title={`插件「${entry.meta.name || entry.meta.id}」渲染异常`}
             detail="插件界面发生未捕获异常，已由隔离边界保护。"
           />
@@ -471,7 +482,7 @@ export function PluginOnlyView({
   if (safeMode) {
     return (
       <PluginOnlyStatusCard
-        icon="🛡️"
+        icon="shield"
         title="当前处于安全模式 (?safe=1)"
         detail="安全模式下已临时停用前端插件加载，请移除 safe=1 参数后重试。"
       />
@@ -481,7 +492,7 @@ export function PluginOnlyView({
   if (!pluginId) {
     return (
       <PluginOnlyStatusCard
-        icon="⚠️"
+        icon="alert"
         title="无效的插件标识"
         detail={rawId ? `参数 plugin_only="${rawId}" 不符合插件 ID 规范。` : "未指定要打开的插件 ID。"}
       />
@@ -491,7 +502,7 @@ export function PluginOnlyView({
   if (!ready || loading) {
     return (
       <PluginOnlyStatusCard
-        icon="⏳"
+        icon="hourglass"
         title="正在载入插件…"
         detail={`正在准备「${pluginId}」独立视图`}
       />
@@ -502,7 +513,7 @@ export function PluginOnlyView({
   if (!meta) {
     return (
       <PluginOnlyStatusCard
-        icon="📦"
+        icon="package"
         title={`未安装插件「${pluginId}」`}
         detail="请先在 Swarmunity 设置 → 社区插件中导入并启用该插件。"
         actionLabel="重新检查"
@@ -514,7 +525,7 @@ export function PluginOnlyView({
   if (meta.manifest_error) {
     return (
       <PluginOnlyStatusCard
-        icon="⚠️"
+        icon="alert"
         title={`插件「${meta.name || meta.id}」清单异常`}
         detail={meta.manifest_error}
       />
@@ -524,7 +535,7 @@ export function PluginOnlyView({
   if (!meta.enabled) {
     return (
       <PluginOnlyStatusCard
-        icon="⏸️"
+        icon="pause"
         title={`插件「${meta.name || meta.id}」未启用`}
         detail="请在 Swarmunity 设置 → 社区插件中开启该插件后再访问。"
         actionLabel="刷新状态"
@@ -536,7 +547,7 @@ export function PluginOnlyView({
   if (!meta.has_frontend) {
     return (
       <PluginOnlyStatusCard
-        icon="🔌"
+        icon="plug"
         title={`插件「${meta.name || meta.id}」无前端界面`}
         detail="该插件仅提供后端接口或助理技能，不支持独立页面展示。"
       />
@@ -548,7 +559,7 @@ export function PluginOnlyView({
   if (runtimeErr && !entry) {
     return (
       <PluginOnlyStatusCard
-        icon="⚠️"
+        icon="alert"
         title={`插件「${meta.name || meta.id}」加载失败`}
         detail={runtimeErr}
         actionLabel="重试加载"
@@ -560,7 +571,7 @@ export function PluginOnlyView({
   if (!entry || !entry.mod) {
     return (
       <PluginOnlyStatusCard
-        icon="⏳"
+        icon="hourglass"
         title={`正在载入「${meta.name || meta.id}」…`}
       />
     );
@@ -570,7 +581,7 @@ export function PluginOnlyView({
   const pluginProps = { ...sharedProps, sdk: entry.sdk, plugin: entry.meta };
   const errFallback = (
     <PluginOnlyStatusCard
-      icon="⚠️"
+      icon="alert"
       title={`插件「${meta.name || meta.id}」渲染异常`}
       detail={runtimeErr || "插件界面发生未捕获异常，已由隔离边界保护。"}
       actionLabel="重新加载"
@@ -628,7 +639,7 @@ export function PluginOnlyView({
 
   return (
     <PluginOnlyStatusCard
-      icon="🧩"
+      icon="plug"
       title={`插件「${meta.name || meta.id}」暂无独立视图`}
       detail="该插件未导出 StandaloneView、Overlay 或 SettingsPanel 组件。"
     />

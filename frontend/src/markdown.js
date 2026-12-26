@@ -470,8 +470,11 @@ export function renderInlineMd(raw) {
   };
   const pushCitation = (url, labelRaw, purpose) => {
     const idx = linkTokens.length;
-    const icon = purpose === "output" ? "📎" : "📄";
-    linkTokens.push(buildLinkHtml(url, `${icon} ${esc(labelRaw)}`, true, "md-citation-link"));
+    const iconSvg =
+      purpose === "output"
+        ? '<svg class="ui-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.2 11.4 L10.8 18.8 A4.2 4.2 0 0 1 4.9 12.9 L13.4 4.4 A2.8 2.8 0 0 1 17.4 8.4 L9.2 16.6 A1.4 1.4 0 0 1 7.2 14.6 L14.5 7.3"/></svg>'
+        : '<svg class="ui-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.8 H14 L18.5 8.3 V19.2 A1.2 1.2 0 0 1 17.3 20.4 H6.7 A1.2 1.2 0 0 1 5.5 19.2 V5 A1.2 1.2 0 0 1 6.7 3.8 Z" fill="currentColor" fill-opacity="0.08"/><polyline points="13.8,3.8 13.8,8.5 18.5,8.5"/></svg>';
+    linkTokens.push(buildLinkHtml(url, `${iconSvg} ${esc(labelRaw)}`, true, "md-citation-link"));
     return `\u0000LINK${idx}\u0000`;
   };
 

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { Icon } from "./Icons";
 import { getBrandAssets } from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useI18n } from "../i18n";
@@ -77,8 +78,8 @@ export function PersonaModal({
           <div>
             <h3>
               {undercover
-                ? tr("🎙 助理回复风格", "🎙 Assistant Reply Style")
-                : tr(`🎙 ${brand.name}说话风格`, `🎙 ${brand.name} Voice & Style`)}
+                ? <><Icon name="mic" size={15} /> {tr("助理回复风格", "Assistant Reply Style")}</>
+                : <><Icon name="mic" size={15} /> {tr(`${brand.name}说话风格`, `${brand.name} Voice & Style`)}</>}
             </h3>
             <div className="muted-sm" style={{ marginTop: 2 }}>
               v{p.version || 0} · {undercover ? tr("自定义风格", "Custom Style") : p.source_label || tr("默认风格", "Default Style")}
@@ -88,7 +89,7 @@ export function PersonaModal({
             </div>
           </div>
           <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
-            ✕
+            <Icon name="close" size={15} />
           </button>
         </div>
 
@@ -219,7 +220,7 @@ export function PersonaModal({
               {tr("恢复默认", "Reset to Default")}
             </button>
             <button type="button" className="btn btn-primary" disabled={saving} onClick={handleSave}>
-              {saving ? tr("保存中…", "Saving…") : tr("💾 保存并生效", "💾 Save & Apply")}
+              {saving ? tr("保存中…", "Saving…") : <><Icon name="save" size={14} /> {tr("保存并生效", "Save & Apply")}</>}
             </button>
           </div>
         </div>
