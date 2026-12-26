@@ -29,6 +29,7 @@ import time
 import webbrowser
 from collections import OrderedDict
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urljoin, urlparse
@@ -2592,6 +2593,178 @@ _sse_watch_lock = threading.Lock()
 _sse_watch_registry: dict[str, tuple[str, float]] = {}  # client_key -> (work_id, expires_mono)
 _sse_watch_wakers: set[asyncio.Event] = set()
 
+_STEP_TEXT_BURST_DEBOUNCE_SEC = 15.0
+_step_text_lock = threading.Lock()
+_step_text_tracker: dict[str, dict[str, Any]] = {}
+
+
+def _utc_now_iso_ui() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _extract_step_text_sig(sm: dict[str, Any]) -> tuple[str, int, int, str, bool]:
+    """Canonical signature of visible step/progress text inside streaming_message.
+
+    Combines progress_logs + current text so moving narration from text -> progress_logs
+    when a tool starts does NOT falsely look like new text output.
+    """
+    sm_id = str(sm.get("id") or "")
+    progs = sm.get("progress_logs") or []
+    parts: list[str] = []
+    if isinstance(progs, list):
+        for p in progs:
+            s = str(p or "").strip()
+            if s:
+                parts.append(s)
+    text_str = str(sm.get("text") or "").strip()
+    if text_str:
+        parts.append(text_str)
+    has_text = bool(parts)
+    total_len = sum(len(p) for p in parts)
+    tail = parts[-1][-160:] if parts else ""
+    return (sm_id, len(parts), total_len, tail, has_text)
+
+
+def _enrich_step_text_timestamps(
+    data: dict[str, Any],
+    *,
+    now_mono: float | None = None,
+    now_iso: str | None = None,
+) -> dict[str, Any]:
+    """Attach `step_text_updated_at` to each snapshot item.
+
+    For running sessions, this timestamp ONLY advances when visible step/progress
+    text (`streaming_message.text` / `progress_logs`) is actually emitted (or a new
+    turn begins), ignoring pure thinking / tool-call ticks so running cards stay calm.
+    """
+    items = data.get("items")
+    if not isinstance(items, list):
+        return data
+
+    nm = time.monotonic() if now_mono is None else float(now_mono)
+    ni = _utc_now_iso_ui() if now_iso is None else str(now_iso)
+    out_items: list[Any] = []
+    seen_running_ids: set[str] = set()
+
+    with _step_text_lock:
+        for item in items:
+            if not isinstance(item, dict):
+                out_items.append(item)
+                continue
+            wid = str(item.get("work_id") or "")
+            state = str(item.get("state") or "")
+            worker = item.get("worker") if isinstance(item.get("worker"), dict) else None
+            mem = item.get("memory") if isinstance(item.get("memory"), dict) else None
+
+            if not wid or state != "running":
+                if wid:
+                    _step_text_tracker.pop(wid, None)
+                ts = str(
+                    (worker.get("last_active_at") if worker else "")
+                    or item.get("updated_at")
+                    or item.get("created_at")
+                    or (mem.get("created_at") if mem else "")
+                    or ""
+                )
+                new_item = dict(item)
+                new_item["step_text_updated_at"] = ts
+                out_items.append(new_item)
+                continue
+
+            seen_running_ids.add(wid)
+            sm = (
+                worker.get("streaming_message")
+                if worker and isinstance(worker.get("streaming_message"), dict)
+                else None
+            )
+            prev = _step_text_tracker.get(wid)
+
+            if sm is None:
+                if prev is not None:
+                    ts = prev["ts"]
+                else:
+                    ts = str(
+                        (mem.get("updated_at") if mem else "")
+                        or item.get("updated_at")
+                        or item.get("created_at")
+                        or ni
+                    )
+                    _step_text_tracker[wid] = {
+                        "sm_id": "",
+                        "parts": 0,
+                        "total_len": 0,
+                        "tail": "",
+                        "has_text": False,
+                        "ts": ts,
+                        "last_bump_mono": 0.0,
+                    }
+            else:
+                sm_id, parts_cnt, total_len, tail, has_text = _extract_step_text_sig(sm)
+                sm_created = str(sm.get("created_at") or "")
+                mem_updated = str((mem.get("updated_at") if mem else "") or "")
+                if prev is None:
+                    if has_text:
+                        ts = str(
+                            (worker.get("last_active_at") if worker else "")
+                            or item.get("updated_at")
+                            or sm_created
+                            or mem_updated
+                            or ni
+                        )
+                    else:
+                        ts = str(sm_created or mem_updated or item.get("created_at") or ni)
+                    _step_text_tracker[wid] = {
+                        "sm_id": sm_id,
+                        "parts": parts_cnt,
+                        "total_len": total_len,
+                        "tail": tail,
+                        "has_text": has_text,
+                        "ts": ts,
+                        "last_bump_mono": nm if has_text else 0.0,
+                    }
+                elif sm_id and sm_id != prev["sm_id"]:
+                    ts = str(ni if has_text else (sm_created or ni))
+                    _step_text_tracker[wid] = {
+                        "sm_id": sm_id,
+                        "parts": parts_cnt,
+                        "total_len": total_len,
+                        "tail": tail,
+                        "has_text": has_text,
+                        "ts": ts,
+                        "last_bump_mono": nm if has_text else 0.0,
+                    }
+                else:
+                    text_changed = (
+                        parts_cnt != prev["parts"]
+                        or total_len != prev["total_len"]
+                        or tail != prev["tail"]
+                    )
+                    if text_changed and has_text:
+                        new_step_paragraph = parts_cnt > prev["parts"] or not prev["has_text"]
+                        quiet_elapsed = (
+                            nm - float(prev.get("last_bump_mono") or 0.0)
+                        ) >= _STEP_TEXT_BURST_DEBOUNCE_SEC
+                        if new_step_paragraph or quiet_elapsed:
+                            prev["ts"] = ni
+                            prev["last_bump_mono"] = nm
+                        prev["parts"] = parts_cnt
+                        prev["total_len"] = total_len
+                        prev["tail"] = tail
+                        prev["has_text"] = True
+                    ts = prev["ts"]
+
+            new_item = dict(item)
+            new_item["step_text_updated_at"] = ts
+            out_items.append(new_item)
+
+        stale_ids = [wid for wid in _step_text_tracker if wid not in seen_running_ids]
+        for wid in stale_ids:
+            _step_text_tracker.pop(wid, None)
+
+    out = dict(data)
+    out["items"] = out_items
+    return out
+
 
 class SSEWatchReq(BaseModel):
     work_id: str = ""
@@ -2638,6 +2811,7 @@ def _cap_streaming_message_for_sse(sm: dict[str, Any]) -> dict[str, Any]:
 
 def _slim_snapshot_for_sse(data: dict[str, Any], watched_ids: set[str]) -> dict[str, Any]:
     """Strip heavy streaming_message from non-watched cards and cap watched card streaming payload."""
+    data = _enrich_step_text_timestamps(data)
     items = data.get("items")
     if not isinstance(items, list):
         return data
@@ -3484,12 +3658,14 @@ async def ui_get_snapshot(request: Request, slim: bool = False):
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"获取快照失败：{exc}") from exc
 
-    if upstream.status_code == 200 and slim:
+    if upstream.status_code == 200:
         try:
             payload = upstream.json()
             if isinstance(payload, dict):
+                enriched = _enrich_step_text_timestamps(payload)
+                out_payload = _slim_snapshot_payload(enriched) if slim else enriched
                 raw = json.dumps(
-                    _slim_snapshot_payload(payload),
+                    out_payload,
                     ensure_ascii=False,
                     separators=(",", ":"),
                 ).encode("utf-8")

@@ -17,6 +17,8 @@ import {
   isImageFile,
   pickAlternativeEngine,
   readImageFileToPending,
+  sortAttentionItems,
+  sortRunningItems,
   sortStableItems,
 } from "../api";
 import { useI18n, tr as globalTr } from "../i18n";
@@ -178,7 +180,7 @@ function WorkCard({ it, snapshot, isCollab = false, onOpen, onPrefetch, onWake, 
       ) : null}
       <div className="card-footer">
         <span>
-          {fmtRelative(it.updated_at)} · {tr(`${it.message_count} 条消息`, `${it.message_count} msgs`)}
+          {fmtRelative(displayState === "running" && it.step_text_updated_at ? it.step_text_updated_at : it.updated_at)} · {tr(`${it.message_count} 条消息`, `${it.message_count} msgs`)}
         </span>
         <div className="card-quick-actions" onClick={(e) => e.stopPropagation()}>
           {it.source_type === "manual" && (
@@ -522,7 +524,7 @@ export function DesktopApp({
   );
 
   const attnItems = useMemo(
-    () => sortStableItems(visiblePool.filter((i) => i.source_type !== "manual" && !isHibernatedItem(i) && i.needs_attention)),
+    () => sortAttentionItems(visiblePool.filter((i) => i.source_type !== "manual" && !isHibernatedItem(i) && i.needs_attention)),
     [visiblePool]
   );
 
@@ -580,6 +582,8 @@ export function DesktopApp({
       }
       return true;
     });
+    if (activeTab === "attention") return sortAttentionItems(list);
+    if (activeTab === "running") return sortRunningItems(list);
     return sortStableItems(list);
   }, [visiblePool, activeTab, selectedProject, search, collabMap]);
 

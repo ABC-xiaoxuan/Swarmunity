@@ -17,6 +17,8 @@ import {
   isImageFile,
   pickAlternativeEngine,
   readImageFileToPending,
+  sortAttentionItems,
+  sortRunningItems,
   sortStableItems,
 } from "../api";
 import { renderInlineMd, renderMarkdown } from "../markdown";
@@ -378,6 +380,8 @@ export function MobileApp({
       }
       return true;
     });
+    if (filterTab === "attention") return sortAttentionItems(list);
+    if (filterTab === "running") return sortRunningItems(list);
     return sortStableItems(list);
   }, [visiblePool, filterTab, search, collabMap]);
 
@@ -1904,7 +1908,9 @@ export function MobileApp({
                 <div className="m-inbox-body">
                   <div className="m-inbox-top">
                     <span className="m-inbox-title">{it.title}</span>
-                    <span className="m-inbox-time">{fmtRelative(it.updated_at)}</span>
+                    <span className="m-inbox-time">
+                      {fmtRelative(displayState === "running" && it.step_text_updated_at ? it.step_text_updated_at : it.updated_at)}
+                    </span>
                   </div>
                   <div className="m-inbox-meta">
                     <span className={`m-eng-tag ${it.source_type === "codex" ? "codex" : it.source_type === "opencode" ? "opencode" : it.source_type === "kiro" ? "kiro" : "agy"}`}>

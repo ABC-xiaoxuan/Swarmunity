@@ -396,6 +396,34 @@ export function sortStableItems(items) {
   });
 }
 
+export function sortAttentionItems(items) {
+  return [...(items || [])].sort((a, b) => {
+    const ta =
+      Date.parse(a?.worker?.last_active_at || a?.updated_at || a?.created_at || a?.memory?.created_at || "") || 0;
+    const tb =
+      Date.parse(b?.worker?.last_active_at || b?.updated_at || b?.created_at || b?.memory?.created_at || "") || 0;
+    if (ta !== tb) return tb - ta;
+    const ca = Date.parse(a?.created_at || a?.memory?.created_at || "") || 0;
+    const cb = Date.parse(b?.created_at || b?.memory?.created_at || "") || 0;
+    if (ca !== cb) return cb - ca;
+    return String(a?.work_id || "").localeCompare(String(b?.work_id || ""));
+  });
+}
+
+export function sortRunningItems(items) {
+  return [...(items || [])].sort((a, b) => {
+    const ta =
+      Date.parse(a?.step_text_updated_at || a?.memory?.updated_at || a?.created_at || a?.memory?.created_at || "") || 0;
+    const tb =
+      Date.parse(b?.step_text_updated_at || b?.memory?.updated_at || b?.created_at || b?.memory?.created_at || "") || 0;
+    if (ta !== tb) return tb - ta;
+    const ca = Date.parse(a?.created_at || a?.memory?.created_at || "") || 0;
+    const cb = Date.parse(b?.created_at || b?.memory?.created_at || "") || 0;
+    if (ca !== cb) return cb - ca;
+    return String(a?.work_id || "").localeCompare(String(b?.work_id || ""));
+  });
+}
+
 export const HANDOFF_SUGGEST_MIN_MESSAGES = 120;
 
 export function getHandoffSuggestion(it) {

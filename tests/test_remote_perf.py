@@ -22,9 +22,11 @@ from zhongling.swarm import SwarmManager, _WorkerRuntime, _inspect_agy_turn_tran
 from zhongling.ui_server import (
     _cap_streaming_message_for_sse,
     _compute_snapshot_delta,
+    _enrich_step_text_timestamps,
     _get_cached_agy_transcript_msgs,
     _slim_snapshot_for_sse,
     _slim_snapshot_payload,
+    _step_text_tracker,
 )
 
 
@@ -376,3 +378,83 @@ def test_sse_slim_cap_and_incremental_snapshot_delta():
     assert diff3["upsert"][0]["work_id"] == "w-run"
     assert "order" not in diff3
     assert "removed" not in diff3
+
+
+def test_step_text_updated_at_ignores_thinking_and_tools_and_moves_only_on_text():
+    _step_text_tracker.clear()
+    try:
+        base_snap = {
+            "generated_at": "2026-12-26T12:00:00Z",
+            "items": [
+                {
+                    "work_id": "w-silent",
+                    "state": "running",
+                    "created_at": "2026-12-26T10:00:00Z",
+                    "updated_at": "2026-12-26T12:00:05Z",
+                    "memory": {"updated_at": "2026-12-26T11:30:00Z"},
+                    "worker": {
+                        "status": "running",
+                        "last_active_at": "2026-12-26T12:00:05Z",
+                        "streaming_message": {
+                            "id": "m-1",
+                            "created_at": "2026-12-26T11:30:00Z",
+                            "text": "",
+                            "thinking": "thinking step 1...",
+                            "progress_logs": [],
+                            "tools": [{"id": "t1", "title": "run_cmd"}],
+                        },
+                    },
+                }
+            ],
+        }
+
+        # Initial seed with no step text uses sm.created_at, NOT last_active_at
+        out1 = _enrich_step_text_timestamps(base_snap, now_mono=100.0, now_iso="2026-12-26T12:00:05Z")
+        assert out1["items"][0]["step_text_updated_at"] == "2026-12-26T11:30:00Z"
+
+        # More thinking & tool calls -> timestamp stays completely frozen!
+        snap2 = json.loads(json.dumps(base_snap))
+        snap2["items"][0]["updated_at"] = "2026-12-26T12:01:00Z"
+        snap2["items"][0]["worker"]["last_active_at"] = "2026-12-26T12:01:00Z"
+        snap2["items"][0]["worker"]["streaming_message"]["thinking"] += " more thinking..."
+        snap2["items"][0]["worker"]["streaming_message"]["tools"].append({"id": "t2", "title": "grep"})
+        out2 = _enrich_step_text_timestamps(snap2, now_mono=155.0, now_iso="2026-12-26T12:01:00Z")
+        assert out2["items"][0]["step_text_updated_at"] == "2026-12-26T11:30:00Z"
+
+        # Visible step text appears -> bumps immediately!
+        snap3 = json.loads(json.dumps(snap2))
+        snap3["items"][0]["worker"]["streaming_message"]["text"] = "已完成编译"
+        out3 = _enrich_step_text_timestamps(snap3, now_mono=160.0, now_iso="2026-12-26T12:01:05Z")
+        assert out3["items"][0]["step_text_updated_at"] == "2026-12-26T12:01:05Z"
+
+        # Mid-sentence streaming continuation within 15s debounce -> does NOT re-bump
+        snap4 = json.loads(json.dumps(snap3))
+        snap4["items"][0]["worker"]["streaming_message"]["text"] = "已完成编译，接下来开始跑单测。"
+        out4 = _enrich_step_text_timestamps(snap4, now_mono=162.0, now_iso="2026-12-26T12:01:07Z")
+        assert out4["items"][0]["step_text_updated_at"] == "2026-12-26T12:01:05Z"
+
+        # Tool call moves text -> progress_logs (same canonical content) -> ZERO false bump!
+        snap5 = json.loads(json.dumps(snap4))
+        snap5["items"][0]["worker"]["streaming_message"]["progress_logs"] = ["已完成编译，接下来开始跑单测。"]
+        snap5["items"][0]["worker"]["streaming_message"]["text"] = ""
+        snap5["items"][0]["worker"]["streaming_message"]["tools"].append({"id": "t3", "title": "pytest"})
+        out5 = _enrich_step_text_timestamps(snap5, now_mono=190.0, now_iso="2026-12-26T12:01:35Z")
+        assert out5["items"][0]["step_text_updated_at"] == "2026-12-26T12:01:05Z"
+
+        # Next genuine step narration arrives -> bumps immediately!
+        snap6 = json.loads(json.dumps(snap5))
+        snap6["items"][0]["worker"]["streaming_message"]["text"] = "单测全绿，开始收尾。"
+        out6 = _enrich_step_text_timestamps(snap6, now_mono=195.0, now_iso="2026-12-26T12:01:40Z")
+        assert out6["items"][0]["step_text_updated_at"] == "2026-12-26T12:01:40Z"
+
+        # Session completes -> tracker cleans up and falls back to last_active_at
+        snap7 = json.loads(json.dumps(snap6))
+        snap7["items"][0]["state"] = "waiting_input"
+        snap7["items"][0]["worker"]["status"] = "idle"
+        snap7["items"][0]["worker"]["last_active_at"] = "2026-12-26T12:02:00Z"
+        snap7["items"][0]["worker"]["streaming_message"] = None
+        out7 = _enrich_step_text_timestamps(snap7, now_mono=215.0, now_iso="2026-12-26T12:02:00Z")
+        assert out7["items"][0]["step_text_updated_at"] == "2026-12-26T12:02:00Z"
+        assert "w-silent" not in _step_text_tracker
+    finally:
+        _step_text_tracker.clear()
