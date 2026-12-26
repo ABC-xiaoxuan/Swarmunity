@@ -1,7 +1,7 @@
 # Swarmunity
 
 <p align="left">
-  <a href="README.md">English</a> | <strong>简体中文</strong>
+  <a href="README.md">English</a> | <strong>简体中文</strong> &nbsp;·&nbsp; 🌐 官方云端门户：<a href="https://smucloud.com">smucloud.com</a>（<a href="https://smucloud.com/guide">3 分钟接入指南</a> · <a href="https://smucloud.com/pricing">套餐方案</a>）
 </p>
 
 **Local-First 多 Agent 蜂群指挥台 · 多人协作 Session 空间 · 可插拔助理与插件系统**
@@ -61,8 +61,14 @@ python run.py
 浏览器打开 `http://127.0.0.1:3721`。
 
 ### 3. 接入公网中继（可选）
-- **加入已有中继**：打开管理员发来的邀请注册链接（`/login?tab=register&code=...`），自设主机识别码与网页访问密码，将页面生成的 `relay.json` 保存到 Swarmunity 根目录，待管理员审批通过后重启 `run.py` 即可连上。
-- **自建中继**：参考 `relay.example.json` 配置 `relay_server.json`（添加 `"admin_nodes": ["你的节点名"]` 即可开启 `/admin` 审批后台与邀请注册），详见 [deploy/DEPLOY_RELAY.md](deploy/DEPLOY_RELAY.md)。
+本地运行与自建中继**永久免费、功能零阉割**。需要手机远程访问或跨节点协作时，可按需三选一：
+
+- **方式 A — 使用官方托管云端门户（[Swarmunity Cloud · smucloud.com](https://smucloud.com)）*（免买 VPS、免运维）***：
+  - 不想自己折腾服务器、域名和 SSL 证书？前往 **[smucloud.com](https://smucloud.com)** 注册即可快速接入（详见 [下载与 3 分钟接入指南](https://smucloud.com/guide) 与 [套餐定价](https://smucloud.com/pricing)）。
+  - **Swarmunity Plus 公网中转（¥15/月，季卡 ¥42/90 天）**：开通后自动从中继池分配专属高速节点，一键复制 `relay.json`（或直接发给你的 AI 助理自动配置）；通过统一固定工作台入口 **[v.smucloud.com](https://v.smucloud.com)** 支持主站一键免密直达（7 天免登录、支持手机 PWA 添加到主屏幕），后台多中继负载均衡与容灾迁移全程无感，代码、密钥与聊天记录 100% 留在本机。
+  - **云主机全天候虚拟助理（独立可选档位，¥99/月起）**：提供 24×7 在线的独立云端 Swarmunity 实例（标准版 2C4G / 进阶版 4C8G），电脑关机时助理依然在线巡检、后台盯盘与收发跨节点站内信，同样从 `v.smucloud.com` 一键进入，完整支持自定义角色包与 `custom_ui`。
+- **方式 B — 加入好友或团队的中继**：打开管理员发来的邀请注册链接（`/login?tab=register&code=...`），自设主机识别码与网页访问密码，将页面生成的 `relay.json` 保存到 Swarmunity 根目录，待管理员审批通过后重启 `run.py` 即可连上。
+- **方式 C — 自行部署开源中继**：参考 `relay.example.json` 配置 `relay_server.json`（添加 `"admin_nodes": ["你的节点名"]` 即可开启 `/admin` 审批后台与邀请注册），详见 [deploy/DEPLOY_RELAY.md](deploy/DEPLOY_RELAY.md)。
 
 ### 4. 一键 OTA 更新（无需 Git）
 完整仓库部署的节点内置 `zhongling/updater.py`：

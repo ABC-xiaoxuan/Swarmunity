@@ -1,7 +1,7 @@
 # Swarmunity
 
 <p align="left">
-  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a> &nbsp;·&nbsp; 🌐 Official Cloud Portal: <a href="https://smucloud.com">smucloud.com</a> (<a href="https://smucloud.com/guide">Quick Guide</a> · <a href="https://smucloud.com/pricing">Pricing</a>)
 </p>
 
 **Local-First Multi-Agent Swarm Cockpit, Collaborative Session Space & Pluggable Companion System**
@@ -61,8 +61,14 @@ python run.py
 Open `http://127.0.0.1:3721`.
 
 ### 3. Connect to a Public Relay (Optional)
-- **Joining an existing Relay**: Open the relay's invite registration link (`/login?tab=register&code=...`), choose your `node_id` and web password, save the generated `relay.json` to your Swarmunity root directory, and restart `run.py` once approved by the relay admin.
-- **Self-hosting a Relay**: Copy `relay.example.json` to `relay.json`, configure `relay_server.json` (add `"admin_nodes": ["your-node-id"]` to enable `/admin` & invite registration), and see [deploy/DEPLOY_RELAY.md](deploy/DEPLOY_RELAY.md).
+Open-source local use and self-hosted relays are **100% free forever**. When you want mobile / remote access, choose whichever option fits best:
+
+- **Option A — Official Managed Cloud ([Swarmunity Cloud](https://smucloud.com)) *(Zero VPS Setup)***:
+  - Don't want to rent a VPS or manage domains/SSL? Sign up at **[smucloud.com](https://smucloud.com)** (see [3-minute guide](https://smucloud.com/guide) & [pricing](https://smucloud.com/pricing)).
+  - **Swarmunity Plus (¥15/mo or ¥42/90 days)**: Automatically allocates a managed high-speed relay node with 1-click `relay.json` copy (or hand it directly to your AI assistant to configure). Access your cockpit anytime via the unified workbench entrance **[v.smucloud.com](https://v.smucloud.com)** with 1-click SSO (7-day login, mobile PWA ready) and transparent failover — your code, API keys, and chat history remain 100% on your own computer.
+  - **24×7 Cloud Virtual Assistant (separate optional tiers, from ¥99/mo)**: Dedicated cloud Swarmunity instances (2C4G / 4C8G) for always-on patrols, background watchers, and A2A mail even when your PC is powered off, accessed from the exact same `v.smucloud.com` entrance with full character pack & `custom_ui` support.
+- **Option B — Join a Team / Friend's Relay**: Open the relay's invite registration link (`/login?tab=register&code=...`), choose your `node_id` and web password, save the generated `relay.json` to your Swarmunity root directory, and restart `run.py` once approved by the relay admin.
+- **Option C — Self-Host Your Own Relay**: Copy `relay.example.json` to `relay.json`, configure `relay_server.json` (add `"admin_nodes": ["your-node-id"]` to enable `/admin` & invite registration), and see [deploy/DEPLOY_RELAY.md](deploy/DEPLOY_RELAY.md).
 
 ### 4. OTA Updates (No Git Required)
 Nodes installed from the full repository include `zhongling/updater.py` and can stay up to date directly from their connected Relay without using `git`:
