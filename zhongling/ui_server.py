@@ -1257,7 +1257,12 @@ async def ui_get_managed_messages(work_id: str, limit: int = 0):
         pass
     if collab_mgr is not None:
         if isinstance(data.get("messages"), list):
-            data["messages"] = collab_mgr.inject_transitions_into_messages(work_id, data["messages"])
+            raw_total = data.get("total_messages")
+            data["messages"] = collab_mgr.inject_transitions_into_messages(
+                work_id,
+                data["messages"],
+                total_messages=int(raw_total) if raw_total is not None else None,
+            )
         data["collab"] = collab_mgr.get_session(work_id)
     return data
 
@@ -1434,7 +1439,12 @@ async def ui_collab_room_state(work_id: str, limit: int = 80):
     except Exception:
         pass
     msgs = mdata.get("messages") if isinstance(mdata.get("messages"), list) else []
-    msgs = collab_mgr.inject_transitions_into_messages(work_id, msgs)
+    raw_total = mdata.get("total_messages")
+    msgs = collab_mgr.inject_transitions_into_messages(
+        work_id,
+        msgs,
+        total_messages=int(raw_total) if raw_total is not None else None,
+    )
 
     worker = item.get("worker") or {}
     rec = collab_mgr.get_session(work_id)

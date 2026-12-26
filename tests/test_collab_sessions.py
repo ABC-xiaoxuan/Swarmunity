@@ -85,6 +85,42 @@ def test_collab_mode_transitions_prefix_and_timeline(tmp_path: Path):
     assert spliced2[-1]["title"] == MODE_TO_SOLO_TITLE
 
 
+def test_paginated_slice_does_not_teleport_old_mode_switches_and_preserves_collab_speaker(tmp_path: Path):
+    """Regression test: when `/messages?limit=16` returns only the tail of a 40-message session,
+    older mode_switch records (whose anchor messages scrolled off the top) must NOT teleport into
+    the middle or bottom of the visible slice, while still carrying forward `in_collab` state."""
+    mgr = CollabManager(state_file=tmp_path / "collab_paginated.json", relay_cfg_path=tmp_path / "no_relay.json")
+    wid = "sess-paginated-1"
+
+    # Historical transitions at msg #6 (->collab), #22 (->solo), #22 (->collab), #38 (->solo)
+    mgr.set_mode(wid, mode="collab", after_msg_id="m6", after_msg_count=6, sync_relay=False)
+    mgr.set_mode(wid, mode="solo", after_msg_id="m22", after_msg_count=22, sync_relay=False)
+    mgr.set_mode(wid, mode="collab", after_msg_id="m22", after_msg_count=22, sync_relay=False)
+    mgr.set_mode(wid, mode="solo", after_msg_id="m38", after_msg_count=38, sync_relay=False)
+
+    # Simulate paginated tail slice (last 16 of 40 messages: m25..m40)
+    tail_msgs = []
+    for i in range(25, 41):
+        role = "user" if i % 2 == 1 else "assistant"
+        text = f"swfly：消息 {i}" if (role == "user" and i <= 37) else f"消息 {i}"
+        tail_msgs.append({"id": f"m{i}", "role": role, "text": text})
+
+    spliced = mgr.inject_transitions_into_messages(wid, tail_msgs, total_messages=40)
+    switches = [m for m in spliced if m.get("role") == "mode_switch"]
+    # ONLY the transition anchored on m38 belongs inside m25..m40!
+    assert len(switches) == 1
+    assert switches[0]["to_mode"] == "solo"
+    # Must NOT appear at the very bottom after m40!
+    assert spliced[-1]["id"] == "m40"
+    # Pre-window state was collab -> m25 speaker prefix must be cleanly extracted!
+    assert spliced[0]["id"] == "m25"
+    assert spliced[0]["speaker"] == "swfly"
+    assert spliced[0]["text"] == "消息 25"
+    # After m38 -> solo -> m39 stays normal user message without speaker extraction
+    m39 = next(m for m in spliced if m.get("id") == "m39")
+    assert "speaker" not in m39
+
+
 def test_relay_collab_room_lifecycle_and_access_control(tmp_path: Path, monkeypatch):
     cfg = tmp_path / "relay_server.json"
     cfg.write_text(

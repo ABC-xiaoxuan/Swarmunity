@@ -512,8 +512,20 @@ class CollabManager:
             if changed:
                 self._save_locked()
 
-    def inject_transitions_into_messages(self, work_id: str, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Splice mode-switch divider records into the message timeline and clean LLM preambles from user bubbles."""
+    def inject_transitions_into_messages(
+        self,
+        work_id: str,
+        messages: list[dict[str, Any]],
+        *,
+        total_messages: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Splice mode-switch divider records into the message timeline and clean LLM preambles from user bubbles.
+
+        When `messages` is a paginated tail slice (`limit < total_messages`), transitions that happened
+        before the slice window are NOT teleported into or appended to the tail — instead they only
+        determine the initial `in_collab` state at the start of the visible window so speaker headers
+        stay accurate.
+        """
         wid = str(work_id or "").strip()
         with self._lock:
             rec = self._sessions.get(wid)
@@ -531,34 +543,54 @@ class CollabManager:
         if not transitions:
             return cleaned
 
-        # Place each transition immediately after its anchor message id, or fallback by count / tail
+        n = len(cleaned)
+        offset = max(0, int(total_messages) - n) if (total_messages is not None and int(total_messages) > n) else 0
+        first_msg_ts = str(cleaned[0].get("created_at") or "") if (n > 0 and isinstance(cleaned[0], dict)) else ""
+
+        # Place each transition immediately after its anchor message id, or fallback by global count / tail
         by_anchor_id: dict[str, list[dict[str, Any]]] = {}
-        unanchored: list[dict[str, Any]] = []
+        unanchored: list[tuple[int, dict[str, Any]]] = []
         known_ids = {str(m.get("id") or "") for m in cleaned if isinstance(m, dict) and m.get("id")}
+        initial_in_collab = False
 
         for tr in transitions:
             aid = str(tr.get("after_msg_id") or "")
+            to_mode = str(tr.get("to_mode") or "solo")
+            tr_ts = str(tr.get("ts") or "")
             card = {
                 "id": str(tr.get("id") or ""),
                 "role": "mode_switch",
-                "to_mode": str(tr.get("to_mode") or "solo"),
+                "to_mode": to_mode,
                 "title": str(tr.get("title") or ""),
                 "detail": str(tr.get("detail") or ""),
                 "text": f"{tr.get('title') or ''} — {tr.get('detail') or ''}".strip(" —"),
-                "ts": str(tr.get("ts") or ""),
+                "ts": tr_ts,
             }
             if aid and aid in known_ids:
                 by_anchor_id.setdefault(aid, []).append(card)
-            else:
-                unanchored.append((int(tr.get("after_msg_count") or 0), card))
+                continue
+
+            cnt = int(tr.get("after_msg_count") or 0)
+            # If this is a paginated tail slice and the transition occurred strictly before the window,
+            # carry forward its mode into `initial_in_collab` and do NOT render it inside/after this slice.
+            if offset > 0 and cnt < offset:
+                initial_in_collab = to_mode == "collab"
+                continue
+            # Extra safeguard when `total_messages` wasn't passed: if an unanchored transition's timestamp
+            # is strictly older than the first visible message, treat it as pre-window too.
+            if offset == 0 and total_messages is None and first_msg_ts and tr_ts and tr_ts < first_msg_ts and cnt > 0:
+                initial_in_collab = to_mode == "collab"
+                continue
+
+            rel_idx = cnt - offset
+            unanchored.append((rel_idx, card))
 
         out: list[dict[str, Any]] = []
         unanchored_by_idx: dict[int, list[dict[str, Any]]] = {}
         tail_cards: list[dict[str, Any]] = []
-        n = len(cleaned)
-        for cnt, card in unanchored:
-            if 0 <= cnt <= n:
-                unanchored_by_idx.setdefault(cnt, []).append(card)
+        for rel_idx, card in unanchored:
+            if 0 <= rel_idx <= n:
+                unanchored_by_idx.setdefault(rel_idx, []).append(card)
             else:
                 tail_cards.append(card)
 
@@ -577,7 +609,7 @@ class CollabManager:
             out.extend(tail_cards)
 
         # Extract `speaker` header field ONLY for user messages sent while in `collab` mode
-        in_collab = False
+        in_collab = initial_in_collab
         final_out: list[dict[str, Any]] = []
         for item in out:
             if not isinstance(item, dict):
