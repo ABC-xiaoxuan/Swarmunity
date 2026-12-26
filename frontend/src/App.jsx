@@ -3,31 +3,40 @@ import {
   api,
   apiConditional,
   appUrl,
+  clearCachedSnapshot,
   engineDisplayName,
   getBrandAssets,
   getBrowserNotificationPermission,
   getHandoffSuggestion,
+  loadCachedBrand,
+  loadCachedSnapshot,
   notifyDesktop,
   playBellChime,
   requestBrowserNotificationPermission,
+  saveCachedBrand,
+  saveCachedSnapshot,
   setActiveBrandConfig,
   uploadSessionFile,
 } from "./api";
-import { A2AMailModal } from "./components/A2AMailModal";
 import { DesktopApp } from "./components/DesktopApp";
 import { MobileApp } from "./components/MobileApp";
 import { CollabModal, HandoffModal, ManualTaskModal, NewSessionModal, SettingsModal } from "./components/Modals";
-import { PersonaModal } from "./components/PersonaModal";
 import { ResultViewerModal } from "./components/ResultViewerModal";
-import { StyleMirrorModal } from "./components/StyleMirrorModal";
 import { UsageModal } from "./components/UsageModal";
-import { VoiceCallOverlay } from "./components/VoiceCallOverlay";
 import { CUSTOM_UI_SDK, CustomUiErrorBanner, CustomUiErrorBoundary, useCustomUi } from "./customUi";
 import { useI18n } from "./i18n";
 import { PluginErrorBoundary, resolvePluginToolbarItems, usePlugins } from "./plugins";
 import { useIsMobile } from "./hooks/useMediaQuery";
 
 const CollabRoomView = React.lazy(() => import("./components/CollabRoomView"));
+const A2AMailModal = React.lazy(() => import("./components/A2AMailModal").then((m) => ({ default: m.A2AMailModal })));
+const PersonaModal = React.lazy(() => import("./components/PersonaModal").then((m) => ({ default: m.PersonaModal })));
+const StyleMirrorModal = React.lazy(() =>
+  import("./components/StyleMirrorModal").then((m) => ({ default: m.StyleMirrorModal }))
+);
+const VoiceCallOverlay = React.lazy(() =>
+  import("./components/VoiceCallOverlay").then((m) => ({ default: m.VoiceCallOverlay }))
+);
 
 export default function App() {
   const { lang, setLang, tr } = useI18n();
@@ -46,11 +55,13 @@ export default function App() {
   } = usePlugins();
   const [customUiRenderErr, setCustomUiRenderErr] = useState("");
   const [customUiErrDismissed, setCustomUiErrDismissed] = useState(false);
-  const [snapshot, setSnapshot] = useState(null);
+  const [snapshot, setSnapshot] = useState(() => loadCachedSnapshot());
   const [connected, setConnected] = useState(false);
   const [remoteMode, setRemoteMode] = useState(false);
   const [healthInfo, setHealthInfo] = useState(null);
-  const [syncText, setSyncText] = useState(() => tr("连接中…", "Connecting…"));
+  const [syncText, setSyncText] = useState(() =>
+    snapshot ? tr("同步最新状态…", "Syncing latest…") : tr("连接中…", "Connecting…")
+  );
 
   const [theme, setTheme] = useState("dark");
   const [undercover, setUndercover] = useState(() => {
@@ -118,7 +129,11 @@ export default function App() {
   const [usageLoading, setUsageLoading] = useState(false);
   const [drainState, setDrainState] = useState(null);
   const [watchers, setWatchers] = useState([]);
-  const [brandConfig, setBrandConfig] = useState(null);
+  const [brandConfig, setBrandConfig] = useState(() => {
+    const cached = loadCachedBrand();
+    if (cached) setActiveBrandConfig(cached);
+    return cached;
+  });
   const [assistantEngineCfg, setAssistantEngineCfg] = useState({
     engine: "auto",
     effective_engine: "agy",
@@ -139,7 +154,10 @@ export default function App() {
   const wasScanningRef = useRef(false);
   const prevPendingRadarRef = useRef(0);
 
-  const seenAlertIdsRef = useRef(new Set());
+  const seenAlertIdsRef = useRef(
+    new Set((snapshot?.recent_alerts || []).map((a) => a?.id).filter(Boolean))
+  );
+  const lastSnapCacheTsRef = useRef(0);
   const soundEnabledRef = useRef(true);
   const browserNotifEnabledRef = useRef(browserNotifEnabled);
   const undercoverRef = useRef(undercover);
@@ -150,7 +168,7 @@ export default function App() {
   const lastFetchedCountRef = useRef(-1);
   const lastSnapCountRef = useRef(-1);
   const hadStreamingRef = useRef(false);
-  const latestSnapRef = useRef(null);
+  const latestSnapRef = useRef(snapshot);
   const a2aEtagRef = useRef("");
   const radarEtagRef = useRef("");
   const predEtagRef = useRef("");
@@ -331,6 +349,11 @@ export default function App() {
       if (!snap) return;
       latestSnapRef.current = snap;
       setSnapshot(snap);
+      const nowMs = Date.now();
+      if (isInitial || nowMs - lastSnapCacheTsRef.current >= 4000) {
+        lastSnapCacheTsRef.current = nowMs;
+        saveCachedSnapshot(snap);
+      }
 
       const parts = [];
       if (snap.acp_alive) parts.push(`agy(${snap.acp_pid})`);
@@ -453,77 +476,37 @@ export default function App() {
     let cancelled = false;
 
     async function boot() {
-      try {
-        const h = await api("/api/health");
-        if (cancelled) return;
-        setHealthInfo(h);
-        if (h?.remote_mode) {
-          setRemoteMode(true);
-          if (h.node_online === false) setSyncText(`🌐 家里主机（${h.node_id || ""}）离线，等待重连…`);
-        }
-      } catch (_) {}
-
-      try {
-        const prefs = await api("/api/preferences");
-        if (cancelled) return;
-        if (typeof prefs.sound_enabled === "boolean") setSoundEnabled(prefs.sound_enabled);
-        if (prefs.theme) {
-          setTheme(prefs.theme);
-          document.documentElement.setAttribute("data-theme", prefs.theme);
-          try { localStorage.setItem("zl_theme", prefs.theme); } catch (_) {}
-        }
-        if (typeof prefs.agentic_model === "string") setAgenticModel(prefs.agentic_model);
-      } catch (_) {}
-
-      try {
-        const rd = await api("/api/radar");
-        if (!cancelled) {
-          setRadar(rd);
-          prevPendingRadarRef.current = rd?.counts?.pending || 0;
-        }
-      } catch (_) {}
-
-      try {
-        const cm = await api("/api/collab/sessions");
-        if (!cancelled) {
-          if (cm?.sessions && typeof cm.sessions === "object") setCollabMap(cm.sessions);
-          if (Array.isArray(cm?.joined)) setJoinedCollabRooms(cm.joined);
-        }
-      } catch (_) {}
-
-      api("/api/chatgroup", { method: "POST", body: JSON.stringify({ op: "list" }) })
-        .then((cg) => {
-          if (!cancelled && cg) {
-            if (Array.isArray(cg.rooms)) setChatgroupRooms(cg.rooms);
-            setChatgroupLocalOnly(Boolean(cg.local_only));
+      // Priority 0 (t=0): Fetch slim snapshot IMMEDIATELY in parallel with tiny health & preferences
+      // so remote first-paint completes in 1 single RTT instead of a 6-stage serial waterfall!
+      const snapPromise = api("/api/snapshot?slim=1");
+      const healthPromise = api("/api/health")
+        .then((h) => {
+          if (cancelled || !h) return;
+          setHealthInfo(h);
+          if (h?.remote_mode) {
+            setRemoteMode(true);
+            if (h.node_online === false) setSyncText(`🌐 家里主机（${h.node_id || ""}）离线，等待重连…`);
           }
         })
         .catch(() => {});
-
-      try {
-        const ps = await api("/api/style/predictions");
-        if (!cancelled && ps) setPredictionsState(ps);
-      } catch (_) {}
-
-      // Lazy non-blocking initial usage & drain state fetch
-      api("/api/usage")
-        .then((u) => {
-          if (!cancelled && u) setUsageData(u);
-        })
-        .catch(() => {});
-      api("/api/daemon/drain")
-        .then((dr) => {
-          if (!cancelled && dr) {
-            setDrainState(dr);
-            prevDrainActiveRef.current = Boolean(dr.armed || dr.phase === "restarting");
+      const prefsPromise = api("/api/preferences")
+        .then((prefs) => {
+          if (cancelled || !prefs) return;
+          if (typeof prefs.sound_enabled === "boolean") setSoundEnabled(prefs.sound_enabled);
+          if (prefs.theme) {
+            setTheme(prefs.theme);
+            document.documentElement.setAttribute("data-theme", prefs.theme);
+            try { localStorage.setItem("zl_theme", prefs.theme); } catch (_) {}
           }
+          if (typeof prefs.agentic_model === "string") setAgenticModel(prefs.agentic_model);
         })
         .catch(() => {});
 
       try {
-        const snap = await api("/api/snapshot");
+        const snap = await snapPromise;
         if (cancelled) return;
         applySnapshot(snap, true);
+        setConnected(true);
         const reopen = sessionStorage.getItem("zl_reopen_work");
         if (reopen) {
           sessionStorage.removeItem("zl_reopen_work");
@@ -537,6 +520,52 @@ export default function App() {
       }
 
       if (cancelled) return;
+
+      // Priority 1 (non-blocking parallel): Secondary metadata & predictions after cards are painted
+      api("/api/radar")
+        .then((rd) => {
+          if (!cancelled && rd) {
+            setRadar(rd);
+            prevPendingRadarRef.current = rd?.counts?.pending || 0;
+          }
+        })
+        .catch(() => {});
+      api("/api/collab/sessions")
+        .then((cm) => {
+          if (!cancelled && cm) {
+            if (cm?.sessions && typeof cm.sessions === "object") setCollabMap(cm.sessions);
+            if (Array.isArray(cm?.joined)) setJoinedCollabRooms(cm.joined);
+          }
+        })
+        .catch(() => {});
+      api("/api/chatgroup", { method: "POST", body: JSON.stringify({ op: "list" }) })
+        .then((cg) => {
+          if (!cancelled && cg) {
+            if (Array.isArray(cg.rooms)) setChatgroupRooms(cg.rooms);
+            setChatgroupLocalOnly(Boolean(cg.local_only));
+          }
+        })
+        .catch(() => {});
+      api("/api/style/predictions")
+        .then((ps) => {
+          if (!cancelled && ps) setPredictionsState(ps);
+        })
+        .catch(() => {});
+      api("/api/usage")
+        .then((u) => {
+          if (!cancelled && u) setUsageData(u);
+        })
+        .catch(() => {});
+      api("/api/daemon/drain")
+        .then((dr) => {
+          if (!cancelled && dr) {
+            setDrainState(dr);
+            prevDrainActiveRef.current = Boolean(dr.armed || dr.phase === "restarting");
+          }
+        })
+        .catch(() => {});
+      void healthPromise;
+      void prefsPromise;
       es = new EventSource(appUrl("/api/events"));
       let pendingSnap = null;
       let snapTimer = null;
@@ -848,17 +877,18 @@ export default function App() {
   }, []);
 
   const refreshBrandAndEngine = useCallback(async () => {
-    try {
-      const b = await api("/api/brand");
-      if (b && typeof b === "object") {
-        setActiveBrandConfig(b);
-        setBrandConfig(b);
-      }
-    } catch (_) {}
-    try {
-      const ec = await api("/api/chat/config");
-      if (ec && typeof ec === "object") setAssistantEngineCfg(ec);
-    } catch (_) {}
+    await Promise.allSettled([
+      api("/api/brand").then((b) => {
+        if (b && typeof b === "object") {
+          setActiveBrandConfig(b);
+          setBrandConfig(b);
+          saveCachedBrand(b);
+        }
+      }),
+      api("/api/chat/config").then((ec) => {
+        if (ec && typeof ec === "object") setAssistantEngineCfg(ec);
+      }),
+    ]);
   }, []);
 
   const formatAssistantEngineLabel = useCallback((eng) => {
@@ -1896,6 +1926,7 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    clearCachedSnapshot();
     try {
       await fetch(appUrl("/api/auth/logout"), { method: "POST" });
     } catch (_) {}
@@ -2611,6 +2642,7 @@ export default function App() {
           if (res?.brand) {
             setActiveBrandConfig(res.brand);
             setBrandConfig(res.brand);
+            saveCachedBrand(res.brand);
           }
           if (res?.persona) {
             setPersonaData(res.persona);
@@ -2621,100 +2653,120 @@ export default function App() {
         }}
       />
 
-      <StyleMirrorModal
-        open={styleOpen}
-        onClose={() => setStyleOpen(false)}
-        styleData={styleData}
-        models={snapshot?.available_models || []}
-        onTriggerLearn={handleTriggerStyleLearn}
-        onTriggerRollup={handleTriggerStyleRollup}
-        onSaveConfig={handleSaveStyleConfig}
-        onSaveSummary={handleSaveStyleSummary}
-        onAddRule={handleAddStyleRule}
-        onUpdateRule={handleUpdateStyleRule}
-        onRestoreRule={handleRestoreStyleRule}
-        onDeleteRule={handleDeleteStyleRule}
-        onDeleteExemplar={handleDeleteStyleExemplar}
-      />
+      {styleOpen && (
+        <React.Suspense fallback={null}>
+          <StyleMirrorModal
+            open={styleOpen}
+            onClose={() => setStyleOpen(false)}
+            styleData={styleData}
+            models={snapshot?.available_models || []}
+            onTriggerLearn={handleTriggerStyleLearn}
+            onTriggerRollup={handleTriggerStyleRollup}
+            onSaveConfig={handleSaveStyleConfig}
+            onSaveSummary={handleSaveStyleSummary}
+            onAddRule={handleAddStyleRule}
+            onUpdateRule={handleUpdateStyleRule}
+            onRestoreRule={handleRestoreStyleRule}
+            onDeleteRule={handleDeleteStyleRule}
+            onDeleteExemplar={handleDeleteStyleExemplar}
+          />
+        </React.Suspense>
+      )}
 
-      <PersonaModal
-        open={personaOpen}
-        personaData={personaData}
-        onClose={() => setPersonaOpen(false)}
-        onSavePersona={handleSavePersona}
-        onResetPersona={handleResetPersona}
-        undercover={undercover}
-      />
+      {personaOpen && (
+        <React.Suspense fallback={null}>
+          <PersonaModal
+            open={personaOpen}
+            personaData={personaData}
+            onClose={() => setPersonaOpen(false)}
+            onSavePersona={handleSavePersona}
+            onResetPersona={handleResetPersona}
+            undercover={undercover}
+          />
+        </React.Suspense>
+      )}
 
-      <A2AMailModal
-        open={a2aOpen}
-        onClose={() => {
-          setA2AOpen(false);
-          setA2AInitialThreadId("");
-        }}
-        initialThreadId={a2aInitialThreadId}
-        a2aState={a2aState}
-        onRefreshA2A={refreshA2A}
-        browserNotifPerm={browserNotifPerm}
-        browserNotifEnabled={browserNotifEnabled}
-        onRequestBrowserNotif={handleToggleBrowserNotif}
-        undercover={undercover}
-        brandConfig={brandConfig}
-        onHandoffToAssistant={(chatSnap) => {
-          if (chatSnap) applyChatState(chatSnap);
-          setA2AOpen(false);
-          if (isMobile) {
-            setJumpAssistantSeq((s) => s + 1);
-          } else {
-            openChat();
-          }
-        }}
-        toast={toast}
-      />
-
-      <UsageModal
-        open={usageOpen}
-        usage={usageData}
-        loading={usageLoading}
-        snapshot={snapshot}
-        onClose={() => setUsageOpen(false)}
-        onRefresh={handleRefreshUsage}
-      />
-
-      <ResultViewerModal
-        viewer={resultViewer}
-        remoteMode={remoteMode}
-        onClose={() => setResultViewer({ open: false, path: "", comparePath: "", extraPaths: [] })}
-        onCopyText={handleCopyText}
-        onLocalSystemOpen={openLocalSystem}
-      />
-
-      <VoiceCallOverlay
-        open={voiceCallOpen}
-        onClose={() => setVoiceCallOpen(false)}
-        undercover={undercover}
-        availableModels={snapshot?.available_models || []}
-        onApplyChatState={applyChatState}
-        onRefreshAfterCall={() => {
-          let polls = 0;
-          const tick = async () => {
-            polls += 1;
-            try {
-              const d = await api("/api/chat");
-              applyChatState(d);
-              refreshWatchers();
-              api("/api/snapshot").then((s) => applySnapshot(s, false)).catch(() => {});
-              if (d?.voice_summarizing && polls < 60) {
-                setTimeout(tick, 2000);
+      {a2aOpen && (
+        <React.Suspense fallback={null}>
+          <A2AMailModal
+            open={a2aOpen}
+            onClose={() => {
+              setA2AOpen(false);
+              setA2AInitialThreadId("");
+            }}
+            initialThreadId={a2aInitialThreadId}
+            a2aState={a2aState}
+            onRefreshA2A={refreshA2A}
+            browserNotifPerm={browserNotifPerm}
+            browserNotifEnabled={browserNotifEnabled}
+            onRequestBrowserNotif={handleToggleBrowserNotif}
+            undercover={undercover}
+            brandConfig={brandConfig}
+            onHandoffToAssistant={(chatSnap) => {
+              if (chatSnap) applyChatState(chatSnap);
+              setA2AOpen(false);
+              if (isMobile) {
+                setJumpAssistantSeq((s) => s + 1);
+              } else {
+                openChat();
               }
-            } catch (_) {
-              if (polls < 10) setTimeout(tick, 2500);
-            }
-          };
-          setTimeout(tick, 1200);
-        }}
-        toast={toast}
-      />
+            }}
+            toast={toast}
+          />
+        </React.Suspense>
+      )}
+
+      {usageOpen && (
+        <UsageModal
+          open={usageOpen}
+          usage={usageData}
+          loading={usageLoading}
+          snapshot={snapshot}
+          onClose={() => setUsageOpen(false)}
+          onRefresh={handleRefreshUsage}
+        />
+      )}
+
+      {resultViewer?.open && (
+        <ResultViewerModal
+          viewer={resultViewer}
+          remoteMode={remoteMode}
+          onClose={() => setResultViewer({ open: false, path: "", comparePath: "", extraPaths: [] })}
+          onCopyText={handleCopyText}
+          onLocalSystemOpen={openLocalSystem}
+        />
+      )}
+
+      {voiceCallOpen && (
+        <React.Suspense fallback={null}>
+          <VoiceCallOverlay
+            open={voiceCallOpen}
+            onClose={() => setVoiceCallOpen(false)}
+            undercover={undercover}
+            availableModels={snapshot?.available_models || []}
+            onApplyChatState={applyChatState}
+            onRefreshAfterCall={() => {
+              let polls = 0;
+              const tick = async () => {
+                polls += 1;
+                try {
+                  const d = await api("/api/chat");
+                  applyChatState(d);
+                  refreshWatchers();
+                  api("/api/snapshot").then((s) => applySnapshot(s, false)).catch(() => {});
+                  if (d?.voice_summarizing && polls < 60) {
+                    setTimeout(tick, 2000);
+                  }
+                } catch (_) {
+                  if (polls < 10) setTimeout(tick, 2500);
+                }
+              };
+              setTimeout(tick, 1200);
+            }}
+            toast={toast}
+          />
+        </React.Suspense>
+      )}
 
       <div className="toast-stack">
         {toasts.map((t) => (

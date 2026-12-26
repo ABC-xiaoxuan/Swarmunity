@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import gzip
 import json
 import os
 import socket
@@ -25,6 +26,7 @@ import websockets
 
 from . import __version__
 from .config import BASE_DIR, DEFAULT_HOST, DEFAULT_PORT
+from .http_compress import is_compressible_content_type
 
 
 def normalize_relay_ws_url(raw_url: str) -> str:
@@ -142,6 +144,9 @@ async def run_bridge_forever(
                         await asyncio.sleep(10.0)
                         continue
 
+                    relay_caps = ack.get("capabilities")
+                    relay_supports_gz = isinstance(relay_caps, list) and "http_resp_gz" in relay_caps
+
                     backoff = 1.0
                     print(
                         f"  ✓ [Bridge] 已连上公网中转 (node_id={node_id}, host={hostname}) -> 本地 {local_base}",
@@ -171,7 +176,8 @@ async def run_bridge_forever(
                         method = str(msg.get("method") or "GET").upper()
                         path = str(msg.get("path") or "/")
                         query = str(msg.get("query") or "")
-                        headers = msg.get("headers") or {}
+                        headers = dict(msg.get("headers") or {})
+                        headers.setdefault("accept-encoding", "identity")
                         raw_b64 = msg.get("body_b64") or ""
                         body = base64.b64decode(raw_b64) if raw_b64 else b""
 
@@ -198,15 +204,28 @@ async def run_bridge_forever(
                                     resp_headers[hname] = hval
                             if method == "HEAD" and resp.headers.get("content-length"):
                                 resp_headers["content-length"] = resp.headers["content-length"]
-                            await _send_json(
-                                {
-                                    "type": "http_resp",
-                                    "id": req_id,
-                                    "status": resp.status_code,
-                                    "headers": resp_headers,
-                                    "body_b64": base64.b64encode(resp.content).decode("ascii") if (resp.content and method != "HEAD") else "",
-                                }
-                            )
+                            payload_bytes = resp.content if (resp.content and method != "HEAD") else b""
+                            body_gz = False
+                            if (
+                                relay_supports_gz
+                                and 2048 <= len(payload_bytes) <= 8 * 1024 * 1024
+                                and not resp.headers.get("content-encoding")
+                                and is_compressible_content_type(resp.headers.get("content-type"))
+                            ):
+                                gz_bytes = gzip.compress(payload_bytes, compresslevel=5)
+                                if len(gz_bytes) < len(payload_bytes):
+                                    payload_bytes = gz_bytes
+                                    body_gz = True
+                            out_msg: dict[str, Any] = {
+                                "type": "http_resp",
+                                "id": req_id,
+                                "status": resp.status_code,
+                                "headers": resp_headers,
+                                "body_b64": base64.b64encode(payload_bytes).decode("ascii") if payload_bytes else "",
+                            }
+                            if body_gz:
+                                out_msg["body_gz"] = True
+                            await _send_json(out_msg)
                         except Exception as exc:
                             err_body = json.dumps(
                                 {"detail": f"本机 Swarmunity UI ({local_base}) 不可达：{exc}"},

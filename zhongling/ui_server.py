@@ -49,6 +49,7 @@ from .character_pack import export_character_pack, import_character_pack
 from .config import BASE_DIR, DAEMON_URL, DATA_DIR, DEFAULT_AGENTIC_MODEL, DEFAULT_HOST, DEFAULT_PORT, WEB_DIR
 from .drain import DaemonDrainManager
 from .handoff import HandoffManager
+from .http_compress import SafeGZipMiddleware
 from .media_viewer import (
     RangeNotSatisfiableError,
     compute_diff_stats,
@@ -843,6 +844,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Swarmunity Web UI", version=__version__, lifespan=lifespan)
+app.add_middleware(SafeGZipMiddleware, min_size=1024, compresslevel=5)
 
 
 @app.middleware("http")
@@ -1104,7 +1106,7 @@ async def _resolve_voice_model(explicit: str | None) -> str:
 async def ui_safe_reload():
     """Validate UI Python syntax first, then ask run.py supervisor to cleanly respawn UI (Daemon untouched)."""
     pkg_dir = BASE_DIR / "zhongling"
-    for fname in ("config.py", "models.py", "agentic.py", "assistant_codex.py", "assistant_session.py", "brand.py", "voice.py", "watchers.py", "media_viewer.py", "style_memory.py", "persona.py", "usage_monitor.py", "drain.py", "ui_server.py"):
+    for fname in ("config.py", "models.py", "http_compress.py", "agentic.py", "assistant_codex.py", "assistant_session.py", "brand.py", "voice.py", "watchers.py", "media_viewer.py", "style_memory.py", "persona.py", "usage_monitor.py", "drain.py", "ui_server.py"):
         fpath = pkg_dir / fname
         if not fpath.exists():
             continue
@@ -3024,6 +3026,69 @@ async def proxy_local_port(request: Request, port: int, subpath: str = ""):
     if request.method == "HEAD" and "content-length" in up_headers:
         resp_headers["content-length"] = up_headers["content-length"]
     return Response(content=b"" if request.method == "HEAD" else raw_content, status_code=status_code, headers=resp_headers)
+
+
+def _slim_snapshot_payload(data: dict[str, Any]) -> dict[str, Any]:
+    """Strip heavy live streaming_message blobs for fast initial work-card boot paint."""
+    items = data.get("items")
+    if not isinstance(items, list):
+        return data
+    slim_items = []
+    for item in items:
+        if not isinstance(item, dict):
+            slim_items.append(item)
+            continue
+        worker = item.get("worker")
+        if isinstance(worker, dict) and worker.get("streaming_message") is not None:
+            new_worker = dict(worker)
+            new_worker["streaming_message"] = None
+            new_item = dict(item)
+            new_item["worker"] = new_worker
+            slim_items.append(new_item)
+        else:
+            slim_items.append(item)
+    out = dict(data)
+    out["items"] = slim_items
+    out["slim"] = True
+    return out
+
+
+@app.get("/api/snapshot")
+async def ui_get_snapshot(request: Request, slim: bool = False):
+    assert http_client is not None
+    try:
+        upstream = await http_client.get(f"{_get_daemon_url()}/api/snapshot")
+    except httpx.ConnectError:
+        raise HTTPException(
+            status_code=503,
+            detail=f"底层 Swarm Daemon ({_get_daemon_url()}) 未启动或正在重连",
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"获取快照失败：{exc}") from exc
+
+    if upstream.status_code == 200 and slim:
+        try:
+            payload = upstream.json()
+            if isinstance(payload, dict):
+                raw = json.dumps(
+                    _slim_snapshot_payload(payload),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                return Response(
+                    content=raw,
+                    status_code=200,
+                    media_type="application/json",
+                    headers={"Cache-Control": "no-store"},
+                )
+        except Exception:
+            pass
+
+    resp_headers: dict[str, str] = {"Cache-Control": "no-store"}
+    ct = upstream.headers.get("content-type")
+    if ct:
+        resp_headers["content-type"] = ct
+    return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)
 
 
 # --- Transparent Proxy for all remaining /api/* and /daemon/* routes ---

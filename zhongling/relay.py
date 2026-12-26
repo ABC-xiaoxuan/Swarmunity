@@ -15,6 +15,7 @@ import argparse
 import asyncio
 import base64
 from collections import OrderedDict
+import gzip
 import hashlib
 import hmac
 import json
@@ -39,6 +40,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from pydantic import BaseModel, Field
 
 from . import __version__
+from .http_compress import SafeGZipMiddleware
 from .a2a_proto import (
     ATTACHMENT_TTL_SEC,
     MAX_ATTACHMENT_BYTES,
@@ -165,6 +167,9 @@ class _RelayState:
         # Per-node bounded LRU cache for content-hashed Vite bundles (`dist/*`) fetched over tunnels
         self.dist_cache: OrderedDict[tuple[str, str], tuple[str, bytes]] = OrderedDict()
         self.dist_cache_max_entries: int = 64
+        # Short-TTL SWR cache for each node's `index.html` to eliminate a full WSS RTT on page open
+        self.index_cache: dict[str, tuple[str, bytes, float]] = {}
+        self.index_refreshing: set[str] = set()
         # SAP/1 A2A post-office state (routing policy + persistent offline mailbox)
         self.a2a_policy: str = "open"
         self.a2a_allowlist: set[tuple[str, str]] = set()
@@ -202,9 +207,19 @@ class _RelayState:
         while len(self.dist_cache) > self.dist_cache_max_entries:
             self.dist_cache.popitem(last=False)
 
+    def get_cached_index(self, node_id: str) -> tuple[str, bytes, float] | None:
+        return self.index_cache.get(node_id)
+
+    def put_cached_index(self, node_id: str, content_type: str, data: bytes) -> None:
+        if not data or len(data) > 512 * 1024:
+            return
+        self.index_cache[node_id] = (content_type, data, time.monotonic())
+
     def clear_node_dist_cache(self, node_id: str) -> None:
         for k in [k for k in self.dist_cache if k[0] == node_id]:
             self.dist_cache.pop(k, None)
+        self.index_cache.pop(node_id, None)
+        self.index_refreshing.discard(node_id)
 
     def _load_config(self) -> None:
         self.nodes.clear()
@@ -1471,6 +1486,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Swarmunity 公网中转服务 (Swarmunity Relay)", version=__version__, lifespan=lifespan)
+app.add_middleware(SafeGZipMiddleware, min_size=1024, compresslevel=5)
 
 
 def _get_client_ip(headers: Any, client: Any) -> str:
@@ -3027,6 +3043,22 @@ def _resolve_local_web_file(subpath: str) -> Path | None:
         return None
 
 
+async def _refresh_node_index_bg(node_id: str) -> None:
+    if node_id in relay_state.index_refreshing:
+        return
+    relay_state.index_refreshing.add(node_id)
+    try:
+        if node_id in relay_state.tunnels:
+            status, rheaders, body = await _forward_http_via_tunnel(node_id, "GET", "/", timeout=15.0)
+            if status == 200 and body:
+                ctype = rheaders.get("content-type") or "text/html; charset=utf-8"
+                relay_state.put_cached_index(node_id, ctype, body)
+    except Exception:
+        pass
+    finally:
+        relay_state.index_refreshing.discard(node_id)
+
+
 @app.get("/")
 async def index(request: Request):
     nid = _get_authed_node(request)
@@ -3034,11 +3066,35 @@ async def index(request: Request):
         return RedirectResponse(url=f"{_url_prefix(request)}/login", status_code=302)
     # Serve the logged-in node's own web/index.html over the tunnel so each node's
     # frontend and backend are ALWAYS 100% version-matched (no cross-node drift!).
+    # Use a short-TTL SWR cache (fresh 10s, SWR up to 120s, cleared on bridge reconnect)
+    # to eliminate a full blocking WSS round-trip on every remote page open.
     if nid in relay_state.tunnels:
+        bypass_cache = request.query_params.get("safe") == "1" or request.query_params.get("fresh") == "1"
+        if not bypass_cache:
+            cached_idx = relay_state.get_cached_index(nid)
+            if cached_idx is not None:
+                c_ctype, c_body, fetched_at = cached_idx
+                age = time.monotonic() - fetched_at
+                if age < 120.0:
+                    if age >= 10.0:
+                        asyncio.create_task(_refresh_node_index_bg(nid))
+                    return Response(
+                        content=c_body,
+                        status_code=200,
+                        media_type=c_ctype,
+                        headers={
+                            "Cache-Control": "no-store, no-cache, must-revalidate",
+                            "Pragma": "no-cache",
+                            "X-Zhongling-Frontend-Source": f"node-cache:{nid}",
+                        },
+                    )
         try:
-            status, rheaders, body = await _forward_http_via_tunnel(nid, "GET", "/", timeout=15.0)
+            q = request.url.query or ""
+            status, rheaders, body = await _forward_http_via_tunnel(nid, "GET", "/", query=q, timeout=15.0)
             if status == 200 and body:
                 ctype = rheaders.get("content-type") or "text/html; charset=utf-8"
+                if not bypass_cache:
+                    relay_state.put_cached_index(nid, ctype, body)
                 return Response(
                     content=body,
                     status_code=200,
@@ -3166,7 +3222,14 @@ async def tunnel_websocket(ws: WebSocket):
         relay_state.tunnels[node_id] = tunnel
         relay_state.clear_node_dist_cache(node_id)
         relay_state.mesh.notify_dirty()
-        await tunnel.send_json({"type": "auth_ok", "node_id": node_id, "server_version": __version__})
+        await tunnel.send_json(
+            {
+                "type": "auth_ok",
+                "node_id": node_id,
+                "server_version": __version__,
+                "capabilities": ["http_resp_gz"],
+            }
+        )
 
         # Flush any queued offline A2A messages immediately upon bridge reconnect
         for pending_env in relay_state.get_a2a_inbox(node_id):
@@ -3289,6 +3352,11 @@ async def _forward_http_via_tunnel(
     resp_headers = resp_msg.get("headers") or {}
     raw_b64 = resp_msg.get("body_b64") or ""
     resp_body = base64.b64decode(raw_b64) if raw_b64 else b""
+    if resp_body and resp_msg.get("body_gz"):
+        try:
+            resp_body = gzip.decompress(resp_body)
+        except Exception:
+            pass
     return status, resp_headers, resp_body
 
 

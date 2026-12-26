@@ -53,6 +53,75 @@ export function appUrl(path) {
   return BASE_PATH + s.replace(/^\/+/, "");
 }
 
+const SNAP_CACHE_KEY = `zl_snap_cache_v1:${BASE_PATH}`;
+const BRAND_CACHE_KEY = `zl_brand_cache_v1:${BASE_PATH}`;
+const SNAP_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+export function loadCachedSnapshot() {
+  try {
+    const raw = localStorage.getItem(SNAP_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const ts = Number(parsed.cached_at || 0);
+    if (!ts || Date.now() - ts > SNAP_CACHE_MAX_AGE_MS) {
+      localStorage.removeItem(SNAP_CACHE_KEY);
+      return null;
+    }
+    const snap = parsed.snapshot;
+    if (!snap || typeof snap !== "object" || !Array.isArray(snap.items)) return null;
+    return snap;
+  } catch (_) {
+    return null;
+  }
+}
+
+export function saveCachedSnapshot(snap) {
+  if (!snap || typeof snap !== "object" || !Array.isArray(snap.items)) return;
+  try {
+    const slimItems = snap.items.map((item) => {
+      if (!item || typeof item !== "object") return item;
+      const w = item.worker;
+      if (w && typeof w === "object" && w.streaming_message) {
+        return { ...item, worker: { ...w, streaming_message: null } };
+      }
+      return item;
+    });
+    const payload = JSON.stringify({
+      cached_at: Date.now(),
+      snapshot: { ...snap, items: slimItems, slim: true },
+    });
+    if (payload.length <= 350000) {
+      localStorage.setItem(SNAP_CACHE_KEY, payload);
+    }
+  } catch (_) {}
+}
+
+export function loadCachedBrand() {
+  try {
+    const raw = localStorage.getItem(BRAND_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+export function saveCachedBrand(cfg) {
+  if (!cfg || typeof cfg !== "object") return;
+  try {
+    localStorage.setItem(BRAND_CACHE_KEY, JSON.stringify(cfg));
+  } catch (_) {}
+}
+
+export function clearCachedSnapshot() {
+  try {
+    localStorage.removeItem(SNAP_CACHE_KEY);
+    localStorage.removeItem(BRAND_CACHE_KEY);
+  } catch (_) {}
+}
+
 let _activeBrandConfig = null;
 
 export function setActiveBrandConfig(cfg) {
@@ -99,6 +168,7 @@ export async function api(url, options = {}) {
     ...options,
   });
   if (res.status === 401) {
+    clearCachedSnapshot();
     window.location.href = appUrl("login");
     throw new Error(tr("登录已失效，正在跳转验证页…", "Session expired, redirecting to login…"));
   }
@@ -122,6 +192,7 @@ export async function apiConditional(url, etagRef) {
   }
   const res = await fetch(appUrl(url), { headers, cache: "no-store" });
   if (res.status === 401) {
+    clearCachedSnapshot();
     window.location.href = appUrl("login");
     throw new Error(tr("登录已失效，正在跳转验证页…", "Session expired, redirecting to login…"));
   }
