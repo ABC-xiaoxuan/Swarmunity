@@ -679,7 +679,7 @@ class _RelayState:
             peers.append(
                 {
                     "node_id": other,
-                    "address": format_address(other, self.mesh.relay_id if self.mesh.enabled else self.a2a_relay_host),
+                    "address": format_address(other, self.mesh.display_host(self.a2a_relay_host)),
                     "online": other in self.tunnels,
                 }
             )
@@ -1659,15 +1659,21 @@ async def relay_a2a_send(request: Request):
                 },
                 status_code=403,
             )
-        if claimed_host and relay_state.a2a_relay_host and claimed_host != relay_state.a2a_relay_host:
-            return JSONResponse(
-                {
-                    "ok": False,
-                    "code": "sender_spoofing",
-                    "detail": f"发件人中继域名「{claimed_host}」与当前中继不匹配",
-                },
-                status_code=403,
+        if claimed_host:
+            valid_host = (
+                relay_state.mesh.is_local_host(claimed_host, extra_local_host=relay_state.a2a_relay_host)
+                if (relay_state.mesh.enabled or relay_state.mesh.public_host)
+                else (not relay_state.a2a_relay_host or claimed_host == relay_state.a2a_relay_host)
             )
+            if not valid_host:
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "code": "sender_spoofing",
+                        "detail": f"发件人中继域名「{claimed_host}」与当前中继不匹配",
+                    },
+                    status_code=403,
+                )
 
     raw_to = str(raw_obj.get("to") or "").strip()
     to_node, to_host = parse_address(raw_to)
@@ -1732,7 +1738,8 @@ async def relay_a2a_send(request: Request):
 
         # Stamp canonical verified sender & recipient addresses
         req_host = (
-            (relay_state.mesh.relay_id if relay_state.mesh.enabled else "")
+            relay_state.mesh.public_host
+            or (relay_state.mesh.relay_id if relay_state.mesh.enabled else "")
             or relay_state.a2a_relay_host
             or str(request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
             or str(request.headers.get("host") or "").split(":")[0].strip().lower()
@@ -1793,8 +1800,14 @@ async def relay_a2a_send(request: Request):
 
     # Cross-relay P2P S2S delivery (1-hop direct to target peer relay)
     assert target_peer is not None
-    canonical_to = format_address(to_node, target_peer.relay_id)
-    canonical_from = format_address(sender_node, relay_state.mesh.relay_id)
+    my_s2s_host = relay_state.mesh.effective_host_for_scope(target_peer.trust_scope)
+    target_to_host = (
+        relay_state.mesh.public_host
+        if (target_peer.trust_scope == "cluster" and relay_state.mesh.public_host)
+        else target_peer.relay_id
+    )
+    canonical_to = format_address(to_node, target_to_host)
+    canonical_from = format_address(sender_node, my_s2s_host)
     if not relay_state.check_a2a_federated_allowed(canonical_from, canonical_to, local_party=sender_node):
         return JSONResponse(
             {"ok": False, "code": "policy_denied", "detail": f"中继策略不允许「{sender_node}」跨中继向「{canonical_to}」发送消息"},
@@ -1815,8 +1828,8 @@ async def relay_a2a_send(request: Request):
     stamped["to"] = canonical_to
     meta_in = dict(stamped.get("meta") or {}) if isinstance(stamped.get("meta"), dict) else {}
     via = [str(v).strip().lower() for v in (meta_in.get("via") or []) if str(v).strip()]
-    if relay_state.mesh.relay_id not in via:
-        via.append(relay_state.mesh.relay_id)
+    if my_s2s_host not in via:
+        via.append(my_s2s_host)
     meta_in["via"] = via
     stamped["meta"] = meta_in
 
@@ -1932,8 +1945,14 @@ async def relay_a2a_attachment_upload(request: Request):
             raise HTTPException(status_code=403, detail=f"中继策略不允许「{sender_node}」向「{to_node}」发送附件")
     else:
         assert target_peer is not None
-        canonical_from = format_address(sender_node, relay_state.mesh.relay_id)
-        canonical_to = format_address(to_node, target_peer.relay_id)
+        my_s2s_host = relay_state.mesh.effective_host_for_scope(target_peer.trust_scope)
+        target_to_host = (
+            relay_state.mesh.public_host
+            if (target_peer.trust_scope == "cluster" and relay_state.mesh.public_host)
+            else target_peer.relay_id
+        )
+        canonical_from = format_address(sender_node, my_s2s_host)
+        canonical_to = format_address(to_node, target_to_host)
         if not relay_state.check_a2a_federated_allowed(canonical_from, canonical_to, local_party=sender_node):
             raise HTTPException(status_code=403, detail=f"中继策略不允许「{sender_node}」跨中继向「{canonical_to}」发送附件")
 
@@ -2141,7 +2160,7 @@ async def s2s_a2a_deliver(request: Request):
     # Anti-loop guard via `meta.via`
     meta_in = dict(raw_obj.get("meta") or {}) if isinstance(raw_obj.get("meta"), dict) else {}
     via = [str(v).strip().lower() for v in (meta_in.get("via") or []) if str(v).strip()]
-    if relay_state.mesh.relay_id in via:
+    if relay_state.mesh.relay_id in via or (relay_state.mesh.public_host and relay_state.mesh.public_host in via):
         return JSONResponse(
             {"ok": False, "code": "routing_loop", "detail": "检测到跨中继投递环路，已拦截"},
             status_code=400,
@@ -2155,8 +2174,13 @@ async def s2s_a2a_deliver(request: Request):
         via.append(sender_relay_id)
     meta_in["via"] = via
 
-    canonical_from = format_address(from_node, sender_relay_id)
-    canonical_to = format_address(to_node, relay_state.mesh.relay_id)
+    effective_from_host = (
+        relay_state.mesh.public_host
+        if (_trust_scope == "cluster" and relay_state.mesh.public_host)
+        else sender_relay_id
+    )
+    canonical_from = format_address(from_node, effective_from_host)
+    canonical_to = format_address(to_node, relay_state.mesh.display_host(relay_state.a2a_relay_host))
 
     if not relay_state.check_a2a_federated_allowed(canonical_from, canonical_to, local_party=to_node):
         return JSONResponse(
@@ -2212,13 +2236,18 @@ async def s2s_a2a_deliver(request: Request):
 @app.post("/s2s/a2a/attachments/upload")
 async def s2s_a2a_attachment_upload(request: Request):
     raw_bytes = await request.body()
-    sender_relay_id, _ = await _require_s2s_peer(request, raw_bytes)
+    sender_relay_id, trust_scope = await _require_s2s_peer(request, raw_bytes)
     from_node = str(request.query_params.get("from") or "").strip()
     to_node = str(request.query_params.get("to") or "").strip()
     if not from_node or not to_node or to_node not in relay_state.nodes:
         raise HTTPException(status_code=404, detail=f"目标中继未找到节点「{to_node}」")
-    canonical_from = format_address(from_node, sender_relay_id)
-    canonical_to = format_address(to_node, relay_state.mesh.relay_id)
+    effective_from_host = (
+        relay_state.mesh.public_host
+        if (trust_scope == "cluster" and relay_state.mesh.public_host)
+        else sender_relay_id
+    )
+    canonical_from = format_address(from_node, effective_from_host)
+    canonical_to = format_address(to_node, relay_state.mesh.display_host(relay_state.a2a_relay_host))
     if not relay_state.check_a2a_federated_allowed(canonical_from, canonical_to, local_party=to_node):
         raise HTTPException(status_code=403, detail=f"目标中继策略不允许「{canonical_from}」向「{to_node}」上传附件")
     if not raw_bytes:
@@ -2239,11 +2268,16 @@ async def s2s_a2a_attachment_upload(request: Request):
 
 @app.get("/s2s/a2a/attachments/{att_id}")
 async def s2s_a2a_attachment_download(att_id: str, request: Request):
-    sender_relay_id, _ = await _require_s2s_peer(request, b"")
+    sender_relay_id, trust_scope = await _require_s2s_peer(request, b"")
     requester = str(request.query_params.get("requester") or "").strip()
     if not requester:
         raise HTTPException(status_code=400, detail="缺少 requester 参数")
-    canonical_req = format_address(requester, sender_relay_id)
+    effective_req_host = (
+        relay_state.mesh.public_host
+        if (trust_scope == "cluster" and relay_state.mesh.public_host)
+        else sender_relay_id
+    )
+    canonical_req = format_address(requester, effective_req_host)
     try:
         blob, entry = relay_state.get_a2a_attachment(att_id, canonical_req)
     except PermissionError as exc:

@@ -507,3 +507,194 @@ def test_lan_udp_beacon_authentication():
 
     # Self-beacon ignored
     assert mesh_a.ingest_lan_beacon(mesh_a._build_lan_beacon()) is False
+
+
+def test_public_host_sharded_cluster_and_apex_gateway_federation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Sharded cloud relays (r1, r2) share `public_host: smucloud.com` behind an apex gateway that raw-proxies /s2s/*."""
+    cluster_sec = "smucloud-internal-cluster-secret"
+    fed_sec = "pairwise-smucloud-pupla-secret"
+    transport_ref: list[httpx.AsyncBaseTransport] = []
+
+    st_r1 = _make_relay_state(
+        tmp_path,
+        relay_id="r1",
+        url="http://r1.internal",
+        nodes={"alice": "pw-alice"},
+        mesh_cfg={
+            "public_host": "smucloud.com",
+            "cluster_secret": cluster_sec,
+            "seeds": ["http://r2.internal"],
+            "peers": [{"id": "pupla.fun", "url": "http://pupla.fun", "secret": fed_sec, "scope": "peer"}],
+        },
+        transport_ref=transport_ref,
+    )
+    st_r2 = _make_relay_state(
+        tmp_path,
+        relay_id="r2",
+        url="http://r2.internal",
+        nodes={"bob": "pw-bob"},
+        mesh_cfg={
+            "public_host": "smucloud.com",
+            "cluster_secret": cluster_sec,
+            "peers": [{"id": "pupla.fun", "url": "http://pupla.fun", "secret": fed_sec, "scope": "peer"}],
+        },
+        transport_ref=transport_ref,
+    )
+    st_ext = _make_relay_state(
+        tmp_path,
+        relay_id="pupla.fun",
+        url="http://pupla.fun",
+        nodes={"dai": "pw-dai"},
+        mesh_cfg={
+            "peers": [{"id": "smucloud.com", "url": "https://smucloud.com", "secret": fed_sec, "scope": "peer"}],
+        },
+        transport_ref=transport_ref,
+    )
+
+    class _ApexGatewayTransport(httpx.AsyncBaseTransport):
+        """Simulates top-level gateway at https://smucloud.com doing zero-re-sign raw byte routing."""
+
+        def __init__(self) -> None:
+            self._direct = {
+                "http://r1.internal": st_r1,
+                "http://r2.internal": st_r2,
+                "http://pupla.fun": st_ext,
+            }
+            self._node_to_relay = {"alice": st_r1, "bob": st_r2}
+            self._asgi = httpx.ASGITransport(app=relay_mod.app)
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            netloc = request.url.netloc.decode("ascii") if isinstance(request.url.netloc, bytes) else str(request.url.netloc)
+            base = f"{request.url.scheme}://{netloc}".rstrip("/")
+            target = self._direct.get(base)
+            if target is None and base == "https://smucloud.com":
+                path = request.url.path
+                if path == "/s2s/a2a/deliver":
+                    obj = json.loads(request.content.decode("utf-8"))
+                    to_node = str(obj.get("to") or "").split("@", 1)[0].strip().lower()
+                    target = self._node_to_relay.get(to_node, st_r1)
+                elif path == "/s2s/a2a/attachments/upload":
+                    to_node = str(request.url.params.get("to") or "").split("@", 1)[0].strip().lower()
+                    target = self._node_to_relay.get(to_node, st_r1)
+                elif path.startswith("/s2s/a2a/attachments/"):
+                    # Try shards in order until one doesn't 404 (no HMAC touched!)
+                    for cand in (st_r1, st_r2):
+                        tok = _ACTIVE_STATE.set(cand)
+                        try:
+                            resp = await self._asgi.handle_async_request(request)
+                        finally:
+                            _ACTIVE_STATE.reset(tok)
+                        if resp.status_code != 404:
+                            return resp
+                    return resp
+                else:
+                    target = st_r1
+            if target is None:
+                raise httpx.ConnectError(f"Unknown test host: {base}")
+            tok = _ACTIVE_STATE.set(target)
+            try:
+                return await self._asgi.handle_async_request(request)
+            finally:
+                _ACTIVE_STATE.reset(tok)
+
+    transport = _ApexGatewayTransport()
+    transport_ref.append(transport)
+    monkeypatch.setattr(relay_mod, "relay_state", _ContextRelayStateProxy())
+
+    async def scenario():
+        await st_r1.mesh.sync_once()
+        await st_r2.mesh.sync_once()
+        await st_ext.mesh.sync_once()
+
+        assert st_r1.mesh.get_status()["public_host"] == "smucloud.com"
+
+        async with httpx.AsyncClient(transport=transport) as client:
+            # 1) Peer list hides internal r1/r2 shards behind smucloud.com
+            r_peers = await client.get(
+                "http://r1.internal/relay/a2a/peers",
+                headers={"X-Swarmunity-Node": "alice", "X-Swarmunity-Secret": "pw-alice"},
+            )
+            assert r_peers.status_code == 200
+            addrs = {p["address"] for p in r_peers.json()["peers"]}
+            assert "bob@smucloud.com" in addrs
+            assert "bob@r2" not in addrs
+
+            # 2) Intra-cloud mail across shards using shared apex domain: alice@r1 -> bob@smucloud.com -> reply to alice@smucloud.com
+            r_intra = await client.post(
+                "http://r1.internal/relay/a2a/send",
+                headers={"X-Swarmunity-Node": "alice", "X-Swarmunity-Secret": "pw-alice"},
+                json={"to": "bob@smucloud.com", "kind": "request", "summary": "云内跨分片", "body": "Hi Bob on r2"},
+            )
+            assert r_intra.status_code == 200, r_intra.text
+            assert r_intra.json()["from"] == "alice@smucloud.com"
+            assert r_intra.json()["to"] == "bob@smucloud.com"
+
+            r_reply_intra = await client.post(
+                "http://r2.internal/relay/a2a/send",
+                headers={"X-Swarmunity-Node": "bob", "X-Swarmunity-Secret": "pw-bob"},
+                json={"to": "alice@smucloud.com", "kind": "reply", "summary": "云内回复", "body": "Hi Alice on r1"},
+            )
+            assert r_reply_intra.status_code == 200, r_reply_intra.text
+            assert r_reply_intra.json()["from"] == "bob@smucloud.com"
+            assert r_reply_intra.json()["to"] == "alice@smucloud.com"
+
+            # 3) Cloud shard (r1) -> External (pupla.fun): outbound stamps alice@smucloud.com, zero r1 leak!
+            r_out = await client.post(
+                "http://r1.internal/relay/a2a/send",
+                headers={"X-Swarmunity-Node": "alice", "X-Swarmunity-Secret": "pw-alice"},
+                json={"to": "dai@pupla.fun", "kind": "request", "summary": "外发测试", "body": "Hello Dai!"},
+            )
+            assert r_out.status_code == 200, r_out.text
+            assert r_out.json()["from"] == "alice@smucloud.com"
+            assert r_out.json()["to"] == "dai@pupla.fun"
+
+            r_ext_in = await client.get(
+                "http://pupla.fun/relay/a2a/inbox",
+                headers={"X-Swarmunity-Node": "dai", "X-Swarmunity-Secret": "pw-dai"},
+            )
+            assert r_ext_in.status_code == 200
+            ext_msgs = r_ext_in.json()["messages"]
+            assert len(ext_msgs) == 1
+            assert ext_msgs[0]["from"] == "alice@smucloud.com"
+            assert ext_msgs[0]["meta"]["via"] == ["smucloud.com"]
+
+            # 4) External (pupla.fun) -> bob@smucloud.com (on r2) via apex gateway raw-proxy + attachment!
+            r_up = await client.post(
+                "http://pupla.fun/relay/a2a/attachments/upload?to=bob@smucloud.com&name=spec.txt&mime=text/plain",
+                headers={"X-Swarmunity-Node": "dai", "X-Swarmunity-Secret": "pw-dai"},
+                content=b"hello-bob-attachment",
+            )
+            assert r_up.status_code == 200, r_up.text
+            att_id = r_up.json()["attachment"]["id"]
+
+            r_in = await client.post(
+                "http://pupla.fun/relay/a2a/send",
+                headers={"X-Swarmunity-Node": "dai", "X-Swarmunity-Secret": "pw-dai"},
+                json={
+                    "to": "bob@smucloud.com",
+                    "kind": "request",
+                    "summary": "跨云投递给r2",
+                    "body": "Delivered through apex gateway!",
+                },
+            )
+            assert r_in.status_code == 200, r_in.text
+            assert r_in.json()["from"] == "dai@pupla.fun"
+            assert r_in.json()["to"] == "bob@smucloud.com"
+
+            # Sender (dai on pupla.fun) downloads back attachment through apex gateway -> hits r2 transparently
+            r_dl_sender = await client.get(
+                f"http://pupla.fun/relay/a2a/attachments/{att_id}",
+                headers={"X-Swarmunity-Node": "dai", "X-Swarmunity-Secret": "pw-dai"},
+            )
+            assert r_dl_sender.status_code == 200, r_dl_sender.text
+            assert r_dl_sender.content == b"hello-bob-attachment"
+
+            # Recipient (bob on r2) downloads attachment locally
+            r_dl_bob = await client.get(
+                f"http://r2.internal/relay/a2a/attachments/{att_id}",
+                headers={"X-Swarmunity-Node": "bob", "X-Swarmunity-Secret": "pw-bob"},
+            )
+            assert r_dl_bob.status_code == 200, r_dl_bob.text
+            assert r_dl_bob.content == b"hello-bob-attachment"
+
+    asyncio.run(scenario())

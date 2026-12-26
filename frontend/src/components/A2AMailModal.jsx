@@ -76,6 +76,76 @@ const ACTOR_LABELS = {
 const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 const MAX_ATTACHMENTS_PER_MAIL = 5;
 
+const SECOND_LEVEL_TLDS = new Set([
+  "com.cn",
+  "net.cn",
+  "org.cn",
+  "gov.cn",
+  "edu.cn",
+  "co.uk",
+  "org.uk",
+  "ac.uk",
+  "co.jp",
+  "ne.jp",
+  "or.jp",
+  "com.hk",
+  "com.tw",
+  "com.au",
+  "com.sg",
+]);
+
+function toApexDomain(host) {
+  const clean = String(host || "")
+    .trim()
+    .toLowerCase()
+    .replace(/:\d+$/, "");
+  if (!clean) return "";
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(clean) || clean.includes(":") || !clean.includes(".")) {
+    return clean;
+  }
+  const parts = clean.split(".").filter(Boolean);
+  if (parts.length <= 2) return clean;
+  const last2 = parts.slice(-2).join(".");
+  if (SECOND_LEVEL_TLDS.has(last2) && parts.length >= 3) {
+    return parts.slice(-3).join(".");
+  }
+  return last2;
+}
+
+function formatDisplayAddress(addr) {
+  const s = String(addr || "").trim();
+  if (!s) return "";
+  const at = s.indexOf("@");
+  if (at <= 0) return s;
+  const user = s.slice(0, at).trim();
+  const host = toApexDomain(s.slice(at + 1));
+  return host ? `${user}@${host}` : user;
+}
+
+function getRelayApexDomain(relayUrl) {
+  const raw = String(relayUrl || "").trim();
+  if (!raw) return "";
+  try {
+    return toApexDomain(new URL(raw).hostname);
+  } catch (_) {
+    return toApexDomain(raw);
+  }
+}
+
+function pickContactSendTarget(contact, selfRelayUrl) {
+  const nodeId = String(contact?.node_id || "").trim();
+  const displayAddr = formatDisplayAddress(contact?.address || nodeId);
+  const at = displayAddr.indexOf("@");
+  if (at > 0) {
+    const contactApex = toApexDomain(displayAddr.slice(at + 1));
+    const selfApex = getRelayApexDomain(selfRelayUrl);
+    if (contactApex && selfApex && contactApex !== selfApex) {
+      return displayAddr;
+    }
+  }
+  return nodeId || displayAddr;
+}
+
 function shortPeerName(addr) {
   const s = String(addr || "").trim();
   return s.split("@")[0] || s || trStatic("外部节点", "External Node");
@@ -755,8 +825,8 @@ export function A2AMailModal({
                 <div className="a2a-thread-title">{t.last_preview || tr("（无摘要）", "(No summary)")}</div>
                 <div className="a2a-thread-meta">
                   <span className="a2a-thread-peer-sub">
-                    <span className="a2a-thread-peer-name" title={t.peer_address || t.peer_key}>
-                      {t.peer_alias || t.peer_key}
+                    <span className="a2a-thread-peer-name" title={formatDisplayAddress(t.peer_address || t.peer_key)}>
+                      {t.peer_alias || formatDisplayAddress(t.peer_address || t.peer_key)}
                     </span>
                     <span>{tr(`· ${t.message_count} 条`, `· ${t.message_count}`)}</span>
                   </span>
@@ -834,11 +904,18 @@ export function A2AMailModal({
               </form>
             ) : (
               <>
-                <strong className="a2a-detail-peer" title={activeThread.peer_address || activeThread.peer_key}>
-                  {activeThread.peer_alias ? activeThread.peer_alias : activeThread.peer_address || activeThread.peer_key}
+                <strong
+                  className="a2a-detail-peer"
+                  title={formatDisplayAddress(activeThread.peer_address || activeThread.peer_key)}
+                >
+                  {activeThread.peer_alias
+                    ? activeThread.peer_alias
+                    : formatDisplayAddress(activeThread.peer_address || activeThread.peer_key)}
                 </strong>
                 {activeThread.peer_alias && (
-                  <span className="a2a-sub-hint mono">{peerShort}</span>
+                  <span className="a2a-sub-hint mono">
+                    {formatDisplayAddress(activeThread.peer_address || activeThread.peer_key)}
+                  </span>
                 )}
                 {activeThread.contact && (
                   <button
@@ -1258,18 +1335,20 @@ export function A2AMailModal({
                     <span className="a2a-compose-contacts-label">{tr("从已有联系人选择：", "Pick from contacts:")}</span>
                     <div className="a2a-peer-chips">
                       {selectableContacts.map((c) => {
-                        const targetUser = c.node_id || c.address;
+                        const targetUser = pickContactSendTarget(c, a2aState?.relay_url);
+                        const displayAddr = formatDisplayAddress(c.address || c.node_id);
                         const selected =
-                          newTo.trim().toLowerCase() === String(targetUser || "").toLowerCase();
+                          newTo.trim().toLowerCase() === String(targetUser || "").toLowerCase() ||
+                          newTo.trim().toLowerCase() === String(displayAddr || "").toLowerCase();
                         return (
                           <button
                             key={c.contact_key}
                             type="button"
                             className={`btn btn-xs ${selected ? "btn-primary" : "btn-ghost"}`}
                             onClick={() => setNewTo(targetUser)}
-                            title={targetUser}
+                            title={displayAddr || targetUser}
                           >
-                            {c.alias ? `${c.alias} (${c.node_id})` : c.node_id}
+                            {c.alias ? `${c.alias} (${displayAddr || c.node_id})` : displayAddr || c.node_id}
                           </button>
                         );
                       })}
@@ -1485,7 +1564,8 @@ export function A2AMailModal({
                 <div className="a2a-contacts-directory">
                   {filteredContacts.map((c) => {
                     const ck = c.contact_key;
-                    const displayName = c.alias || c.node_id || c.address;
+                    const displayAddr = formatDisplayAddress(c.address || c.node_id);
+                    const displayName = c.alias || c.node_id || displayAddr;
                     const initial = (displayName || "?").trim().slice(0, 1).toUpperCase();
                     const isExpanded = expandedContactKey === ck;
                     const isConfirmDel = confirmDeleteKey === ck;
@@ -1510,7 +1590,9 @@ export function A2AMailModal({
                           <div className="a2a-contact-main">
                             <div className="a2a-contact-title-line">
                               <span className="a2a-contact-name">{displayName}</span>
-                              {c.alias && <span className="tag-chip mono">{c.node_id}</span>}
+                              {displayAddr && displayAddr !== displayName && (
+                                <span className="tag-chip mono">{displayAddr}</span>
+                              )}
                               <span className={`a2a-mode-pill mode-${c.reply_mode || "manual"}`}>
                                 {tr(modeEntry.zh, modeEntry.en)}
                               </span>
@@ -1556,7 +1638,7 @@ export function A2AMailModal({
                                     type="button"
                                     className="btn btn-xs btn-primary"
                                     onClick={() => {
-                                      setNewTo(c.node_id || c.address);
+                                      setNewTo(pickContactSendTarget(c, a2aState?.relay_url));
                                       setTab("compose");
                                     }}
                                   >
@@ -1720,7 +1802,7 @@ export function A2AMailModal({
                         <div className="a2a-msg-badges">
                           <strong style={{ color: meta.color }}>{meta.label}</strong>
                           <span className="tag-chip">{actorEntry ? tr(actorEntry.zh, actorEntry.en) : item.actor}</span>
-                          <span className="tag-chip mono">{item.peer}</span>
+                          <span className="tag-chip mono">{formatDisplayAddress(item.peer)}</span>
                         </div>
                         <span className="a2a-msg-time">{item.ts ? fmtRelative(item.ts) : ""}</span>
                       </div>

@@ -148,6 +148,7 @@ class RelayMesh:
 
         self.enabled: bool = False
         self.relay_id: str = ""
+        self.public_host: str = ""
         self.advertise_url: str = ""
         self.cluster_secret: str = ""
         self.lan_discovery: bool = False
@@ -184,6 +185,7 @@ class RelayMesh:
         mcfg = raw.get("mesh") if isinstance(raw.get("mesh"), dict) else {}
 
         env_id = os.environ.get("ZHONGLING_MESH_ID", "").strip()
+        env_public_host = os.environ.get("ZHONGLING_MESH_PUBLIC_HOST", "").strip()
         env_url = os.environ.get("ZHONGLING_MESH_URL", "").strip()
         env_secret = os.environ.get("ZHONGLING_MESH_SECRET", "").strip()
         env_seeds = os.environ.get("ZHONGLING_MESH_SEEDS", "").strip()
@@ -208,6 +210,15 @@ class RelayMesh:
             except Exception:
                 raw_id = "relay-local"
         relay_id = sanitize_relay_id(raw_id) or "relay-local"
+
+        a2a_cfg = raw.get("a2a") if isinstance(raw.get("a2a"), dict) else {}
+        raw_public = (
+            env_public_host
+            or str(mcfg.get("public_host") or a2a_cfg.get("public_host") or "").strip()
+        )
+        if "://" in raw_public:
+            raw_public = urlparse(raw_public).hostname or ""
+        public_host = sanitize_relay_id(raw_public)
 
         # Parse seeds
         seeds: list[str] = []
@@ -306,6 +317,7 @@ class RelayMesh:
         with self._lock:
             self.enabled = enabled
             self.relay_id = relay_id
+            self.public_host = public_host
             self.advertise_url = advertise_url
             self.cluster_secret = cluster_secret
             self.lan_discovery = lan_disc and bool(cluster_secret and advertise_url)
@@ -333,12 +345,37 @@ class RelayMesh:
 
     # --- Host & Peer Lookup ---
 
+    def effective_host_for_scope(self, trust_scope: str) -> str:
+        """Return our public top-level domain for external peers, or internal relay_id within the cluster."""
+        with self._lock:
+            if trust_scope == "peer" and self.public_host:
+                return self.public_host
+            return self.relay_id
+
+    def effective_advertise_url_for_scope(self, trust_scope: str) -> str:
+        """Return public URL for external peers when public_host is set, avoiding internal shard URL leaks."""
+        with self._lock:
+            if trust_scope == "peer" and self.public_host:
+                return f"https://{self.public_host}"
+            return self.advertise_url
+
+    def display_host(self, fallback: str = "") -> str:
+        """Return the canonical user-facing relay host (prefers shared public_host over shard relay_id)."""
+        with self._lock:
+            if self.public_host:
+                return self.public_host
+            if self.enabled and self.relay_id:
+                return self.relay_id
+        return str(fallback or "").strip().lower()
+
     def is_local_host(self, host: str, *, extra_local_host: str = "") -> bool:
         h = str(host or "").strip().lower()
         if not h:
             return True
         with self._lock:
             if h == self.relay_id:
+                return True
+            if self.public_host and h == self.public_host:
                 return True
             if extra_local_host and h == extra_local_host.strip().lower():
                 return True
@@ -386,7 +423,8 @@ class RelayMesh:
         # Explicit host provided
         if clean_host:
             if not self.enabled:
-                if extra_local_host and clean_host != extra_local_host.strip().lower():
+                valid_local = {x for x in (extra_local_host.strip().lower(), self.public_host) if x}
+                if valid_local and clean_host not in valid_local:
                     return "cross_relay_disabled", None, []
                 if clean_node in local_nodes:
                     return "local", None, []
@@ -394,6 +432,19 @@ class RelayMesh:
             if self.is_local_host(clean_host, extra_local_host=extra_local_host):
                 if clean_node in local_nodes:
                     return "local", None, []
+                # Shared cluster public_host (e.g. alice@smucloud.com): route to sibling cluster shard!
+                if self.public_host and clean_host == self.public_host:
+                    now = time.time()
+                    cluster_matches: list[PeerRecord] = []
+                    with self._lock:
+                        for p in self._peers.values():
+                            if p.trust_scope == "cluster" and p.is_alive(now, self.peer_ttl_sec) and clean_node in p.nodes:
+                                cluster_matches.append(p)
+                    if len(cluster_matches) == 1:
+                        return "remote", cluster_matches[0], []
+                    if len(cluster_matches) > 1:
+                        candidates = sorted(f"{clean_node}@{p.relay_id}" for p in cluster_matches)
+                        return "ambiguous", None, candidates
                 return "not_found", None, []
             peer = self.get_peer(clean_host)
             if peer is None:
@@ -452,11 +503,12 @@ class RelayMesh:
             for p in sorted(self._peers.values(), key=lambda x: x.relay_id):
                 if not p.is_alive(now, self.peer_ttl_sec):
                     continue
+                addr_host = self.public_host if (p.trust_scope == "cluster" and self.public_host) else p.relay_id
                 for nid in sorted(p.nodes.keys()):
                     out.append(
                         {
                             "node_id": nid,
-                            "address": f"{nid}@{p.relay_id}",
+                            "address": f"{nid}@{addr_host}",
                             "relay_id": p.relay_id,
                             "online": bool(p.nodes.get(nid)),
                             "remote": True,
@@ -498,8 +550,8 @@ class RelayMesh:
 
         if not sender_id or not ts_raw or not nonce or not sig:
             raise PermissionError("缺少中继 S2S 签名请求头")
-        if sender_id == self.relay_id:
-            raise PermissionError("拒绝来自自身 relay_id 的回环请求")
+        if sender_id == self.relay_id or (self.public_host and sender_id == self.public_host):
+            raise PermissionError("拒绝来自自身 relay_id / public_host 的回环请求")
         try:
             ts_int = int(ts_raw)
         except ValueError as exc:
@@ -589,9 +641,15 @@ class RelayMesh:
                                 "ts": int(p.last_seen or now),
                             }
                         )
+            out_id = self.relay_id if include_cluster_peers else (self.public_host or self.relay_id)
+            out_url = (
+                self.advertise_url
+                if include_cluster_peers
+                else (f"https://{self.public_host}" if self.public_host else self.advertise_url)
+            )
             return {
-                "relay_id": self.relay_id,
-                "advertise_url": self.advertise_url,
+                "relay_id": out_id,
+                "advertise_url": out_url,
                 "ts": int(now),
                 "nodes": nodes_list,
                 "collab_rooms": collab_tokens[:500],
@@ -686,8 +744,8 @@ class RelayMesh:
     ) -> httpx.Response:
         with self._lock:
             secret = peer.effective_secret(self.cluster_secret)
-            my_id = self.relay_id
-            my_url = self.advertise_url
+            my_id = self.public_host if (peer.trust_scope == "peer" and self.public_host) else self.relay_id
+            my_url = f"https://{self.public_host}" if (peer.trust_scope == "peer" and self.public_host) else self.advertise_url
         if not secret:
             raise RuntimeError(f"与中继「{peer.relay_id}」之间未配置共享密钥")
 
@@ -712,8 +770,8 @@ class RelayMesh:
         with self._lock:
             secret = peer.effective_secret(self.cluster_secret) if peer else self.cluster_secret
             trust_scope = peer.trust_scope if peer else "cluster"
-            my_id = self.relay_id
-            my_url = self.advertise_url
+            my_id = self.public_host if (trust_scope == "peer" and self.public_host) else self.relay_id
+            my_url = f"https://{self.public_host}" if (trust_scope == "peer" and self.public_host) else self.advertise_url
         if not secret or not target_url or target_url == my_url:
             return
 
@@ -980,6 +1038,7 @@ class RelayMesh:
             return {
                 "enabled": self.enabled,
                 "relay_id": self.relay_id,
+                "public_host": self.public_host,
                 "advertise_url": self.advertise_url,
                 "cluster_mode": bool(self.cluster_secret),
                 "lan_discovery": self.lan_discovery,
