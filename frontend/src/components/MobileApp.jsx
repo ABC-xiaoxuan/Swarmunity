@@ -230,6 +230,25 @@ export function MobileApp({
     pickedPredRef.current = "";
   }, [selectedWorkId]);
 
+  const scrollChatToBottom = useCallback((force = false) => {
+    if (force) chatStickBottomRef.current = true;
+    const snap = () => {
+      const el = chatScrollRef.current;
+      if (el && (force || chatStickBottomRef.current)) {
+        el.scrollTop = el.scrollHeight;
+      }
+    };
+    requestAnimationFrame(() => {
+      snap();
+      requestAnimationFrame(snap);
+    });
+  }, []);
+
+  const submitChatMessage = (txt, atts = []) => {
+    scrollChatToBottom(true);
+    onSendChat(txt, atts);
+  };
+
   useEffect(() => {
     const justEntered = navTab === "assistant" && prevNavTabRef.current !== "assistant";
     prevNavTabRef.current = navTab;
@@ -238,12 +257,19 @@ export function MobileApp({
       chatStickBottomRef.current = true;
     }
     if (justEntered || chatStickBottomRef.current) {
-      requestAnimationFrame(() => {
-        const el = chatScrollRef.current;
-        if (el) el.scrollTop = el.scrollHeight;
-      });
+      scrollChatToBottom(justEntered);
     }
-  }, [navTab, chatMessages, chatStreaming?.content]);
+  }, [
+    navTab,
+    chatMessages,
+    chatStreaming?.content,
+    chatStreaming?.thinking,
+    chatStreaming?.tools?.length,
+    chatBusy,
+    chatStatusDetail,
+    chatQueue.length,
+    scrollChatToBottom,
+  ]);
 
   const toggleShowManual = () => {
     setShowManual((prev) => {
@@ -1423,20 +1449,27 @@ export function MobileApp({
               ))}
             </select>
           )}
-          <button type="button" className="m-chip-btn" onClick={onRunBriefing}>
+          <button
+            type="button"
+            className="m-chip-btn"
+            onClick={() => {
+              scrollChatToBottom(true);
+              onRunBriefing?.();
+            }}
+          >
             ✨ 巡检简报
           </button>
           <button
             type="button"
             className="m-chip-btn"
-            onClick={() => onSendChat("看看我还有哪些未托管的 agy / Codex / OpenCode session")}
+            onClick={() => submitChatMessage("看看我还有哪些未托管的 agy / Codex / OpenCode session")}
           >
             📂 查未托管
           </button>
           <button
             type="button"
             className="m-chip-btn"
-            onClick={() => onSendChat("现在哪些会话在等我回复？给我排个优先级")}
+            onClick={() => submitChatMessage("现在哪些会话在等我回复？给我排个优先级")}
           >
             🔔 谁在等我
           </button>
@@ -1468,7 +1501,7 @@ export function MobileApp({
           style={{ flex: 1 }}
           onScroll={(e) => {
             const el = e.currentTarget;
-            chatStickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+            chatStickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
           }}
           onClick={(e) => {
             const localLink = e.target.closest("a.md-local-link, a[href^='file:']");
@@ -1497,7 +1530,7 @@ export function MobileApp({
             const atts = chatAtts;
             setChatInput("");
             setChatAtts([]);
-            onSendChat(txt, atts);
+            submitChatMessage(txt, atts);
           }}
         >
           {chatQueue.length > 0 && (

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   STATE_LABELS,
   appUrl,
@@ -401,6 +401,25 @@ export function DesktopApp({
     }
   }, [selectedWorkId]);
 
+  const scrollChatToBottom = useCallback((force = false) => {
+    if (force) chatStickBottomRef.current = true;
+    const snap = () => {
+      const el = chatScrollRef.current;
+      if (el && (force || chatStickBottomRef.current)) {
+        el.scrollTop = el.scrollHeight;
+      }
+    };
+    requestAnimationFrame(() => {
+      snap();
+      requestAnimationFrame(snap);
+    });
+  }, []);
+
+  const submitChatMessage = (txt, atts = []) => {
+    scrollChatToBottom(true);
+    onSendChat(txt, atts);
+  };
+
   useEffect(() => {
     if (chatOpen) {
       chatStickBottomRef.current = true;
@@ -409,15 +428,18 @@ export function DesktopApp({
 
   useEffect(() => {
     if (!chatOpen || !chatStickBottomRef.current) return;
-    const el = chatScrollRef.current;
-    if (el) {
-      requestAnimationFrame(() => {
-        if (chatScrollRef.current && chatStickBottomRef.current) {
-          chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
-        }
-      });
-    }
-  }, [chatMessages, chatStreaming?.content, chatOpen]);
+    scrollChatToBottom(false);
+  }, [
+    chatMessages,
+    chatStreaming?.content,
+    chatStreaming?.thinking,
+    chatStreaming?.tools?.length,
+    chatBusy,
+    chatStatusDetail,
+    chatQueue.length,
+    chatOpen,
+    scrollChatToBottom,
+  ]);
 
   const toggleMascot = (val) => {
     setMascotCollapsed(val);
@@ -1982,7 +2004,14 @@ export function DesktopApp({
               <button type="button" className="btn btn-sm btn-ghost" onClick={() => onOpenPersona?.()} title={tr("定义助理回复风格", "Customize assistant persona")}>
                 🎙 {tr("风格", "Tone")}
               </button>
-              <button type="button" className="btn btn-sm btn-accent" onClick={onRunBriefing}>
+              <button
+                type="button"
+                className="btn btn-sm btn-accent"
+                onClick={() => {
+                  scrollChatToBottom(true);
+                  onRunBriefing?.();
+                }}
+              >
                 ✨ {tr("巡检简报", "Briefing")}
               </button>
               <button
@@ -2014,7 +2043,7 @@ export function DesktopApp({
             ref={chatScrollRef}
             onScroll={(e) => {
               const el = e.currentTarget;
-              chatStickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+              chatStickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
             }}
             onClick={(e) => {
               const localLink = e.target.closest("a.md-local-link, a[href^='file:']");
@@ -2047,7 +2076,7 @@ export function DesktopApp({
               const atts = chatAtts;
               setChatInput("");
               setChatAtts([]);
-              onSendChat(txt, atts);
+              submitChatMessage(txt, atts);
             }}
           >
             {chatQueue.length > 0 && (
@@ -2139,7 +2168,7 @@ export function DesktopApp({
                       const atts = chatAtts;
                       setChatInput("");
                       setChatAtts([]);
-                      onSendChat(txt, atts);
+                      submitChatMessage(txt, atts);
                     }
                   }
                 }}
