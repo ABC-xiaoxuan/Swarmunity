@@ -253,6 +253,19 @@ def _default_seed_pages() -> list[tuple[str, dict[str, Any], str]]:
             "（当前暂无记录的约定或等待项。）",
         ),
         (
+            "assistant.md",
+            {
+                "title": "助理自我与相处记忆",
+                "summary": "仅属于本机主仆之间的私有成长记忆：身份节点、相处默契、行为纠偏与外联助理印象（不随角色包导出）",
+                "enabled": True,
+                "scope": "assistant_only",
+                "locked": False,
+                "tags": ["assistant", "self", "rapport"],
+                "updated_at": now,
+            },
+            "（尚未整理：将从主聊天与站内信中沉淀她自己的成长节点、你们之间的相处默契与分寸纠偏。）",
+        ),
+        (
             "profile.md",
             {
                 "title": "个人背景与长期偏好",
@@ -421,12 +434,24 @@ class KnowledgeMemoryManager:
                 base["runs"] = loaded["runs"][-MAX_RUN_HISTORY:]
             self._meta = base
 
-            # Seed initial 4 clean starter pages ONLY when pages/ is completely empty
+            # Seed initial starter pages ONLY when pages/ is completely empty
             if not any(self._pages_dir.rglob("*.md")):
                 for rel, pmeta, body in _default_seed_pages():
                     p = self._pages_dir / rel
                     p.parent.mkdir(parents=True, exist_ok=True)
                     p.write_text(render_frontmatter(pmeta, body), encoding="utf-8")
+                self._meta["assistant_page_seeded"] = True
+            elif not loaded.get("assistant_page_seeded"):
+                # One-time gentle migration for existing memory trees: add assistant.md if absent
+                ap = self._pages_dir / "assistant.md"
+                if not ap.exists():
+                    for rel, pmeta, body in _default_seed_pages():
+                        if rel == "assistant.md":
+                            ap.write_text(render_frontmatter(pmeta, body), encoding="utf-8")
+                            break
+                self._meta["assistant_page_seeded"] = True
+            else:
+                self._meta["assistant_page_seeded"] = True
 
             self._save_meta_locked()
             self._rebuild_index_locked()
@@ -485,7 +510,7 @@ class KnowledgeMemoryManager:
                     entry.pop("body", None)
                 entries.append(entry)
             # Sort core pages first, then alphabetical by branch/path
-            core_order = {"people.md": 0, "projects.md": 1, "commitments.md": 2, "profile.md": 3}
+            core_order = {"people.md": 0, "projects.md": 1, "commitments.md": 2, "assistant.md": 3, "profile.md": 4}
             entries.sort(key=lambda e: (core_order.get(e["path"], 10), e["branch"], e["path"]))
             return entries
 
@@ -1240,11 +1265,13 @@ class KnowledgeMemoryManager:
 不要调用任何外部工具！只输出符合 JSON Schema 的严格 JSON。{lang_hint}
 
 【核心整理原则（最高优先级）】
-1. **重点聚焦两大主线 + 轻量个人背景**：
-   - **人脉与往来 (`people.md` 及按需拆分的 `people/<slug>.md`)**：记录真实出现过的联系人/协作者（谁是谁、地址/助理名、合作主题、沟通风格分寸、最近一次关键往来、谁在等谁）。
-   - **全局事务与项目进度 (`projects.md` 及按需拆分的 `projects/<slug>.md`)**：打通代码项目与非代码事务，记录当前阶段、核心进展、当前卡点与下一步重点。**新事实直接覆盖旧状态，不要堆流水账！**
+1. **职责边界清晰（绝不与「思维镜像」和「静态人设卡」重叠）**：
+   - 「思维镜像 (`style_memory`)」已经专门记录主人在工作卡上的编码/评审使用风格，本档案**不要重复写编码风格规则**，只聚焦**客观进展、人脉关系、约定与相处记忆**。
+   - **人脉与往来 (`people.md` 及按需拆分的 `people/<slug>.md`)**：记录真实出现过的联系人/协作者（谁是谁、地址/助理名、合作主题、沟通分寸、最近一次关键往来、谁在等谁）。
+   - **全局事务与项目进度 (`projects.md` 及按需拆分的 `projects/<slug>.md`)**：打通代码项目与非代码事务，**只记当前阶段、核心进展、当前卡点与下一步重点**。**新进展直接覆盖旧进展，不要堆流水账，也不写编程偏好！**
    - **约定与等待清单 (`commitments.md`)**：记录主人答应别人的事、在等别人回复的事与时间节点；已经办完或作废的条目直接划掉删除。
-   - **个人背景 (`profile.md`)**：只顺手轻记极少数长期稳定的偏好/环境背景，宁缺毋滥。
+   - **助理自我与相处记忆 (`assistant.md`)**：沉淀只属于主人和本机助理之间的私有成长记忆——她的身份里程碑、你们相处磨出来的默契与共同梗、主人对她回复分寸/行为的实时肯定或纠偏（如闲聊不扯任务、不替主人过度加注）、以及她对其他节点助理（如艾迪 Addy、清禾）的交往印象。
+   - **个人背景 (`profile.md`)**：只顺手轻记极少数长期稳定的客观背景（代号、设备环境、少量个人兴趣），宁缺毋滥。
 2. **可扩展的「自动分裂（Split-on-Grow）」**：
    - 如果某个页面标记了 `[NEEDS_SPLIT]`（或联系人/项目细节较多），请把它拆分成「总表页（每人/每项目 1 行概览 + 指向子页路径）」+「独立深页（如 `people/elevenie.md`、`projects/swarmunity.md`）」，单页正文严格控制在 8000 字以内。
    - 如果增量中出现明确独立的新长期领域（如音乐创作、特定论文），也可新建对应页面，但不要为一次性杂事乱建空文件。

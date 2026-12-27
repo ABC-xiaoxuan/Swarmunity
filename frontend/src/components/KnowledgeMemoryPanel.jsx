@@ -751,7 +751,7 @@ export function KnowledgeMemoryPanel({ active }) {
                   >
                     <Icon name="edit" size={12} /> {editing ? tr("预览", "Preview") : tr("编辑", "Edit")}
                   </button>
-                  {!["people.md", "projects.md", "commitments.md", "profile.md"].includes(pageData.path) && (
+                  {!["people.md", "projects.md", "commitments.md", "assistant.md", "profile.md"].includes(pageData.path) && (
                     <button
                       type="button"
                       className="btn btn-xs btn-ghost"

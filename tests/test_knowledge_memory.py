@@ -24,9 +24,9 @@ def test_knowledge_memory_seed_crud_search_archive_and_snapshot_restore(tmp_path
         start_background=False,
     )
     snap0 = mgr.get_snapshot()
-    assert snap0["page_count"] == 4
+    assert snap0["page_count"] == 5
     paths = [p["path"] for p in snap0["pages"]]
-    assert paths == ["people.md", "projects.md", "commitments.md", "profile.md"]
+    assert paths == ["people.md", "projects.md", "commitments.md", "assistant.md", "profile.md"]
     assert len(snap0["index_md"]) <= MAX_INDEX_CHARS
 
     # Create nested split page (Split-on-Grow)
@@ -197,7 +197,17 @@ def test_memory_rest_api_routes(tmp_path: Path, monkeypatch):
     client = TestClient(ui.app)
 
     r0 = client.get("/api/memory")
-    assert r0.status_code == 200 and r0.json()["page_count"] == 4
+    assert r0.status_code == 200 and r0.json()["page_count"] == 5
+
+    # Deleting assistant.md must NOT resurrect it on manager re-init
+    assert mgr.delete_page("assistant.md") is True
+    mgr2 = KnowledgeMemoryManager(
+        memory_dir=tmp_path / "memory",
+        data_dir=tmp_path,
+        daemon_url_fn=lambda: "http://127.0.0.1:1",
+        start_background=False,
+    )
+    assert "assistant.md" not in [p["path"] for p in mgr2.list_pages()]
 
     r_put = client.put(
         "/api/memory/page",
