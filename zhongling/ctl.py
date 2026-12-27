@@ -318,6 +318,76 @@ def _cmd_style(args: argparse.Namespace) -> None:
         print(json.dumps(res, ensure_ascii=False))
 
 
+def _cmd_memory(args: argparse.Namespace) -> None:
+    if args.cmd == "memory":
+        st = _req("GET", "/api/memory")
+        print(
+            json.dumps(
+                {
+                    "version": st.get("version"),
+                    "page_count": st.get("page_count"),
+                    "archived_count": st.get("archived_count"),
+                    "last_hydrated_at": st.get("last_hydrated_at"),
+                    "last_run_summary": st.get("last_run_summary"),
+                    "pages": [
+                        {
+                            "path": p.get("path"),
+                            "title": p.get("title"),
+                            "summary": p.get("summary"),
+                            "enabled": p.get("enabled"),
+                            "scope": p.get("scope"),
+                            "locked": p.get("locked"),
+                        }
+                        for p in (st.get("pages") or [])
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    elif args.cmd == "memory-read":
+        q = urllib.parse.urlencode({"path": args.path})
+        res = _req("GET", f"/api/memory/page?{q}")
+        print(json.dumps(res.get("page") or res, ensure_ascii=False, indent=2))
+    elif args.cmd == "memory-search":
+        q = urllib.parse.urlencode({"q": args.query, "archive": "1" if args.archive else "0", "limit": str(args.limit)})
+        res = _req("GET", f"/api/memory/search?{q}")
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.cmd == "memory-write":
+        payload: dict[str, Any] = {"path": args.path}
+        if args.title is not None:
+            payload["title"] = args.title
+        if args.summary is not None:
+            payload["summary"] = args.summary
+        if args.scope is not None:
+            payload["scope"] = args.scope
+        if args.append is not None:
+            payload["append_text"] = args.append
+        elif args.body is not None:
+            payload["body"] = args.body
+        res = _req("PUT", "/api/memory/page", payload)
+        print(json.dumps({"ok": True, "page": res.get("page")}, ensure_ascii=False, indent=2))
+    elif args.cmd == "memory-archive":
+        res = _req("POST", "/api/memory/page/archive", {"path": args.path, "reason": args.reason or ""})
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.cmd == "memory-hydrate":
+        res = _req("POST", "/api/memory/hydrate", {"force": bool(args.force), "sync": bool(args.sync)})
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.cmd == "memory-event":
+        res = _req(
+            "POST",
+            "/api/memory/events",
+            {
+                "source": args.source,
+                "kind": args.kind,
+                "topic_hint": args.topic or "",
+                "entity": args.entity or "",
+                "text": args.text,
+            },
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
 def _cmd_persona(args: argparse.Namespace) -> None:
     if args.cmd == "persona":
         print(json.dumps(_req("GET", "/api/persona"), ensure_ascii=False, indent=2))
@@ -1275,6 +1345,44 @@ def main() -> None:
     ae.set_defaults(func=_cmd_assistant_engine)
 
     sub.add_parser("style-learn").set_defaults(func=_cmd_style)
+
+    sub.add_parser("memory").set_defaults(func=_cmd_memory)
+    mr = sub.add_parser("memory-read")
+    mr.add_argument("path")
+    mr.set_defaults(func=_cmd_memory)
+
+    ms = sub.add_parser("memory-search")
+    ms.add_argument("query")
+    ms.add_argument("--archive", action="store_true")
+    ms.add_argument("--limit", type=int, default=10)
+    ms.set_defaults(func=_cmd_memory)
+
+    mw = sub.add_parser("memory-write")
+    mw.add_argument("path")
+    mw.add_argument("--title", default=None)
+    mw.add_argument("--summary", default=None)
+    mw.add_argument("--scope", default=None)
+    mw.add_argument("--body", default=None)
+    mw.add_argument("--append", default=None)
+    mw.set_defaults(func=_cmd_memory)
+
+    ma = sub.add_parser("memory-archive")
+    ma.add_argument("path")
+    ma.add_argument("--reason", default="")
+    ma.set_defaults(func=_cmd_memory)
+
+    mh = sub.add_parser("memory-hydrate")
+    mh.add_argument("--force", action="store_true")
+    mh.add_argument("--sync", action="store_true")
+    mh.set_defaults(func=_cmd_memory)
+
+    me = sub.add_parser("memory-event")
+    me.add_argument("--source", required=True)
+    me.add_argument("--text", required=True)
+    me.add_argument("--kind", default="fact")
+    me.add_argument("--topic", default="")
+    me.add_argument("--entity", default="")
+    me.set_defaults(func=_cmd_memory)
 
     sub.add_parser("persona").set_defaults(func=_cmd_persona)
     ps = sub.add_parser("persona-set")

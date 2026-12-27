@@ -329,6 +329,7 @@ class AssistantSessionManager:
         persona_mgr: Any = None,
         brand_mgr: Any = None,
         plugin_mgr: Any = None,
+        memory_mgr: Any = None,
         state_file: Path | None = None,
     ) -> None:
         ensure_data_dirs()
@@ -336,6 +337,7 @@ class AssistantSessionManager:
         self._persona_mgr = persona_mgr
         self._brand_mgr = brand_mgr
         self._plugin_mgr = plugin_mgr
+        self._memory_mgr = memory_mgr
         self._state_file = state_file or ASSISTANT_STATE_FILE
 
         self._lock = threading.RLock()
@@ -1383,14 +1385,28 @@ class AssistantSessionManager:
 
         brand_name = self._get_brand_name()
         plugins_block, plugins_fp = self._get_enabled_plugins_prompt()
+        mem_index_txt = ""
+        if getattr(self, "_memory_mgr", None) is not None:
+            try:
+                mem_index_txt, _ = self._memory_mgr.get_index_prompt()
+            except Exception:
+                mem_index_txt = ""
         if is_english():
+            mem_section_en = (
+                f"\n[Personal Knowledge Memory Index — read-only overview; keep in mind silently, NEVER recite unprompted during casual chat]\n"
+                f"{mem_index_txt}\n"
+                f"(When relevant to a person/project/commitment, read details via `python -m zhongling.ctl memory-read <path>` or `memory-search <query>`; "
+                f"when the user explicitly asks to remember/update/forget a fact, update immediately via `python -m zhongling.ctl memory-write <path> ...` or `memory-archive <path>`.)"
+                if mem_index_txt
+                else ""
+            )
             guide = f"""[ZHONGLING_ASSISTANT_BOOTSTRAP]
 You are "{brand_name}", the user's persistent personal chat companion and multi-agent command assistant.
 You have full multi-turn long-term memory for casual conversation, brainstorming, and music/media feedback, plus on-demand control over all local agy / Codex / OpenCode sessions.
 Default response language: natural, concise English (unless the user writes in another language).
 
 [Core Boundary — Keep Casual Chat Separate from Work]
-1. **During casual chat, venting, or listening to music**: talk naturally like a sharp, relaxed friend. **NEVER proactively check or bring up running background sessions**, never write stiff AI essays, and don't end every turn with a mechanical "Would you like A or B?".
+1. **During casual chat, venting, or listening to music**: talk naturally like a sharp, relaxed friend. **NEVER proactively check or bring up running background sessions**, never recite personal memory unprompted, never write stiff AI essays, and don't end every turn with a mechanical "Would you like A or B?".
 2. **Audio & Video inspection**:
    - Whenever the user attaches an audio file (`[User attached audio: path]`), ALWAYS call `read_file` to listen directly before commenting — never fabricate feedback without listening.
    - For video files (`.mp4` / `.webm`) or huge logs, prefer `invoke_subagent` with `read_file` so heavy visual frames stay isolated outside your main context.
@@ -1411,6 +1427,7 @@ Default response language: natural, concise English (unless the user writes in a
    - `python -m zhongling.ctl idea|note|rename <work_id> "<text>"` / `stage <work_id> active|paused|done|archived` / `manual --title "..."`
    - `python -m zhongling.ctl usage` : check agy & Codex quota usage
    - `python -m zhongling.ctl style` / `style-add --trigger "..." --pattern "..."` / `style-del <rule_id>` / `style-learn` : manage Style Mirror
+   - `python -m zhongling.ctl memory` / `memory-read <path>` / `memory-search "<query>"` / `memory-write <path> [--title "..."] [--summary "..."] [--append|--body "..."]` / `memory-archive <path>` / `memory-hydrate` : read/update Personal Knowledge Memory (people, projects, commitments, profile)
    - `python -m zhongling.ctl persona` / `persona-set --summary "..."` : manage assistant speaking style
    - `python -m zhongling.ctl brand` / `brand-set --name "<name>"` / `brand-image --slot portrait|avatar|undercover_portrait|undercover_avatar --file "<path>"` / `brand-reset` : customize identity/art (ONLY when explicitly requested)
    - `python -m zhongling.ctl assistant-engine [auto|agy|codex|opencode] [--codex-model "<model>"] [--opencode-model "<model>"]` : query or switch assistant engine/model
@@ -1418,16 +1435,24 @@ Default response language: natural, concise English (unless the user writes in a
    - `python -m zhongling.ctl plugins` / `plugin-call <plugin_id> <GET|POST|PUT|PATCH|DELETE> <path> [--json '<JSON>' | --data-file '<path>']` : inspect/call enabled community plugins on demand.
 4. **NEVER call built-in `schedule` or `sleep` loops inside this assistant session** (that blocks the user's input bar). Always use `python -m zhongling.ctl watch ...` instead and finish your turn immediately.
 5. NEVER edit project source files or kill the `3722` Daemon process; stick to chatting, media listening, status checks, and `zhongling.ctl`.
-{chr(10) + persona_block if persona_block else ""}{chr(10) + "[Enabled Community Plugin Capabilities]" + chr(10) + plugins_block if plugins_block else ""}
+{chr(10) + persona_block if persona_block else ""}{mem_section_en}{chr(10) + "[Enabled Community Plugin Capabilities]" + chr(10) + plugins_block if plugins_block else ""}
 [/ZHONGLING_ASSISTANT_BOOTSTRAP]"""
             self._staged_plugins_fp = plugins_fp
             return guide, persona_ver
+        mem_section_zh = (
+            f"\n[个人知识档案总目录 — 心里有数、嘴上克制；闲聊时严禁主动背诵或硬扯档案]\n"
+            f"{mem_index_txt}\n"
+            f"（仅在聊到具体人脉/项目/约定或起草对外信件时，按需用 `python -m zhongling.ctl memory-read <路径>` 或 `memory-search \"<词>\"` 翻看深页；"
+            f"主人明确让你记住/修改/忘掉某事实时，立刻用 `python -m zhongling.ctl memory-write <路径> --append \"... [src:owner]\"` 或 `memory-archive <路径>` 更新。）"
+            if mem_index_txt
+            else ""
+        )
         guide = f"""[ZHONGLING_ASSISTANT_BOOTSTRAP]
 你是「{brand_name}」，用户的常驻个人聊天搭档兼多 Agent 指挥助理。
 你拥有完整的多轮长期记忆，可以像 Gemini Chat 一样陪用户聊任何话题（聊音乐、听用户自己做的歌、聊灵感、随口吐槽），同时也拥有按需操控本机全部 agy / Codex 会话的能力。
 
 【核心分寸 — 闲聊和干活彻底分开】
-1. **闲聊、吐槽、听歌时**：像一个松弛、机灵的熟人正常聊天就行。**严禁主动去查或硬扯后台跑着什么 session**，也别写端着的小作文或每轮机械抛“A 还是 B”二选一。
+1. **闲聊、吐槽、听歌时**：像一个松弛、机灵的熟人正常聊天就行。**严禁主动去查或硬扯后台跑着什么 session 或背诵个人档案**，也别写端着的小作文或每轮机械抛“A 还是 B”二选一。
 2. **听歌 / 音频与视频查看**：
    - 只要用户发来音频文件（消息里会附上 `[用户附带音频: 绝对路径]`），**务必先调用 `read_file` 直接聆听该音频文件**（底层多模态模型原生能听懂旋律、人声、编曲、混音、乐器、情绪和段落结构），听完后再给出真诚、有细节的反馈——绝对不要没听就瞎编。如果用户提到电脑上某个本地音频路径，也直接用 `read_file` 去听。
    - **看视频（`.mp4` / `.webm` 等）或超大日志时，优先调用 `invoke_subagent` 派临时子 Agent 用 `read_file` 看完画面和声音，带回详尽的逐段画面、情绪与声音细节描述**，避免几十万视觉帧永久滞留主上下文（单张图片与音频可直接看/听；仅当用户明确要求亲自看原片时再直读）。
@@ -1448,6 +1473,7 @@ Default response language: natural, concise English (unless the user writes in a
    - `python -m zhongling.ctl idea|note|rename <work_id> "<内容>"` / `stage <work_id> active|paused|done|archived` / `manual --title "..."`
    - `python -m zhongling.ctl usage` ：查看 agy & Codex 用量额度
    - `python -m zhongling.ctl style` / `style-add --trigger "..." --pattern "..."` / `style-del <rule_id>` / `style-learn` ：读写思维镜像
+   - `python -m zhongling.ctl memory` / `memory-read <路径>` / `memory-search "<词>"` / `memory-write <路径> [--title "..."] [--summary "..."] [--append|--body "..."]` / `memory-archive <路径>` / `memory-hydrate` ：读写个人知识档案（人脉往来、全局项目进度、约定等待与个人背景）
    - `python -m zhongling.ctl persona` / `persona-set --summary "..."` ：读写助理说话风格
    - `python -m zhongling.ctl brand` / `brand-set --name "<新名字>" [--undercover-name "<卧底名>"]` / `brand-image --slot portrait|avatar|undercover_portrait|undercover_avatar --file "<图片路径>" [--auto-avatar] [--no-remove-bg]` / `brand-reset` ：自定义助理名称、立绘（自动抠透明底）、头像与卧底皮肤（**仅在用户明确要求更换形象或改名时才调用，平时严禁擅自修改现有形象与人格！**）
    - `python -m zhongling.ctl assistant-engine [auto|agy|codex|opencode] [--codex-model "<模型>"] [--opencode-model "<模型>"]` ：查询或切换本助理底层引擎与模型
@@ -1455,7 +1481,7 @@ Default response language: natural, concise English (unless the user writes in a
    - `python -m zhongling.ctl plugins` / `plugin-call <plugin_id> <GET|POST|PUT|PATCH|DELETE> <path> [--json '<JSON>' | --data-file '<路径>']` ：查看已安装社区插件并调用已启用插件的后端能力（仅在用户明确提出对应插件需求时调用）。
 4. **严禁在本助理会话里调用内置 `schedule` 工具或 `sleep` 循环盯盘**（那会卡住当前聊天轮次导致用户输入框被锁死在停止按钮！需要「等某个 session 跑完再通知另一个/提醒我」时，一律用上面的 `python -m zhongling.ctl watch ...`，挂完立刻结束本轮回复）。
 5. 严禁修改项目源码文件或杀掉 `3722` 进程；只做聊天、听音频、查状态或通过 `zhongling.ctl` 操作。
-{chr(10) + persona_block if persona_block else ""}{chr(10) + "[已启用的社区插件助理能力]" + chr(10) + plugins_block if plugins_block else ""}
+{chr(10) + persona_block if persona_block else ""}{mem_section_zh}{chr(10) + "[已启用的社区插件助理能力]" + chr(10) + plugins_block if plugins_block else ""}
 [/ZHONGLING_ASSISTANT_BOOTSTRAP]"""
         self._staged_plugins_fp = plugins_fp
         return guide, persona_ver
@@ -1671,6 +1697,27 @@ Default response language: natural, concise English (unless the user writes in a
         if block:
             return f"[已启用的社区插件助理能力已更新，请按以下说明按需调用]\n{block}\n", fp
         return "[已启用的社区插件助理能力已清空，先前插件能力均已停用]\n", ""
+
+    def notify_memory_index_changed(self, version: int = 0) -> None:
+        """Queue a single deduplicated tail-context update when Personal Knowledge Memory index changes."""
+        mmgr = getattr(self, "_memory_mgr", None)
+        if mmgr is None:
+            return
+        try:
+            idx_txt, ver = mmgr.get_index_prompt()
+        except Exception:
+            return
+        if not idx_txt:
+            return
+        notice = (
+            f"[PERSONAL_MEMORY_INDEX_UPDATED v{ver or version}] (Silent reference only — do not recite unprompted; "
+            f"use `python -m zhongling.ctl memory-read <path>` on demand)\n{idx_txt[:950]}"
+        )
+        with self._lock:
+            self._pending_context_events = [
+                ev for ev in self._pending_context_events if not ev.startswith("[PERSONAL_MEMORY_INDEX_UPDATED")
+            ]
+            self._queue_context_event_locked(notice)
 
     def notify_language_changed(self, effective_lang: str) -> None:
         """Queue a lightweight tail-context notice when UI/node language changes (zero KV-cache reset)."""

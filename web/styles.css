@@ -2729,3 +2729,17 @@ select:focus {
   font-size: 18px;
   font-weight: 700;
 }
+
+@media (max-width: 768px) {
+  .knowledge-memory-grid {
+    grid-template-columns: 1fr !important;
+    overflow-y: auto !important;
+  }
+  .knowledge-memory-grid > div:first-child {
+    border-right: none !important;
+    border-bottom: 1px solid var(--border);
+    padding-right: 0 !important;
+    padding-bottom: 10px;
+    max-height: 220px;
+  }
+}

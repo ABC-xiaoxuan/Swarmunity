@@ -72,6 +72,7 @@ from .collab import CollabManager
 from .chatgroup_node import ChatgroupNode
 from .group_assistant import GroupAssistant
 from .persona import PersonaManager
+from .knowledge_memory import KnowledgeMemoryManager
 from .lang import get_language_config, update_language_config
 from .plugins import PluginBackendASGI, PluginManager
 from .style_memory import StyleMemoryManager
@@ -646,6 +647,7 @@ class PersonaUpdateReq(BaseModel):
 
 http_client: httpx.AsyncClient | None = None
 style_mgr: StyleMemoryManager | None = None
+memory_mgr: KnowledgeMemoryManager | None = None
 persona_mgr: PersonaManager | None = None
 usage_mgr: UsageMonitor | None = None
 drain_mgr: DaemonDrainManager | None = None
@@ -743,7 +745,7 @@ def _get_local_ui_url() -> str:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global http_client, style_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, brand_mgr, a2a_mgr, handoff_mgr, plugin_mgr, collab_mgr, node_updater
+    global http_client, style_mgr, memory_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, brand_mgr, a2a_mgr, handoff_mgr, plugin_mgr, collab_mgr, node_updater
     http_client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0), trust_env=False)
     handoff_mgr = HandoffManager(_get_daemon_url)
     plugin_mgr = PluginManager(daemon_url_getter=_get_daemon_url, ui_url_getter=_get_local_ui_url)
@@ -752,11 +754,17 @@ async def lifespan(_app: FastAPI):
     brand_mgr = BrandManager()
     usage_mgr = UsageMonitor()
     drain_mgr = DaemonDrainManager(daemon_url=_get_daemon_url())
+    memory_mgr = KnowledgeMemoryManager(
+        daemon_url_fn=_get_daemon_url,
+        engine_cfg_fn=lambda: assistant_mgr.get_engine_config() if assistant_mgr else {},
+        on_index_changed=lambda ver: assistant_mgr.notify_memory_index_changed(ver) if assistant_mgr else None,
+    )
     assistant_mgr = AssistantSessionManager(
         daemon_url_fn=_get_daemon_url,
         persona_mgr=persona_mgr,
         brand_mgr=brand_mgr,
         plugin_mgr=plugin_mgr,
+        memory_mgr=memory_mgr,
     )
     style_mgr = StyleMemoryManager(
         daemon_url_fn=_get_daemon_url,
@@ -825,6 +833,9 @@ async def lifespan(_app: FastAPI):
         if style_mgr:
             style_mgr.shutdown()
             style_mgr = None
+        if memory_mgr:
+            memory_mgr.shutdown()
+            memory_mgr = None
         if plugin_mgr:
             plugin_mgr.shutdown()
             plugin_mgr = None
@@ -1111,6 +1122,7 @@ async def ui_safe_reload(force: bool = False):
         "watchers.py",
         "media_viewer.py",
         "style_memory.py",
+        "knowledge_memory.py",
         "persona.py",
         "usage_monitor.py",
         "drain.py",
@@ -2437,6 +2449,170 @@ async def delete_style_exemplar(ex_id: str):
     if not style_mgr.delete_exemplar(ex_id):
         raise HTTPException(status_code=404, detail="范例不存在")
     return {"ok": True, "style": style_mgr.get_snapshot()}
+
+
+# --- Personal Knowledge Memory (`data/memory/`) API ---
+
+
+class MemoryPageUpsertReq(BaseModel):
+    path: str = Field(min_length=1, max_length=160)
+    body: str | None = None
+    append_text: str | None = None
+    title: str | None = None
+    summary: str | None = None
+    enabled: bool | None = None
+    scope: str | None = None
+    locked: bool | None = None
+    tags: list[str] | None = None
+
+
+class MemoryArchiveReq(BaseModel):
+    path: str = Field(min_length=1, max_length=160)
+    reason: str = ""
+
+
+class MemoryHydrateReq(BaseModel):
+    force: bool = False
+    sync: bool = False
+
+
+class MemoryConfigPatchReq(BaseModel):
+    auto_hydrate: bool | None = None
+    hydrate_interval_hours: int | None = None
+    hydrate_model: str | None = None
+    sources: dict[str, bool] | None = None
+
+
+class MemoryEventReq(BaseModel):
+    source: str = Field(min_length=1, max_length=64)
+    text: str = Field(min_length=1, max_length=2000)
+    kind: str = "fact"
+    topic_hint: str = ""
+    entity: str = ""
+    ts: str = ""
+
+
+@app.get("/api/memory")
+async def api_get_memory():
+    assert memory_mgr is not None
+    return memory_mgr.get_snapshot()
+
+
+@app.get("/api/memory/page")
+async def api_get_memory_page(path: str):
+    assert memory_mgr is not None
+    try:
+        return {"ok": True, "page": memory_mgr.get_page(path)}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/api/memory/page")
+async def api_put_memory_page(body: MemoryPageUpsertReq):
+    assert memory_mgr is not None
+    try:
+        page = await asyncio.to_thread(
+            memory_mgr.upsert_page,
+            body.path,
+            body=body.body,
+            append_text=body.append_text,
+            title=body.title,
+            summary=body.summary,
+            enabled=body.enabled,
+            scope=body.scope,
+            locked=body.locked,
+            tags=body.tags,
+            actor="user",
+            snapshot_reason="user_edit",
+        )
+        return {"ok": True, "page": page, "memory": memory_mgr.get_snapshot()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/memory/page/archive")
+async def api_archive_memory_page(body: MemoryArchiveReq):
+    assert memory_mgr is not None
+    try:
+        res = await asyncio.to_thread(memory_mgr.archive_page, body.path, reason=body.reason, actor="user")
+        return {**res, "memory": memory_mgr.get_snapshot()}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/memory/page")
+async def api_delete_memory_page(path: str):
+    assert memory_mgr is not None
+    try:
+        deleted = await asyncio.to_thread(memory_mgr.delete_page, path)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="记忆页面不存在")
+        return {"ok": True, "memory": memory_mgr.get_snapshot()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/memory/search")
+async def api_search_memory(q: str = "", archive: bool = False, scope: str = "", limit: int = 10):
+    assert memory_mgr is not None
+    hits = await asyncio.to_thread(
+        memory_mgr.search_pages,
+        q,
+        scope_filter=scope or None,
+        include_archive=archive,
+        limit=limit,
+    )
+    return {"ok": True, "query": q, "results": hits}
+
+
+@app.post("/api/memory/hydrate")
+async def api_hydrate_memory(body: MemoryHydrateReq | None = None):
+    assert memory_mgr is not None
+    force = bool(body.force) if body else False
+    sync = bool(body.sync) if body else False
+    if sync:
+        return await asyncio.to_thread(memory_mgr.trigger_hydrate, force=force, sync=True)
+    return memory_mgr.trigger_hydrate(force=force, sync=False)
+
+
+@app.patch("/api/memory/config")
+async def api_patch_memory_config(body: MemoryConfigPatchReq):
+    assert memory_mgr is not None
+    return memory_mgr.update_config(body.model_dump(exclude_none=True))
+
+
+@app.post("/api/memory/snapshots/{snap_id}/restore")
+async def api_restore_memory_snapshot(snap_id: str):
+    assert memory_mgr is not None
+    try:
+        snap = await asyncio.to_thread(memory_mgr.restore_snapshot, snap_id)
+        return {"ok": True, "memory": snap}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/memory/events")
+async def api_ingest_memory_event(body: MemoryEventReq):
+    assert memory_mgr is not None
+    try:
+        ev = await asyncio.to_thread(
+            memory_mgr.ingest_event,
+            source=body.source,
+            text=body.text,
+            kind=body.kind,
+            topic_hint=body.topic_hint,
+            entity=body.entity,
+            ts=body.ts,
+        )
+        return {"ok": True, "event": ev}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # --- Read-Only Graphics & Media Preview API (works locally & remotely over WSS tunnel!) ---
