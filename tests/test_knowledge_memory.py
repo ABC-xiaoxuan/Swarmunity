@@ -230,3 +230,76 @@ def test_memory_rest_api_routes(tmp_path: Path, monkeypatch):
 
     r_ev = client.post("/api/memory/events", json={"source": "wechat", "text": "Bob confirmed Monday"})
     assert r_ev.status_code == 200 and r_ev.json()["ok"] is True
+
+
+def test_hydrate_collectors_avoid_truncation_and_peer_drowning(tmp_path: Path):
+    # 1) A2A mail: 40 recent messages from loud peer 'elevenie' + 2 older messages from quieter peers 'zassist' & 'freeze'
+    a2a_msgs = [
+        {"id": "m-old-1", "direction": "in", "contact_key": "zassist", "received_at": "2026-12-20T10:00:00Z", "summary": "zassist 讨论渲染器合作"},
+        {"id": "m-old-2", "direction": "in", "contact_key": "freeze", "received_at": "2026-12-21T10:00:00Z", "summary": "freeze 同步发布计划"},
+    ] + [
+        {"id": f"m-loud-{i}", "direction": "in", "contact_key": "elevenie", "received_at": f"2026-12-27T10:{i:02d}:00Z", "summary": f"elevenie 消息 #{i}"}
+        for i in range(40)
+    ]
+    (tmp_path / "a2a_mail.json").write_text(
+        json.dumps({"contacts": {"elevenie": {"alias": "钟老师"}}, "messages": a2a_msgs}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    # 2) Modern session_digests.json schema (key_decisions / lessons / last_updated_at)
+    sm_dir = tmp_path / "style_memory"
+    sm_dir.mkdir(parents=True)
+    (sm_dir / "session_digests.json").write_text(
+        json.dumps(
+            {
+                "w-rad": {
+                    "work_id": "w-rad",
+                    "title": "RadClamp",
+                    "project": "radclamp",
+                    "key_decisions": ["采用无偏方差夹紧策略", "投稿 SIGGRAPH 2027"],
+                    "lessons": ["大 PDF 走 subagent 隔离"],
+                    "last_updated_at": "2026-12-27T12:00:00Z",
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 3) Handoff doc with long Section 1 boilerplate (> 500 chars) before Section 3 Progress & Section 5 Next Steps
+    hdir = tmp_path / "handoffs"
+    hdir.mkdir(parents=True)
+    (hdir / "handoff_demo_20261227.md").write_text(
+        "# RadClamp 会话交接文档\n\n"
+        "## 1. 协作定位与铁律\n"
+        + ("请遵守严格格式与平台规则。" * 50)
+        + "\n\n## 3. 当前进展与代码基线\n- 已完成 CPU/GPU 双端对齐，L2 误差降低 18%。\n\n"
+        "## 5. 下一步重点\n- 补跑 Bistro 场景消融实验并生成对比图。\n",
+        encoding="utf-8",
+    )
+
+    mgr = KnowledgeMemoryManager(
+        memory_dir=tmp_path / "memory",
+        data_dir=tmp_path,
+        daemon_url_fn=lambda: "http://127.0.0.1:1",
+        start_background=False,
+    )
+    sections, _, _ = mgr._collect_source_deltas(force=True)
+
+    # Quieter peers MUST NOT be drowned out by elevenie's 40 recent messages!
+    mail_blob = "\n".join(sections["a2a_mail"]["recent_messages"])
+    contacts_blob = "\n".join(sections["a2a_mail"]["contacts"])
+    assert "zassist 讨论渲染器合作" in mail_blob
+    assert "freeze 同步发布计划" in mail_blob
+    assert "zassist" in contacts_blob and "freeze" in contacts_blob
+
+    # Modern session_digests.json fields MUST be extracted!
+    dig_blob = "\n".join(sections["sessions_and_handoffs"]["session_digests"])
+    assert "采用无偏方差夹紧策略" in dig_blob
+    assert "SIGGRAPH 2027" in dig_blob
+
+    # Handoff extractor MUST skip Section 1 boilerplate and capture Section 3 & Section 5!
+    ho_blob = "\n".join(sections["sessions_and_handoffs"]["recent_handoffs"])
+    assert "L2 误差降低 18%" in ho_blob
+    assert "补跑 Bistro 场景消融实验" in ho_blob
+    assert "请遵守严格格式" not in ho_blob

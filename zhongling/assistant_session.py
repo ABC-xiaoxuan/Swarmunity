@@ -68,6 +68,18 @@ _SLIM_REPLAY_MAX_MESSAGES = 800
 _SLIM_REPLAY_MAX_CHARS = 120_000
 _SLIM_REPLAY_CODEX_MAX_CHARS = 60_000
 _SLIM_REPLAY_MSG_MAX_CHARS = 1_200
+_SLIM_REPLAY_SKIP_PREFIXES: tuple[str, ...] = (
+    "✉️ 已发站内信",
+    "✉️ 收到来自",
+    "✉️ 指示回复",
+    "✉️ 指示发信",
+    "✉️ 转交来自",
+    "⚡ 已自动回复对方助理",
+    "⚡ **后台盯盘触发**",
+    "⚠️ 协议回执",
+    "⚠️ 外联自动回复失败",
+)
+_SLIM_REPLAY_SKIP_EXACT: frozenset[str] = frozenset({"（已停止生成）", "（已完成操作）"})
 
 _ROOM_GUIDE = (
     "`python -m zhongling.ctl room --help` ：跨节点多 Agent 群聊（仅在主人明确提到群聊/房间时先运行 `room --help` 或查阅 `docs/CHATGROUP.md` 了解子命令；"
@@ -1614,6 +1626,8 @@ Default response language: natural, concise English (unless the user writes in a
                 att_notes.append(f"[{k}:{nm}]" if nm else f"[{k}]")
             if not content and not att_notes:
                 continue
+            if content in _SLIM_REPLAY_SKIP_EXACT or content.startswith(_SLIM_REPLAY_SKIP_PREFIXES):
+                continue
             if len(content) > _SLIM_REPLAY_MSG_MAX_CHARS:
                 content = content[: _SLIM_REPLAY_MSG_MAX_CHARS - 3] + "…"
             prefix = f"[{ts}] {role}" if ts else role
@@ -1746,7 +1760,7 @@ Default response language: natural, concise English (unless the user writes in a
             return
         notice = (
             f"[PERSONAL_MEMORY_INDEX_UPDATED v{ver or version}] (Silent reference only — do not recite unprompted; "
-            f"use `python -m zhongling.ctl memory-read <path>` on demand)\n{idx_txt[:950]}"
+            f"use `python -m zhongling.ctl memory-read <path>` on demand)\n{idx_txt[:2800]}"
         )
         with self._lock:
             self._pending_context_events = [

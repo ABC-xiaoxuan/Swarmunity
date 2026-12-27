@@ -175,6 +175,36 @@ class AssistantContextHygieneTests(unittest.TestCase):
             mgr.shutdown()
             mgr2.shutdown()
 
+    def test_slim_context_filters_mail_and_watcher_noise_but_keeps_ui_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "asst_filter.json"
+            mgr = AssistantSessionManager(
+                daemon_url_fn=lambda: "http://127.0.0.1:3722",
+                persona_mgr=_DummyPersona(),
+                state_file=state_path,
+            )
+            mgr._messages = [
+                {"id": "u1", "role": "user", "content": "咱们聊下新记忆系统", "created_at": "2026-12-27T12:00:00Z"},
+                {"id": "a1", "role": "assistant", "content": "✉️ 已发站内信给对方助理 → **戴玮轩**", "created_at": "2026-12-27T12:01:00Z"},
+                {"id": "u2", "role": "user", "content": "✉️ 指示回复 elevenie：收到了", "created_at": "2026-12-27T12:02:00Z"},
+                {"id": "a2", "role": "assistant", "content": "⚡ **后台盯盘触发**：Swarmunity 已结束本轮", "created_at": "2026-12-27T12:03:00Z"},
+                {"id": "a3", "role": "assistant", "content": "（已完成操作）", "created_at": "2026-12-27T12:04:00Z"},
+                {"id": "a4", "role": "assistant", "content": "好的，先看人脉和项目两页", "created_at": "2026-12-27T12:05:00Z"},
+            ]
+            res = mgr.slim_context()
+            self.assertTrue(res["ok"])
+            # UI keeps all 6 messages intact
+            self.assertEqual(len(res["messages"]), 6)
+            # Replay keeps ONLY genuine conversation turns (drops mail/watcher/placeholder noise)
+            replay = mgr._slim_replay_transcript
+            self.assertIn("咱们聊下新记忆系统", replay)
+            self.assertIn("好的，先看人脉和项目两页", replay)
+            self.assertNotIn("已发站内信", replay)
+            self.assertNotIn("指示回复", replay)
+            self.assertNotIn("后台盯盘触发", replay)
+            self.assertNotIn("已完成操作", replay)
+            mgr.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

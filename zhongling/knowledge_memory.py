@@ -320,6 +320,99 @@ HYDRATE_SCHEMA: dict[str, Any] = {
 }
 
 
+_HANDOFF_PRIORITY_HEADING_RE = re.compile(
+    r"(进展|基线|痛点|未决|下一步|行动|结论|现状|总结|status|progress|baseline|blocker|open|next|action|summary)",
+    re.IGNORECASE,
+)
+_HANDOFF_BOILERPLATE_HEADING_RE = re.compile(
+    r"(协作定位|铁律|环境|资产|目录|ground\s*rules|iron\s*rules|environment)",
+    re.IGNORECASE,
+)
+_CHAT_NOISE_PREFIXES: tuple[str, ...] = (
+    "⚡ **后台盯盘触发**",
+    "✉️ 已发站内信",
+    "✉️ 收到来自",
+    "✉️ 指示回复",
+    "✉️ 指示发信",
+    "✉️ 转交来自",
+    "⚡ 已自动回复对方助理",
+    "⚠️ 协议回执",
+    "⚠️ 外联自动回复失败",
+)
+
+
+def _extract_handoff_digest(text: str, max_chars: int = 900) -> str:
+    """Extract title + high-signal progress/blockers/next-step sections from a handoff doc,
+    skipping boilerplate Section 1 rules so hydration actually sees project progress."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    lines = raw.splitlines()
+    doc_title = ""
+    sections: list[tuple[str, str]] = []
+    cur_heading = ""
+    cur_buf: list[str] = []
+
+    for ln in lines:
+        s = ln.strip()
+        if not doc_title and s.startswith("# "):
+            doc_title = s
+            continue
+        if s.startswith("## "):
+            if cur_heading or cur_buf:
+                sections.append((cur_heading, "\n".join(cur_buf).strip()))
+            cur_heading = s
+            cur_buf = []
+        else:
+            cur_buf.append(ln)
+    if cur_heading or cur_buf:
+        sections.append((cur_heading, "\n".join(cur_buf).strip()))
+
+    chosen: list[str] = []
+    if doc_title:
+        chosen.append(doc_title)
+
+    priority_blocks = [
+        f"{h}\n{b}".strip()
+        for h, b in sections
+        if h and b and _HANDOFF_PRIORITY_HEADING_RE.search(h)
+    ]
+    if priority_blocks:
+        chosen.extend(priority_blocks)
+    else:
+        non_boiler = [
+            f"{h}\n{b}".strip()
+            for h, b in sections
+            if b and not (h and _HANDOFF_BOILERPLATE_HEADING_RE.search(h))
+        ]
+        chosen.extend(non_boiler or [raw])
+
+    out = "\n\n".join(part for part in chosen if part).strip()
+    if len(out) > max_chars:
+        out = out[: max_chars - 1].rstrip() + "…"
+    return out
+
+
+def _format_digest_entry(v: dict[str, Any]) -> tuple[str, str]:
+    """Extract compact summary & date from either modern `session_digests.json`
+    (`key_decisions`/`lessons`/`last_updated_at`) or legacy (`summary`/`chronicle`/`updated_at`)."""
+    upd = str(v.get("last_updated_at") or v.get("updated_at") or "").strip()
+    legacy = str(v.get("summary") or v.get("chronicle") or "").strip()
+    if legacy:
+        return legacy[:280], upd
+
+    parts: list[str] = []
+    for field, label in (("key_decisions", "决策"), ("lessons", "经验")):
+        val = v.get(field)
+        if isinstance(val, list):
+            clean = [str(x).strip() for x in val if str(x).strip()]
+            if clean:
+                parts.append(f"{label}: " + "；".join(clean[:3]))
+        elif isinstance(val, str) and val.strip():
+            parts.append(f"{label}: {val.strip()}")
+    return " | ".join(parts)[:280], upd
+
+
 class KnowledgeMemoryManager:
     """Manages `data/memory/` tree, deterministic verification, search, snapshots, and multi-source hydration."""
 
@@ -1052,19 +1145,19 @@ class KnowledgeMemoryManager:
                         changed_sources.append("assistant_chat")
                     if newest_id:
                         next_wm["assistant_chat"] = newest_id
-                    # Fresh sliding window (recent 40 meaningful turns) so LLM refreshes cleanly
+                    # Fresh sliding window (recent 60 meaningful turns, filtering mail/watcher noise)
                     cleaned_chat: list[str] = []
-                    for m in msgs[-60:]:
+                    for m in msgs[-120:]:
                         role = str(m.get("role") or "")
                         content = str(m.get("content") or "").strip()
                         if not content or role not in ("user", "assistant"):
                             continue
-                        if content.startswith(("⚡ **后台盯盘触发**", "✉️ 已发站内信", "✉️ 收到来自")):
+                        if content.startswith(_CHAT_NOISE_PREFIXES):
                             continue
                         ts = str(m.get("created_at") or "")[:10]
-                        cleaned_chat.append(f"[{ts} {role}] {content[:320]}")
+                        cleaned_chat.append(f"[{ts} {role}] {content[:400]}")
                     if cleaned_chat:
-                        sections["assistant_chat"] = cleaned_chat[-40:]
+                        sections["assistant_chat"] = cleaned_chat[-60:]
                 except Exception:
                     pass
 
@@ -1083,9 +1176,11 @@ class KnowledgeMemoryManager:
                     if newest_id:
                         next_wm["a2a_mail"] = newest_id
                     contact_lines: list[str] = []
+                    known_keys: set[str] = set()
                     for ck, c in (contacts.items() if isinstance(contacts, dict) else []):
                         if not isinstance(c, dict):
                             continue
+                        known_keys.add(str(ck))
                         alias = str(c.get("alias") or "").strip()
                         aname = str(c.get("assistant_name") or "").strip()
                         addr = str(c.get("address") or ck).strip()
@@ -1096,13 +1191,41 @@ class KnowledgeMemoryManager:
                             + (f", note={note}" if note else "")
                             + ")"
                         )
+
+                    # Stratified per-peer sampling so high-volume peers never drown out quieter correspondents
+                    by_peer: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+                    for idx, m in enumerate(msgs):
+                        ck = str(m.get("contact_key") or m.get("from") or m.get("to") or "").strip() or "unknown"
+                        by_peer.setdefault(ck, []).append((idx, m))
+
+                    # Surface any peers that appear in mail history even if not in `contacts`
+                    for ck, peer_entries in sorted(
+                        by_peer.items(), key=lambda kv: kv[1][-1][0], reverse=True
+                    )[:20]:
+                        if ck not in known_keys and ck != "unknown":
+                            last_ts = str(peer_entries[-1][1].get("received_at") or "")[:10]
+                            contact_lines.append(f"- {ck} (history_only, msgs={len(peer_entries)}, last={last_ts})")
+
+                    selected_by_idx: dict[int, dict[str, Any]] = {}
+                    # Guarantee latest 3 messages for every peer (up to 20 most recently active peers)
+                    for _ck, peer_entries in sorted(
+                        by_peer.items(), key=lambda kv: kv[1][-1][0], reverse=True
+                    )[:20]:
+                        for idx, m in peer_entries[-3:]:
+                            selected_by_idx[idx] = m
+                    # Plus latest 20 messages globally
+                    start_global = max(0, len(msgs) - 20)
+                    for idx in range(start_global, len(msgs)):
+                        selected_by_idx[idx] = msgs[idx]
+
                     mail_lines: list[str] = []
-                    for m in msgs[-30:]:
+                    for idx in sorted(selected_by_idx.keys())[-65:]:
+                        m = selected_by_idx[idx]
                         d = str(m.get("direction") or "")
                         ck = str(m.get("contact_key") or "")
                         ts = str(m.get("received_at") or "")[:10]
                         st = str(m.get("local_status") or "")
-                        summ = str(m.get("summary") or m.get("for_user") or m.get("body") or "").strip()[:220]
+                        summ = str(m.get("summary") or m.get("for_user") or m.get("body") or "").strip()[:280]
                         if summ:
                             mail_lines.append(f"[{ts} {d} peer={ck} status={st}] {summ}")
                     if contact_lines or mail_lines:
@@ -1117,55 +1240,69 @@ class KnowledgeMemoryManager:
         if sources_cfg.get("sessions_and_handoffs", True):
             sess_lines: list[str] = []
             fp_parts: list[str] = []
-            # 3a. Live daemon snapshot (read-only)
+            # 3a. Live daemon snapshot (read-only, active sessions prioritized over hibernated!)
             try:
                 base = self._daemon_url_fn().rstrip("/")
                 with httpx.Client(trust_env=False, timeout=5.0) as c:
                     r = c.get(f"{base}/api/snapshot")
                     if r.status_code == 200:
-                        items = (r.json().get("items") or [])
-                        for it in items[:25]:
+                        raw_items = [it for it in (r.json().get("items") or []) if isinstance(it, dict)]
+
+                        def _item_sort_key(it: dict[str, Any]) -> tuple[int, str]:
+                            mem_d = it.get("memory") if isinstance(it.get("memory"), dict) else {}
+                            is_hib = bool(mem_d.get("hibernated")) or str(it.get("state") or "") == "hibernated"
+                            return (0 if is_hib else 1, str(it.get("updated_at") or ""))
+
+                        raw_items.sort(key=_item_sort_key, reverse=True)
+                        for it in raw_items[:30]:
                             title = str(it.get("title") or "")
                             proj = str(it.get("project") or "")
                             st = str(it.get("state") or "")
                             upd = str(it.get("updated_at") or "")[:10]
                             mem = it.get("memory") or {}
-                            recap = str(mem.get("recap_one_line") or it.get("last_agent_preview") or "").strip()[:140]
+                            recap = str(mem.get("recap_one_line") or it.get("last_agent_preview") or "").strip()[:180]
                             sess_lines.append(f"- [{st}] {title} (proj={proj or '-'}, {upd}): {recap}")
                             fp_parts.append(f"{it.get('work_id')}:{st}:{upd}:{recap[:36]}")
             except Exception:
                 pass
 
-            # 3b. Style memory session digests (compact historical project summaries)
+            # 3b. Style memory session digests (compact historical project summaries, sorted by recency)
             dig_file = self._data_dir / "style_memory" / "session_digests.json"
             digest_lines: list[str] = []
             if dig_file.is_file():
                 try:
                     digs = json.loads(dig_file.read_text(encoding="utf-8"))
                     if isinstance(digs, dict):
-                        for k, v in list(digs.items())[-12:]:
+                        parsed_digs: list[tuple[str, str, str, str]] = []
+                        for k, v in digs.items():
                             if not isinstance(v, dict):
                                 continue
+                            summ, upd_full = _format_digest_entry(v)
+                            if not summ:
+                                continue
                             pj = str(v.get("project") or v.get("title") or k)[:48]
-                            summ = str(v.get("summary") or v.get("chronicle") or "").strip()[:180]
-                            upd = str(v.get("updated_at") or "")[:10]
-                            if summ:
-                                digest_lines.append(f"- [{upd}] {pj}: {summ}")
-                                fp_parts.append(f"dig:{k}:{upd}")
+                            parsed_digs.append((upd_full, str(k), pj, summ))
+                        parsed_digs.sort(key=lambda x: x[0], reverse=True)
+                        for upd_full, k, pj, summ in parsed_digs[:20]:
+                            upd_day = upd_full[:10]
+                            digest_lines.append(f"- [{upd_day}] {pj}: {summ}")
+                            fp_parts.append(f"dig:{k}:{upd_day}")
                 except Exception:
                     pass
 
-            # 3c. Recent handoff docs (titles + first 450 chars)
+            # 3c. Recent handoff docs (section-aware digest: progress/baseline/blockers/next steps)
             handoff_lines: list[str] = []
             hdir = self._data_dir / "handoffs"
             if hdir.is_dir():
                 try:
-                    hfiles = sorted(hdir.glob("*.md"), key=lambda x: x.stat().st_mtime, reverse=True)[:3]
+                    hfiles = sorted(hdir.glob("*.md"), key=lambda x: x.stat().st_mtime, reverse=True)[:6]
                     for hf in hfiles:
                         mtime = int(hf.stat().st_mtime)
                         fp_parts.append(f"ho:{hf.name}:{mtime}")
-                        txt = hf.read_text(encoding="utf-8", errors="replace")[:450].strip()
-                        handoff_lines.append(f"### {hf.name}\n{txt}")
+                        txt = hf.read_text(encoding="utf-8", errors="replace")
+                        digest_txt = _extract_handoff_digest(txt, max_chars=900)
+                        if digest_txt:
+                            handoff_lines.append(f"### {hf.name}\n{digest_txt}")
                 except Exception:
                     pass
 
@@ -1246,8 +1383,8 @@ class KnowledgeMemoryManager:
             total_chars += len(blk)
 
         delta_json = json.dumps(sections, ensure_ascii=False, indent=2)
-        if len(delta_json) > 28_000:
-            delta_json = delta_json[:28_000] + "\n... (truncated)"
+        if len(delta_json) > 42_000:
+            delta_json = delta_json[:42_000] + "\n... (truncated)"
 
         en = is_english()
         lang_hint = "Write clean, concise English." if en else "请使用简洁、自然、高密度的简体中文编写。"
