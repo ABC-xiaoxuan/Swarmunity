@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Any
 import webbrowser
 
 import httpx
@@ -254,6 +255,145 @@ def _restart_all(ui_port: int, daemon_host: str, daemon_port: int) -> None:
     print("  [3/3] 正在拉起新版钟灵服务...\n")
 
 
+class _BridgeSupervisor:
+    """Keeps `zhongling.bridge` alive continuously while `run.py` is running.
+
+    Even if the bridge process exits unexpectedly (crash, OOM, transient startup race)
+    while `ui_server` remains healthy, this background watchdog respawns it within
+    seconds with exponential backoff, and reaps the child cleanly on shutdown/OTA.
+    """
+
+    def __init__(
+        self,
+        local_ui_url: str,
+        *,
+        poll_interval_sec: float = 5.0,
+        min_backoff_sec: float = 2.0,
+        spawn_fn: Any = None,
+        config_loader: Any = None,
+    ) -> None:
+        self._local_ui_url = local_ui_url
+        self._poll_interval = max(0.05, float(poll_interval_sec))
+        self._min_backoff = max(0.05, float(min_backoff_sec))
+        self._spawn_fn = spawn_fn or self._default_spawn
+        self._config_loader = config_loader or self._default_load_cfg
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._proc: Any = None
+        self._started_at: float = 0.0
+        self._backoff_sec: float = self._min_backoff
+        self._next_retry_at: float = 0.0
+        self._thread: threading.Thread | None = None
+
+    @staticmethod
+    def _default_load_cfg() -> dict:
+        from zhongling.bridge import load_bridge_config
+
+        return load_bridge_config()
+
+    def _default_spawn(self, _bcfg: dict) -> subprocess.Popen:
+        return subprocess.Popen(
+            [sys.executable, "-m", "zhongling.bridge", "--local-ui", self._local_ui_url],
+            cwd=str(BASE_DIR),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+
+    def _is_enabled(self, bcfg: dict | None) -> bool:
+        return bool(
+            isinstance(bcfg, dict)
+            and bcfg.get("enabled")
+            and bcfg.get("relay_url")
+            and bcfg.get("node_id")
+            and bcfg.get("secret")
+        )
+
+    def ensure_once(self, *, force: bool = False) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            if self._stop.is_set():
+                return False
+            if self._proc is not None:
+                rc = self._proc.poll()
+                if rc is None:
+                    if (now - self._started_at) >= 30.0:
+                        self._backoff_sec = self._min_backoff
+                    return True
+                # Previous bridge process exited unexpectedly
+                uptime = now - self._started_at
+                self._proc = None
+                if uptime >= 30.0:
+                    self._backoff_sec = self._min_backoff
+                else:
+                    self._backoff_sec = min(30.0, max(self._min_backoff, self._backoff_sec * 2.0))
+                if not force:
+                    self._next_retry_at = now + self._backoff_sec
+                    print(
+                        f"  ⚠️ [Supervisor] 公网中转桥接已退出 (rc={rc}, uptime={uptime:.1f}s)，"
+                        f"{self._backoff_sec:.0f}s 后自动拉起…",
+                        flush=True,
+                    )
+                    return False
+
+            if not force and now < self._next_retry_at:
+                return False
+
+            try:
+                bcfg = self._config_loader()
+            except Exception as exc:
+                self._next_retry_at = now + 10.0
+                print(f"  ⚠️ 公网中转桥接配置读取跳过：{exc}", flush=True)
+                return False
+
+            if not self._is_enabled(bcfg):
+                return False
+
+            try:
+                self._proc = self._spawn_fn(bcfg)
+                self._started_at = now
+                self._next_retry_at = 0.0
+                print(
+                    f"  🌐 已拉起公网中转桥接 (node_id={bcfg['node_id']}) -> {bcfg['relay_url']}",
+                    flush=True,
+                )
+                return True
+            except Exception as exc:
+                self._next_retry_at = now + self._backoff_sec
+                self._backoff_sec = min(30.0, self._backoff_sec * 2.0)
+                print(f"  ⚠️ 公网中转桥接启动失败：{exc}", flush=True)
+                return False
+
+    def start(self) -> None:
+        self.ensure_once(force=True)
+        if self._thread is not None and self._thread.is_alive():
+            return
+
+        def _loop() -> None:
+            while not self._stop.wait(self._poll_interval):
+                try:
+                    self.ensure_once(force=False)
+                except Exception:
+                    pass
+
+        self._thread = threading.Thread(target=_loop, name="zl-bridge-watchdog", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="钟灵 (Zhongling) — 解耦式 Swarm Daemon + 热更 Web UI")
     parser.add_argument("--host", default=DEFAULT_HOST, help=f"UI bind host (default: {DEFAULT_HOST})")
@@ -279,30 +419,11 @@ def main() -> None:
 
     _ensure_daemon_running(args.daemon_host, args.daemon_port)
 
-    # Optionally launch outbound Relay Bridge if relay.json exists and enabled=true
-    bridge_proc: subprocess.Popen | None = None
-    try:
-        from zhongling.bridge import load_bridge_config
-
-        bcfg = load_bridge_config()
-        if bcfg.get("enabled") and bcfg.get("relay_url") and bcfg.get("node_id") and bcfg.get("secret"):
-            bridge_cmd = [
-                sys.executable,
-                "-m",
-                "zhongling.bridge",
-                "--local-ui",
-                f"http://{args.host}:{args.port}",
-            ]
-            bridge_proc = subprocess.Popen(
-                bridge_cmd,
-                cwd=str(BASE_DIR),
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-            )
-            print(f"  🌐 已自动拉起公网中转桥接 (node_id={bcfg['node_id']}) -> {bcfg['relay_url']}")
-    except Exception as exc:
-        print(f"  ⚠️ 公网中转桥接启动跳过：{exc}")
-
     ui_url = f"http://{args.host}:{args.port}"
+    # Launch & continuously supervise outbound Relay Bridge if relay.json exists and enabled=true
+    bridge_sup = _BridgeSupervisor(ui_url, poll_interval_sec=5.0)
+    bridge_sup.start()
+
     print(f"\n  🔔 Swarmunity Web UI 已启动 -> {ui_url}")
     print("  🔄 手动重载模式：编辑文件不会自动重启，点页面顶部「🔄 重新加载」按钮即可安全重启 UI（先做语法校验）")
     print("  🛡️  Ctrl+C 仅退出 UI 服务，底层 Swarm Daemon 及运行中的 agy 不会中断（彻底停机用 python run.py --stop-daemon）\n")
@@ -315,17 +436,20 @@ def main() -> None:
         threading.Thread(target=_open, daemon=True).start()
 
     if args.watch_reload and not args.no_reload:
-        uvicorn.run(
-            "zhongling.ui_server:app",
-            host=args.host,
-            port=args.port,
-            reload=True,
-            reload_dirs=[str(BASE_DIR / "zhongling")] ,
-            reload_includes=["ui_server.py", "agentic.py"],
-            reload_excludes=["daemon.py", "swarm.py", "store.py", "scanner.py"],
-            timeout_graceful_shutdown=1,
-            log_level="info",
-        )
+        try:
+            uvicorn.run(
+                "zhongling.ui_server:app",
+                host=args.host,
+                port=args.port,
+                reload=True,
+                reload_dirs=[str(BASE_DIR / "zhongling")],
+                reload_includes=["ui_server.py", "agentic.py"],
+                reload_excludes=["daemon.py", "swarm.py", "store.py", "scanner.py"],
+                timeout_graceful_shutdown=1,
+                log_level="info",
+            )
+        finally:
+            bridge_sup.stop()
         return
 
     # Calm supervisor loop: NEVER auto-restarts on file save; only restarts when /api/ui/reload passes syntax check (exit 75)
@@ -350,21 +474,7 @@ def main() -> None:
                 break
             if rc == ui_reload_code:
                 print("\n  🔄 正在安全重启 Web UI 服务（底层 Swarm Daemon 保持在线）...\n")
-                # Self-heal bridge if it exited unexpectedly
-                if bridge_proc is not None and bridge_proc.poll() is not None:
-                    try:
-                        from zhongling.bridge import load_bridge_config
-
-                        bcfg = load_bridge_config()
-                        if bcfg.get("enabled") and bcfg.get("relay_url") and bcfg.get("node_id") and bcfg.get("secret"):
-                            bridge_proc = subprocess.Popen(
-                                [sys.executable, "-m", "zhongling.bridge", "--local-ui", f"http://{args.host}:{args.port}"],
-                                cwd=str(BASE_DIR),
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-                            )
-                            print(f"  🌐 已重新拉起公网中转桥接 (node_id={bcfg['node_id']})")
-                    except Exception:
-                        pass
+                bridge_sup.ensure_once(force=True)
                 time.sleep(0.25)
                 continue
             if rc == ota_full_restart_code:
@@ -377,12 +487,7 @@ def main() -> None:
                 break
             break
     finally:
-        if bridge_proc is not None and bridge_proc.poll() is None:
-            try:
-                bridge_proc.terminate()
-                bridge_proc.wait(timeout=2.0)
-            except Exception:
-                bridge_proc.kill()
+        bridge_sup.stop()
 
     if should_reexec:
         time.sleep(0.6)

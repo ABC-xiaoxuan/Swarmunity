@@ -467,21 +467,31 @@ async def run_bridge_forever(
             backoff = min(backoff * 2.0, 10.0)
 
 
-def _acquire_single_instance_mutex(node_id: str) -> Any:
-    """Prevent two local bridge processes from fighting over the same node_id (4002 loop)."""
+def _acquire_single_instance_mutex(node_id: str, wait_sec: float = 3.0) -> Any:
+    """Prevent two local bridge processes from fighting over the same node_id (4002 loop).
+
+    Retries briefly (default up to 3.0s) so clean OTA/systemd restarts never race
+    with the outgoing bridge process releasing its OS mutex / flock file descriptor.
+    """
     safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in (node_id or "default"))
+    deadline = time.monotonic() + max(0.0, float(wait_sec))
+
     if os.name == "nt":
         try:
             import ctypes
 
             name = f"Local\\ZhonglingBridge_{safe}"
-            handle = ctypes.windll.kernel32.CreateMutexW(None, False, name)  # type: ignore[attr-defined]
-            if not handle:
-                return None
-            if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS  # type: ignore[attr-defined]
-                ctypes.windll.kernel32.CloseHandle(handle)  # type: ignore[attr-defined]
-                return False
-            return handle
+            while True:
+                handle = ctypes.windll.kernel32.CreateMutexW(None, False, name)  # type: ignore[attr-defined]
+                if not handle:
+                    return None
+                if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS  # type: ignore[attr-defined]
+                    ctypes.windll.kernel32.CloseHandle(handle)  # type: ignore[attr-defined]
+                    if time.monotonic() >= deadline:
+                        return False
+                    time.sleep(0.2)
+                    continue
+                return handle
         except Exception:
             return None
     try:
@@ -489,17 +499,20 @@ def _acquire_single_instance_mutex(node_id: str) -> Any:
         import tempfile
 
         lock_path = Path(tempfile.gettempdir()) / f"swarmunity_bridge_{safe}.lock"
-        fp = open(lock_path, "a+", encoding="utf-8")
-        try:
-            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fp.seek(0)
-            fp.truncate()
-            fp.write(str(os.getpid()))
-            fp.flush()
-            return fp
-        except BlockingIOError:
-            fp.close()
-            return False
+        while True:
+            fp = open(lock_path, "a+", encoding="utf-8")
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fp.seek(0)
+                fp.truncate()
+                fp.write(str(os.getpid()))
+                fp.flush()
+                return fp
+            except BlockingIOError:
+                fp.close()
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.2)
     except Exception:
         return None
 
