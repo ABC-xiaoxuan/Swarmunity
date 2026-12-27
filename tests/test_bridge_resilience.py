@@ -110,3 +110,35 @@ def test_bridge_supervisor_auto_respawns_dead_bridge_and_reaps_on_stop():
 
     assert spawned[-1].terminated is True
     assert spawned[-1].waited is True
+
+
+def test_bridge_supervisor_auto_revives_dead_daemon_after_threshold():
+    revived: list[tuple[str, int]] = []
+    alive = {"ok": False}
+
+    def _probe(_url):
+        return (200, {"status": "ok"}) if alive["ok"] else (None, None)
+
+    def _revive(h, p):
+        revived.append((h, p))
+        alive["ok"] = True
+        return {"pid": 9999}
+
+    sup = run_mod._BridgeSupervisor(
+        "http://127.0.0.1:3721",
+        daemon_host="127.0.0.1",
+        daemon_port=3722,
+        daemon_miss_threshold=3,
+        config_loader=lambda: {"enabled": False},
+        daemon_probe_fn=_probe,
+        daemon_revive_fn=_revive,
+    )
+    assert sup.check_daemon_once() is False
+    assert sup.check_daemon_once() is False
+    assert len(revived) == 0
+    # 3rd consecutive miss triggers self-heal revive
+    assert sup.check_daemon_once() is True
+    assert revived == [("127.0.0.1", 3722)]
+    assert sup.check_daemon_once() is True
+    assert len(revived) == 1
+

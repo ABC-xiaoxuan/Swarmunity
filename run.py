@@ -267,23 +267,74 @@ class _BridgeSupervisor:
         self,
         local_ui_url: str,
         *,
+        daemon_host: str = "",
+        daemon_port: int = 0,
         poll_interval_sec: float = 5.0,
         min_backoff_sec: float = 2.0,
+        daemon_miss_threshold: int = 4,
         spawn_fn: Any = None,
         config_loader: Any = None,
+        daemon_probe_fn: Any = None,
+        daemon_revive_fn: Any = None,
     ) -> None:
         self._local_ui_url = local_ui_url
+        self._daemon_host = daemon_host
+        self._daemon_port = int(daemon_port or 0)
         self._poll_interval = max(0.05, float(poll_interval_sec))
         self._min_backoff = max(0.05, float(min_backoff_sec))
+        self._daemon_miss_threshold = max(1, int(daemon_miss_threshold))
         self._spawn_fn = spawn_fn or self._default_spawn
         self._config_loader = config_loader or self._default_load_cfg
+        self._daemon_probe_fn = daemon_probe_fn or _probe_daemon_health
+        self._daemon_revive_fn = daemon_revive_fn or _ensure_daemon_running
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._proc: Any = None
         self._started_at: float = 0.0
         self._backoff_sec: float = self._min_backoff
         self._next_retry_at: float = 0.0
+        self._daemon_misses: int = 0
+        self._pause_daemon_watch: bool = False
         self._thread: threading.Thread | None = None
+
+    def set_daemon_watch_paused(self, paused: bool) -> None:
+        with self._lock:
+            self._pause_daemon_watch = bool(paused)
+            if paused:
+                self._daemon_misses = 0
+
+    def check_daemon_once(self) -> bool:
+        """Self-heal 3722 Daemon if it stays completely unreachable for N consecutive polls."""
+        if not (self._daemon_host and self._daemon_port):
+            return True
+        with self._lock:
+            if self._stop.is_set() or self._pause_daemon_watch:
+                return True
+        url = f"http://{self._daemon_host}:{self._daemon_port}"
+        status, _ = self._daemon_probe_fn(url)
+        if status is not None:
+            with self._lock:
+                self._daemon_misses = 0
+            return True
+        with self._lock:
+            if self._stop.is_set() or self._pause_daemon_watch:
+                return True
+            self._daemon_misses += 1
+            misses = self._daemon_misses
+        if misses < self._daemon_miss_threshold:
+            return False
+        print(
+            f"  ⚠️ [Supervisor] 检测到 Swarm Daemon ({url}) 连续 {misses} 次失联，正在自动拉起自愈…",
+            flush=True,
+        )
+        try:
+            self._daemon_revive_fn(self._daemon_host, self._daemon_port)
+            with self._lock:
+                self._daemon_misses = 0
+            return True
+        except Exception as exc:
+            print(f"  ⚠️ [Supervisor] 自动拉起 Swarm Daemon 失败：{exc}", flush=True)
+            return False
 
     @staticmethod
     def _default_load_cfg() -> dict:
@@ -373,6 +424,10 @@ class _BridgeSupervisor:
                     self.ensure_once(force=False)
                 except Exception:
                     pass
+                try:
+                    self.check_daemon_once()
+                except Exception:
+                    pass
 
         self._thread = threading.Thread(target=_loop, name="zl-bridge-watchdog", daemon=True)
         self._thread.start()
@@ -420,8 +475,13 @@ def main() -> None:
     _ensure_daemon_running(args.daemon_host, args.daemon_port)
 
     ui_url = f"http://{args.host}:{args.port}"
-    # Launch & continuously supervise outbound Relay Bridge if relay.json exists and enabled=true
-    bridge_sup = _BridgeSupervisor(ui_url, poll_interval_sec=5.0)
+    # Launch & continuously supervise outbound Relay Bridge + 3722 Daemon self-heal
+    bridge_sup = _BridgeSupervisor(
+        ui_url,
+        daemon_host=args.daemon_host,
+        daemon_port=args.daemon_port,
+        poll_interval_sec=5.0,
+    )
     bridge_sup.start()
 
     print(f"\n  🔔 Swarmunity Web UI 已启动 -> {ui_url}")
@@ -478,6 +538,7 @@ def main() -> None:
                 time.sleep(0.25)
                 continue
             if rc == ota_full_restart_code:
+                bridge_sup.set_daemon_watch_paused(True)
                 print("\n  🚀 OTA 更新完成，正在等待旧 Swarm Daemon 完全退出后拉起新版服务...\n", flush=True)
                 if not _wait_for_daemon_exit(args.daemon_host, args.daemon_port, timeout_sec=10.0):
                     print(f"  ⚠️ 旧 Swarm Daemon 超过 10s 未退出，清理端口 {args.daemon_port} 后重启...", flush=True)
