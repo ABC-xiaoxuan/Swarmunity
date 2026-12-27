@@ -51,6 +51,47 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _transition_preambles(transition: dict[str, Any]) -> tuple[str, str]:
+    detail = transition.get("detail") or ""
+    zh_mode = "协作 Session" if transition.get("to_mode") == "collab" else "普通 Session"
+    en_mode = "Collaborative Session" if transition.get("to_mode") == "collab" else "Solo Session"
+    zh = (
+        f"{_LLM_TRANSITION_START}\n"
+        f"本会话已转换为「{zh_mode}」。\n"
+        f"模式说明：{detail}\n"
+        f"{_LLM_TRANSITION_END}\n\n"
+    )
+    en = (
+        f"{_LLM_TRANSITION_START}\n"
+        f"This session has switched to [{en_mode}].\n"
+        f"Note: {detail}\n"
+        f"{_LLM_TRANSITION_END}\n\n"
+    )
+    return zh, en
+
+
+def _confirmed_replay_boundary(transition: dict[str, Any], messages: list[dict[str, Any]]) -> bool:
+    # Replayed Codex turns can have new IDs. Never trust a saved position alone.
+    count = transition.get("after_msg_count")
+    if type(count) is not int or not 0 < count < len(messages) or not transition.get("injected_into_llm"):
+        return False
+    first = messages[count]
+    first_text = str(first.get("text") or "")
+    if first.get("role") != "user" or not any(first_text.startswith(p) for p in _transition_preambles(transition)):
+        return False
+    try:
+        switch = datetime.fromisoformat(transition["ts"].replace("Z", "+00:00"))
+        if switch.tzinfo is None:
+            return False
+        for index, msg in enumerate(messages):
+            timestamp = datetime.fromisoformat(msg["created_at"].replace("Z", "+00:00"))
+            if timestamp == switch or (timestamp < switch) != (index < count):
+                return False
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+    return True
+
+
 def strip_llm_transition_preamble(text: str) -> str:
     """Strip internal mode-switch LLM preamble from user bubble display (rendered via divider card instead)."""
     raw = str(text or "")
@@ -144,6 +185,35 @@ class CollabManager:
             "relay_error": str(rec.get("relay_error") or ""),
             "transitions_count": len(rec.get("transitions") or []),
         }
+
+    def guest_messages(self, work_id, messages, *, complete_history=False):
+        with self._lock:
+            rec = self._sessions.get(work_id) or {}
+            transitions = rec.get("transitions") or []
+            if rec.get("mode") != "collab" or not rec.get("relay_synced") or not rec.get("allowed_nodes") or not transitions:
+                return []
+            latest = transitions[-1]
+            if latest.get("to_mode") != "collab":
+                return []
+            anchor = latest.get("after_msg_id")
+            if anchor:
+                matches = sum(m.get("id") == anchor for m in messages)
+                if matches > 1 or (not matches and not (complete_history and _confirmed_replay_boundary(latest, messages))):
+                    return []
+            elif latest.get("after_msg_count"):
+                return []
+            visible = self.inject_transitions_into_messages(work_id, messages)
+            boundary = next(
+                (i for i, m in enumerate(visible) if m.get("role") == "mode_switch" and m.get("id") == latest["id"]),
+                None,
+            )
+            if boundary is None:
+                return []
+            return [
+                {k: m[k] for k in ("id", "role", "text", "speaker", "created_at", "streaming") if k in m}
+                for m in visible[boundary + 1 :]
+                if m.get("role") in ("user", "assistant")
+            ]
 
     def get_session(self, work_id: str) -> dict[str, Any]:
         wid = str(work_id or "").strip()

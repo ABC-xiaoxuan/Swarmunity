@@ -2456,7 +2456,7 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
 
           <div>
             <label className="field-label">
-              {tr("允许加入的中继节点（可选，留空表示同中继好友均可加入）", "Allowed Relay Nodes (Optional; leave blank for all relay peers)")}
+              {tr("允许加入的中继节点（必填，逗号分隔，不支持公开房间）", "Allowed Relay Nodes (Required, comma-separated; allowlist only)")}
             </label>
             <input
               type="text"

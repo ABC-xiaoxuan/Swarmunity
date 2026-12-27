@@ -45,6 +45,7 @@ from .config import (
     image_ext_for_mime,
     sniff_image_mime,
 )
+from . import chat_attachments as files
 from .uploads import (
     FILE_EXT_MIME,
     format_file_size,
@@ -483,7 +484,7 @@ class AssistantSessionManager:
             if m.get("role") != "user":
                 return False
             atts = m.get("attachments") or []
-            if not atts:
+            if not atts or any(a.get("kind") == "document" for a in atts):
                 return False
             return bool(m.get("voice")) or all(
                 a.get("kind") == "audio" and str(a.get("name") or "").lower().startswith("voice-") for a in atts
@@ -2312,6 +2313,7 @@ Default response language: natural, concise English (unless the user writes in a
                     "name": str(a.get("name") or "附件"),
                     "mime_type": str(a.get("mime_type") or ""),
                     "size": int(a.get("size") or 0),
+                    **{k: a[k] for k in ("processing_status", "truncated") if k in a},
                 }
                 for a in clean_atts
             ],
@@ -2325,7 +2327,7 @@ Default response language: natural, concise English (unless the user writes in a
         self._running = True
         self._last_error = ""
         has_audio = any(a.get("kind") == "audio" for a in clean_atts)
-        has_file = any(a.get("kind") == "file" for a in clean_atts)
+        has_file = any(a.get("kind") in ("file", "document") for a in clean_atts)
         self._status_detail = (
             "🎧 正在听你的语音…"
             if has_audio and voice_mode
@@ -2365,7 +2367,7 @@ Default response language: natural, concise English (unless the user writes in a
         threading.Thread(
             target=self._run_turn,
             args=(
-                str(next_item.get("message") or ""),
+                str(next_item.get("prompt") or next_item.get("message") or ""),
                 list(next_item.get("attachments") or []),
                 next_item.get("model"),
                 bool(next_item.get("voice_mode")),
@@ -2395,7 +2397,12 @@ Default response language: natural, concise English (unless the user writes in a
         handoff_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         clean_msg = (message or "").strip()
-        clean_atts = [a for a in (attachments or []) if isinstance(a, dict) and a.get("url")]
+        clean_atts = files.prepare(UPLOADS_DIR, attachments or [])
+        # Keep extracts in the in-memory engine prompt only, including queued turns.
+        documents = [files.quote_document(a) for a in clean_atts if a["kind"] == "document"]
+        prompt = "\n\n".join([*documents, clean_msg or "请概括所附文档的内容。"]) if documents else clean_msg
+        for att in clean_atts:
+            att.pop("extracted_text", None)
         if not clean_msg and not clean_atts:
             raise ValueError("请输入文字，或附带一首歌 / 一张图片")
 
@@ -2423,12 +2430,14 @@ Default response language: natural, concise English (unless the user writes in a
                         "name": str(a.get("name") or "附件"),
                         "mime_type": str(a.get("mime_type") or ""),
                         "size": int(a.get("size") or 0),
+                        **{k: a[k] for k in ("processing_status", "truncated") if k in a},
                     }
                     for a in clean_atts
                 ]
                 q_item = {
                     "id": f"q-{uuid.uuid4().hex[:8]}",
                     "message": clean_msg,
+                    "prompt": prompt,
                     "display_content": (display_content or "").strip() or clean_msg,
                     "attachments": norm_atts,
                     "model": model,
@@ -2452,7 +2461,7 @@ Default response language: natural, concise English (unless the user writes in a
 
         threading.Thread(
             target=self._run_turn,
-            args=(clean_msg, clean_atts, model, voice_mode),
+            args=(prompt, clean_atts, model, voice_mode),
             name="zl-assistant-turn",
             daemon=True,
         ).start()
@@ -2995,6 +3004,7 @@ Default response language: natural, concise English (unless the user writes in a
         voice_mode: bool = False,
     ) -> None:
         try:
+            attachments = [a for a in attachments if a.get("kind") != "document"]
             eff = self.get_effective_engine()
             if eff == "codex":
                 self._run_codex_turn(clean_msg, attachments, voice_mode=voice_mode)

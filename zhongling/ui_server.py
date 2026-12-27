@@ -32,7 +32,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 import httpx
 import uvicorn
@@ -41,7 +41,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import __version__
+from . import __version__, chat_attachments as files
 from .a2a import A2AManager
 from .agentic import chat_with_zhongling, generate_briefing
 from .assistant_session import AssistantSessionManager, is_assistant_internal_text, UPLOADS_DIR, save_assistant_upload
@@ -76,7 +76,7 @@ from .lang import get_language_config, update_language_config
 from .plugins import PluginBackendASGI, PluginManager
 from .style_memory import StyleMemoryManager
 from .swarm import AGY_BRAIN_DIR, _transcript_signature, load_messages_from_transcript, load_opencode_models_cache, probe_opencode_models_cli
-from .uploads import MAX_UPLOAD_BYTES, InvalidUploadError, resolve_upload_filename, save_general_upload
+from .uploads import FILE_EXT_MIME, MAX_UPLOAD_BYTES, InvalidUploadError, resolve_upload_filename, save_general_upload
 try:
     from .updater import NodeUpdater, OTA_FULL_RESTART_CODE
 except ImportError:  # Standalone node deployment kits omit OTA updater cleanly
@@ -1093,10 +1093,29 @@ async def _resolve_voice_model(explicit: str | None) -> str:
 
 
 @app.post("/api/ui/reload")
-async def ui_safe_reload():
-    """Validate UI Python syntax first, then ask run.py supervisor to cleanly respawn UI (Daemon untouched)."""
+async def ui_safe_reload(force: bool = False):
+    """Validate UI Python syntax first, guard active assistant turns, then ask run.py supervisor to respawn UI (Daemon untouched)."""
     pkg_dir = BASE_DIR / "zhongling"
-    for fname in ("config.py", "models.py", "http_compress.py", "agentic.py", "assistant_codex.py", "assistant_session.py", "brand.py", "voice.py", "watchers.py", "media_viewer.py", "style_memory.py", "persona.py", "usage_monitor.py", "drain.py", "ui_server.py"):
+    for fname in (
+        "config.py",
+        "models.py",
+        "lang.py",
+        "http_compress.py",
+        "agentic.py",
+        "assistant_codex.py",
+        "assistant_session.py",
+        "chat_attachments.py",
+        "collab.py",
+        "brand.py",
+        "voice.py",
+        "watchers.py",
+        "media_viewer.py",
+        "style_memory.py",
+        "persona.py",
+        "usage_monitor.py",
+        "drain.py",
+        "ui_server.py",
+    ):
         fpath = pkg_dir / fname
         if not fpath.exists():
             continue
@@ -1104,6 +1123,19 @@ async def ui_safe_reload():
             py_compile.compile(str(fpath), doraise=True)
         except py_compile.PyCompileError as exc:
             raise HTTPException(status_code=400, detail=f"语法检查未通过，已拒绝重载以保护当前界面：{exc.msg}") from exc
+
+    if not force and assistant_mgr is not None:
+        try:
+            st = assistant_mgr.get_state()
+            if st.get("running") or st.get("voice_summarizing"):
+                raise HTTPException(
+                    status_code=409,
+                    detail="助理正在回复中，为避免打断当前回复已暂停重载；请等待几秒完成后重试，或传 force=true 强制重载",
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            pass
 
     if os.environ.get("ZHONGLING_UI_SUPERVISED") != "1":
         return {"ok": True, "reloading": False, "old_pid": os.getpid()}
@@ -1478,6 +1510,9 @@ async def ui_set_session_collab_mode(work_id: str, body: CollabModeReq):
 
 async def _set_session_collab_mode(work_id: str, body: CollabModeReq):
     assert http_client is not None and collab_mgr is not None
+    if body.mode == "collab" and not any(n.strip() for n in body.allowed_nodes or []):
+        raise HTTPException(400, "请明确填写允许加入的节点名，不支持公开房间")
+    found = False
     title = ""
     after_msg_id = ""
     after_msg_count = 0
@@ -1489,12 +1524,16 @@ async def _set_session_collab_mode(work_id: str, body: CollabModeReq):
                     if str(it.get("source_type") or "") == "manual":
                         raise HTTPException(status_code=400, detail="手动任务卡不支持协作模式，请先转为 AI 会话")
                     title = str(it.get("title") or "")
+                    found = True
+                    if body.mode == "collab" and it.get("state") == "running":
+                        raise HTTPException(409, "请等本轮结束再开启协作")
                     after_msg_count = int(it.get("message_count") or 0)
                     break
     except HTTPException:
         raise
     except Exception:
         pass
+    history_ready = False
     try:
         mr = await http_client.get(f"{_get_daemon_url()}/api/managed/{work_id}/messages", params={"limit": 4}, timeout=10.0)
         if mr.status_code == 200:
@@ -1503,8 +1542,12 @@ async def _set_session_collab_mode(work_id: str, body: CollabModeReq):
             after_msg_count = max(after_msg_count, int(mdata.get("total_messages") or len(mlist)))
             if mlist:
                 after_msg_id = str(mlist[-1].get("id") or "")
+            history_ready = isinstance(mdata.get("messages"), list) and (not after_msg_count or bool(after_msg_id))
     except Exception:
         pass
+
+    if body.mode == "collab" and not (found and history_ready):
+        raise HTTPException(409, "无法确认会话历史边界，请稍后重试")
 
     try:
         rec = await asyncio.to_thread(
@@ -1540,7 +1583,7 @@ async def ui_collab_room_state(work_id: str, limit: int = 80):
         raise HTTPException(status_code=404, detail="找不到该协作会话")
 
     eff_limit = max(10, min(int(limit or 80), 200))
-    mr = await http_client.get(f"{_get_daemon_url()}/api/managed/{work_id}/messages", params={"limit": eff_limit}, timeout=15.0)
+    mr = await http_client.get(f"{_get_daemon_url()}/api/managed/{work_id}/messages", timeout=15.0)
     if mr.status_code >= 400:
         raise HTTPException(status_code=mr.status_code, detail="读取会话消息失败")
     mdata = mr.json()
@@ -1549,12 +1592,12 @@ async def ui_collab_room_state(work_id: str, limit: int = 80):
     except Exception:
         pass
     msgs = mdata.get("messages") if isinstance(mdata.get("messages"), list) else []
-    raw_total = mdata.get("total_messages")
-    msgs = collab_mgr.inject_transitions_into_messages(
-        work_id,
-        msgs,
-        total_messages=int(raw_total) if raw_total is not None else None,
+    complete_history = (
+        mdata.get("work_id") == work_id
+        and mdata.get("has_more") is False
+        and mdata.get("total_messages") == len(msgs)
     )
+    msgs = collab_mgr.guest_messages(work_id, msgs, complete_history=complete_history)[-eff_limit:]
 
     worker = item.get("worker") or {}
     rec = collab_mgr.get_session(work_id)
@@ -1566,12 +1609,12 @@ async def ui_collab_room_state(work_id: str, limit: int = 80):
         "source_type": str(item.get("source_type") or "agy"),
         "state": str(item.get("state") or ""),
         "worker_status": str(worker.get("status") or ""),
-        "status_detail": str(worker.get("status_detail") or ""),
-        "last_error": str(worker.get("last_error") or ""),
+        "status_detail": "",
+        "last_error": "",
         "host_name": rec.get("host_name") or "",
         "mode": rec.get("mode") or "collab",
         "messages": msgs,
-        "total_messages": int(mdata.get("total_messages") or len(msgs)),
+        "total_messages": len(msgs),
     }
 
 
@@ -1592,6 +1635,9 @@ async def ui_collab_room_send(work_id: str, body: CollabRoomSendReq):
                     raise HTTPException(status_code=409, detail="Agent 正在回复上一轮，请等几秒完成后再发送")
                 break
 
+    room = collab_mgr.get_session(work_id)
+    if not room["relay_synced"] or body.sender_node.strip() not in room["allowed_nodes"]:
+        raise HTTPException(403, "节点未获授权")
     speaker = body.sender.strip() or body.sender_node.strip() or "协作者"
     formatted, pending_ids = collab_mgr.prepare_outbound_prompt(
         work_id,
@@ -2136,17 +2182,54 @@ async def ui_clear_chat():
     return await asyncio.to_thread(assistant_mgr.clear)
 
 
+@app.get("/api/chat/capabilities")
+async def ui_get_chat_capabilities():
+    assert assistant_mgr is not None
+    return {
+        "ok": True,
+        "max_file_bytes": files.MAX_UPLOAD_BYTES,
+        "max_attachments": files.MAX_ATTACHMENTS,
+        "accepted_extensions": list(files.MIME),
+        "document_extractors": await asyncio.to_thread(files.capabilities),
+        "engines": assistant_mgr.get_engine_config()["available_engines"],
+    }
+
+
+def _is_clean_general_chat_filename(filename: str) -> bool:
+    if (
+        not isinstance(filename, str)
+        or not 1 <= len(filename) <= 120
+        or not filename.isprintable()
+        or filename.strip() != filename
+        or filename.startswith(".")
+        or re.search(r'[\\/:*?"<>|]|%[a-fA-F0-9]{2}', filename)
+    ):
+        return False
+    ext = Path(filename).suffix.lower()
+    return ext in FILE_EXT_MIME and ext not in files.MIME and ext != ".svg"
+
+
 @app.post("/api/chat/upload")
 async def ui_upload_chat_media(request: Request, filename: str = "upload.bin"):
-    raw = await request.body()
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > files.MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=400, detail="单文件上限 24MB")
+        raw.extend(chunk)
     mime = request.headers.get("content-type") or ""
     try:
-        att = await asyncio.to_thread(save_assistant_upload, raw, filename, mime)
+        if _is_clean_general_chat_filename(filename):
+            att = await asyncio.to_thread(save_assistant_upload, bytes(raw), filename, mime)
+            att.pop("path", None)
+            att.setdefault("processing_status", "stored")
+            return {"ok": True, "attachment": att}
+        att = await asyncio.to_thread(files.store, UPLOADS_DIR, raw, filename, mime)
+        att.pop("path", None)
         return {"ok": True, "attachment": att}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"上传失败：{exc}") from exc
+        raise HTTPException(status_code=500, detail="上传失败") from exc
 
 
 @app.post("/api/uploads/file")
@@ -2163,7 +2246,29 @@ async def ui_upload_general_file(request: Request, filename: str = "upload.bin")
 
 
 @app.api_route("/api/uploads/{filename}", methods=["GET", "HEAD"])
-async def ui_serve_upload(request: Request, filename: str):
+async def ui_serve_upload(request: Request, filename: str, name: str = ""):
+    if filename.startswith("file-"):
+        return await _serve_task_upload(request, filename)
+    try:
+        status_code, data, kind, ext, headers = await asyncio.to_thread(
+            files.download, UPLOADS_DIR, filename, request.headers.get("range"), request.method == "HEAD"
+        )
+        headers["X-Content-Type-Options"] = "nosniff"
+        if kind == "document":
+            display = files.safe_name(name or filename, ext)
+            headers["Content-Disposition"] = f"attachment; filename=\"document{ext}\"; filename*=UTF-8''{quote(display, safe='')}"
+            headers["Content-Security-Policy"] = "sandbox; default-src 'none'"
+        return Response(content=data, status_code=status_code, media_type=files.MIME[ext], headers=headers)
+    except RangeNotSatisfiableError as exc:
+        return Response(
+            status_code=416,
+            headers={"Content-Range": f"bytes */{exc.total_size}", "Accept-Ranges": "bytes"},
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="附件不可用") from exc
+
+
+async def _serve_task_upload(request: Request, filename: str):
     try:
         target = resolve_upload_filename(filename, uploads_dir=UPLOADS_DIR)
     except InvalidUploadError as exc:
@@ -2179,6 +2284,13 @@ async def ui_serve_upload(request: Request, filename: str):
             range_hdr,
             head_only,
             max_raw_bytes=MAX_UPLOAD_BYTES,
+        )
+        headers.update(
+            {
+                "Content-Disposition": "attachment",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "sandbox; default-src 'none'",
+            }
         )
         return Response(content=data, status_code=status_code, media_type=mime, headers=headers)
     except RangeNotSatisfiableError as exc:
