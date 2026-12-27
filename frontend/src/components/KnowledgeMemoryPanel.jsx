@@ -289,7 +289,7 @@ export function KnowledgeMemoryPanel({ active }) {
         flash(
           force
             ? tr("已启动全量重整，完成后自动刷新…", "Started full re-hydration…")
-            : tr("已启动增量整理（无变化将 0 消耗跳过）…", "Started incremental hydration…"),
+            : tr("已启动整页刷新整理（无变化将 0 消耗跳过）…", "Started memory refresh ($0 if unchanged)…"),
           "ok"
         );
       }
@@ -415,7 +415,7 @@ export function KnowledgeMemoryPanel({ active }) {
             {hydrating ? (
               <><Icon name="hourglass" size={13} /> {tr("整理中…", "Hydrating…")}</>
             ) : (
-              <><Icon name="sparkle" size={13} /> {tr("立即整理", "Hydrate Now")}</>
+              <><Icon name="sparkle" size={13} /> {tr("刷新整理", "Refresh Memory")}</>
             )}
           </button>
         </div>
@@ -452,7 +452,7 @@ export function KnowledgeMemoryPanel({ active }) {
           }}
         >
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-            <strong>{tr("水合数据源开关（仅增量有变化时才消耗模型）", "Hydration Sources ($0 when unchanged)")}</strong>
+            <strong>{tr("刷新数据源开关（仅检测到新变化时才消耗模型整页刷新）", "Refresh Sources ($0 when unchanged)")}</strong>
             <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
               <input
                 type="checkbox"

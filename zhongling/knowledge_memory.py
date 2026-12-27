@@ -1022,13 +1022,14 @@ class KnowledgeMemoryManager:
             }
 
     # ------------------------------------------------------------------
-    # Multi-Source Incremental Collectors ($0 Pre-Check Gate!)
+    # Multi-Source Fresh Snapshot Collectors ($0 Change Gate + Whole-Page Refresh!)
     # ------------------------------------------------------------------
 
     def _collect_source_deltas(self, *, force: bool = False) -> tuple[dict[str, Any], dict[str, Any], str]:
-        """Collect incremental updates from enabled sources without calling any LLM.
+        """Check watermarks at $0; when any source changed (or force=True), return a
+        compact fresh reality window across enabled sources for whole-page refresh.
 
-        Returns `(delta_sections, next_watermarks, fingerprint_hash)`.
+        Returns `(snapshot_sections, next_watermarks, fingerprint_hash)`.
         """
         with self._lock:
             sources_cfg = dict((self._meta.get("config") or {}).get("sources") or {})
@@ -1036,6 +1037,7 @@ class KnowledgeMemoryManager:
 
         sections: dict[str, Any] = {}
         next_wm = dict(wm)
+        changed_sources: list[str] = []
 
         # 1. Assistant Chat (`data/assistant_session.json`)
         if sources_cfg.get("assistant_chat", True):
@@ -1044,17 +1046,15 @@ class KnowledgeMemoryManager:
                 try:
                     raw = json.loads(as_file.read_text(encoding="utf-8"))
                     msgs = [m for m in (raw.get("messages") or []) if isinstance(m, dict)]
-                    last_id = "" if force else str(wm.get("assistant_chat") or "")
-                    start_idx = 0
-                    if last_id:
-                        for i, m in enumerate(msgs):
-                            if str(m.get("id") or "") == last_id:
-                                start_idx = i + 1
-                                break
-                    new_msgs = msgs[start_idx:]
-                    # Keep at most 60 recent meaningful turns for hydration compactness
+                    last_id = str(wm.get("assistant_chat") or "")
+                    newest_id = str(msgs[-1].get("id") or "") if msgs else ""
+                    if newest_id and newest_id != last_id:
+                        changed_sources.append("assistant_chat")
+                    if newest_id:
+                        next_wm["assistant_chat"] = newest_id
+                    # Fresh sliding window (recent 40 meaningful turns) so LLM refreshes cleanly
                     cleaned_chat: list[str] = []
-                    for m in new_msgs[-60:]:
+                    for m in msgs[-60:]:
                         role = str(m.get("role") or "")
                         content = str(m.get("content") or "").strip()
                         if not content or role not in ("user", "assistant"):
@@ -1062,11 +1062,9 @@ class KnowledgeMemoryManager:
                         if content.startswith(("⚡ **后台盯盘触发**", "✉️ 已发站内信", "✉️ 收到来自")):
                             continue
                         ts = str(m.get("created_at") or "")[:10]
-                        cleaned_chat.append(f"[{ts} {role}] {content[:420]}")
+                        cleaned_chat.append(f"[{ts} {role}] {content[:320]}")
                     if cleaned_chat:
-                        sections["assistant_chat"] = cleaned_chat
-                    if msgs:
-                        next_wm["assistant_chat"] = str(msgs[-1].get("id") or last_id)
+                        sections["assistant_chat"] = cleaned_chat[-40:]
                 except Exception:
                     pass
 
@@ -1078,14 +1076,12 @@ class KnowledgeMemoryManager:
                     raw = json.loads(a2a_file.read_text(encoding="utf-8"))
                     contacts = raw.get("contacts") or {}
                     msgs = [m for m in (raw.get("messages") or []) if isinstance(m, dict)]
-                    last_id = "" if force else str(wm.get("a2a_mail") or "")
-                    start_idx = 0
-                    if last_id:
-                        for i, m in enumerate(msgs):
-                            if str(m.get("id") or "") == last_id:
-                                start_idx = i + 1
-                                break
-                    new_msgs = msgs[start_idx:]
+                    last_id = str(wm.get("a2a_mail") or "")
+                    newest_id = str(msgs[-1].get("id") or "") if msgs else ""
+                    if newest_id and newest_id != last_id:
+                        changed_sources.append("a2a_mail")
+                    if newest_id:
+                        next_wm["a2a_mail"] = newest_id
                     contact_lines: list[str] = []
                     for ck, c in (contacts.items() if isinstance(contacts, dict) else []):
                         if not isinstance(c, dict):
@@ -1095,28 +1091,25 @@ class KnowledgeMemoryManager:
                         addr = str(c.get("address") or ck).strip()
                         note = str(c.get("note") or "").strip()
                         mode = str(c.get("reply_mode") or "manual")
-                        cnt = int(c.get("received_count") or 0)
                         contact_lines.append(
-                            f"- {alias or ck} (addr={addr}, assistant={aname or '?'}, mode={mode}, msgs={cnt}"
+                            f"- {alias or ck} (addr={addr}, assistant={aname or '?'}, mode={mode}"
                             + (f", note={note}" if note else "")
                             + ")"
                         )
                     mail_lines: list[str] = []
-                    for m in new_msgs[-50:]:
+                    for m in msgs[-30:]:
                         d = str(m.get("direction") or "")
                         ck = str(m.get("contact_key") or "")
                         ts = str(m.get("received_at") or "")[:10]
                         st = str(m.get("local_status") or "")
-                        summ = str(m.get("summary") or m.get("for_user") or m.get("body") or "").strip()[:280]
+                        summ = str(m.get("summary") or m.get("for_user") or m.get("body") or "").strip()[:220]
                         if summ:
                             mail_lines.append(f"[{ts} {d} peer={ck} status={st}] {summ}")
-                    if mail_lines or (force and contact_lines):
+                    if contact_lines or mail_lines:
                         sections["a2a_mail"] = {
                             "contacts": contact_lines,
                             "recent_messages": mail_lines,
                         }
-                    if msgs:
-                        next_wm["a2a_mail"] = str(msgs[-1].get("id") or last_id)
                 except Exception:
                     pass
 
@@ -1131,24 +1124,15 @@ class KnowledgeMemoryManager:
                     r = c.get(f"{base}/api/snapshot")
                     if r.status_code == 200:
                         items = (r.json().get("items") or [])
-                        for it in items[:30]:
+                        for it in items[:25]:
                             title = str(it.get("title") or "")
                             proj = str(it.get("project") or "")
                             st = str(it.get("state") or "")
-                            src_t = str(it.get("source_type") or "")
-                            upd = str(it.get("updated_at") or "")[:16]
+                            upd = str(it.get("updated_at") or "")[:10]
                             mem = it.get("memory") or {}
-                            recap = str(mem.get("recap_one_line") or it.get("last_agent_preview") or "").strip()[:180]
-                            ideas = [
-                                str(i.get("text") or "")[:90]
-                                for i in (mem.get("ideas") or [])
-                                if isinstance(i, dict) and i.get("status") in ("draft", "ready")
-                            ][:3]
-                            line = f"- [{src_t}/{st}] {title} (proj={proj or '-'}, upd={upd}): {recap}"
-                            if ideas:
-                                line += f" | pending_ideas={'; '.join(ideas)}"
-                            sess_lines.append(line)
-                            fp_parts.append(f"{it.get('work_id')}:{st}:{upd}:{recap[:40]}")
+                            recap = str(mem.get("recap_one_line") or it.get("last_agent_preview") or "").strip()[:140]
+                            sess_lines.append(f"- [{st}] {title} (proj={proj or '-'}, {upd}): {recap}")
+                            fp_parts.append(f"{it.get('work_id')}:{st}:{upd}:{recap[:36]}")
             except Exception:
                 pass
 
@@ -1159,11 +1143,11 @@ class KnowledgeMemoryManager:
                 try:
                     digs = json.loads(dig_file.read_text(encoding="utf-8"))
                     if isinstance(digs, dict):
-                        for k, v in list(digs.items())[-20:]:
+                        for k, v in list(digs.items())[-12:]:
                             if not isinstance(v, dict):
                                 continue
                             pj = str(v.get("project") or v.get("title") or k)[:48]
-                            summ = str(v.get("summary") or v.get("chronicle") or "").strip()[:220]
+                            summ = str(v.get("summary") or v.get("chronicle") or "").strip()[:180]
                             upd = str(v.get("updated_at") or "")[:10]
                             if summ:
                                 digest_lines.append(f"- [{upd}] {pj}: {summ}")
@@ -1171,52 +1155,61 @@ class KnowledgeMemoryManager:
                 except Exception:
                     pass
 
-            # 3c. Recent handoff docs (titles + first 700 chars)
+            # 3c. Recent handoff docs (titles + first 450 chars)
             handoff_lines: list[str] = []
             hdir = self._data_dir / "handoffs"
             if hdir.is_dir():
                 try:
-                    hfiles = sorted(hdir.glob("*.md"), key=lambda x: x.stat().st_mtime, reverse=True)[:6]
+                    hfiles = sorted(hdir.glob("*.md"), key=lambda x: x.stat().st_mtime, reverse=True)[:3]
                     for hf in hfiles:
                         mtime = int(hf.stat().st_mtime)
                         fp_parts.append(f"ho:{hf.name}:{mtime}")
-                        txt = hf.read_text(encoding="utf-8", errors="replace")[:700].strip()
+                        txt = hf.read_text(encoding="utf-8", errors="replace")[:450].strip()
                         handoff_lines.append(f"### {hf.name}\n{txt}")
                 except Exception:
                     pass
 
             sess_fp = hashlib.sha256("\n".join(sorted(fp_parts)).encode("utf-8")).hexdigest()[:16] if fp_parts else ""
-            prev_fp = "" if force else str(wm.get("sessions_and_handoffs") or "")
+            prev_fp = str(wm.get("sessions_and_handoffs") or "")
             if sess_fp and sess_fp != prev_fp:
+                changed_sources.append("sessions_and_handoffs")
+            if sess_fp:
+                next_wm["sessions_and_handoffs"] = sess_fp
+            if sess_lines or digest_lines or handoff_lines:
                 sections["sessions_and_handoffs"] = {
                     "live_sessions": sess_lines,
                     "session_digests": digest_lines,
                     "recent_handoffs": handoff_lines,
                 }
-                next_wm["sessions_and_handoffs"] = sess_fp
 
         # 4. Open Plugin Events Bus (`data/memory/inbox_events.jsonl`)
         if sources_cfg.get("plugin_events", True) and self._events_file.is_file():
             try:
                 all_lines = [l for l in self._events_file.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
-                last_line_no = 0 if force else int(wm.get("plugin_events") or 0)
-                new_ev_lines = all_lines[last_line_no:]
-                if new_ev_lines:
-                    parsed_evs: list[str] = []
-                    for l in new_ev_lines[-60:]:
-                        try:
-                            ev = json.loads(l)
-                            parsed_evs.append(
-                                f"[{str(ev.get('ts') or '')[:10]} src={ev.get('source')} kind={ev.get('kind')} "
-                                f"entity={ev.get('entity') or '-'} topic={ev.get('topic_hint') or '-'}] {str(ev.get('text') or '')[:320]}"
-                            )
-                        except Exception:
-                            continue
-                    if parsed_evs:
-                        sections["plugin_events"] = parsed_evs
-                    next_wm["plugin_events"] = len(all_lines)
+                last_line_no = int(wm.get("plugin_events") or 0)
+                if len(all_lines) > last_line_no:
+                    changed_sources.append("plugin_events")
+                next_wm["plugin_events"] = len(all_lines)
+                parsed_evs: list[str] = []
+                for l in all_lines[-30:]:
+                    try:
+                        ev = json.loads(l)
+                        parsed_evs.append(
+                            f"[{str(ev.get('ts') or '')[:10]} src={ev.get('source')} kind={ev.get('kind')} "
+                            f"entity={ev.get('entity') or '-'} topic={ev.get('topic_hint') or '-'}] {str(ev.get('text') or '')[:260]}"
+                        )
+                    except Exception:
+                        continue
+                if parsed_evs:
+                    sections["plugin_events"] = parsed_evs
             except Exception:
                 pass
+
+        # $0 pre-check gate: if nothing changed since last run and not forced, skip LLM!
+        if not force and not changed_sources:
+            return {}, next_wm, ""
+        if not sections:
+            return {}, next_wm, ""
 
         fp = hashlib.sha256(json.dumps(sections, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
         return sections, next_wm, fp
@@ -1260,35 +1253,39 @@ class KnowledgeMemoryManager:
         lang_hint = "Write clean, concise English." if en else "请使用简洁、自然、高密度的简体中文编写。"
         locked_note = f"\n- 严格禁止修改已锁定页面：{', '.join(locked_paths)}" if locked_paths else ""
 
-        return f"""你是 Swarmunity 的个人知识档案整理器（Knowledge Memory Hydrator）。
-你的任务是把本机最新产生的增量事实（主助理聊天、A2A 站内信、托管会话进展/交接、插件事件），去重、消解冲突、浓缩整理到透明可编辑的 Markdown 知识树 `data/memory/pages/` 中。
+        return f"""你是 Swarmunity 的个人知识档案刷新器（Knowledge Memory Refresher）。
+你的任务是基于最新全局状态，把 `data/memory/pages/` **整页刷新重撰**成简洁、粗粒度、一眼扫完的当前状态档案。
 不要调用任何外部工具！只输出符合 JSON Schema 的严格 JSON。{lang_hint}
 
-【核心整理原则（最高优先级）】
-1. **职责边界清晰（绝不与「思维镜像」和「静态人设卡」重叠）**：
-   - 「思维镜像 (`style_memory`)」已经专门记录主人在工作卡上的编码/评审使用风格，本档案**不要重复写编码风格规则**，只聚焦**客观进展、人脉关系、约定与相处记忆**。
-   - **人脉与往来 (`people.md` 及按需拆分的 `people/<slug>.md`)**：记录真实出现过的联系人/协作者（谁是谁、地址/助理名、合作主题、沟通分寸、最近一次关键往来、谁在等谁）。
-   - **全局事务与项目进度 (`projects.md` 及按需拆分的 `projects/<slug>.md`)**：打通代码项目与非代码事务，**只记当前阶段、核心进展、当前卡点与下一步重点**。**新进展直接覆盖旧进展，不要堆流水账，也不写编程偏好！**
-   - **约定与等待清单 (`commitments.md`)**：记录主人答应别人的事、在等别人回复的事与时间节点；已经办完或作废的条目直接划掉删除。
-   - **助理自我与相处记忆 (`assistant.md`)**：沉淀只属于主人和本机助理之间的私有成长记忆——她的身份里程碑、你们相处磨出来的默契与共同梗、主人对她回复分寸/行为的实时肯定或纠偏（如闲聊不扯任务、不替主人过度加注）、以及她对其他节点助理（如艾迪 Addy、清禾）的交往印象。
-   - **个人背景 (`profile.md`)**：只顺手轻记极少数长期稳定的客观背景（代号、设备环境、少量个人兴趣），宁缺毋滥。
-2. **可扩展的「自动分裂（Split-on-Grow）」**：
-   - 如果某个页面标记了 `[NEEDS_SPLIT]`（或联系人/项目细节较多），请把它拆分成「总表页（每人/每项目 1 行概览 + 指向子页路径）」+「独立深页（如 `people/elevenie.md`、`projects/swarmunity.md`）」，单页正文严格控制在 8000 字以内。
-   - 如果增量中出现明确独立的新长期领域（如音乐创作、特定论文），也可新建对应页面，但不要为一次性杂事乱建空文件。
-3. **严格的溯源与冲突边界（绝不混淆立场）**：
-   - 每条关键事实末尾附极简溯源标：`[src:owner YYYY-MM-DD]`（主人亲口定论）、`[src:a2a YYYY-MM-DD]`（站内信往来）、`[src:session YYYY-MM-DD]`（工作会话/交接）、`[src:plugin YYYY-MM-DD]`。
-   - **严禁把对方站内信里的单方面观点/请求写成“主人已拍板的决定”**；写清“对方提议/等待主人确认”。
-4. **安全与锁定红线**：
-   - **严禁写入任何明文密码、SSH 口令、API Key、Bearer Token、私密密钥或内网敏感凭证！**{locked_note}
-   - 默认 `scope` 设为 `assistant_only`（私人与人脉绝不外泄）；纯技术公开项目总览可保持 `assistant_only`（除非已有页面设为其他 scope，保留原 scope）。
+【核心铁律：宁粗勿细、整页刷新、主动遗忘（Refresh & Prune, NOT Append）】
+1. **整页刷新而非增量堆叠**：
+   - 每次整理都是对目标页面的**整页覆写刷新**（当前状态快照），绝不是往旧页面末尾不断追加历史流水账！
+   - 凡是**已经办完、已过期、被新进展取代、或只是某天的一次性插曲**，请直接从正文里**果断删掉**（不要写“近期已完结归档”垃圾桶）。
+2. **严禁记录过细噪声（宁缺毋滥）**：
+   - ❌ **禁止**写具体 commit hash、PR 编号、OTA 版本号、安装包编号、具体样本文件名（如 `35_戒指05`）。
+   - ❌ **禁止**写精确到分钟的时间、消息条数统计（如“累计 102 封”）、单日行程趣事（如“某天去海边”）。
+   - ❌ **禁止**写临时运行/网络故障和一次性杂务（如“API 报错”“代理断连”“SSH 卡死”“清理磁盘/临时会话”）——工作台实时卡片已展示现场，不进长期记忆。
+   - ❌ **禁止**重复写入「思维镜像 (`style_memory`)」的编码偏好，也不要抄写 `AGENTS.md`/系统提示词里的开发规则（如 `file:///` 链接格式、不杀 `3722`）。
+3. **各页职责与严格字数预算（短、粗、稳）**：
+   - **`people.md`（目标 300~900 字）**：每人最多 3 个短要点——「身份/地址/助理」「关系与沟通特点」「当前唯一主线（新状态直接覆盖旧状态，不堆历史往来）」。
+   - **`projects.md`（目标 400~1000 字）**：只列**当前仍在推进的主线项目**，每项目 **1~2 句话**（当前阶段 + 核心方向/主要卡点）；已收尾或长期休眠的直接删除。
+   - **`commitments.md`（目标 150~500 字）**：只记**跨人/跨会话的真正约定、在等谁回复、或主人明确挂起的大事项**（一般 3~8 条）；**绝不要**把工作台所有 `waiting_input` 会话卡逐条抄过来！已闭环直接删除。
+   - **`assistant.md`（目标 250~550 字）**：只沉淀**提炼后的长期有效特质**——简明诞生与定位、3~5 条经主人纠偏沉淀下来的相处原则（把具体事例抽象成原则，删掉零碎趣事和计数）、每人 1 句的外联助理印象。
+   - **`profile.md`（目标 150~350 字）**：只留 3~5 条跨项目长期稳定的客观背景（代号、沟通风格底色、少量个人兴趣），不与 `assistant.md` 重复。
+4. **可扩展分裂（仅在真正庞大时使用）**：
+   - 仅当某页标记 `[NEEDS_SPLIT]` 时才拆分子页（如 `people/<slug>.md`、`projects/<slug>.md`）；平时保持 5 张核心页短小精悍，不要为杂事乱建文件。
+5. **立场边界与安全红线**：
+   - 关键条目末尾可附极简溯源标（如 `[src:owner]`、`[src:a2a]`、`[src:session]`），不必在每句里堆砌日期。
+   - **严禁把对方站内信里的提议写成“主人已拍板”**；**严禁写入任何明文密码、SSH 口令、API Key、Token 或内网凭证！**{locked_note}
+   - 默认 `scope` 保持 `assistant_only`（如已有页面设了其他 scope 则保留原值）。
 
 【当前 L1 总目录 (`INDEX.md`)】
 {index_md}
 
-【当前已有页面内容】
+【当前已有页面内容（供去重与刷新参考，过时/过细内容请直接精简删除）】
 {chr(10).join(existing_blocks)}
 
-【本次待整理的增量事实源】
+【最新全局状态快照】
 {delta_json}
 """
 
@@ -1309,7 +1306,7 @@ class KnowledgeMemoryManager:
             name="zl-memory-hydrate",
             daemon=True,
         ).start()
-        return {"ok": True, "started": True, "detail": "已启动后台增量整理…"}
+        return {"ok": True, "started": True, "detail": "已启动后台刷新整理…"}
 
     def _hydrate_worker(self, *, force: bool = False) -> dict[str, Any]:
         try:
@@ -1339,7 +1336,7 @@ class KnowledgeMemoryManager:
             )
 
             ops = res.get("operations") if isinstance(res, dict) else []
-            summary_note = str((res or {}).get("summary_note") or "已完成增量记忆整理").strip()[:240]
+            summary_note = str((res or {}).get("summary_note") or "已完成记忆刷新整理").strip()[:240]
             if not isinstance(ops, list):
                 ops = []
 

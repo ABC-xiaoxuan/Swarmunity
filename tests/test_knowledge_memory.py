@@ -185,6 +185,13 @@ def test_incremental_hydration_zero_cost_gate_and_plugin_events(tmp_path: Path):
         assert res2["ok"] is True and res2["skipped"] is True
         assert llm_calls == 1
 
+        # Third change in a single source -> gate opens and returns fresh sliding window across enabled sources for whole-page refresh
+        mgr.ingest_event(source="radar-board", kind="fact", entity="Bob", text="Bob confirmed next week")
+        sections3, _, _ = mgr._collect_source_deltas(force=False)
+        assert "plugin_events" in sections3
+        assert "assistant_chat" in sections3
+        assert "a2a_mail" in sections3
+
 
 def test_memory_rest_api_routes(tmp_path: Path, monkeypatch):
     mgr = KnowledgeMemoryManager(
