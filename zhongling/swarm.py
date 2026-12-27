@@ -162,6 +162,12 @@ _TASK_ID_DONE_RE = re.compile(
     r"(?:sender=([A-Za-z0-9_-]+/task-\d+)|Task id \"([A-Za-z0-9_-]+/task-\d+)\" finished)",
     re.IGNORECASE,
 )
+_SUBAGENT_START_RE = re.compile(
+    r"Created the following subagent:\s*\{.*?\"conversationId\"\s*:\s*\"([A-Za-z0-9_-]+)\"",
+    re.DOTALL,
+)
+_SYSTEM_SENDER_RE = re.compile(r"\bsender=([A-Za-z0-9_/-]+)")
+_ALL_STOPPED_MARKER = "all your subagents and background tasks have been stopped"
 
 
 def _parse_iso_epoch(ts_str: str) -> float:
@@ -190,6 +196,7 @@ def _inspect_agy_turn_transcript(
         "last_step_is_final_done": False,
         "transcript_idle_sec": 0.0,
         "current_cycle_running_tasks": [],
+        "current_cycle_running_subagents": [],
         "stale_unfinished_tasks": [],
     }
     try:
@@ -242,29 +249,76 @@ def _inspect_agy_turn_transcript(
 
     last_wakeup_idx = 0
     started_tasks: dict[str, tuple[int, float]] = {}
-    completed_tasks: set[str] = set()
+    completed_tasks: dict[str, int] = {}
+    started_subagents: dict[str, tuple[int, float]] = {}
+    completed_subagents: dict[str, int] = {}
+
     for idx, obj in enumerate(turn_steps):
         otype = str(obj.get("type") or "")
         osrc = str(obj.get("source") or "")
         ostatus = str(obj.get("status") or "").upper()
         content = str(obj.get("content") or "")
+        created_ts = _parse_iso_epoch(str(obj.get("created_at") or ""))
+
         if otype in ("SYSTEM_MESSAGE", "USER_INPUT") or osrc in ("SYSTEM", "USER"):
             last_wakeup_idx = idx
             if content:
+                if _ALL_STOPPED_MARKER in content.lower():
+                    for tid in list(started_tasks.keys()):
+                        completed_tasks[tid] = idx
+                    for sub_id in list(started_subagents.keys()):
+                        completed_subagents[sub_id] = idx
                 for m in _TASK_ID_DONE_RE.finditer(content):
                     tid = m.group(1) or m.group(2)
                     if tid:
-                        completed_tasks.add(tid)
-        elif otype == "GENERIC" and ostatus == "RUNNING" and content:
-            m = _TASK_ID_START_RE.search(content)
-            if m:
-                tid = m.group(1)
-                started_tasks[tid] = (idx, _parse_iso_epoch(str(obj.get("created_at") or "")))
+                        completed_tasks[tid] = idx
+                for m in _SYSTEM_SENDER_RE.finditer(content):
+                    sender = m.group(1)
+                    if sender in started_subagents:
+                        completed_subagents[sender] = idx
+                    elif sender in started_tasks:
+                        completed_tasks[sender] = idx
+        elif otype == "PLANNER_RESPONSE":
+            for tc in obj.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                tname = str(tc.get("name") or "").strip()
+                targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                if tname == "send_message":
+                    recip = str(_unquote_arg(targs.get("Recipient") or "")).strip()
+                    if recip and "/" not in recip:
+                        started_subagents[recip] = (idx, created_ts)
+                elif tname == "manage_subagents":
+                    action = str(_unquote_arg(targs.get("Action") or "")).strip().lower()
+                    if action == "kill_all":
+                        for sub_id in list(started_subagents.keys()):
+                            completed_subagents[sub_id] = idx
+                    elif action == "kill":
+                        raw_ids = targs.get("ConversationIds")
+                        if isinstance(raw_ids, list):
+                            for cid in raw_ids:
+                                cid_s = str(_unquote_arg(cid)).strip()
+                                if cid_s:
+                                    completed_subagents[cid_s] = idx
+                        elif isinstance(raw_ids, str):
+                            for cid_s in re.findall(r"[0-9a-f]{8}-[0-9a-f-]{27}", raw_ids, re.IGNORECASE):
+                                completed_subagents[cid_s] = idx
+        elif otype == "GENERIC" and content:
+            if ostatus == "RUNNING":
+                m = _TASK_ID_START_RE.search(content)
+                if m:
+                    tid = m.group(1)
+                    started_tasks[tid] = (idx, created_ts)
+            # Async subagent launch returns GENERIC with status=DONE and JSON conversationId
+            for sm in _SUBAGENT_START_RE.finditer(content):
+                sub_id = sm.group(1)
+                if sub_id:
+                    started_subagents[sub_id] = (idx, created_ts)
 
     current_cycle: list[str] = []
     stale_tasks: list[tuple[str, float]] = []
     for tid, (s_idx, created_ts) in started_tasks.items():
-        if tid in completed_tasks:
+        if completed_tasks.get(tid, -1) >= s_idx:
             continue
         if s_idx > last_wakeup_idx:
             current_cycle.append(tid)
@@ -272,11 +326,30 @@ def _inspect_agy_turn_transcript(
             age_sec = max(0.0, now - created_ts) if created_ts > 0 else idle_sec
             stale_tasks.append((tid, age_sec))
 
+    current_subagents: list[str] = []
+    for sub_id, (s_idx, created_ts) in started_subagents.items():
+        if completed_subagents.get(sub_id, -1) >= s_idx:
+            continue
+        age_sec = max(0.0, now - created_ts) if created_ts > 0 else idle_sec
+        child_tf = base_dir / sub_id / ".system_generated" / "logs" / "transcript.jsonl"
+        child_idle_sec: float | None = None
+        try:
+            child_idle_sec = max(0.0, now - float(child_tf.stat().st_mtime))
+        except OSError:
+            child_idle_sec = None
+        # Subagents launched after the last wakeup (or still recently active / sibling fan-out) are active waits!
+        if s_idx > last_wakeup_idx or (child_idle_sec is not None and child_idle_sec < 300.0) or age_sec < 300.0:
+            current_subagents.append(sub_id)
+        else:
+            effective_age = max(age_sec, child_idle_sec) if child_idle_sec is not None else age_sec
+            stale_tasks.append((f"subagent:{sub_id}", effective_age))
+
     return {
         "exists": True,
         "last_step_is_final_done": last_step_is_final_done,
         "transcript_idle_sec": idle_sec,
         "current_cycle_running_tasks": current_cycle,
+        "current_cycle_running_subagents": current_subagents,
         "stale_unfinished_tasks": stale_tasks,
     }
 
@@ -1594,13 +1667,22 @@ class SwarmManager:
                 continue
 
             cur_tasks = info.get("current_cycle_running_tasks") or []
+            cur_subagents = info.get("current_cycle_running_subagents") or []
             stale_tasks = info.get("stale_unfinished_tasks") or []
             t_idle = float(info.get("transcript_idle_sec") or 0.0)
 
             should_cancel = False
             new_detail = ""
             reconcile_reason = ""
-            if cur_tasks:
+            if cur_subagents and cur_tasks:
+                new_detail = f"等待子代理与后台任务完成（{len(cur_subagents)} 个子代理）…"
+            elif cur_subagents:
+                new_detail = (
+                    f"等待子代理完成（{len(cur_subagents)} 个运行中）…"
+                    if len(cur_subagents) > 1
+                    else "等待子代理完成…"
+                )
+            elif cur_tasks:
                 new_detail = "等待后台任务/定时器回调…"
             elif not stale_tasks:
                 if idle_mono >= 25.0 and t_idle >= 25.0:
