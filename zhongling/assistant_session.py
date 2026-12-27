@@ -62,7 +62,12 @@ ASSISTANT_CAP_VERSION = 18
 _REANCHOR_TURN_INTERVAL = 20
 _REANCHOR_TOKEN_JUMP = 120_000
 _REANCHOR_COMPACT_DROP = 60_000
-_SLIM_REPLAY_MAX_CHARS = 24_000
+_MAX_STORED_MESSAGES = 1000
+_UI_VISIBLE_MESSAGES = 240
+_SLIM_REPLAY_MAX_MESSAGES = 800
+_SLIM_REPLAY_MAX_CHARS = 120_000
+_SLIM_REPLAY_CODEX_MAX_CHARS = 60_000
+_SLIM_REPLAY_MSG_MAX_CHARS = 1_200
 
 _ROOM_GUIDE = (
     "`python -m zhongling.ctl room --help` ：跨节点多 Agent 群聊（仅在主人明确提到群聊/房间时先运行 `room --help` 或查阅 `docs/CHATGROUP.md` 了解子命令；"
@@ -488,7 +493,7 @@ class AssistantSessionManager:
                     self._pending_context_events = [str(x).strip() for x in p_evts[-8:] if str(x).strip()]
                 msgs = raw.get("messages")
                 if isinstance(msgs, list):
-                    raw_list = [m for m in msgs[-120:] if isinstance(m, dict)]
+                    raw_list = [m for m in msgs[-_MAX_STORED_MESSAGES:] if isinstance(m, dict)]
                     collapsed = self._collapse_legacy_voice_clutter(raw_list)
                     self._messages = collapsed
                     if len(collapsed) != len(raw_list):
@@ -583,7 +588,7 @@ class AssistantSessionManager:
                 "prev_turn_tokens": self._prev_turn_tokens,
                 "slim_replay_transcript": self._slim_replay_transcript,
                 "pending_context_events": list(self._pending_context_events[-8:]),
-                "messages": self._messages[-120:],
+                "messages": self._messages[-_MAX_STORED_MESSAGES:],
                 "updated_at": _utc_now_iso(),
             }
             tmp = self._state_file.with_suffix(".tmp")
@@ -1590,7 +1595,7 @@ Default response language: natural, concise English (unless the user writes in a
     def _format_messages_for_slim_replay(
         messages: list[dict[str, Any]],
         *,
-        keep_messages: int = 120,
+        keep_messages: int = _SLIM_REPLAY_MAX_MESSAGES,
         max_chars: int = _SLIM_REPLAY_MAX_CHARS,
     ) -> str:
         recent = [m for m in (messages or [])[-max(1, keep_messages) :] if isinstance(m, dict)]
@@ -1609,8 +1614,8 @@ Default response language: natural, concise English (unless the user writes in a
                 att_notes.append(f"[{k}:{nm}]" if nm else f"[{k}]")
             if not content and not att_notes:
                 continue
-            if len(content) > 600:
-                content = content[:597] + "…"
+            if len(content) > _SLIM_REPLAY_MSG_MAX_CHARS:
+                content = content[: _SLIM_REPLAY_MSG_MAX_CHARS - 3] + "…"
             prefix = f"[{ts}] {role}" if ts else role
             suffix = (" " + " ".join(att_notes)) if att_notes else ""
             lines.append(f"{prefix}: {content}{suffix}".strip())
@@ -1629,15 +1634,21 @@ Default response language: natural, concise English (unless the user writes in a
         kept.reverse()
         return "\n".join(kept)
 
-    def slim_context(self, keep_messages: int = 120) -> dict[str, Any]:
-        """Losslessly strip video frames / heavy tool bloat by starting a fresh LLM thread seeded with pure-text dialogue."""
+    def slim_context(self, keep_messages: int = _SLIM_REPLAY_MAX_MESSAGES) -> dict[str, Any]:
+        """Losslessly strip video frames / heavy tool bloat & accumulated prompt injections by starting a fresh LLM thread seeded with deep pure-text dialogue."""
+        eff = self.get_effective_engine()
+        char_budget = _SLIM_REPLAY_CODEX_MAX_CHARS if eff == "codex" else _SLIM_REPLAY_MAX_CHARS
         with self._lock:
             if self._running:
                 raise ValueError("助理正在回复中，请等这一轮说完再执行上下文瘦身")
             old_tokens = int(self._used_tokens)
             msg_count = len(self._messages)
-            replay = self._format_messages_for_slim_replay(self._messages, keep_messages=keep_messages)
-            # Reset ONLY underlying LLM thread pointers & token counters; preserve 100% of UI messages!
+            replay = self._format_messages_for_slim_replay(
+                self._messages,
+                keep_messages=keep_messages,
+                max_chars=char_budget,
+            )
+            # Reset ONLY underlying LLM thread pointers & token counters; preserve UI messages!
             self._session_id = ""
             self._connected = False
             self._bootstrapped = False
@@ -1660,6 +1671,11 @@ Default response language: natural, concise English (unless the user writes in a
             self._turns_since_anchor = 0
             self._last_anchor_tokens = 0
             self._prev_turn_tokens = 0
+            self._pending_context_events = [
+                ev
+                for ev in self._pending_context_events
+                if not ev.startswith("[PERSONAL_MEMORY_INDEX_UPDATED")
+            ]
             self._slim_replay_transcript = replay
             self._save_disk_locked()
             snap = self.get_state()
@@ -2304,7 +2320,7 @@ Default response language: natural, concise English (unless the user writes in a
         with self._lock:
             msg_count = len(self._messages)
             last_msg_id = str(self._messages[-1].get("id") or "") if self._messages else ""
-            msgs = [dict(m) for m in self._messages] if include_messages else None
+            msgs = [dict(m) for m in self._messages[-_UI_VISIBLE_MESSAGES:]] if include_messages else None
             stream_msg = dict(self._streaming_message) if self._streaming_message is not None else None
             is_conn = (
                 bool(self._codex_client and self._codex_client.is_alive())

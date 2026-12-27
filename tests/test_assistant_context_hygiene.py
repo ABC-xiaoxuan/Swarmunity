@@ -138,6 +138,43 @@ class AssistantContextHygieneTests(unittest.TestCase):
             mgr.shutdown()
             mgr2.shutdown()
 
+    def test_slim_context_retains_deep_history_above_120_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "asst_deep.json"
+            mgr = AssistantSessionManager(
+                daemon_url_fn=lambda: "http://127.0.0.1:3722",
+                persona_mgr=_DummyPersona(),
+                state_file=state_path,
+            )
+            mgr._messages = [
+                {
+                    "id": f"m-{i}",
+                    "role": "user" if i % 2 == 0 else "assistant",
+                    "content": f"第 {i} 条对话记录，记住约定 #{i}",
+                    "created_at": "2026-12-27T12:00:00Z",
+                }
+                for i in range(300)
+            ]
+            mgr._pending_context_events = ["[PERSONAL_MEMORY_INDEX_UPDATED v2]\nstale"]
+            res = mgr.slim_context()
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["retained_messages"], 300)
+            # UI slice capped cleanly at 240 while replay keeps all 300 messages (earliest included!)
+            self.assertEqual(len(res["messages"]), 240)
+            self.assertIn("第 0 条对话记录", mgr._slim_replay_transcript)
+            self.assertIn("第 299 条对话记录", mgr._slim_replay_transcript)
+            self.assertEqual(mgr._pending_context_events, [])
+
+            # Reloading from disk preserves all 300 messages (no longer truncated at 120)
+            mgr2 = AssistantSessionManager(
+                daemon_url_fn=lambda: "http://127.0.0.1:3722",
+                persona_mgr=_DummyPersona(),
+                state_file=state_path,
+            )
+            self.assertEqual(len(mgr2._messages), 300)
+            mgr.shutdown()
+            mgr2.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
