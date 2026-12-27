@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -37,14 +38,16 @@ def test_collab_mode_transitions_prefix_and_timeline(tmp_path: Path):
     assert rec["allowed_nodes"] == ["daiweixuan"]
 
     # First outbound prompt in collab mode includes one-time transition preamble + speaker prefix
-    fmt1, ids1 = mgr.prepare_outbound_prompt(wid, "先看一下接口", sender_name="戴玮轩", is_host=False)
+    with patch("zhongling.collab.is_english", return_value=False):
+        fmt1, ids1 = mgr.prepare_outbound_prompt(wid, "先看一下接口", sender_name="戴玮轩", is_host=False)
     assert "本会话已转换为「协作 Session」" in fmt1
     assert fmt1.endswith("戴玮轩：先看一下接口")
     assert len(ids1) == 1
     mgr.mark_transitions_injected(wid, ids1)
 
     # Subsequent prompt in collab mode only has speaker prefix (no duplicate transition preamble!)
-    fmt2, ids2 = mgr.prepare_outbound_prompt(wid, "我来补测试", is_host=True)
+    with patch("zhongling.collab.is_english", return_value=False):
+        fmt2, ids2 = mgr.prepare_outbound_prompt(wid, "我来补测试", is_host=True)
     assert "模式切换通知" not in fmt2
     assert fmt2 == "swfly：我来补测试"
     assert ids2 == []
@@ -74,7 +77,8 @@ def test_collab_mode_transitions_prefix_and_timeline(tmp_path: Path):
     )
     assert rec2["mode"] == "solo"
     assert rec2["room_token"] == ""
-    fmt3, ids3 = mgr.prepare_outbound_prompt(wid, "继续独自收尾", is_host=True)
+    with patch("zhongling.collab.is_english", return_value=False):
+        fmt3, ids3 = mgr.prepare_outbound_prompt(wid, "继续独自收尾", is_host=True)
     assert "本会话已转换为「普通 Session」" in fmt3
     assert fmt3.endswith("继续独自收尾")
     assert "swfly：" not in fmt3

@@ -44,7 +44,22 @@ _LLM_TRANSITION_RE = re.compile(
     r"^\[Swarmunity 模式切换通知\][\s\S]*?\[/Swarmunity 模式切换通知\]\s*",
     re.MULTILINE,
 )
-_SPEAKER_PREFIX_RE = re.compile(r"^([^：\n]{1,32})：([\s\S]*)$")
+_SPEAKER_PREFIX_RE = re.compile(r"^([^:：\r\n]{1,48})(?:：|:(?=[ \t\r\n]|$))([\s\S]*)$")
+_INVALID_SPEAKER_CHARS_RE = re.compile(r"[/\\{}\[\]\"'`;=<>]")
+_INVALID_SPEAKER_EDGE_RE = re.compile(r"^[#\-*>•·!?,.\s]")
+
+
+def _extract_speaker_prefix(raw_txt: str) -> tuple[str, str] | None:
+    """Parse `<speaker>：<text>` or `<speaker>: <text>` without false-splitting URLs/paths/times/markup."""
+    m = _SPEAKER_PREFIX_RE.match(raw_txt)
+    if not m:
+        return None
+    speaker = m.group(1).strip()
+    if not speaker or len(speaker) > 48:
+        return None
+    if _INVALID_SPEAKER_CHARS_RE.search(speaker) or _INVALID_SPEAKER_EDGE_RE.search(speaker):
+        return None
+    return speaker, m.group(2).lstrip()
 
 
 def _utc_now_iso() -> str:
@@ -552,7 +567,7 @@ class CollabManager:
                     if is_host
                     else ("Collaborator" if en else "协作者")
                 )
-                if not (text.startswith(f"{speaker}：") or text.startswith(f"{speaker}:")):
+                if not (text.startswith(f"{speaker}：") or text.startswith(f"{speaker}: ")):
                     text = f"{speaker}: {text}" if en else f"{speaker}：{text}"
 
             if not pending_trs:
@@ -560,22 +575,8 @@ class CollabManager:
 
             # Use the latest un-injected transition so back-to-back toggles stay concise
             latest = pending_trs[-1]
-            if en:
-                mode_name = "Collaborative Session" if latest.get("to_mode") == "collab" else "Solo Session"
-                preamble = (
-                    f"{_LLM_TRANSITION_START}\n"
-                    f"This session has switched to [{mode_name}].\n"
-                    f"Note: {latest.get('detail') or ''}\n"
-                    f"{_LLM_TRANSITION_END}\n\n"
-                )
-            else:
-                mode_name = "协作 Session" if latest.get("to_mode") == "collab" else "普通 Session"
-                preamble = (
-                    f"{_LLM_TRANSITION_START}\n"
-                    f"本会话已转换为「{mode_name}」。\n"
-                    f"模式说明：{latest.get('detail') or ''}\n"
-                    f"{_LLM_TRANSITION_END}\n\n"
-                )
+            zh_preamble, en_preamble = _transition_preambles(latest)
+            preamble = en_preamble if en else zh_preamble
             return f"{preamble}{text}" if text else preamble.strip(), pending_ids
 
     def mark_transitions_injected(self, work_id: str, transition_ids: list[str]) -> None:
@@ -704,11 +705,10 @@ class CollabManager:
                 continue
             if in_collab and item.get("role") == "user":
                 raw_txt = str(item.get("text") or "")
-                m = _SPEAKER_PREFIX_RE.match(raw_txt)
-                if m:
+                parsed = _extract_speaker_prefix(raw_txt)
+                if parsed is not None:
                     item_copy = dict(item)
-                    item_copy["speaker"] = m.group(1).strip()
-                    item_copy["text"] = m.group(2).lstrip()
+                    item_copy["speaker"], item_copy["text"] = parsed
                     final_out.append(item_copy)
                     continue
             final_out.append(item)
