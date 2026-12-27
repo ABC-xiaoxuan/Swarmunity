@@ -17,6 +17,7 @@ import stat
 import sys
 import time
 from typing import Any
+import urllib.parse
 from uuid import uuid4
 
 import httpx
@@ -390,7 +391,7 @@ def _cmd_style(args: argparse.Namespace) -> None:
         print(json.dumps(res, ensure_ascii=False))
 
 
-def _cmd_memory(args: argparse.Namespace) -> None:
+def _cmd_knowledge_memory(args: argparse.Namespace) -> None:
     if args.cmd == "memory":
         st = _req("GET", "/api/memory")
         print(
@@ -443,7 +444,12 @@ def _cmd_memory(args: argparse.Namespace) -> None:
         res = _req("POST", "/api/memory/page/archive", {"path": args.path, "reason": args.reason or ""})
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.cmd == "memory-hydrate":
-        res = _req("POST", "/api/memory/hydrate", {"force": bool(args.force), "sync": bool(args.sync)})
+        res = _req(
+            "POST",
+            "/api/memory/hydrate",
+            {"force": bool(args.force), "sync": bool(args.sync)},
+            timeout=150.0 if args.sync else 30.0,
+        )
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.cmd == "memory-event":
         res = _req(
@@ -1450,16 +1456,16 @@ def main() -> None:
 
     sub.add_parser("style-learn").set_defaults(func=_cmd_style)
 
-    sub.add_parser("memory").set_defaults(func=_cmd_memory)
+    sub.add_parser("memory").set_defaults(func=_cmd_knowledge_memory)
     mr = sub.add_parser("memory-read")
     mr.add_argument("path")
-    mr.set_defaults(func=_cmd_memory)
+    mr.set_defaults(func=_cmd_knowledge_memory)
 
     ms = sub.add_parser("memory-search")
     ms.add_argument("query")
     ms.add_argument("--archive", action="store_true")
     ms.add_argument("--limit", type=int, default=10)
-    ms.set_defaults(func=_cmd_memory)
+    ms.set_defaults(func=_cmd_knowledge_memory)
 
     mw = sub.add_parser("memory-write")
     mw.add_argument("path")
@@ -1468,17 +1474,17 @@ def main() -> None:
     mw.add_argument("--scope", default=None)
     mw.add_argument("--body", default=None)
     mw.add_argument("--append", default=None)
-    mw.set_defaults(func=_cmd_memory)
+    mw.set_defaults(func=_cmd_knowledge_memory)
 
     ma = sub.add_parser("memory-archive")
     ma.add_argument("path")
     ma.add_argument("--reason", default="")
-    ma.set_defaults(func=_cmd_memory)
+    ma.set_defaults(func=_cmd_knowledge_memory)
 
     mh = sub.add_parser("memory-hydrate")
     mh.add_argument("--force", action="store_true")
     mh.add_argument("--sync", action="store_true")
-    mh.set_defaults(func=_cmd_memory)
+    mh.set_defaults(func=_cmd_knowledge_memory)
 
     me = sub.add_parser("memory-event")
     me.add_argument("--source", required=True)
@@ -1486,7 +1492,7 @@ def main() -> None:
     me.add_argument("--kind", default="fact")
     me.add_argument("--topic", default="")
     me.add_argument("--entity", default="")
-    me.set_defaults(func=_cmd_memory)
+    me.set_defaults(func=_cmd_knowledge_memory)
 
     sub.add_parser("persona").set_defaults(func=_cmd_persona)
     ps = sub.add_parser("persona-set")
