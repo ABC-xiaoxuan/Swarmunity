@@ -183,10 +183,12 @@ export function StyleMirrorModal({
   return (
     <div className="modal-backdrop" {...backdropHandlers}>
       <div className="modal modal-wide style-mirror-modal">
-        <div className="modal-head">
-          <div className="style-head-title" style={{ gap: 10, flexWrap: "wrap" }}>
-            <h3><Icon name="brain" size={14} /> {tr("记忆中心", "Memory Center")}</h3>
-            <div style={{ display: "inline-flex", gap: 4, padding: 2, borderRadius: 8, background: "var(--bg-subtle)", border: "1px solid var(--border)" }}>
+        <div className="modal-head sm-modal-head">
+          <div className="sm-head-top">
+            <div className="style-head-title">
+              <h3><Icon name="brain" size={14} /> {tr("记忆中心", "Memory Center")}</h3>
+            </div>
+            <div className="sm-section-switch">
               <button
                 type="button"
                 className={`btn btn-xs ${section === "knowledge" ? "btn-primary" : "btn-ghost"}`}
@@ -203,36 +205,34 @@ export function StyleMirrorModal({
                 <span className="mono" style={{ opacity: 0.75, marginLeft: 4 }}>v{prof.version || 0}</span>
               </button>
             </div>
-          </div>
-          <div className="card-quick-actions">
-            {section === "style" && (
-              <>
-                <button
-                  type="button"
-                  className="btn btn-xs btn-accent"
-                  disabled={learning}
-                  onClick={() => onTriggerRollup?.()}
-                  title={tr(
-                    "跨全部历史会话、全量反馈与历次复盘做一次深度金字塔总复盘",
-                    "Run a deep pyramidal rollup across all session history, feedback, and past reviews"
-                  )}
-                >
-                  <Icon name="book" size={14} /> {tr("深度总复盘", " Deep Rollup")}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-xs btn-primary"
-                  disabled={learning}
-                  onClick={() => onTriggerLearn(false)}
-                >
-                  {learning ? <><Icon name="hourglass" size={13} /> {tr("提炼中…", " Learning…")}</> : <><Icon name="brain" size={13} /> {tr("增量学习", " Incremental Learn")}</>}
-                </button>
-              </>
-            )}
-            <button type="button" className="btn btn-sm btn-icon" onClick={onClose} aria-label={tr("关闭", "Close")}>
+            <button type="button" className="btn btn-sm btn-icon sm-close-btn" onClick={onClose} aria-label={tr("关闭", "Close")}>
               <Icon name="close" size={15} />
             </button>
           </div>
+          {section === "style" && (
+            <div className="card-quick-actions sm-style-actions">
+              <button
+                type="button"
+                className="btn btn-xs btn-accent"
+                disabled={learning}
+                onClick={() => onTriggerRollup?.()}
+                title={tr(
+                  "跨全部历史会话、全量反馈与历次复盘做一次深度金字塔总复盘",
+                  "Run a deep pyramidal rollup across all session history, feedback, and past reviews"
+                )}
+              >
+                <Icon name="book" size={14} /> {tr("深度总复盘", " Deep Rollup")}
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs btn-primary"
+                disabled={learning}
+                onClick={() => onTriggerLearn(false)}
+              >
+                {learning ? <><Icon name="hourglass" size={13} /> {tr("提炼中…", " Learning…")}</> : <><Icon name="brain" size={13} /> {tr("增量学习", " Incremental Learn")}</>}
+              </button>
+            </div>
+          )}
         </div>
 
         {section === "knowledge" ? (

@@ -341,21 +341,10 @@ export function KnowledgeMemoryPanel({ active }) {
   const runs = snap?.runs || [];
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 10, minHeight: 0, flex: 1 }}>
+    <div className="km-root">
       {/* Metrics & Action Toolbar */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          flexWrap: "wrap",
-          padding: "8px 14px",
-          borderBottom: "1px solid var(--border)",
-          background: "var(--bg-subtle)",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: 12 }}>
+      <div className="km-toolbar">
+        <div className="km-toolbar-meta">
           <span className="tag-chip">
             {tr(`活跃 ${snap?.enabled_count ?? 0}/${snap?.page_count ?? 0} 页`, `${snap?.enabled_count ?? 0}/${snap?.page_count ?? 0} active`)}
           </span>
@@ -364,29 +353,28 @@ export function KnowledgeMemoryPanel({ active }) {
               {tr(`归档 ${snap.archived_count}`, `${snap.archived_count} archived`)}
             </span>
           )}
-          <span style={{ color: "var(--text-muted)" }}>
+          <span className="km-last-run">
             {snap?.last_hydrated_at
               ? `${tr("上次整理", "Last run")} ${fmtRelative(snap.last_hydrated_at)}`
               : tr("尚未整理过", "Not hydrated yet")}
           </span>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <div className="km-toolbar-actions">
           <button
             type="button"
             className="btn btn-xs btn-ghost"
             onClick={() => setShowMetaDrawer((v) => !v)}
           >
-            <Icon name="settings" size={13} /> {tr("数据源与记录", "Sources & Runs")}
+            <Icon name="settings" size={13} /> {tr("数据源", "Sources")}
           </button>
           {snapshots.length > 0 && (
             <select
-              className="btn btn-xs btn-ghost"
+              className="btn btn-xs btn-ghost km-snap-select"
               value=""
               onChange={(e) => {
                 if (e.target.value) handleRestoreSnapshot(e.target.value);
               }}
-              style={{ maxWidth: 138 }}
               title={tr("一键回滚到之前的快照", "Restore an earlier memory snapshot")}
             >
               <option value="">{tr("快照回滚…", "Snapshots…")}</option>
@@ -415,45 +403,23 @@ export function KnowledgeMemoryPanel({ active }) {
             {hydrating ? (
               <><Icon name="hourglass" size={13} /> {tr("整理中…", "Hydrating…")}</>
             ) : (
-              <><Icon name="sparkle" size={13} /> {tr("刷新整理", "Refresh Memory")}</>
+              <><Icon name="sparkle" size={13} /> {tr("刷新整理", "Refresh")}</>
             )}
           </button>
         </div>
       </div>
 
       {notice.text && (
-        <div
-          style={{
-            margin: "0 14px",
-            padding: "7px 10px",
-            borderRadius: 8,
-            fontSize: 12,
-            background: notice.kind === "error" ? "rgba(248,113,113,0.14)" : "rgba(52,211,153,0.12)",
-            color: notice.kind === "error" ? "var(--coral)" : "var(--jade)",
-            border: `1px solid ${notice.kind === "error" ? "rgba(248,113,113,0.35)" : "rgba(52,211,153,0.3)"}`,
-          }}
-        >
+        <div className={`km-notice ${notice.kind === "error" ? "is-error" : "is-ok"}`}>
           {notice.text}
         </div>
       )}
 
       {showMetaDrawer && (
-        <div
-          style={{
-            margin: "0 14px",
-            padding: 12,
-            borderRadius: 10,
-            background: "var(--bg-subtle)",
-            border: "1px solid var(--border)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-            fontSize: 12,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+        <div className="km-meta-drawer">
+          <div className="km-meta-drawer-head">
             <strong>{tr("刷新数据源开关（仅检测到新变化时才消耗模型整页刷新）", "Refresh Sources ($0 when unchanged)")}</strong>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <label className="km-check-label">
               <input
                 type="checkbox"
                 checked={Boolean(snap?.config?.auto_hydrate ?? true)}
@@ -468,9 +434,9 @@ export function KnowledgeMemoryPanel({ active }) {
               {tr(`每 ${snap?.config?.hydrate_interval_hours || 12} 小时后台自动整理`, `Auto-hydrate every ${snap?.config?.hydrate_interval_hours || 12}h`)}
             </label>
           </div>
-          <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+          <div className="km-source-checks">
             {Object.entries(SOURCE_LABELS).map(([k, [zh, en]]) => (
-              <label key={k} style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <label key={k} className="km-check-label">
                 <input
                   type="checkbox"
                   checked={sourcesCfg[k] !== false}
@@ -481,10 +447,10 @@ export function KnowledgeMemoryPanel({ active }) {
             ))}
           </div>
           {runs.length > 0 && (
-            <div style={{ borderTop: "1px solid var(--border)", paddingTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ color: "var(--text-muted)", fontWeight: 600 }}>{tr("最近整理记录", "Recent Hydration Runs")}</span>
+            <div className="km-runs-list">
+              <span className="km-runs-title">{tr("最近整理记录", "Recent Hydration Runs")}</span>
               {runs.slice(-4).reverse().map((r, idx) => (
-                <div key={idx} style={{ color: "var(--text-soft)", display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <div key={idx} className="km-run-row">
                   <span className="mono" style={{ opacity: 0.7 }}>{r.at ? fmtRelative(r.at) : ""}</span>
                   <span style={{ color: r.status === "error" ? "var(--coral)" : r.status === "skipped" ? "var(--text-muted)" : "var(--jade)" }}>
                     [{r.status}]
@@ -500,43 +466,21 @@ export function KnowledgeMemoryPanel({ active }) {
         </div>
       )}
 
-      {/* Main 2-Pane Tree + Transparent Editor */}
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "minmax(210px, 260px) 1fr",
-          gap: 12,
-          padding: "0 14px 14px",
-          flex: 1,
-          minHeight: 420,
-          overflow: "hidden",
-        }}
-        className="knowledge-memory-grid"
-      >
-        {/* Left Tree & Search */}
-        <div
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 8,
-            borderRight: "1px solid var(--border)",
-            paddingRight: 10,
-            overflowY: "auto",
-            minHeight: 0,
-          }}
-        >
-          <div style={{ display: "flex", gap: 6 }}>
+      {/* Main 2-Pane Tree (Desktop) / Horizontal Page Pills + Full-Width Reader (Mobile) */}
+      <div className="knowledge-memory-grid km-grid">
+        {/* Left Tree / Mobile Pills & Search */}
+        <div className="km-sidebar">
+          <div className="km-search-row">
             <input
               type="text"
-              className="field-input"
-              style={{ flex: 1, padding: "5px 8px", fontSize: 12 }}
+              className="field-input km-search-input"
               value={searchQ}
               onChange={(e) => setSearchQ(e.target.value)}
               placeholder={tr("秒搜人名/项目/关键词…", "Search people, projects…")}
             />
             <button
               type="button"
-              className="btn btn-xs btn-ghost"
+              className="btn btn-xs btn-ghost km-new-btn"
               onClick={() => setCreating((v) => !v)}
               title={tr("新建主题页或子页", "New topic or subpage")}
             >
@@ -545,29 +489,17 @@ export function KnowledgeMemoryPanel({ active }) {
           </div>
 
           {searchQ.trim() && (
-            <label style={{ fontSize: 11.5, color: "var(--text-muted)", display: "inline-flex", alignItems: "center", gap: 5 }}>
+            <label className="km-archive-toggle">
               <input type="checkbox" checked={includeArchive} onChange={(e) => setIncludeArchive(e.target.checked)} />
               {tr("同时搜索历史归档", "Include cold archive")}
             </label>
           )}
 
           {creating && (
-            <form
-              onSubmit={handleCreatePage}
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                gap: 6,
-                padding: 8,
-                borderRadius: 8,
-                background: "var(--bg-subtle)",
-                border: "1px solid var(--border)",
-              }}
-            >
+            <form onSubmit={handleCreatePage} className="km-create-form">
               <input
                 type="text"
                 className="field-input"
-                style={{ fontSize: 12, padding: "4px 7px" }}
                 value={newPath}
                 onChange={(e) => setNewPath(e.target.value)}
                 placeholder={tr("路径如 people/alice.md", "Path e.g. people/alice.md")}
@@ -576,7 +508,6 @@ export function KnowledgeMemoryPanel({ active }) {
               <input
                 type="text"
                 className="field-input"
-                style={{ fontSize: 12, padding: "4px 7px" }}
                 value={newTitle}
                 onChange={(e) => setNewTitle(e.target.value)}
                 placeholder={tr("标题（可选）", "Title (optional)")}
@@ -584,7 +515,6 @@ export function KnowledgeMemoryPanel({ active }) {
               <input
                 type="text"
                 className="field-input"
-                style={{ fontSize: 12, padding: "4px 7px" }}
                 value={newSummary}
                 onChange={(e) => setNewSummary(e.target.value)}
                 placeholder={tr("一句话摘要", "One-line summary")}
@@ -600,90 +530,57 @@ export function KnowledgeMemoryPanel({ active }) {
             </form>
           )}
 
-          {/* Search results or Page Tree */}
+          {/* Search results or Page Tree / Mobile Horizontal Pills */}
           {searchResults !== null ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+            <div className="km-search-results">
+              <div className="km-search-count">
                 {tr(`命中 ${searchResults.length} 条`, `${searchResults.length} hit(s)`)}
               </div>
               {searchResults.map((hit) => (
                 <button
                   key={hit.path}
                   type="button"
+                  className="km-hit-btn"
                   onClick={() => {
                     if (!hit.archived) {
                       setSelectedPath(hit.path);
                       setSearchQ("");
                     }
                   }}
-                  style={{
-                    textAlign: "left",
-                    padding: "7px 8px",
-                    borderRadius: 8,
-                    border: "1px solid var(--border)",
-                    background: "var(--bg-subtle)",
-                    cursor: hit.archived ? "default" : "pointer",
-                    color: "var(--text)",
-                  }}
+                  style={{ cursor: hit.archived ? "default" : "pointer" }}
                 >
-                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                  <div className="km-hit-title">
                     {hit.title} {hit.archived && <span className="tag-chip">{tr("归档", "Archived")}</span>}
                   </div>
-                  <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>{hit.path}</div>
-                  {hit.snippet && (
-                    <div style={{ fontSize: 11.5, color: "var(--text-soft)", marginTop: 3, lineHeight: 1.4 }}>
-                      {hit.snippet}
-                    </div>
-                  )}
+                  <div className="mono km-hit-path">{hit.path}</div>
+                  {hit.snippet && <div className="km-hit-snippet">{hit.snippet}</div>}
                 </button>
               ))}
             </div>
           ) : loading && !pages.length ? (
-            <div style={{ fontSize: 12, color: "var(--text-muted)", padding: 12 }}>{tr("加载档案树…", "Loading memory tree…")}</div>
+            <div className="km-empty-hint">{tr("加载档案树…", "Loading memory tree…")}</div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div className="km-tree-groups">
               {groupedPages.map(([branch, list]) => (
-                <div key={branch} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  <div
-                    className="mono"
-                    style={{
-                      fontSize: 10.5,
-                      textTransform: "uppercase",
-                      letterSpacing: "0.06em",
-                      color: "var(--text-muted)",
-                      paddingLeft: 4,
-                    }}
-                  >
-                    {branch}
-                  </div>
+                <div key={branch} className="km-tree-group">
+                  <div className="mono km-tree-branch">{branch}</div>
                   {list.map((p) => {
                     const isSel = p.path === selectedPath;
                     return (
                       <button
                         key={p.path}
                         type="button"
+                        className={`km-page-btn ${isSel ? "is-active" : ""} ${p.enabled ? "" : "is-disabled"}`}
                         onClick={() => setSelectedPath(p.path)}
-                        style={{
-                          textAlign: "left",
-                          padding: "7px 9px",
-                          borderRadius: 8,
-                          border: isSel ? "1px solid var(--amber)" : "1px solid transparent",
-                          background: isSel ? "var(--amber-bg, rgba(245,158,11,0.12))" : "transparent",
-                          color: "var(--text)",
-                          opacity: p.enabled ? 1 : 0.5,
-                          cursor: "pointer",
-                        }}
                       >
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
-                          <span style={{ fontSize: 12.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {p.title}
-                          </span>
-                          <span style={{ display: "inline-flex", gap: 4, alignItems: "center", flexShrink: 0 }}>
+                        <div className="km-page-btn-top">
+                          <span className="km-page-btn-title">{p.title}</span>
+                          <span className="km-page-btn-icons">
                             {p.locked && <Icon name="lock" size={11} />}
-                            {!p.enabled && <span style={{ fontSize: 10, color: "var(--coral)" }}>{tr("关", "OFF")}</span>}
+                            {!p.enabled && <span className="km-off-badge">{tr("关", "OFF")}</span>}
                           </span>
                         </div>
-                        <div className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)", marginTop: 2 }}>
+                        <div className="mono km-page-btn-sub">
                           {p.path} · {p.chars}c
                         </div>
                       </button>
@@ -696,38 +593,26 @@ export function KnowledgeMemoryPanel({ active }) {
         </div>
 
         {/* Right Detail / Markdown Editor */}
-        <div style={{ display: "flex", flexDirection: "column", gap: 10, minHeight: 0, overflowY: "auto" }}>
+        <div className="km-detail">
           {pageLoading && !pageData ? (
-            <div style={{ padding: 20, color: "var(--text-muted)", fontSize: 13 }}>{tr("读取中…", "Loading page…")}</div>
+            <div className="km-empty-hint">{tr("读取中…", "Loading page…")}</div>
           ) : !pageData ? (
-            <div style={{ padding: 20, color: "var(--text-muted)", fontSize: 13 }}>
-              {tr("请从左侧选择一页档案查看或编辑。", "Select a memory page on the left to inspect or edit.")}
+            <div className="km-empty-hint">
+              {tr("请从目录选择一页档案查看或编辑。", "Select a memory page to inspect or edit.")}
             </div>
           ) : (
             <>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                  flexWrap: "wrap",
-                  paddingBottom: 8,
-                  borderBottom: "1px solid var(--border)",
-                }}
-              >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <h4 style={{ margin: 0, fontSize: 15 }}>{pageData.title}</h4>
+              <div className="km-detail-head">
+                <div className="km-detail-title-wrap">
+                  <div className="km-detail-title-row">
+                    <h4>{pageData.title}</h4>
                     <span className="tag-chip mono">{pageData.path}</span>
                     <span className="tag-chip">{scopeLabel(pageData.scope, tr)}</span>
                   </div>
-                  {pageData.summary && (
-                    <div style={{ fontSize: 12, color: "var(--text-soft)", marginTop: 4 }}>{pageData.summary}</div>
-                  )}
+                  {pageData.summary && <div className="km-detail-summary">{pageData.summary}</div>}
                 </div>
 
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <div className="km-detail-actions">
                   <button
                     type="button"
                     className={`btn btn-xs ${pageData.enabled ? "btn-primary" : "btn-ghost"}`}
@@ -765,8 +650,8 @@ export function KnowledgeMemoryPanel({ active }) {
               </div>
 
               {editing ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 8, flex: 1 }}>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                <div className="km-editor">
+                  <div className="km-edit-meta-grid">
                     <input
                       type="text"
                       className="field-input"
@@ -774,7 +659,7 @@ export function KnowledgeMemoryPanel({ active }) {
                       onChange={(e) => setDraftTitle(e.target.value)}
                       placeholder={tr("页面标题", "Page Title")}
                     />
-                    <div style={{ display: "flex", gap: 6 }}>
+                    <div className="km-scope-row">
                       <select
                         className="field-input"
                         value={draftScope}
@@ -789,8 +674,7 @@ export function KnowledgeMemoryPanel({ active }) {
                       {draftScope === "project:" && (
                         <input
                           type="text"
-                          className="field-input"
-                          style={{ width: 120 }}
+                          className="field-input km-project-input"
                           value={customProjectScope}
                           onChange={(e) => setCustomProjectScope(e.target.value)}
                           placeholder={tr("项目名", "Project")}
@@ -813,13 +697,12 @@ export function KnowledgeMemoryPanel({ active }) {
                     placeholder={tr("标签（逗号分隔，如 people, a2a）", "Tags (comma-separated)")}
                   />
                   <textarea
-                    className="field-input mono"
-                    style={{ flex: 1, minHeight: 240, lineHeight: 1.55, fontSize: 12.5, resize: "vertical" }}
+                    className="field-input mono km-editor-textarea"
                     value={draftBody}
                     onChange={(e) => setDraftBody(e.target.value)}
                     placeholder={tr("支持标准 Markdown，建议每条关键事实末尾保留溯源如 [src:owner 2026-12-27]", "Markdown body…")}
                   />
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <div className="km-editor-footer">
                     <span className="mono" style={{ fontSize: 11.5, color: draftBody.length > 9000 ? "var(--coral)" : "var(--text-muted)" }}>
                       {draftBody.length} / 10000 {tr("字", "chars")}
                     </span>
@@ -835,12 +718,7 @@ export function KnowledgeMemoryPanel({ active }) {
                 </div>
               ) : (
                 <div
-                  className="md-body"
-                  style={{
-                    padding: "4px 2px 16px",
-                    fontSize: 13.5,
-                    lineHeight: 1.68,
-                  }}
+                  className="md-body km-body-md"
                   dangerouslySetInnerHTML={{ __html: renderedHtml }}
                 />
               )}
