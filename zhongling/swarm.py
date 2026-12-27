@@ -2689,8 +2689,31 @@ class SwarmManager:
         self._capture_session_meta(w, res)
         with self._lock:
             self._workers[sid] = w
+            known_avail_models = list(w.available_models or self._available_models or [])
+            known_avail_efforts = list(w.available_efforts or self._available_efforts or [])
 
-        self._apply_mode_model_if_needed(w, mode, w.model or model, reasoning_effort=w.reasoning_effort or clean_effort)
+        eff_model = w.model or model
+        eff_effort = w.reasoning_effort or clean_effort
+        if self.engine == "agy" and known_avail_models:
+            valid_ids = {m["id"] for m in known_avail_models if isinstance(m, dict) and m.get("id")}
+            if eff_model and valid_ids and eff_model not in valid_ids:
+                base_m, legacy_e = split_legacy_model_effort(eff_model, valid_ids)
+                if base_m and base_m in valid_ids:
+                    eff_model = base_m
+                    if legacy_e and not eff_effort:
+                        eff_effort = legacy_e
+            if not eff_model or (valid_ids and eff_model not in valid_ids):
+                eff_model = (
+                    "gemini-4-neon"
+                    if "gemini-4-neon" in valid_ids
+                    else str(known_avail_models[0].get("id") or "")
+                ) or eff_model
+                if not eff_effort and any(
+                    isinstance(e, dict) and e.get("id") == "high" for e in known_avail_efforts
+                ):
+                    eff_effort = "high"
+
+        self._apply_mode_model_if_needed(w, mode, eff_model, reasoning_effort=eff_effort)
         if hasattr(self._store, "patch_record"):
             self._store.patch_record(
                 sid,

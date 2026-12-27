@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 import httpx
 
-from .config import AGY_BRAIN_DIR, DATA_DIR
+from .config import AGY_BRAIN_DIR, AGY_HOME, DATA_DIR
 from .lang import is_english
 
 HANDOFF_START_MARKER = "---HANDOFF_START---"
@@ -24,6 +24,416 @@ MAX_INLINE_HANDOFF_CHARS = 24000
 MAX_FALLBACK_HANDOFF_CHARS = 18000
 MAX_FALLBACK_TURNS = 24
 MAX_FALLBACK_MSG_CHARS = 1200
+
+# Dual-threshold bloat detection defaults:
+# - Heavy / ultra-long sessions (>= 50 MB .db/jsonl OR >= 30 MB .tempmediaStorage media cache OR >= 120 msgs)
+#   -> recommend clean Handoff (/compact cannot shrink append-only .db or flush .tempmediaStorage upload bloat)
+# - Pure high live-context sessions (>= 200K tokens, with both .db < 50 MB and media < 30 MB)
+#   -> recommend in-place /compact
+HANDOFF_SUGGEST_MIN_MB = 50.0
+HANDOFF_SUGGEST_MIN_BYTES = int(HANDOFF_SUGGEST_MIN_MB * 1024 * 1024)
+HANDOFF_SUGGEST_MIN_MEDIA_MB = 30.0
+HANDOFF_SUGGEST_MIN_MEDIA_BYTES = int(HANDOFF_SUGGEST_MIN_MEDIA_MB * 1024 * 1024)
+HANDOFF_SUGGEST_MIN_MESSAGES = 120
+COMPACT_SUGGEST_MIN_TOKENS = 200_000
+
+_SIZE_CACHE_TTL_SEC = 10.0
+_MEDIA_CACHE_TTL_SEC = 15.0
+_CODEX_INDEX_TTL_SEC = 20.0
+_size_cache_lock = threading.Lock()
+_size_cache: dict[tuple[str, str], tuple[float, int]] = {}
+_media_cache: dict[str, tuple[float, int, int]] = {}
+_codex_index_cache: dict[str, Any] = {"ts": 0.0, "root": "", "files": []}
+
+
+def _get_codex_file_index(sessions_dir: Path | None = None) -> list[tuple[str, int]]:
+    root = sessions_dir if sessions_dir is not None else _default_codex_sessions_dir()
+    root_str = str(root)
+    now = time.monotonic()
+    with _size_cache_lock:
+        if (
+            _codex_index_cache["root"] == root_str
+            and (now - float(_codex_index_cache["ts"])) < _CODEX_INDEX_TTL_SEC
+        ):
+            return list(_codex_index_cache["files"])
+
+    files: list[tuple[str, int]] = []
+    if root.is_dir():
+        try:
+            for p in root.rglob("rollout-*"):
+                if p.is_file():
+                    try:
+                        files.append((p.name, int(p.stat().st_size)))
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+
+    with _size_cache_lock:
+        _codex_index_cache["ts"] = now
+        _codex_index_cache["root"] = root_str
+        _codex_index_cache["files"] = files
+    return files
+
+
+def measure_session_size_bytes(
+    source_type: str,
+    session_id: str,
+    *,
+    agy_home: Path | None = None,
+    agy_brain_dir: Path | None = None,
+    codex_sessions_dir: Path | None = None,
+    use_cache: bool = True,
+) -> int:
+    """Measure local storage footprint (bytes) of an agy/Codex session with lightweight TTL caching."""
+    src = str(source_type or "").strip().lower()
+    sid = str(session_id or "").strip()
+    if not sid or src == "manual":
+        return 0
+
+    custom_paths = agy_home is not None or agy_brain_dir is not None or codex_sessions_dir is not None
+    cache_key = (src, sid)
+    now = time.monotonic()
+    if use_cache and not custom_paths:
+        with _size_cache_lock:
+            hit = _size_cache.get(cache_key)
+            if hit is not None and (now - hit[0]) < _SIZE_CACHE_TTL_SEC:
+                return hit[1]
+
+    size_bytes = 0
+    if src == "agy":
+        brain_root = agy_brain_dir if agy_brain_dir is not None else AGY_BRAIN_DIR
+        home_root = agy_home if agy_home is not None else (
+            brain_root.parent if agy_brain_dir is not None else AGY_HOME
+        )
+        candidates = (
+            home_root / "conversations" / f"{sid}.db",
+            brain_root / sid / ".system_generated" / "logs" / "transcript_full.jsonl",
+            brain_root / sid / ".system_generated" / "logs" / "transcript.jsonl",
+        )
+        for cand in candidates:
+            try:
+                if cand.is_file():
+                    sz = int(cand.stat().st_size)
+                    if sz > size_bytes:
+                        size_bytes = sz
+            except OSError:
+                continue
+    elif src == "codex":
+        idx = _get_codex_file_index(codex_sessions_dir)
+        for fname, sz in idx:
+            if sid in fname and sz > size_bytes:
+                size_bytes = sz
+
+    if use_cache and not custom_paths:
+        with _size_cache_lock:
+            if len(_size_cache) > 512:
+                _size_cache.clear()
+            _size_cache[cache_key] = (now, size_bytes)
+    return size_bytes
+
+
+def measure_session_media_bytes(
+    source_type: str,
+    session_id: str,
+    *,
+    agy_brain_dir: Path | None = None,
+    use_cache: bool = True,
+) -> tuple[int, int]:
+    """Measure agy `.tempmediaStorage` media cache footprint `(total_bytes, file_count)` with TTL cache."""
+    src = str(source_type or "").strip().lower()
+    sid = str(session_id or "").strip()
+    if src != "agy" or not sid:
+        return 0, 0
+
+    custom_paths = agy_brain_dir is not None
+    now = time.monotonic()
+    if use_cache and not custom_paths:
+        with _size_cache_lock:
+            hit = _media_cache.get(sid)
+            if hit is not None and (now - hit[0]) < _MEDIA_CACHE_TTL_SEC:
+                return hit[1], hit[2]
+
+    brain_root = agy_brain_dir if agy_brain_dir is not None else AGY_BRAIN_DIR
+    media_dir = brain_root / sid / ".tempmediaStorage"
+    total_bytes = 0
+    file_count = 0
+    if media_dir.is_dir():
+        stack = [media_dir]
+        while stack:
+            cur_dir = stack.pop()
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(Path(entry.path))
+                            elif entry.is_file(follow_symlinks=False):
+                                total_bytes += int(entry.stat(follow_symlinks=False).st_size)
+                                file_count += 1
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+    if use_cache and not custom_paths:
+        with _size_cache_lock:
+            if len(_media_cache) > 512:
+                _media_cache.clear()
+            _media_cache[sid] = (now, total_bytes, file_count)
+    return total_bytes, file_count
+
+
+def attach_session_sizes(
+    items: list[Any],
+    *,
+    agy_home: Path | None = None,
+    agy_brain_dir: Path | None = None,
+    codex_sessions_dir: Path | None = None,
+    use_cache: bool = True,
+) -> list[Any]:
+    """Attach `session_size_bytes`/`session_size_mb` (.db/jsonl) and `media_size_bytes`/`media_size_mb`/`media_file_count` (.tempmediaStorage)."""
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        src = str(item.get("source_type") or "agy").strip().lower()
+        wid = str(item.get("work_id") or "").strip()
+        worker = item.get("worker") if isinstance(item.get("worker"), dict) else {}
+        sid = str(worker.get("session_id") or item.get("session_id") or wid).strip()
+        sz = measure_session_size_bytes(
+            src,
+            sid,
+            agy_home=agy_home,
+            agy_brain_dir=agy_brain_dir,
+            codex_sessions_dir=codex_sessions_dir,
+            use_cache=use_cache,
+        )
+        if sz == 0 and wid and wid != sid:
+            sz = measure_session_size_bytes(
+                src,
+                wid,
+                agy_home=agy_home,
+                agy_brain_dir=agy_brain_dir,
+                codex_sessions_dir=codex_sessions_dir,
+                use_cache=use_cache,
+            )
+        media_sz, media_cnt = measure_session_media_bytes(
+            src,
+            sid,
+            agy_brain_dir=agy_brain_dir,
+            use_cache=use_cache,
+        )
+        if media_sz == 0 and wid and wid != sid:
+            media_sz, media_cnt = measure_session_media_bytes(
+                src,
+                wid,
+                agy_brain_dir=agy_brain_dir,
+                use_cache=use_cache,
+            )
+        item["session_size_bytes"] = sz
+        item["session_size_mb"] = round(sz / (1024 * 1024), 1) if sz > 0 else 0.0
+        item["media_size_bytes"] = media_sz
+        item["media_size_mb"] = round(media_sz / (1024 * 1024), 1) if media_sz > 0 else 0.0
+        item["media_file_count"] = media_cnt
+    return items
+
+
+def _is_item_hibernated(item: dict[str, Any]) -> bool:
+    mem = item.get("memory") if isinstance(item.get("memory"), dict) else {}
+    if mem.get("hibernated"):
+        return True
+    if str(item.get("state") or "").strip().lower() == "hibernated":
+        return True
+    worker = item.get("worker") if isinstance(item.get("worker"), dict) else {}
+    if str(worker.get("status") or "").strip().lower() == "hibernated":
+        return True
+    return False
+
+
+def _is_item_running(item: dict[str, Any]) -> bool:
+    if str(item.get("state") or "").strip().lower() == "running":
+        return True
+    worker = item.get("worker") if isinstance(item.get("worker"), dict) else {}
+    return str(worker.get("status") or "").strip().lower() == "running"
+
+
+def classify_bloated_sessions(
+    items: list[dict[str, Any]],
+    *,
+    min_mb: float = HANDOFF_SUGGEST_MIN_MB,
+    min_media_mb: float = HANDOFF_SUGGEST_MIN_MEDIA_MB,
+    min_messages: int = HANDOFF_SUGGEST_MIN_MESSAGES,
+    compact_min_tokens: int = COMPACT_SUGGEST_MIN_TOKENS,
+    include_hibernated: bool = False,
+    agy_home: Path | None = None,
+    agy_brain_dir: Path | None = None,
+    codex_sessions_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Classify sessions into two actionable tiers:
+
+    1) `handoff_candidates`: storage >= `min_mb` MB OR `.tempmediaStorage` >= `min_media_mb` MB
+       OR messages >= `min_messages`
+       (/compact cannot shrink append-only .db/.jsonl files or flush large media caches).
+    2) `compact_candidates`: not oversized on disk or media cache, but live context
+       `used_tokens >= compact_min_tokens` (in-place `/compact` slashes per-step API upload traffic).
+    """
+    min_mb_val = max(1.0, float(min_mb))
+    min_bytes = int(min_mb_val * 1024 * 1024)
+    min_media_mb_val = max(1.0, float(min_media_mb))
+    min_media_bytes = int(min_media_mb_val * 1024 * 1024)
+    min_msgs_val = max(10, int(min_messages))
+    min_toks_val = max(10_000, int(compact_min_tokens))
+
+    handoff_candidates: list[dict[str, Any]] = []
+    compact_candidates: list[dict[str, Any]] = []
+    scanned = 0
+
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        src = str(raw.get("source_type") or "agy").strip().lower()
+        if src == "manual":
+            continue
+        title = str(raw.get("title") or "")
+        if ARCHIVE_SUFFIX_RE.search(title):
+            continue
+        hibernated = _is_item_hibernated(raw)
+        if hibernated and not include_hibernated:
+            continue
+
+        scanned += 1
+        wid = str(raw.get("work_id") or "").strip()
+        worker = raw.get("worker") if isinstance(raw.get("worker"), dict) else {}
+        sid = str(worker.get("session_id") or raw.get("session_id") or wid).strip()
+        size_bytes = raw.get("session_size_bytes")
+        if size_bytes is None:
+            size_bytes = measure_session_size_bytes(
+                src,
+                sid,
+                agy_home=agy_home,
+                agy_brain_dir=agy_brain_dir,
+                codex_sessions_dir=codex_sessions_dir,
+            )
+            if size_bytes == 0 and wid and wid != sid:
+                size_bytes = measure_session_size_bytes(
+                    src,
+                    wid,
+                    agy_home=agy_home,
+                    agy_brain_dir=agy_brain_dir,
+                    codex_sessions_dir=codex_sessions_dir,
+                )
+        size_bytes = int(size_bytes or 0)
+        size_mb = round(size_bytes / (1024 * 1024), 1)
+
+        media_bytes = raw.get("media_size_bytes")
+        media_files = raw.get("media_file_count")
+        if media_bytes is None:
+            media_bytes, media_files = measure_session_media_bytes(
+                src,
+                sid,
+                agy_brain_dir=agy_brain_dir,
+            )
+            if media_bytes == 0 and wid and wid != sid:
+                media_bytes, media_files = measure_session_media_bytes(
+                    src,
+                    wid,
+                    agy_brain_dir=agy_brain_dir,
+                )
+        media_bytes = int(media_bytes or 0)
+        media_mb = round(media_bytes / (1024 * 1024), 1)
+        media_files = int(media_files or 0)
+
+        msg_count = int(raw.get("message_count") or 0)
+        used_tokens = int(worker.get("used_tokens") or 0)
+        running = _is_item_running(raw)
+
+        over_size = size_bytes >= min_bytes
+        over_media = media_bytes >= min_media_bytes
+        over_msgs = msg_count >= min_msgs_val
+
+        if over_size or over_media or over_msgs:
+            reasons: list[str] = []
+            if over_media:
+                file_part = f", {media_files} 个文件" if media_files > 0 else ""
+                reasons.append(f"媒体缓存 {media_mb:.1f} MB (≥ {min_media_mb_val:g} MB{file_part})")
+            if over_size:
+                reasons.append(f"底层体积 {size_mb:.1f} MB (≥ {min_mb_val:g} MB)")
+            if over_msgs:
+                reasons.append(f"{msg_count} 条消息 (≥ {min_msgs_val})")
+            if over_media and (not over_size or media_bytes >= size_bytes):
+                bloat_kind = "media"
+            elif over_size:
+                bloat_kind = "size"
+            else:
+                bloat_kind = "messages"
+            handoff_candidates.append(
+                {
+                    "work_id": wid,
+                    "title": title or wid[:8],
+                    "project": str(raw.get("project") or ""),
+                    "source_type": src,
+                    "state": str(raw.get("state") or ""),
+                    "hibernated": hibernated,
+                    "running": running,
+                    "session_size_bytes": size_bytes,
+                    "session_size_mb": size_mb,
+                    "media_size_bytes": media_bytes,
+                    "media_size_mb": media_mb,
+                    "media_file_count": media_files,
+                    "message_count": msg_count,
+                    "used_tokens": used_tokens,
+                    "bloat_kind": bloat_kind,
+                    "action": "handoff",
+                    "reason": " · ".join(reasons),
+                }
+            )
+        elif src == "agy" and not hibernated and used_tokens >= min_toks_val:
+            compact_candidates.append(
+                {
+                    "work_id": wid,
+                    "title": title or wid[:8],
+                    "project": str(raw.get("project") or ""),
+                    "source_type": src,
+                    "state": str(raw.get("state") or ""),
+                    "hibernated": False,
+                    "running": running,
+                    "session_size_bytes": size_bytes,
+                    "session_size_mb": size_mb,
+                    "media_size_bytes": media_bytes,
+                    "media_size_mb": media_mb,
+                    "media_file_count": media_files,
+                    "message_count": msg_count,
+                    "used_tokens": used_tokens,
+                    "bloat_kind": "tokens",
+                    "action": "compact",
+                    "reason": f"上下文 {round(used_tokens / 1000)}K tokens (≥ {round(min_toks_val / 1000)}K)",
+                }
+            )
+
+    handoff_candidates.sort(
+        key=lambda x: (
+            max(x["session_size_bytes"], x["media_size_bytes"]),
+            x["session_size_bytes"] + x["media_size_bytes"],
+            x["message_count"],
+        ),
+        reverse=True,
+    )
+    compact_candidates.sort(key=lambda x: x["used_tokens"], reverse=True)
+
+    return {
+        "thresholds": {
+            "min_mb": min_mb_val,
+            "min_media_mb": min_media_mb_val,
+            "min_messages": min_msgs_val,
+            "compact_min_tokens": min_toks_val,
+            "include_hibernated": bool(include_hibernated),
+        },
+        "total_scanned": scanned,
+        "handoff_candidates": handoff_candidates,
+        "compact_candidates": compact_candidates,
+        "handoff_count": len(handoff_candidates),
+        "compact_count": len(compact_candidates),
+    }
 
 VALID_HANDOFF_ENGINES: tuple[str, ...] = ("agy", "codex", "opencode", "kiro")
 _ENGINE_DISPLAY_NAMES: dict[str, str] = {
@@ -62,6 +472,57 @@ def _default_mode_for_engine(engine: str) -> str:
     if engine == "kiro":
         return "vibe"
     return "auto"
+
+
+_LEGACY_EFFORT_SUFFIXES: tuple[str, ...] = ("-xhigh", "-high", "-medium", "-low")
+
+
+def normalize_agy_target_model_and_effort(
+    model: str | None,
+    effort: str | None,
+    available_models: list[dict[str, Any]] | None,
+    available_efforts: list[dict[str, Any]] | None = None,
+) -> tuple[str | None, str]:
+    """Ensure agy handoffs always specify a valid live model ID (never None / stale suffixed ID).
+
+    Recent `agy acp` rejects prompts with `failed to construct executor: plan model not specified`
+    when `session/new` has no valid default model (e.g. legacy display name in settings.json) and
+    the caller sends `model=None` or a retired suffixed ID like `gemini-4-neon-high`.
+    """
+    avail_ids = [
+        str(m.get("id") or "").strip()
+        for m in (available_models or [])
+        if isinstance(m, dict) and str(m.get("id") or "").strip()
+    ]
+    avail_set = set(avail_ids)
+    eff_ids = {
+        str(e.get("id") or "").strip().lower()
+        for e in (available_efforts or [])
+        if isinstance(e, dict) and str(e.get("id") or "").strip()
+    }
+
+    raw_model = str(model or "").strip()
+    resolved_effort = str(effort or "").strip()
+
+    if raw_model and avail_set and raw_model not in avail_set:
+        low = raw_model.lower()
+        for suffix in _LEGACY_EFFORT_SUFFIXES:
+            if low.endswith(suffix) and len(raw_model) > len(suffix):
+                base = raw_model[: -len(suffix)]
+                if base in avail_set:
+                    raw_model = base
+                    if not resolved_effort:
+                        cand_eff = suffix[1:]
+                        if not eff_ids or cand_eff in eff_ids:
+                            resolved_effort = cand_eff
+                    break
+
+    if (not raw_model or (avail_set and raw_model not in avail_set)) and avail_ids:
+        raw_model = "gemini-4-neon" if "gemini-4-neon" in avail_set else avail_ids[0]
+        if not resolved_effort and "high" in eff_ids:
+            resolved_effort = "high"
+
+    return (raw_model or None), resolved_effort
 
 
 def resolve_handoff_model_and_mode(
@@ -824,6 +1285,7 @@ class HandoffManager:
         self._lock = threading.RLock()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._active_by_work: dict[str, str] = {}
+        self._batch_jobs: dict[str, dict[str, Any]] = {}
 
     def _get_handoffs_dir(self) -> Path:
         return self._handoffs_dir if self._handoffs_dir is not None else (DATA_DIR / "handoffs")
@@ -1246,6 +1708,19 @@ class HandoffManager:
                         or memory_meta.get("reasoning_effort")
                         or ""
                     ).strip()
+                if target_engine == "agy":
+                    try:
+                        snap_r = client.get(f"{self._base_url()}/api/snapshot", timeout=10.0)
+                        if snap_r.status_code == 200:
+                            snap_d = snap_r.json()
+                            model, resolved_effort = normalize_agy_target_model_and_effort(
+                                model,
+                                resolved_effort,
+                                snap_d.get("available_models"),
+                                snap_d.get("available_efforts"),
+                            )
+                    except Exception:
+                        pass
                 new_payload: dict[str, Any] = {
                     "engine": target_engine,
                     "cwd": cwd,
@@ -1396,3 +1871,413 @@ class HandoffManager:
             with self._lock:
                 if self._active_by_work.get(wid) == job_id:
                     self._active_by_work.pop(wid, None)
+
+    def get_batch_job(self, batch_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            bj = self._batch_jobs.get(batch_id)
+            if bj is None:
+                return None
+            return json.loads(json.dumps(bj, ensure_ascii=False))
+
+    def list_batch_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            vals = sorted(self._batch_jobs.values(), key=lambda x: x.get("started_at") or "", reverse=True)
+            return [json.loads(json.dumps(v, ensure_ascii=False)) for v in vals[: max(1, int(limit))]]
+
+    def _prune_batch_jobs_locked(self) -> None:
+        if len(self._batch_jobs) <= 30:
+            return
+        ordered = sorted(self._batch_jobs.values(), key=lambda x: x.get("started_at") or "")
+        for old_b in ordered[:-30]:
+            if old_b.get("status") != "running":
+                self._batch_jobs.pop(old_b["batch_id"], None)
+
+    def _fetch_all_snapshot_items(self) -> list[dict[str, Any]]:
+        with self._make_client(timeout=15.0) as client:
+            r = client.get(f"{self._base_url()}/api/snapshot", timeout=15.0)
+            if r.status_code != 200:
+                raise RuntimeError(f"读取快照失败：HTTP {r.status_code}")
+            data = r.json()
+        raw_items = [it for it in (data.get("items") or []) if isinstance(it, dict)]
+        attach_session_sizes(
+            raw_items,
+            agy_brain_dir=self._agy_brain_dir,
+            codex_sessions_dir=self._codex_sessions_dir,
+            use_cache=False,
+        )
+        return raw_items
+
+    def scan_bloated(
+        self,
+        *,
+        min_mb: float = HANDOFF_SUGGEST_MIN_MB,
+        min_media_mb: float = HANDOFF_SUGGEST_MIN_MEDIA_MB,
+        min_messages: int = HANDOFF_SUGGEST_MIN_MESSAGES,
+        compact_min_tokens: int = COMPACT_SUGGEST_MIN_TOKENS,
+        include_hibernated: bool = False,
+    ) -> dict[str, Any]:
+        items = self._fetch_all_snapshot_items()
+        return classify_bloated_sessions(
+            items,
+            min_mb=min_mb,
+            min_media_mb=min_media_mb,
+            min_messages=min_messages,
+            compact_min_tokens=compact_min_tokens,
+            include_hibernated=include_hibernated,
+            agy_brain_dir=self._agy_brain_dir,
+            codex_sessions_dir=self._codex_sessions_dir,
+        )
+
+    def start_batch_handoff(
+        self,
+        *,
+        work_ids: list[str] | None = None,
+        min_mb: float = HANDOFF_SUGGEST_MIN_MB,
+        min_media_mb: float = HANDOFF_SUGGEST_MIN_MEDIA_MB,
+        min_messages: int = HANDOFF_SUGGEST_MIN_MESSAGES,
+        next_focus: str = "",
+        hibernate_old: bool = True,
+        include_hibernated: bool = False,
+        direct_fallback: bool = False,
+        wait_timeout: float = 300.0,
+    ) -> dict[str, Any]:
+        """Queue oversized/ultra-long/media-bloated sessions for serial standardized Handoff (1 at a time)."""
+        all_items = self._fetch_all_snapshot_items()
+        by_id = {str(it.get("work_id") or ""): it for it in all_items if it.get("work_id")}
+
+        targets: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+
+        if work_ids:
+            seen: set[str] = set()
+            for raw_id in work_ids:
+                wid = str(raw_id or "").strip()
+                if not wid or wid in seen:
+                    continue
+                seen.add(wid)
+                it = by_id.get(wid)
+                if it is None:
+                    skipped.append({"work_id": wid, "title": wid[:8], "reason": "未找到会话"})
+                    continue
+                targets.append(it)
+        else:
+            scan = classify_bloated_sessions(
+                all_items,
+                min_mb=min_mb,
+                min_media_mb=min_media_mb,
+                min_messages=min_messages,
+                include_hibernated=include_hibernated,
+                agy_brain_dir=self._agy_brain_dir,
+                codex_sessions_dir=self._codex_sessions_dir,
+            )
+            for cand in scan["handoff_candidates"]:
+                it = by_id.get(cand["work_id"])
+                if it is not None:
+                    targets.append(it)
+
+        queued: list[dict[str, Any]] = []
+        for it in targets:
+            wid = str(it.get("work_id") or "")
+            title = str(it.get("title") or wid[:8])
+            src = str(it.get("source_type") or "agy").strip().lower()
+            size_mb = float(it.get("session_size_mb") or 0.0)
+            media_mb = float(it.get("media_size_mb") or 0.0)
+            if src == "manual":
+                skipped.append({"work_id": wid, "title": title, "size_mb": size_mb, "media_mb": media_mb, "reason": "手动任务卡无需交接"})
+                continue
+            if _is_item_running(it):
+                skipped.append({"work_id": wid, "title": title, "size_mb": size_mb, "media_mb": media_mb, "reason": "会话正在运行中，已跳过"})
+                continue
+            with self._lock:
+                existing_jid = self._active_by_work.get(wid)
+                if existing_jid and (self._jobs.get(existing_jid) or {}).get("status") == "running":
+                    skipped.append({"work_id": wid, "title": title, "size_mb": size_mb, "media_mb": media_mb, "reason": "该会话已有交接任务运行中"})
+                    continue
+            queued.append(
+                {
+                    "work_id": wid,
+                    "title": title,
+                    "source_type": src,
+                    "old_size_mb": size_mb,
+                    "old_media_mb": media_mb,
+                    "message_count": int(it.get("message_count") or 0),
+                    "status": "pending",
+                    "job_id": "",
+                    "new_work_id": "",
+                    "new_title": "",
+                    "error": "",
+                }
+            )
+
+        batch_id = f"hb_{uuid.uuid4().hex[:10]}"
+        batch: dict[str, Any] = {
+            "batch_id": batch_id,
+            "kind": "handoff_batch",
+            "status": "done" if not queued else "running",
+            "total": len(queued),
+            "done_count": 0,
+            "error_count": 0,
+            "skipped": skipped,
+            "items": queued,
+            "started_at": _utc_now_iso(),
+            "finished_at": _utc_now_iso() if not queued else "",
+        }
+        with self._lock:
+            self._batch_jobs[batch_id] = batch
+            self._prune_batch_jobs_locked()
+
+        if queued:
+            threading.Thread(
+                target=self._run_batch_handoff,
+                args=(
+                    batch_id,
+                    next_focus.strip(),
+                    bool(hibernate_old),
+                    bool(direct_fallback),
+                    float(wait_timeout),
+                ),
+                name=f"handoff-batch-{batch_id}",
+                daemon=True,
+            ).start()
+
+        return self.get_batch_job(batch_id) or batch
+
+    def _run_batch_handoff(
+        self,
+        batch_id: str,
+        next_focus: str,
+        hibernate_old: bool,
+        direct_fallback: bool,
+        wait_timeout: float,
+    ) -> None:
+        try:
+            with self._lock:
+                batch = self._batch_jobs.get(batch_id)
+                if batch is None:
+                    return
+                total = len(batch["items"])
+
+            for idx in range(total):
+                with self._lock:
+                    batch = self._batch_jobs.get(batch_id)
+                    if batch is None:
+                        return
+                    entry = batch["items"][idx]
+                    wid = entry["work_id"]
+                    entry["status"] = "running"
+
+                try:
+                    job = self.start_handoff(
+                        wid,
+                        next_focus=next_focus,
+                        hibernate_old=hibernate_old,
+                        wait_timeout=wait_timeout,
+                        direct_fallback=direct_fallback,
+                    )
+                    jid = job["job_id"]
+                    with self._lock:
+                        batch["items"][idx]["job_id"] = jid
+
+                    deadline = time.time() + max(15.0, wait_timeout + 30.0)
+                    final_job = job
+                    while time.time() < deadline:
+                        cur_j = self.get_job(jid)
+                        if cur_j is not None:
+                            final_job = cur_j
+                            if cur_j.get("status") in ("done", "error"):
+                                break
+                        time.sleep(self._poll_interval_sec)
+
+                    with self._lock:
+                        if final_job.get("status") == "done":
+                            batch["items"][idx]["status"] = "done"
+                            batch["items"][idx]["new_work_id"] = str(final_job.get("new_work_id") or "")
+                            batch["items"][idx]["new_title"] = str(final_job.get("new_title") or "")
+                            batch["done_count"] += 1
+                        else:
+                            batch["items"][idx]["status"] = "error"
+                            batch["items"][idx]["error"] = str(final_job.get("error") or "交接超时或失败")
+                            batch["error_count"] += 1
+                except Exception as exc:
+                    with self._lock:
+                        batch["items"][idx]["status"] = "error"
+                        batch["items"][idx]["error"] = str(exc)
+                        batch["error_count"] += 1
+        finally:
+            with self._lock:
+                batch = self._batch_jobs.get(batch_id)
+                if batch is not None:
+                    batch["status"] = "done"
+                    batch["finished_at"] = _utc_now_iso()
+
+    def start_batch_compact(
+        self,
+        *,
+        work_ids: list[str] | None = None,
+        min_tokens: int = COMPACT_SUGGEST_MIN_TOKENS,
+        max_mb: float = HANDOFF_SUGGEST_MIN_MB,
+        max_media_mb: float = HANDOFF_SUGGEST_MIN_MEDIA_MB,
+        wait_timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        """Queue high-token agy sessions (< max_mb .db and < max_media_mb media cache) for serial `/compact`."""
+        all_items = self._fetch_all_snapshot_items()
+        by_id = {str(it.get("work_id") or ""): it for it in all_items if it.get("work_id")}
+
+        targets: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+
+        if work_ids:
+            seen: set[str] = set()
+            for raw_id in work_ids:
+                wid = str(raw_id or "").strip()
+                if not wid or wid in seen:
+                    continue
+                seen.add(wid)
+                it = by_id.get(wid)
+                if it is None:
+                    skipped.append({"work_id": wid, "title": wid[:8], "reason": "未找到会话"})
+                    continue
+                targets.append(it)
+        else:
+            scan = classify_bloated_sessions(
+                all_items,
+                min_mb=max_mb,
+                min_media_mb=max_media_mb,
+                compact_min_tokens=min_tokens,
+                include_hibernated=False,
+                agy_brain_dir=self._agy_brain_dir,
+                codex_sessions_dir=self._codex_sessions_dir,
+            )
+            for cand in scan["compact_candidates"]:
+                it = by_id.get(cand["work_id"])
+                if it is not None:
+                    targets.append(it)
+
+        queued: list[dict[str, Any]] = []
+        for it in targets:
+            wid = str(it.get("work_id") or "")
+            title = str(it.get("title") or wid[:8])
+            src = str(it.get("source_type") or "agy").strip().lower()
+            worker = it.get("worker") if isinstance(it.get("worker"), dict) else {}
+            used_tokens = int(worker.get("used_tokens") or 0)
+            if src != "agy":
+                skipped.append({"work_id": wid, "title": title, "reason": f"引擎 {src} 暂不支持批量 /compact，建议走 handoff"})
+                continue
+            if _is_item_hibernated(it):
+                skipped.append({"work_id": wid, "title": title, "reason": "会话已休眠，已跳过"})
+                continue
+            if _is_item_running(it):
+                skipped.append({"work_id": wid, "title": title, "reason": "会话正在运行中，已跳过"})
+                continue
+            queued.append(
+                {
+                    "work_id": wid,
+                    "title": title,
+                    "before_tokens": used_tokens,
+                    "after_tokens": used_tokens,
+                    "size_mb": float(it.get("session_size_mb") or 0.0),
+                    "status": "pending",
+                    "error": "",
+                }
+            )
+
+        batch_id = f"cb_{uuid.uuid4().hex[:10]}"
+        batch: dict[str, Any] = {
+            "batch_id": batch_id,
+            "kind": "compact_batch",
+            "status": "done" if not queued else "running",
+            "total": len(queued),
+            "done_count": 0,
+            "error_count": 0,
+            "skipped": skipped,
+            "items": queued,
+            "started_at": _utc_now_iso(),
+            "finished_at": _utc_now_iso() if not queued else "",
+        }
+        with self._lock:
+            self._batch_jobs[batch_id] = batch
+            self._prune_batch_jobs_locked()
+
+        if queued:
+            threading.Thread(
+                target=self._run_batch_compact,
+                args=(batch_id, float(wait_timeout)),
+                name=f"compact-batch-{batch_id}",
+                daemon=True,
+            ).start()
+
+        return self.get_batch_job(batch_id) or batch
+
+    def _run_batch_compact(self, batch_id: str, wait_timeout: float) -> None:
+        try:
+            with self._lock:
+                batch = self._batch_jobs.get(batch_id)
+                if batch is None:
+                    return
+                total = len(batch["items"])
+
+            with self._make_client(timeout=30.0) as client:
+                for idx in range(total):
+                    with self._lock:
+                        batch = self._batch_jobs.get(batch_id)
+                        if batch is None:
+                            return
+                        entry = batch["items"][idx]
+                        wid = entry["work_id"]
+                        entry["status"] = "running"
+
+                    try:
+                        before_item = self._fetch_snapshot_item(client, wid)
+                        base_msg_count = int((before_item or {}).get("message_count") or 0)
+                        sr = client.post(
+                            f"{self._base_url()}/api/managed/{wid}/send",
+                            json={"prompt": "/compact", "images": []},
+                            timeout=30.0,
+                        )
+                        if sr.status_code >= 400:
+                            raise RuntimeError(f"发送 /compact 失败：HTTP {sr.status_code}")
+
+                        deadline = time.time() + max(5.0, wait_timeout)
+                        saw_running = False
+                        after_tokens = entry["before_tokens"]
+                        ok_done = False
+                        while time.time() < deadline:
+                            time.sleep(self._poll_interval_sec)
+                            cur = self._fetch_snapshot_item(client, wid)
+                            if cur is None:
+                                break
+                            w = cur.get("worker") if isinstance(cur.get("worker"), dict) else {}
+                            st = str(w.get("status") or cur.get("state") or "")
+                            cur_tok = int(w.get("used_tokens") or 0)
+                            if cur_tok > 0:
+                                after_tokens = cur_tok
+                            if st == "running":
+                                saw_running = True
+                                continue
+                            if st == "error":
+                                raise RuntimeError(str(w.get("last_error") or "压缩期间会话报错"))
+                            cur_mc = int(cur.get("message_count") or 0)
+                            if saw_running or cur_mc > base_msg_count or (entry["before_tokens"] > 0 and cur_tok > 0 and cur_tok < entry["before_tokens"]):
+                                ok_done = True
+                                break
+
+                        with self._lock:
+                            batch["items"][idx]["after_tokens"] = after_tokens
+                            if ok_done:
+                                batch["items"][idx]["status"] = "done"
+                                batch["done_count"] += 1
+                            else:
+                                batch["items"][idx]["status"] = "error"
+                                batch["items"][idx]["error"] = "等待 /compact 完成超时"
+                                batch["error_count"] += 1
+                    except Exception as exc:
+                        with self._lock:
+                            batch["items"][idx]["status"] = "error"
+                            batch["items"][idx]["error"] = str(exc)
+                            batch["error_count"] += 1
+        finally:
+            with self._lock:
+                batch = self._batch_jobs.get(batch_id)
+                if batch is not None:
+                    batch["status"] = "done"
+                    batch["finished_at"] = _utc_now_iso()

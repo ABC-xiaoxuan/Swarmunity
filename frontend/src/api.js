@@ -424,19 +424,94 @@ export function sortRunningItems(items) {
   });
 }
 
+export const HANDOFF_SUGGEST_MIN_MB = 50;
+export const HANDOFF_SUGGEST_MIN_BYTES = HANDOFF_SUGGEST_MIN_MB * 1024 * 1024;
+export const HANDOFF_SUGGEST_MIN_MEDIA_MB = 30;
+export const HANDOFF_SUGGEST_MIN_MEDIA_BYTES = HANDOFF_SUGGEST_MIN_MEDIA_MB * 1024 * 1024;
 export const HANDOFF_SUGGEST_MIN_MESSAGES = 120;
+export const COMPACT_SUGGEST_MIN_TOKENS = 200000;
+
+export function formatSessionSize(bytes) {
+  const b = Number(bytes || 0);
+  if (!Number.isFinite(b) || b <= 0) return "";
+  const mb = b / (1024 * 1024);
+  if (mb >= 100) return `${mb.toFixed(0)} MB`;
+  if (mb >= 1) return `${mb.toFixed(1)} MB`;
+  return "";
+}
+
+export function formatTokenCount(tokens) {
+  const n = Number(tokens || 0);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n >= 1000000) return `${(n / 1000000).toFixed(2)}M`;
+  if (n >= 1000) return `${Math.round(n / 1000)}K`;
+  return `${n}`;
+}
 
 export function getHandoffSuggestion(it) {
   if (!it || it.source_type === "manual" || isHibernatedItem(it)) return null;
   if (/[（(]旧[·・]交接[^）)]*[）)]\s*$/.test(String(it.title || ""))) return null;
-  // Token window compaction is handled natively by agy/Codex/OpenCode.
-  // Swarmunity handoff specifically targets ultra-long multi-compaction conversations (~60+ turns).
+  // Multi-signal bloat detection:
+  // 1) agy `.tempmediaStorage` media cache >= 30 MB (re-uploaded on every tool step -> huge upload & EOF risk)
+  // 2) Local session `.db`/`.jsonl` >= 50 MB (append-only, /compact cannot shrink)
+  // 3) Message count >= 120 (classic ultra-long conversation fallback)
+  const sizeBytes = Number(it.session_size_bytes || 0);
+  const mediaBytes = Number(it.media_size_bytes || 0);
+  const mediaFiles = Number(it.media_file_count || 0);
   const msgCount = Number(it.message_count || 0);
+  const overMedia = mediaBytes >= HANDOFF_SUGGEST_MIN_MEDIA_BYTES;
+  const overSize = sizeBytes >= HANDOFF_SUGGEST_MIN_BYTES;
+
+  if (overMedia && (!overSize || mediaBytes >= sizeBytes)) {
+    const mediaText = formatSessionSize(mediaBytes) || `${HANDOFF_SUGGEST_MIN_MEDIA_MB}+ MB`;
+    const dbExtra = overSize ? ` · ${tr("底层", "DB")} ${formatSessionSize(sizeBytes)}` : "";
+    return {
+      kind: "media",
+      mediaBytes,
+      mediaFiles,
+      sizeBytes,
+      reason: tr(`媒体缓存过大（${mediaText}${dbExtra}）`, `Media cache oversized (${mediaText}${dbExtra})`),
+      short: tr(`媒体 ${mediaText}`, `Media ${mediaText}`),
+      bucket: `${it.work_id}:media:${Math.floor(mediaBytes / (30 * 1024 * 1024))}`,
+    };
+  }
+  if (overSize) {
+    const sizeText = formatSessionSize(sizeBytes) || `${HANDOFF_SUGGEST_MIN_MB}+ MB`;
+    const mediaExtra = overMedia ? ` · ${tr("媒体", "Media")} ${formatSessionSize(mediaBytes)}` : "";
+    return {
+      kind: "size",
+      sizeBytes,
+      mediaBytes,
+      reason: tr(`会话底层过大（${sizeText}${mediaExtra}）`, `Session DB oversized (${sizeText}${mediaExtra})`),
+      short: sizeText,
+      bucket: `${it.work_id}:mb:${Math.floor(sizeBytes / (25 * 1024 * 1024))}`,
+    };
+  }
   if (msgCount >= HANDOFF_SUGGEST_MIN_MESSAGES) {
     return {
+      kind: "messages",
       reason: tr(`对话已超长（${msgCount} 条消息）`, `Very long session (${msgCount} msgs)`),
       short: tr(`${msgCount} 条消息`, `${msgCount} msgs`),
       bucket: `${it.work_id}:${Math.floor(msgCount / 60)}`,
+    };
+  }
+  return null;
+}
+
+export function getCompactSuggestion(it) {
+  if (!it || it.source_type !== "agy" || isHibernatedItem(it)) return null;
+  if (it.state === "running" || it.worker?.status === "running") return null;
+  if (it.state === "error" || it.worker?.status === "error") return null;
+  if (/[（(]旧[·・]交接[^）)]*[）)]\s*$/.test(String(it.title || ""))) return null;
+  if (getHandoffSuggestion(it)) return null;
+  const usedTokens = Number(it.worker?.used_tokens || 0);
+  if (usedTokens >= COMPACT_SUGGEST_MIN_TOKENS) {
+    const tokStr = formatTokenCount(usedTokens);
+    return {
+      kind: "compact",
+      tokens: usedTokens,
+      short: `${tokStr} tokens`,
+      reason: tr(`上下文较高（${tokStr}）`, `High context (${tokStr})`),
     };
   }
   return null;

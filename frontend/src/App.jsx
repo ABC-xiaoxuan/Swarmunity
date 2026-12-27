@@ -2332,6 +2332,22 @@ export default function App() {
     );
   }, []);
 
+  const handleCompactSession = useCallback(
+    async (it) => {
+      if (!it?.work_id) return;
+      try {
+        await api(`/api/managed/${encodeURIComponent(it.work_id)}/send`, {
+          method: "POST",
+          body: JSON.stringify({ prompt: "/compact", images: [] }),
+        });
+        toast(tr(`已向「${it.title || it.work_id.slice(0, 8)}」发送 /compact 压缩上下文`, `Sent /compact to "${it.title || it.work_id.slice(0, 8)}"`), "ok");
+      } catch (err) {
+        toast(tr(`发送 /compact 失败：${err.message}`, `/compact failed: ${err.message}`), "error");
+      }
+    },
+    [toast, tr]
+  );
+
   const handleOpenSettings = async () => {
     setSettingsOpen(true);
     try {
@@ -2661,6 +2677,7 @@ export default function App() {
     onForkManaged: handleForkManaged,
     handoffJobs,
     onOpenHandoff: handleOpenHandoff,
+    onCompactSession: handleCompactSession,
     collabMap,
     joinedCollabRooms,
     chatgroupRooms,

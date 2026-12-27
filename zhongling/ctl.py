@@ -225,6 +225,78 @@ def _cmd_handoff(args: argparse.Namespace) -> None:
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
+def _cmd_bloated(args: argparse.Namespace) -> None:
+    qs = (
+        f"?min_mb={float(args.min_mb)}"
+        f"&min_media_mb={float(args.min_media_mb)}"
+        f"&min_messages={int(args.min_messages)}"
+        f"&min_tokens={int(args.min_tokens)}"
+        f"&include_hibernated={'true' if args.include_hibernated else 'false'}"
+    )
+    res = _req("GET", f"/api/sessions/bloated{qs}", timeout=20.0)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def _cmd_handoff_batch(args: argparse.Namespace) -> None:
+    work_ids: list[str] | None = None
+    if args.work_ids:
+        snap = _req("GET", "/api/snapshot")
+        items = snap.get("items") or []
+        work_ids = [_resolve_work_id(tok.strip(), items) for tok in args.work_ids.split(",") if tok.strip()]
+    body: dict[str, Any] = {
+        "work_ids": work_ids,
+        "min_mb": float(args.min_mb),
+        "min_media_mb": float(args.min_media_mb),
+        "min_messages": int(args.min_messages),
+        "next_focus": args.next or "",
+        "hibernate_old": not bool(args.no_hibernate),
+        "include_hibernated": bool(args.include_hibernated),
+        "direct_fallback": bool(args.direct_fallback),
+        "wait_timeout": float(args.per_timeout or 300.0),
+    }
+    res = _req("POST", "/api/handoff/batch", body, timeout=30.0)
+    batch = res.get("batch") or {}
+    if args.wait and batch.get("batch_id") and batch.get("status") == "running":
+        bid = batch["batch_id"]
+        deadline = time.time() + max(30.0, float(args.timeout or 1800.0))
+        while time.time() < deadline:
+            time.sleep(2.0)
+            poll = _req("GET", f"/api/handoff/batch/{bid}", timeout=15.0)
+            batch = poll.get("batch") or batch
+            if batch.get("status") != "running":
+                break
+        res = {"ok": True, "batch": batch}
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def _cmd_compact_batch(args: argparse.Namespace) -> None:
+    work_ids: list[str] | None = None
+    if args.work_ids:
+        snap = _req("GET", "/api/snapshot")
+        items = snap.get("items") or []
+        work_ids = [_resolve_work_id(tok.strip(), items) for tok in args.work_ids.split(",") if tok.strip()]
+    body: dict[str, Any] = {
+        "work_ids": work_ids,
+        "min_tokens": int(args.min_tokens),
+        "max_mb": float(args.max_mb),
+        "max_media_mb": float(args.max_media_mb),
+        "wait_timeout": float(args.per_timeout or 120.0),
+    }
+    res = _req("POST", "/api/sessions/compact-batch", body, timeout=30.0)
+    batch = res.get("batch") or {}
+    if args.wait and batch.get("batch_id") and batch.get("status") == "running":
+        bid = batch["batch_id"]
+        deadline = time.time() + max(20.0, float(args.timeout or 600.0))
+        while time.time() < deadline:
+            time.sleep(2.0)
+            poll = _req("GET", f"/api/sessions/compact-batch/{bid}", timeout=15.0)
+            batch = poll.get("batch") or batch
+            if batch.get("status") != "running":
+                break
+        res = {"ok": True, "batch": batch}
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
 def _cmd_adopt_or_fork(args: argparse.Namespace) -> None:
     endpoint = "/api/managed/fork" if args.cmd == "fork" else "/api/managed/adopt"
     body: dict[str, Any] = {
@@ -1237,6 +1309,38 @@ def main() -> None:
     ho.add_argument("--wait", action="store_true", help="同步等待交接完成并输出新会话 work_id")
     ho.add_argument("--timeout", type=float, default=300.0)
     ho.set_defaults(func=_cmd_handoff)
+
+    bl = sub.add_parser("bloated", help="扫描过大（.db ≥50MB / 媒体缓存 ≥30MB / ≥120条）或高上下文（≥200K tokens）的会话")
+    bl.add_argument("--min-mb", type=float, default=50.0, help="建议交接开新的底层 .db/jsonl 体积阈值（MB，默认 50）")
+    bl.add_argument("--min-media-mb", type=float, default=30.0, help="建议交接开新的 .tempmediaStorage 媒体缓存阈值（MB，默认 30）")
+    bl.add_argument("--min-messages", type=int, default=120, help="建议交接开新的消息条数阈值（默认 120）")
+    bl.add_argument("--min-tokens", type=int, default=200000, help="建议原地 /compact 的上下文 token 阈值（默认 200000）")
+    bl.add_argument("--include-hibernated", action="store_true", help="包含已休眠会话")
+    bl.set_defaults(func=_cmd_bloated)
+
+    hb = sub.add_parser("handoff-batch", help="串行排队批量交接开新超大/媒体缓存超标/超长会话（自动跳过运行中会话）")
+    hb.add_argument("--work-ids", default="", help="逗号分隔的指定 work_id 或标题关键字；留空则自动选择超标会话")
+    hb.add_argument("--min-mb", type=float, default=50.0)
+    hb.add_argument("--min-media-mb", type=float, default=30.0)
+    hb.add_argument("--min-messages", type=int, default=120)
+    hb.add_argument("--next", default="", help="统一交代给新会话的下一步重点（可选）")
+    hb.add_argument("--direct-fallback", action="store_true")
+    hb.add_argument("--no-hibernate", action="store_true")
+    hb.add_argument("--include-hibernated", action="store_true")
+    hb.add_argument("--wait", action="store_true", help="同步等待全部排队交接完成")
+    hb.add_argument("--per-timeout", type=float, default=300.0)
+    hb.add_argument("--timeout", type=float, default=1800.0)
+    hb.set_defaults(func=_cmd_handoff_batch)
+
+    cb = sub.add_parser("compact-batch", help="串行排队向纯高上下文（≥200K tokens 且 .db <50MB、媒体缓存 <30MB）的 agy 会话发送 /compact")
+    cb.add_argument("--work-ids", default="", help="逗号分隔的指定 work_id 或标题关键字；留空则自动选择高上下文会话")
+    cb.add_argument("--min-tokens", type=int, default=200000)
+    cb.add_argument("--max-mb", type=float, default=50.0)
+    cb.add_argument("--max-media-mb", type=float, default=30.0)
+    cb.add_argument("--wait", action="store_true", help="同步等待全部压缩完成")
+    cb.add_argument("--per-timeout", type=float, default=120.0)
+    cb.add_argument("--timeout", type=float, default=600.0)
+    cb.set_defaults(func=_cmd_compact_batch)
 
     for act in ("adopt", "fork"):
         af = sub.add_parser(act)

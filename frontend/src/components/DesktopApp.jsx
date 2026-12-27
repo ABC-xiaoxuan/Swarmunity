@@ -7,8 +7,10 @@ import {
   fmtDuration,
   fmtRelative,
   formatFileSize,
+  formatSessionSize,
   getBrandAssets,
   getCodexEfforts,
+  getCompactSuggestion,
   getEngineEfforts,
   getEngineModels,
   getEngineModes,
@@ -56,7 +58,7 @@ function mascotSpeechFromCounts(counts, agentAttnCount, undercover = false) {
   return globalTr("当前所有对话都稳着呢，有新想法点我聊聊～", "All sessions look steady — click me anytime to chat!");
 }
 
-const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isCollab = false, onOpen, onPrefetch, onWake, onConvertManualToAgent, onOpenHandoff, handoffJob }) {
+const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isCollab = false, onOpen, onPrefetch, onWake, onConvertManualToAgent, onOpenHandoff, onCompactSession, handoffJob }) {
   const { tr } = useI18n();
   const hoverTimerRef = useRef(null);
   const ideas = it.memory?.ideas || [];
@@ -71,6 +73,9 @@ const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isColla
   const waitStr = it.waiting_seconds > 0 && isAgentAttn ? ` · ${fmtDuration(it.waiting_seconds)}` : "";
   const snippet = it.last_agent_preview || it.last_user_preview || tr("（空白会话，点开直接开始对话）", "(Empty session — click to start chatting)");
   const handoffHint = getHandoffSuggestion(it);
+  const compactHint = getCompactSuggestion(it);
+  const sizeLabel = Number(it.session_size_bytes || 0) >= 10 * 1024 * 1024 ? formatSessionSize(it.session_size_bytes) : "";
+  const mediaLabel = Number(it.media_size_bytes || 0) >= 10 * 1024 * 1024 ? formatSessionSize(it.media_size_bytes) : "";
   const jobRunning = handoffJob?.status === "running";
 
   useEffect(() => {
@@ -170,7 +175,13 @@ const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isColla
           className="card-handoff-hint"
           role="button"
           tabIndex={0}
-          title={tr("对话轮次已很长，容易在多轮压缩后丢失早期细节，点击可按标准流程交接开新（不会自动触发）", "Long session — click to run a clean Handoff to a fresh continuation")}
+          title={
+            handoffHint.kind === "media"
+              ? tr("该会话 .tempmediaStorage 媒体缓存已超标（PDF/图片/视频），agy 每步工具调用会反复打包上传活跃媒体且易撞 EOF 重传，建议交接开新彻底释放上传流量", "Session .tempmediaStorage media cache exceeds 30 MB — agy re-uploads active PDFs/images/videos on every tool turn. Click to Handoff to a clean session.")
+              : handoffHint.kind === "size"
+              ? tr("会话底层文件已超过 50 MB，/compact 无法缩小只增不减的本地文件，建议按标准流程交接开新并休眠旧会话", "Session storage exceeds 50 MB (/compact cannot shrink append-only .db files). Click to Handoff to a clean session.")
+              : tr("对话轮次已很长，容易在多轮压缩后丢失早期细节，点击可按标准流程交接开新（不会自动触发）", "Long session — click to run a clean Handoff to a fresh continuation")
+          }
           onClick={(e) => {
             e.stopPropagation();
             onOpenHandoff?.(it);
@@ -179,10 +190,24 @@ const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isColla
           <span><Icon name="repeat" size={14} /> {handoffHint.reason}</span>
           <span className="card-handoff-cta">{tr("交接开新 →", "Handoff →")}</span>
         </div>
+      ) : compactHint ? (
+        <div
+          className="card-handoff-hint"
+          role="button"
+          tabIndex={0}
+          title={tr("当前上下文窗口较高，点击直接发送 /compact 原地压缩，立降 90%+ 单步上传流量（无需开新会话）", "High live context window — click to send /compact in-place to slash per-step upload traffic")}
+          onClick={(e) => {
+            e.stopPropagation();
+            onCompactSession?.(it);
+          }}
+        >
+          <span><Icon name="sparkle" size={14} /> {compactHint.reason}</span>
+          <span className="card-handoff-cta">{tr("原地 /compact →", "/compact →")}</span>
+        </div>
       ) : null}
       <div className="card-footer">
         <span>
-          {fmtRelative(displayState === "running" && it.step_text_updated_at ? it.step_text_updated_at : it.updated_at)} · {tr(`${it.message_count} 条消息`, `${it.message_count} msgs`)}
+          {fmtRelative(displayState === "running" && it.step_text_updated_at ? it.step_text_updated_at : it.updated_at)} · {tr(`${it.message_count} 条消息`, `${it.message_count} msgs`)}{sizeLabel ? ` · ${sizeLabel}` : ""}{mediaLabel ? ` · ${tr("媒体", "Media")} ${mediaLabel}` : ""}
         </span>
         <div className="card-quick-actions" onClick={(e) => e.stopPropagation()}>
           {it.source_type === "manual" && (
@@ -896,6 +921,7 @@ export function DesktopApp({
   onForkManaged,
   handoffJobs,
   onOpenHandoff,
+  onCompactSession,
   collabMap,
   joinedCollabRooms = [],
   chatgroupRooms = [],
@@ -1649,6 +1675,7 @@ export function DesktopApp({
                       onWake={onWake}
                       onConvertManualToAgent={onConvertManualToAgent}
                       onOpenHandoff={onOpenHandoff}
+                      onCompactSession={onCompactSession}
                       handoffJob={handoffJobs?.[it.work_id]}
                     />
                   ))

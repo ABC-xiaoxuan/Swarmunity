@@ -2142,10 +2142,18 @@ export function HandoffModal({
               {item.title}
               {item.project ? ` · ${item.project}` : ""} · <strong>{engineLabel(sourceEngine)}</strong>
               {tr(
-                `（${item.message_count || 0} 条消息${suggestion?.short ? ` · ${suggestion.short}` : ""}）`,
-                ` (${item.message_count || 0} msgs${suggestion?.short ? ` · ${suggestion.short}` : ""})`
+                `（${item.message_count || 0} 条消息${Number(item.session_size_bytes || 0) >= 1024 * 1024 ? ` · 底层 ${(Number(item.session_size_bytes) / (1024 * 1024)).toFixed(1)} MB` : ""}${Number(item.media_size_bytes || 0) >= 1024 * 1024 ? ` · 媒体缓存 ${(Number(item.media_size_bytes) / (1024 * 1024)).toFixed(1)} MB` : ""}${suggestion?.short && suggestion?.kind !== "size" && suggestion?.kind !== "media" ? ` · ${suggestion.short}` : ""}）`,
+                ` (${item.message_count || 0} msgs${Number(item.session_size_bytes || 0) >= 1024 * 1024 ? ` · DB ${(Number(item.session_size_bytes) / (1024 * 1024)).toFixed(1)} MB` : ""}${Number(item.media_size_bytes || 0) >= 1024 * 1024 ? ` · Media ${(Number(item.media_size_bytes) / (1024 * 1024)).toFixed(1)} MB` : ""}${suggestion?.short && suggestion?.kind !== "size" && suggestion?.kind !== "media" ? ` · ${suggestion.short}` : ""})`
               )}
             </div>
+            {suggestion?.kind === "media" && (
+              <div style={{ marginTop: 6, color: "var(--amber-fg, #b45309)", fontSize: 12 }}>
+                {tr(
+                  `提示：该会话 .tempmediaStorage 已累积 ${(Number(item.media_size_bytes || 0) / (1024 * 1024)).toFixed(1)} MB 媒体缓存${Number(item.media_file_count || 0) > 0 ? `（${item.media_file_count} 个文件）` : ""}，agy 每步工具调用会反复打包上传活跃窗口内的 PDF/图片/视频，交接开新可彻底释放上传流量。`,
+                  `Note: .tempmediaStorage holds ${(Number(item.media_size_bytes || 0) / (1024 * 1024)).toFixed(1)} MB of cached media. Handoff starts a fresh session without re-uploading old PDFs/images/videos.`
+                )}
+              </div>
+            )}
             <div className="muted-sm" style={{ marginTop: 4 }}>
               {isCrossEngine
                 ? tr(

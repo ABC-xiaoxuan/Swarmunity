@@ -50,7 +50,14 @@ from .bridge import load_bridge_config
 from .character_pack import export_character_pack, import_character_pack
 from .config import BASE_DIR, DAEMON_URL, DATA_DIR, DEFAULT_AGENTIC_MODEL, DEFAULT_HOST, DEFAULT_PORT, WEB_DIR
 from .drain import DaemonDrainManager
-from .handoff import HandoffManager
+from .handoff import (
+    COMPACT_SUGGEST_MIN_TOKENS,
+    HANDOFF_SUGGEST_MIN_MB,
+    HANDOFF_SUGGEST_MIN_MEDIA_MB,
+    HANDOFF_SUGGEST_MIN_MESSAGES,
+    HandoffManager,
+    attach_session_sizes,
+)
 from .http_compress import SafeGZipMiddleware
 from .media_viewer import (
     RangeNotSatisfiableError,
@@ -102,6 +109,26 @@ class HandoffStartReq(BaseModel):
     target_model: str = ""
     target_effort: str = ""
     direct_fallback: bool = False
+
+
+class HandoffBatchReq(BaseModel):
+    work_ids: list[str] | None = None
+    min_mb: float = HANDOFF_SUGGEST_MIN_MB
+    min_media_mb: float = HANDOFF_SUGGEST_MIN_MEDIA_MB
+    min_messages: int = HANDOFF_SUGGEST_MIN_MESSAGES
+    next_focus: str = ""
+    hibernate_old: bool = True
+    include_hibernated: bool = False
+    direct_fallback: bool = False
+    wait_timeout: float = 300.0
+
+
+class CompactBatchReq(BaseModel):
+    work_ids: list[str] | None = None
+    min_tokens: int = COMPACT_SUGGEST_MIN_TOKENS
+    max_mb: float = HANDOFF_SUGGEST_MIN_MB
+    max_media_mb: float = HANDOFF_SUGGEST_MIN_MEDIA_MB
+    wait_timeout: float = 120.0
 
 
 class PluginToggleReq(BaseModel):
@@ -1773,6 +1800,100 @@ async def ui_get_handoff_job(job_id: str):
     return {"ok": True, "job": job}
 
 
+@app.get("/api/sessions/bloated")
+async def ui_scan_bloated_sessions(
+    min_mb: float = HANDOFF_SUGGEST_MIN_MB,
+    min_media_mb: float = HANDOFF_SUGGEST_MIN_MEDIA_MB,
+    min_messages: int = HANDOFF_SUGGEST_MIN_MESSAGES,
+    min_tokens: int = COMPACT_SUGGEST_MIN_TOKENS,
+    include_hibernated: bool = False,
+):
+    """Scan active sessions into Handoff (>= min_mb .db / >= min_media_mb media / >= min_messages) and /compact (>= min_tokens) buckets."""
+    assert handoff_mgr is not None
+    try:
+        report = await asyncio.to_thread(
+            handoff_mgr.scan_bloated,
+            min_mb=min_mb,
+            min_media_mb=min_media_mb,
+            min_messages=min_messages,
+            compact_min_tokens=min_tokens,
+            include_hibernated=include_hibernated,
+        )
+        return {"ok": True, **report}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"扫描超大/高上下文会话失败：{exc}") from exc
+
+
+@app.post("/api/handoff/batch")
+async def ui_start_batch_handoff(body: HandoffBatchReq | None = None):
+    """Serially hand off oversized/media-bloated/ultra-long sessions one by one to avoid bandwidth spikes."""
+    assert handoff_mgr is not None
+    req = body or HandoffBatchReq()
+    try:
+        batch = await asyncio.to_thread(
+            handoff_mgr.start_batch_handoff,
+            work_ids=req.work_ids,
+            min_mb=req.min_mb,
+            min_media_mb=req.min_media_mb,
+            min_messages=req.min_messages,
+            next_focus=req.next_focus,
+            hibernate_old=req.hibernate_old,
+            include_hibernated=req.include_hibernated,
+            direct_fallback=req.direct_fallback,
+            wait_timeout=req.wait_timeout,
+        )
+        return {"ok": True, "batch": batch}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"启动批量交接失败：{exc}") from exc
+
+
+@app.get("/api/handoff/batch")
+async def ui_list_batch_jobs(limit: int = 20):
+    assert handoff_mgr is not None
+    return {"ok": True, "batches": handoff_mgr.list_batch_jobs(limit=limit)}
+
+
+@app.get("/api/handoff/batch/{batch_id}")
+async def ui_get_batch_job(batch_id: str):
+    assert handoff_mgr is not None
+    batch = handoff_mgr.get_batch_job(batch_id)
+    if batch is None:
+        raise HTTPException(status_code=404, detail="未找到该批量任务")
+    return {"ok": True, "batch": batch}
+
+
+@app.post("/api/sessions/compact-batch")
+async def ui_start_batch_compact(body: CompactBatchReq | None = None):
+    """Serially send `/compact` to high-token agy sessions (< max_mb .db & < max_media_mb media) to cut per-step upload traffic."""
+    assert handoff_mgr is not None
+    req = body or CompactBatchReq()
+    try:
+        batch = await asyncio.to_thread(
+            handoff_mgr.start_batch_compact,
+            work_ids=req.work_ids,
+            min_tokens=req.min_tokens,
+            max_mb=req.max_mb,
+            max_media_mb=req.max_media_mb,
+            wait_timeout=req.wait_timeout,
+        )
+        return {"ok": True, "batch": batch}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"启动批量压缩失败：{exc}") from exc
+
+
+@app.get("/api/sessions/compact-batch/{batch_id}")
+async def ui_get_compact_batch_job(batch_id: str):
+    assert handoff_mgr is not None
+    batch = handoff_mgr.get_batch_job(batch_id)
+    if batch is None:
+        raise HTTPException(status_code=404, detail="未找到该批量压缩任务")
+    return {"ok": True, "batch": batch}
+
+
 @app.get("/api/discover/sessions")
 async def ui_discover_sessions(limit: int = 60, engine: str = "all"):
     """Proxy session discovery from daemon while guaranteeing assistant-internal sessions are always filtered."""
@@ -3038,6 +3159,8 @@ def _enrich_step_text_timestamps(
         stale_ids = [wid for wid in _step_text_tracker if wid not in seen_running_ids]
         for wid in stale_ids:
             _step_text_tracker.pop(wid, None)
+
+    attach_session_sizes(out_items)
 
     out = dict(data)
     out["items"] = out_items

@@ -61,6 +61,8 @@
    - `frontend/src/markdown.js` 使用线性 $O(N)$ 链接扫描器 `replaceMarkdownLinks()`，严禁改回含嵌套量词的正则。
 5. **敏感配置与个人角色严格隔离**
    - `data/`、`relay.json`、`relay_server.json`、`publish.local.json`、`AGENTS.local.md`、`dist_packages/`、`*.swarmpack.zip` 均已在 `.gitignore` 中忽略；**严禁将密码、密钥、个人服务器 IP 或私有立绘写入代码库**。
+6. **大媒体与长会话上传流量隔离（`.tempmediaStorage` 盲区）**
+   - `agy` 长期会话直接批量读取大 PDF / 视频 / 多张图片会让 `brain/<id>/.tempmediaStorage/` 迅速膨胀（即使 `.db` 仅十几 MB），导致每步工具调用反复重传活跃媒体并易撞 `EOF`。批量阅览大 PDF / 视频 / 渲染图时优先派临时 `invoke_subagent` 隔离提取文字结论；可用 `python -m zhongling.ctl bloated` 体检，`.tempmediaStorage ≥ 30 MB` 或 `.db ≥ 50 MB` 时走标准 Handoff 交接开新。
 
 ---
 

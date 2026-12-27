@@ -57,7 +57,7 @@ from .uploads import (
 ASSISTANT_STATE_FILE = DATA_DIR / "assistant_session.json"
 UPLOADS_DIR = DATA_DIR / "uploads"
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
-ASSISTANT_CAP_VERSION = 16
+ASSISTANT_CAP_VERSION = 18
 
 _REANCHOR_TURN_INTERVAL = 20
 _REANCHOR_TOKEN_JUMP = 120_000
@@ -133,6 +133,23 @@ _CAPABILITY_DELTAS: dict[int, str] = {
         "[Swarmunity 上下文保洁：视频与超大媒体隔离规则（v16）]\n"
         "- **看视频（`.mp4` / `.webm` 等）或超长日志文件时，优先调用 `invoke_subagent`（`research` 或 `self`）派一个临时子 Agent 用 `read_file` 看完画面和声音并带回详尽的逐段画面、情绪、音乐/台词细节描述**，不要把几十万视频帧 token 永久灌进主助理上下文里。\n"
         "- 单张图片、小文档或听歌（纯音频）token 体积很小，主助理可直接查看/聆听；只有用户明确要求你亲自看原片时再直读。\n"
+    ),
+    17: (
+        "[Swarmunity 双阈值会话体检与批量瘦身能力（v17）]\n"
+        "- 现在每张会话卡都会统计底层存储体积（`.db` / `rollout-*.jsonl*`），并按两档治理带宽与性能：\n"
+        "  1) **轻度止血（`/compact`）**：底层 < 50 MB 但当前上下文 `used_tokens ≥ 200K` 的活跃 `agy` 会话，原地 `/compact` 可立即把单步上传流量压低 90%+；\n"
+        "  2) **重度瘦身（Handoff 交接开新）**：底层体积 **≥ 50 MB** 或消息数 **≥ 120 条** 的巨型会话，`/compact` 无法缩小只增不减的 `.db`，需走标准 Handoff 开新并休眠旧会话。\n"
+        "- 新增三条命令：\n"
+        "  · `python -m zhongling.ctl bloated [--min-mb 50] [--min-tokens 200000] [--include-hibernated]` ：一键扫描两档超标会话清单（只读，随时可查）。\n"
+        "  · `python -m zhongling.ctl compact-batch [--min-tokens 200000] [--work-ids id1,id2] [--wait]` ：串行排队向高上下文活跃 `agy` 会话发 `/compact`（自动跳过运行中/休眠会话）。\n"
+        "  · `python -m zhongling.ctl handoff-batch [--min-mb 50] [--work-ids id1,id2] [--wait]` ：串行排队批量交接开新巨型会话（一次只跑 1 个，避免并发打满带宽；自动跳过运行中会话）。\n"
+        "- **安全红线**：巡检/被问起时可主动跑 `ctl bloated` 汇报清单，但**严禁未经主人明确要求就擅自执行 `compact-batch` 或 `handoff-batch`**；当主人明确说“把太大的会话统一 compact / 瘦身一下”时，再按两档分别执行并汇报结果。\n"
+    ),
+    18: (
+        "[Swarmunity 会话体检补齐 `.tempmediaStorage` 媒体缓存监控（v18）]\n"
+        "- `ctl bloated`、`handoff-batch` 与 `compact-batch` 现已纳入 `agy` 会话的 `brain/<id>/.tempmediaStorage` 媒体缓存体积（默认阈值 `--min-media-mb 30`），与 `.db` 体积（`session_size_mb`）分开透出为 `media_size_mb` / `media_file_count`。\n"
+        "- 原因：即使 `.db` 只有十几 MB，若活跃窗口读过大量 PDF/图片/视频，`.tempmediaStorage` 涨到几十上百 MB 后 `agy` 每步工具调用都会反复打包上传媒体并易撞 EOF 重传——这类会话直接归入 **Handoff 交接开新** 队列，不再误判为轻量 `/compact`。\n"
+        "- **源头节流习惯**：给主人或子会话安排需要批量阅读大量 PDF / 视频 / 渲染图的任务时，优先提示用临时 `invoke_subagent` 隔离读图/读 PDF 并只带回文字结论，避免主工作会话 `.tempmediaStorage` 持续滚雪球。\n"
     ),
 }
 
@@ -1423,6 +1440,7 @@ Default response language: natural, concise English (unless the user writes in a
    - `python -m zhongling.ctl create --cwd "<dir>" [--engine agy|codex|opencode] [--title "..."] [--project "..."] [--prompt "..."]` : create a new managed session
    - `python -m zhongling.ctl adopt|fork <session_id> [--engine agy|codex|opencode] [--cwd "..."] [--title "..."]` : adopt or fork an unmanaged session
    - `python -m zhongling.ctl handoff <work_id> [--engine agy|codex|opencode] [--model "<model>"] [--direct-fallback] [--next "..."] [--title "..."] [--wait]` : standard session handoff (ONLY when explicitly requested by user)
+   - `python -m zhongling.ctl bloated [--min-mb 50] [--min-media-mb 30] [--min-tokens 200000]` / `compact-batch [--wait]` / `handoff-batch [--min-mb 50] [--min-media-mb 30] [--wait]` : scan oversized (.db >=50MB / .tempmediaStorage >=30MB / >=120 msgs) or pure high-context (>=200K tokens) sessions, and serially compact or hand off on user's explicit request (NEVER auto-trigger without consent)
    - `python -m zhongling.ctl delete <session_id> [--engine agy|codex|opencode]` : permanently delete a session (STRICT: ONLY when explicitly requested)
    - `python -m zhongling.ctl idea|note|rename <work_id> "<text>"` / `stage <work_id> active|paused|done|archived` / `manual --title "..."`
    - `python -m zhongling.ctl usage` : check agy & Codex quota usage
@@ -1469,6 +1487,7 @@ Default response language: natural, concise English (unless the user writes in a
    - `python -m zhongling.ctl create --cwd "<目录>" [--engine agy|codex|opencode] [--title "..."] [--project "..."] [--prompt "..."]` ：新建托管会话
    - `python -m zhongling.ctl adopt|fork <session_id> [--engine agy|codex|opencode] [--cwd "..."] [--title "..."]` ：接管或安全分叉未托管会话
    - `python -m zhongling.ctl handoff <work_id> [--engine agy|codex|opencode] [--model "<模型>"] [--direct-fallback] [--next "下一步重点"] [--title "新标题"] [--wait]` ：标准交接开新（支持同引擎开新或跨引擎换接棒；原会话报错/额度耗尽自动本地历史兜底；**绝不自动触发，仅在用户明确要求时执行**）
+   - `python -m zhongling.ctl bloated [--min-mb 50] [--min-media-mb 30] [--min-tokens 200000]` / `compact-batch [--wait]` / `handoff-batch [--min-mb 50] [--min-media-mb 30] [--wait]` ：双阈值会话体检（`.db ≥50MB` / 媒体缓存 `≥30MB` / `≥120条` 建议交接开新；纯高上下文 `≥200K tokens` 建议原地 `/compact`）与串行批量瘦身（`bloated` 只读随时可查，批量执行仅在主人明确要求时运行）
    - `python -m zhongling.ctl delete <session_id> [--engine agy|codex|opencode]` ：永久删除会话（**严禁擅自删除，仅在用户明确要求删特定会话时才用**）
    - `python -m zhongling.ctl idea|note|rename <work_id> "<内容>"` / `stage <work_id> active|paused|done|archived` / `manual --title "..."`
    - `python -m zhongling.ctl usage` ：查看 agy & Codex 用量额度
