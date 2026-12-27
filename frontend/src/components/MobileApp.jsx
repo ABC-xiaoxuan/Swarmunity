@@ -30,7 +30,6 @@ import { AskQuestionCard, extractPendingAskQuestions } from "./AskQuestionCard";
 import { AssistantChatComposer, AssistantChatTimeline, WatchersStrip } from "./AssistantChatBody";
 import { MessageList } from "./MessageList";
 import { PredictionBar } from "./PredictionBar";
-import { RadarBoard } from "./RadarBoard";
 import { SessionMemoryPanel } from "./SessionMemoryPanel";
 import { formatUsagePillText, formatUsagePillTitle } from "./UsageModal";
 
@@ -613,15 +612,6 @@ export function MobileApp({
   predictionsState,
   onRefreshPrediction,
   onStyleFeedback,
-  radar,
-  onTriggerRadarScan,
-  onCancelRadarScan,
-  onSaveRadarConfig,
-  onClearRadarWatermarks,
-  onDispatchRadarItem,
-  onConvertRadarManual,
-  onDismissRadarItem,
-  onDeleteRadarItem,
   selectedWorkId,
   sessionDetail,
   loadingOlderMessages,
@@ -676,7 +666,7 @@ export function MobileApp({
   toast,
 }) {
   const { lang, toggleLang, tr } = useI18n();
-  const [navTab, setNavTab] = useState("inbox"); // "inbox" | "radar" | "assistant"
+  const [navTab, setNavTab] = useState("inbox"); // "inbox" | "assistant"
   useEffect(() => {
     if (jumpAssistantSeq > 0) {
       onCloseWork?.();
@@ -1394,65 +1384,6 @@ export function MobileApp({
     );
   }
 
-  // --- Full-Screen Mobile Radar Notice Board View ---
-  if (navTab === "radar") {
-    return (
-      <div className="m-screen">
-        <header className="m-topbar">
-          <div className="m-brand">
-            <img src={brand.avatar} alt={brand.name} className="brand-avatar sm" />
-            <div>
-              <div className="m-brand-name"><Icon name="radar" size={14} /> 聊天提示板</div>
-              <div className="m-brand-sub">远程触发家里电脑 Codex 扫微信 / QQ</div>
-            </div>
-          </div>
-          <div className="m-top-actions">
-            {radar?.scanning ? (
-              <button type="button" className="btn btn-xs btn-danger" onClick={onCancelRadarScan}>
-                <Icon name="stop" size={14} /> 停止
-              </button>
-            ) : (
-              <button type="button" className="btn btn-xs btn-primary" onClick={() => onTriggerRadarScan()}>
-                <Icon name="radar" size={14} /> 扫一下
-              </button>
-            )}
-          </div>
-        </header>
-
-        <div className="m-inbox-list" style={{ padding: "10px 10px calc(76px + env(safe-area-inset-bottom))" }}>
-          <RadarBoard
-            radar={radar}
-            codexModels={snapshot?.codex_models || []}
-            compact={false}
-            onTriggerScan={onTriggerRadarScan}
-            onCancelScan={onCancelRadarScan}
-            onSaveConfig={onSaveRadarConfig}
-            onClearWatermarks={onClearRadarWatermarks}
-            onDispatchAgent={onDispatchRadarItem}
-            onConvertManual={onConvertRadarManual}
-            onDismissItem={onDismissRadarItem}
-            onDeleteItem={onDeleteRadarItem}
-          />
-        </div>
-
-        <MobileBottomDock
-          navTab={navTab}
-          attnCount={visibleAttnCount}
-          radarCount={radar?.counts?.pending || 0}
-          radarScanning={Boolean(radar?.scanning)}
-          a2aUnreadCount={a2aUnreadCount}
-          onSwitchTab={(t) => {
-            setNavTab(t);
-            if (t === "assistant") onOpenChatTab();
-          }}
-          onNew={() => onOpenNewModal("fresh")}
-          onSettings={onOpenSettings}
-          assistantTabLabel={brand.shortTab}
-        />
-      </div>
-    );
-  }
-
   // --- Full-Screen Mobile Zhongling Assistant View ---
   if (navTab === "assistant") {
     const effAsstEng = assistantEngineCfg?.effective_engine || "agy";
@@ -1655,8 +1586,6 @@ export function MobileApp({
         <MobileBottomDock
           navTab={navTab}
           attnCount={visibleAttnCount}
-          radarCount={radar?.counts?.pending || 0}
-          radarScanning={Boolean(radar?.scanning)}
           a2aUnreadCount={a2aUnreadCount}
           onSwitchTab={(t) => {
             setNavTab(t);
@@ -1956,8 +1885,6 @@ export function MobileApp({
       <MobileBottomDock
         navTab={navTab}
         attnCount={visibleAttnCount}
-        radarCount={radar?.counts?.pending || 0}
-        radarScanning={Boolean(radar?.scanning)}
         onSwitchTab={(t) => {
           setNavTab(t);
           if (t === "assistant") onOpenChatTab();
@@ -1971,27 +1898,16 @@ export function MobileApp({
   );
 }
 
-function MobileBottomDock({ navTab, attnCount, radarCount, radarScanning, a2aUnreadCount = 0, onSwitchTab, onNew, onSettings, assistantTabLabel = "助理" }) {
+function MobileBottomDock({ navTab, attnCount, a2aUnreadCount = 0, onSwitchTab, onNew, onSettings, assistantTabLabel = "助理" }) {
   const { tr } = useI18n();
   return (
-    <nav className="m-bottom-dock five-cols" aria-label={tr("移动端导航", "Mobile navigation")}>
+    <nav className="m-bottom-dock" aria-label={tr("移动端导航", "Mobile navigation")}>
       <button type="button" className={`mnav-btn ${navTab === "inbox" ? "active" : ""}`} onClick={() => onSwitchTab("inbox")}>
         <span className="mnav-ico">
           <Icon name="chat" size={15} />
           {attnCount > 0 && <em className="mnav-badge">{attnCount > 99 ? "99+" : attnCount}</em>}
         </span>
         <span>{tr("会话", "Sessions")}</span>
-      </button>
-      <button type="button" className={`mnav-btn ${navTab === "radar" ? "active" : ""}`} onClick={() => onSwitchTab("radar")}>
-        <span className="mnav-ico">
-          <Icon name="radar" size={15} />
-          {radarScanning ? (
-            <em className="mnav-badge live">…</em>
-          ) : radarCount > 0 ? (
-            <em className="mnav-badge">{radarCount > 99 ? "99+" : radarCount}</em>
-          ) : null}
-        </span>
-        <span>{tr("提示板", "Radar")}</span>
       </button>
       <button type="button" className="mnav-btn mnav-primary" onClick={onNew}>
         <span className="mnav-ico"><Icon name="plus" size={14} /></span>

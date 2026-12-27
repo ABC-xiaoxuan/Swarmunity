@@ -18,7 +18,6 @@ import { DesktopApp } from "./components/DesktopApp";
 import { MessageList, SingleMessage } from "./components/MessageList";
 import { MobileApp } from "./components/MobileApp";
 import { PredictionBar } from "./components/PredictionBar";
-import { RadarBoard } from "./components/RadarBoard";
 import { mediaDiffUrl, mediaRawUrl, mediaRenderUrl } from "./components/ResultViewerModal";
 import { SessionMemoryPanel } from "./components/SessionMemoryPanel";
 import { formatUsagePillText, formatUsagePillTitle } from "./components/UsageModal";
@@ -71,8 +70,9 @@ export const CUSTOM_UI_SDK = Object.freeze({
   AssistantMessageBubble,
   WatchersStrip,
   PredictionBar,
-  RadarBoard,
+  RadarBoard: () => null,
   SessionMemoryPanel,
+  Icon,
 });
 
 export function isCustomUiSafeMode() {

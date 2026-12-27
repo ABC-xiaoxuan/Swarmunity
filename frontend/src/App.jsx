@@ -242,12 +242,9 @@ export default function App() {
   const opencodeModelsProbedRef = useRef(false);
   const prevDrainActiveRef = useRef(false);
   const [resultViewer, setResultViewer] = useState({ open: false, path: "", comparePath: "", extraPaths: [] });
-  const [radar, setRadar] = useState(null);
   const [styleData, setStyleData] = useState(null);
   const [predictionsState, setPredictionsState] = useState({ predictions: {}, predicting_ids: [], learning: false, profile_version: 0 });
   const [toasts, setToasts] = useState([]);
-  const wasScanningRef = useRef(false);
-  const prevPendingRadarRef = useRef(0);
 
   const seenAlertIdsRef = useRef(
     new Set((snapshot?.recent_alerts || []).map((a) => a?.id).filter(Boolean))
@@ -272,7 +269,6 @@ export default function App() {
   const chatSendingRef = useRef(false);
   const a2aEtagRef = useRef("");
   const a2aSummaryEtagRef = useRef("");
-  const radarEtagRef = useRef("");
   const predEtagRef = useRef("");
   const chatStreamEtagRef = useRef("");
   const lastChatMsgCountRef = useRef(-1);
@@ -283,7 +279,6 @@ export default function App() {
   const lastPredSigRef = useRef("");
   const lastChatMsgsSigRef = useRef("");
   const lastChatStreamSigRef = useRef("");
-  const lastRadarSigRef = useRef("");
 
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
@@ -761,14 +756,6 @@ export default function App() {
       if (cancelled) return;
 
       // Priority 1 (non-blocking parallel): Secondary metadata & predictions after cards are painted
-      api("/api/radar")
-        .then((rd) => {
-          if (!cancelled && rd) {
-            setRadar(rd);
-            prevPendingRadarRef.current = rd?.counts?.pending || 0;
-          }
-        })
-        .catch(() => {});
       api("/api/collab/sessions")
         .then((cm) => {
           if (!cancelled && cm) {
@@ -869,40 +856,6 @@ export default function App() {
       if (es) es.close();
     };
   }, [applySnapshot, fetchSessionMessages, toast]);
-
-  // Poll radar state fast while Codex patrol is running (2s), slow when idle (30s); ETag/304 + pause when hidden
-  useEffect(() => {
-    const ms = radar?.scanning ? 2000 : 30000;
-    const timer = setInterval(async () => {
-      if (document.hidden && !radar?.scanning) return;
-      try {
-        const { notModified, data: rd } = await apiConditional("/api/radar", radarEtagRef);
-        if (notModified || !rd) return;
-        const newPending = rd?.counts?.pending || 0;
-        if (wasScanningRef.current && !rd?.scanning) {
-          if (rd?.last_error) {
- toast(`巡检未完成：${rd.last_error}`, "warn");
-          } else {
-            const added = Math.max(0, newPending - prevPendingRadarRef.current);
-            if (added > 0) {
-              playBellChime(soundEnabledRef.current);
- toast(`巡检完成，提示板新增 ${added} 条待办`);
-            } else {
- toast(`${rd?.last_summary || "巡检完成，暂无新工作安排"}`);
-            }
-          }
-        }
-        wasScanningRef.current = Boolean(rd?.scanning);
-        prevPendingRadarRef.current = newPending;
-        const sig = JSON.stringify(rd);
-        if (sig !== lastRadarSigRef.current) {
-          lastRadarSigRef.current = sig;
-          setRadar(rd);
-        }
-      } catch (_) {}
-    }, ms);
-    return () => clearInterval(timer);
-  }, [radar?.scanning, toast]);
 
   // Poll pre-computed silent predictions (ETag/304 + pause when hidden)
   useEffect(() => {
@@ -2141,102 +2094,6 @@ export default function App() {
     await refreshSnapshot();
   };
 
-  // --- Radar Notice Board Actions ---
-  const handleTriggerRadarScan = async () => {
-    try {
-      const rd = await api("/api/radar/scan", { method: "POST", body: JSON.stringify({}) });
-      wasScanningRef.current = Boolean(rd?.scanning);
-      prevPendingRadarRef.current = rd?.counts?.pending || 0;
-      setRadar(rd);
- toast("已拉起一次性 Codex 巡逻，完成后自动清理临时会话");
-    } catch (err) {
-      toast(`启动巡检失败: ${err.message}`, "warn");
-    }
-  };
-
-  const handleCancelRadarScan = async () => {
-    try {
-      const res = await api("/api/radar/cancel", { method: "POST" });
-      if (res?.radar) setRadar(res.radar);
-      wasScanningRef.current = false;
- toast("已中止本次巡检");
-    } catch (err) {
-      toast(`中止失败: ${err.message}`, "warn");
-    }
-  };
-
-  const handleSaveRadarConfig = async (cfgPatch) => {
-    try {
-      const rd = await api("/api/radar/config", { method: "PATCH", body: JSON.stringify(cfgPatch) });
-      setRadar(rd);
- toast("提示板巡逻设置已保存");
-    } catch (err) {
-      toast(`保存失败: ${err.message}`, "warn");
-    }
-  };
-
-  const handleClearRadarWatermarks = async () => {
-    try {
-      const rd = await api("/api/radar/clear-watermarks", { method: "POST" });
-      setRadar(rd);
- toast("已重置聊天水位线");
-    } catch (err) {
-      toast(`重置失败: ${err.message}`, "warn");
-    }
-  };
-
-  const handleDispatchRadarItem = (item) => {
-    const prePrompt = [
-      `【来自 ${item.source} · ${item.chat_name}${item.sender && item.sender !== item.chat_name ? ` (${item.sender})` : ""} ${item.msg_time || ""}】`,
-      item.suggested_prompt || item.summary || item.title,
-      item.raw_excerpt ? `\n原话摘录：${item.raw_excerpt}` : "",
-    ]
-      .filter(Boolean)
-      .join("\n");
-    setNewModal({
-      open: true,
-      tab: "fresh",
-      prefill: { title: item.title, prompt: prePrompt, radarItemId: item.id },
-    });
-  };
-
-  const handleConvertRadarManual = async (item) => {
-    try {
-      const rec = await api("/api/manual-tasks", {
-        method: "POST",
-        body: JSON.stringify({
-          title: item.title,
-          project: `${item.source} · ${item.chat_name}`,
-          priority: item.priority || "normal",
-          current_status_note: item.summary || item.raw_excerpt || "",
-          first_idea: item.suggested_prompt || "",
-        }),
-      });
-      const res = await api(`/api/radar/items/${encodeURIComponent(item.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ status: "scheduled", linked_work_id: rec.work_id }),
-      });
-      if (res?.radar) setRadar(res.radar);
-      await refreshSnapshot();
- toast("已转为手动任务卡");
-    } catch (err) {
-      toast(`转换失败: ${err.message}`, "warn");
-    }
-  };
-
-  const handleDismissRadarItem = async (item) => {
-    try {
-      const res = await api(`/api/radar/items/${encodeURIComponent(item.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ status: "dismissed" }),
-      });
-      if (res?.radar) setRadar(res.radar);
- toast("已忽略（后续不会重复提示）");
-    } catch (err) {
-      toast(`操作失败: ${err.message}`, "warn");
-    }
-  };
-
   const handleConvertManualToAgent = (item) => {
     if (!item) return;
     const mem = item.memory || {};
@@ -2260,15 +2117,6 @@ export default function App() {
         convertManualItem: item,
       },
     });
-  };
-
-  const handleDeleteRadarItem = async (item) => {
-    try {
-      const res = await api(`/api/radar/items/${encodeURIComponent(item.id)}`, { method: "DELETE" });
-      if (res?.radar) setRadar(res.radar);
-    } catch (err) {
-      toast(`删除失败: ${err.message}`, "warn");
-    }
   };
 
   const handleToggleTheme = () => {
@@ -2687,7 +2535,8 @@ export default function App() {
     onChangeAgenticModel: handleChangeAgenticModel,
     onReloadUi: handleReloadUi,
     onLogout: handleLogout,
-    onOpenNewModal: (tab = "fresh") => setNewModal({ open: true, tab, prefill: null }),
+    onOpenNewModal: (tab = "fresh", prefill = null) => setNewModal({ open: true, tab, prefill }),
+    refreshSnapshot,
     onOpenManualModal: () => setManualOpen(true),
     onConvertManualToAgent: handleConvertManualToAgent,
     onOpenSettings: handleOpenSettings,
@@ -2716,15 +2565,6 @@ export default function App() {
     predictionsState,
     onRefreshPrediction: handleRefreshPrediction,
     onStyleFeedback: handleStyleFeedback,
-    radar,
-    onTriggerRadarScan: handleTriggerRadarScan,
-    onCancelRadarScan: handleCancelRadarScan,
-    onSaveRadarConfig: handleSaveRadarConfig,
-    onClearRadarWatermarks: handleClearRadarWatermarks,
-    onDispatchRadarItem: handleDispatchRadarItem,
-    onConvertRadarManual: handleConvertRadarManual,
-    onDismissRadarItem: handleDismissRadarItem,
-    onDeleteRadarItem: handleDeleteRadarItem,
     selectedWorkId,
     sessionDetail,
     loadingOlderMessages,
@@ -2855,7 +2695,13 @@ export default function App() {
                 }
               }}
             >
-              {t.msg}
+              <span className="ui-inline">
+                <Icon
+                  name={t.kind === "warn" ? "alert" : t.kind === "error" ? "x-circle" : "check-circle"}
+                  size={14}
+                />
+                <span>{stripUiEmoji(t.msg)}</span>
+              </span>
             </div>
           ))}
         </div>
@@ -3001,15 +2847,11 @@ export default function App() {
         chatgroupLocalOnly={chatgroupLocalOnly}
         onClose={() => setNewModal({ open: false, tab: "fresh", prefill: null })}
         onCreated={async (wid) => {
-          const rid = newModal.prefill?.radarItemId;
+          const onAfterCreate = newModal.prefill?.onAfterCreate;
           const manualItem = newModal.prefill?.convertManualItem;
-          if (rid) {
+          if (typeof onAfterCreate === "function") {
             try {
-              const res = await api(`/api/radar/items/${encodeURIComponent(rid)}`, {
-                method: "PATCH",
-                body: JSON.stringify({ status: "scheduled", linked_work_id: wid }),
-              });
-              if (res?.radar) setRadar(res.radar);
+              await onAfterCreate(wid);
             } catch (_) {}
           }
           if (manualItem && manualItem.work_id && manualItem.work_id !== wid) {

@@ -73,7 +73,6 @@ from .chatgroup_node import ChatgroupNode
 from .group_assistant import GroupAssistant
 from .persona import PersonaManager
 from .plugins import PluginBackendASGI, PluginManager
-from .radar import RadarManager
 from .style_memory import StyleMemoryManager
 from .swarm import AGY_BRAIN_DIR, _transcript_signature, load_messages_from_transcript, load_opencode_models_cache, probe_opencode_models_cli
 from .uploads import MAX_UPLOAD_BYTES, InvalidUploadError, resolve_upload_filename, save_general_upload
@@ -594,24 +593,6 @@ class _DaemonStoreProxy:
         return self._req("GET", f"/api/sessions/{session_id}/preview?{'&'.join(params)}")
 
 
-class RadarConfigPatchReq(BaseModel):
-    targets: list[str] | None = None
-    auto_enabled: bool | None = None
-    interval_minutes: int | None = None
-    idle_minutes: int | None = None
-    filter_rules: str | None = None
-    model: str | None = None
-
-
-class RadarScanReq(BaseModel):
-    targets: list[str] | None = None
-
-
-class RadarItemPatchReq(BaseModel):
-    status: str | None = None
-    linked_work_id: str | None = None
-
-
 class StyleConfigPatchReq(BaseModel):
     auto_predict: bool | None = None
     auto_learn: bool | None = None
@@ -663,7 +644,6 @@ class PersonaUpdateReq(BaseModel):
 
 
 http_client: httpx.AsyncClient | None = None
-radar_mgr: RadarManager | None = None
 style_mgr: StyleMemoryManager | None = None
 persona_mgr: PersonaManager | None = None
 usage_mgr: UsageMonitor | None = None
@@ -762,12 +742,11 @@ def _get_local_ui_url() -> str:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global http_client, radar_mgr, style_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, brand_mgr, a2a_mgr, handoff_mgr, plugin_mgr, collab_mgr, node_updater
+    global http_client, style_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, brand_mgr, a2a_mgr, handoff_mgr, plugin_mgr, collab_mgr, node_updater
     http_client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0), trust_env=False)
     handoff_mgr = HandoffManager(_get_daemon_url)
     plugin_mgr = PluginManager(daemon_url_getter=_get_daemon_url, ui_url_getter=_get_local_ui_url)
     collab_mgr = CollabManager()
-    radar_mgr = RadarManager()
     persona_mgr = PersonaManager()
     brand_mgr = BrandManager()
     usage_mgr = UsageMonitor()
@@ -848,9 +827,6 @@ async def lifespan(_app: FastAPI):
         if plugin_mgr:
             plugin_mgr.shutdown()
             plugin_mgr = None
-        if radar_mgr:
-            radar_mgr.shutdown()
-            radar_mgr = None
         if http_client:
             await http_client.aclose()
             http_client = None
@@ -2202,57 +2178,6 @@ async def ui_post_briefing(body: DistillReq | None = None):
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     return {**st, "model_used": model or "(跟随 agy 默认)"}
-
-
-# --- Radar Notice Board (Ephemeral Codex Computer-Use Patrol) ---
-
-
-@app.get("/api/radar")
-async def get_radar(request: Request):
-    assert radar_mgr is not None
-    return _etag_json_response(request, radar_mgr.get_snapshot())
-
-
-@app.patch("/api/radar/config")
-async def patch_radar_config(body: RadarConfigPatchReq):
-    assert radar_mgr is not None
-    return radar_mgr.update_config(body.model_dump(exclude_none=True))
-
-
-@app.post("/api/radar/scan")
-async def post_radar_scan(body: RadarScanReq | None = None):
-    assert radar_mgr is not None
-    return radar_mgr.trigger_scan(targets_override=body.targets if body else None, trigger="manual")
-
-
-@app.post("/api/radar/cancel")
-async def post_radar_cancel():
-    assert radar_mgr is not None
-    ok = radar_mgr.cancel_scan()
-    return {"ok": ok, "radar": radar_mgr.get_snapshot()}
-
-
-@app.patch("/api/radar/items/{item_id}")
-async def patch_radar_item(item_id: str, body: RadarItemPatchReq):
-    assert radar_mgr is not None
-    updated = radar_mgr.update_item(item_id, status=body.status, linked_work_id=body.linked_work_id)
-    if updated is None:
-        raise HTTPException(status_code=404, detail="提示板条目不存在")
-    return {"item": updated, "radar": radar_mgr.get_snapshot()}
-
-
-@app.delete("/api/radar/items/{item_id}")
-async def delete_radar_item(item_id: str):
-    assert radar_mgr is not None
-    if not radar_mgr.delete_item(item_id):
-        raise HTTPException(status_code=404, detail="提示板条目不存在")
-    return {"ok": True, "radar": radar_mgr.get_snapshot()}
-
-
-@app.post("/api/radar/clear-watermarks")
-async def post_radar_clear_watermarks():
-    assert radar_mgr is not None
-    return radar_mgr.clear_watermarks()
 
 
 # --- Long-Term Style Memory & Silent Next-Move Prediction ---

@@ -30,7 +30,6 @@ import { AskQuestionCard, extractPendingAskQuestions } from "./AskQuestionCard";
 import { AssistantChatComposer, AssistantChatTimeline, WatchersStrip } from "./AssistantChatBody";
 import { MessageList } from "./MessageList";
 import { PredictionBar } from "./PredictionBar";
-import { RadarBoard } from "./RadarBoard";
 import { SessionMemoryPanel } from "./SessionMemoryPanel";
 
 const CollabRoomView = React.lazy(() => import("./CollabRoomView"));
@@ -882,15 +881,6 @@ export function DesktopApp({
   predictionsState,
   onRefreshPrediction,
   onStyleFeedback,
-  radar,
-  onTriggerRadarScan,
-  onCancelRadarScan,
-  onSaveRadarConfig,
-  onClearRadarWatermarks,
-  onDispatchRadarItem,
-  onConvertRadarManual,
-  onDismissRadarItem,
-  onDeleteRadarItem,
   selectedWorkId,
   sessionDetail,
   loadingOlderMessages,
@@ -1496,21 +1486,6 @@ export function DesktopApp({
 
           {/* Non-blocking Active Watchers Strip (only visible when watching) */}
           <WatchersStrip watchers={watchers} onCancelWatcher={onCancelWatcher} />
-
-          {/* Ephemeral Codex Radar Notice Board (微信 / QQ) */}
-          <RadarBoard
-            radar={radar}
-            codexModels={snapshot?.codex_models || []}
-            compact={true}
-            onTriggerScan={onTriggerRadarScan}
-            onCancelScan={onCancelRadarScan}
-            onSaveConfig={onSaveRadarConfig}
-            onClearWatermarks={onClearRadarWatermarks}
-            onDispatchAgent={onDispatchRadarItem}
-            onConvertManual={onConvertRadarManual}
-            onDismissItem={onDismissRadarItem}
-            onDeleteItem={onDeleteRadarItem}
-          />
 
           {items.length === 0 && joinedCollabRooms.length === 0 && chatgroupRooms.length === 0 ? (
             <section className="empty-hero">
