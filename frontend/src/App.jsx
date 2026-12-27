@@ -35,13 +35,56 @@ import {
 } from "./plugins";
 import { useIsMobile } from "./hooks/useMediaQuery";
 
-const CollabRoomView = React.lazy(() => import("./components/CollabRoomView"));
-const A2AMailModal = React.lazy(() => import("./components/A2AMailModal").then((m) => ({ default: m.A2AMailModal })));
-const PersonaModal = React.lazy(() => import("./components/PersonaModal").then((m) => ({ default: m.PersonaModal })));
-const StyleMirrorModal = React.lazy(() =>
+function isStaleChunkError(err) {
+  const msg = String(err?.message || err || "");
+  return (
+    /Failed to fetch dynamically imported module/i.test(msg) ||
+    /Importing a module script failed/i.test(msg) ||
+    /error loading dynamically imported module/i.test(msg) ||
+    /Loading chunk [\w-]+ failed/i.test(msg) ||
+    /ChunkLoadError/i.test(msg)
+  );
+}
+
+function tryOneShotChunkReload() {
+  try {
+    const key = "zl_chunk_reload_at";
+    const last = Number(sessionStorage.getItem(key) || 0);
+    const now = Date.now();
+    if (now - last > 15000) {
+      sessionStorage.setItem(key, String(now));
+      window.location.reload();
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+function lazyWithReload(factory) {
+  return React.lazy(() =>
+    factory().catch((err) => {
+      if (isStaleChunkError(err) && tryOneShotChunkReload()) {
+        return new Promise(() => {});
+      }
+      throw err;
+    })
+  );
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("vite:preloadError", (event) => {
+    event?.preventDefault?.();
+    tryOneShotChunkReload();
+  });
+}
+
+const CollabRoomView = lazyWithReload(() => import("./components/CollabRoomView"));
+const A2AMailModal = lazyWithReload(() => import("./components/A2AMailModal").then((m) => ({ default: m.A2AMailModal })));
+const PersonaModal = lazyWithReload(() => import("./components/PersonaModal").then((m) => ({ default: m.PersonaModal })));
+const StyleMirrorModal = lazyWithReload(() =>
   import("./components/StyleMirrorModal").then((m) => ({ default: m.StyleMirrorModal }))
 );
-const VoiceCallOverlay = React.lazy(() =>
+const VoiceCallOverlay = lazyWithReload(() =>
   import("./components/VoiceCallOverlay").then((m) => ({ default: m.VoiceCallOverlay }))
 );
 

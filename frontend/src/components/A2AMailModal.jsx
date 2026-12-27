@@ -425,7 +425,7 @@ export function A2AMailModal({
       await onRefreshA2A?.();
       toast?.(
         res.pulled > 0
-          ? <><Icon name="mail" size={13} /> {tr(`已拉取 ${res.pulled} 封新邮件`, ` Pulled ${res.pulled} new message(s)`)}</>
+          ? tr(`已拉取 ${res.pulled} 封新邮件`, `Pulled ${res.pulled} new message(s)`)
           : tr("已与中继同步，暂无新邮件", "Synced with relay — no new messages")
       );
     } catch (err) {

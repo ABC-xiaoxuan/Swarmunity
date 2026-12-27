@@ -16,6 +16,22 @@ export class AppErrorBoundary extends React.Component {
     try {
       console.error("[Swarmunity UI Error]", error, info?.componentStack || "");
     } catch (_) {}
+    const msg = String(error?.message || error || "");
+    if (
+      /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|ChunkLoadError|Loading chunk/i.test(
+        msg
+      )
+    ) {
+      try {
+        const key = "zl_chunk_reload_at";
+        const last = Number(sessionStorage.getItem(key) || 0);
+        const now = Date.now();
+        if (now - last > 15000) {
+          sessionStorage.setItem(key, String(now));
+          window.location.reload();
+        }
+      } catch (_) {}
+    }
   }
 
   render() {
