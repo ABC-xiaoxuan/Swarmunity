@@ -10,7 +10,6 @@ import {
   formatSessionSize,
   getBrandAssets,
   getCodexEfforts,
-  getCompactSuggestion,
   getEngineEfforts,
   getEngineModels,
   getEngineModes,
@@ -58,7 +57,7 @@ function mascotSpeechFromCounts(counts, agentAttnCount, undercover = false) {
   return globalTr("当前所有对话都稳着呢，有新想法点我聊聊～", "All sessions look steady — click me anytime to chat!");
 }
 
-const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isCollab = false, onOpen, onPrefetch, onWake, onConvertManualToAgent, onOpenHandoff, onCompactSession, handoffJob }) {
+const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isCollab = false, onOpen, onPrefetch, onWake, onConvertManualToAgent, onOpenHandoff, handoffJob }) {
   const { tr } = useI18n();
   const hoverTimerRef = useRef(null);
   const ideas = it.memory?.ideas || [];
@@ -73,7 +72,6 @@ const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isColla
   const waitStr = it.waiting_seconds > 0 && isAgentAttn ? ` · ${fmtDuration(it.waiting_seconds)}` : "";
   const snippet = it.last_agent_preview || it.last_user_preview || tr("（空白会话，点开直接开始对话）", "(Empty session — click to start chatting)");
   const handoffHint = getHandoffSuggestion(it);
-  const compactHint = getCompactSuggestion(it);
   const sizeLabel = Number(it.session_size_bytes || 0) >= 10 * 1024 * 1024 ? formatSessionSize(it.session_size_bytes) : "";
   const mediaLabel = Number(it.media_size_bytes || 0) >= 10 * 1024 * 1024 ? formatSessionSize(it.media_size_bytes) : "";
   const jobRunning = handoffJob?.status === "running";
@@ -189,20 +187,6 @@ const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isColla
         >
           <span><Icon name="repeat" size={14} /> {handoffHint.reason}</span>
           <span className="card-handoff-cta">{tr("交接开新 →", "Handoff →")}</span>
-        </div>
-      ) : compactHint ? (
-        <div
-          className="card-handoff-hint"
-          role="button"
-          tabIndex={0}
-          title={tr("当前上下文窗口较高，点击直接发送 /compact 原地压缩，立降 90%+ 单步上传流量（无需开新会话）", "High live context window — click to send /compact in-place to slash per-step upload traffic")}
-          onClick={(e) => {
-            e.stopPropagation();
-            onCompactSession?.(it);
-          }}
-        >
-          <span><Icon name="sparkle" size={14} /> {compactHint.reason}</span>
-          <span className="card-handoff-cta">{tr("原地 /compact →", "/compact →")}</span>
         </div>
       ) : null}
       <div className="card-footer">
@@ -921,7 +905,6 @@ export function DesktopApp({
   onForkManaged,
   handoffJobs,
   onOpenHandoff,
-  onCompactSession,
   collabMap,
   joinedCollabRooms = [],
   chatgroupRooms = [],
@@ -1675,7 +1658,6 @@ export function DesktopApp({
                       onWake={onWake}
                       onConvertManualToAgent={onConvertManualToAgent}
                       onOpenHandoff={onOpenHandoff}
-                      onCompactSession={onCompactSession}
                       handoffJob={handoffJobs?.[it.work_id]}
                     />
                   ))

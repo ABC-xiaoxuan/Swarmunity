@@ -7,10 +7,8 @@ import {
   fileKindIcon,
   fmtRelative,
   formatFileSize,
-  formatSessionSize,
   getBrandAssets,
   getCodexEfforts,
-  getCompactSuggestion,
   getEngineEfforts,
   getEngineModels,
   getEngineModes,
@@ -629,7 +627,6 @@ export function MobileApp({
   onForkManaged,
   handoffJobs,
   onOpenHandoff,
-  onCompactSession,
   collabMap,
   joinedCollabRooms = [],
   chatgroupRooms = [],
@@ -1793,7 +1790,6 @@ export function MobileApp({
             const displayState = hibernated ? "hibernated" : it.state;
             const snippet = it.memory?.recap_one_line || it.last_agent_preview || it.last_user_preview || tr("空白会话，点开直接聊", "Empty session — tap to chat");
             const handoffHint = getHandoffSuggestion(it);
-            const compactHint = getCompactSuggestion(it);
             const hJob = handoffJobs?.[it.work_id];
             const hRunning = hJob?.status === "running";
             return (
@@ -1855,17 +1851,6 @@ export function MobileApp({
                         : handoffHint.kind === "size"
                         ? tr(`会话底层过大（${handoffHint.short}）· 建议交接开新`, `Oversized (${handoffHint.short}) · Handoff`)
                         : tr(`对话较长（${handoffHint.short}）· 可交接开新`, `Long (${handoffHint.short}) · Handoff`)}
-                    </button>
-                  ) : compactHint ? (
-                    <button
-                      type="button"
-                      className="m-handoff-hint"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onCompactSession?.(it);
-                      }}
-                    >
-                      <Icon name="sparkle" size={14} /> {tr(`上下文较高（${compactHint.short}）· 点此 /compact`, `High context (${compactHint.short}) · /compact`)}
                     </button>
                   ) : null}
                 </div>
