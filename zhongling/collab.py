@@ -25,6 +25,7 @@ from typing import Any
 import httpx
 
 from .config import BASE_DIR, DATA_DIR
+from .lang import is_english
 
 COLLAB_STATE_FILE = DATA_DIR / "collab_sessions.json"
 
@@ -474,25 +475,37 @@ class CollabManager:
             ]
             pending_ids = [str(t.get("id") or "") for t in pending_trs if t.get("id")]
 
+            en = is_english()
             if mode == "collab" and text:
                 speaker = sender_name.strip() or (
-                    str(rec.get("host_name") or self._default_host_name()) if is_host else "协作者"
+                    str(rec.get("host_name") or self._default_host_name())
+                    if is_host
+                    else ("Collaborator" if en else "协作者")
                 )
                 if not (text.startswith(f"{speaker}：") or text.startswith(f"{speaker}:")):
-                    text = f"{speaker}：{text}"
+                    text = f"{speaker}: {text}" if en else f"{speaker}：{text}"
 
             if not pending_trs:
                 return text, []
 
             # Use the latest un-injected transition so back-to-back toggles stay concise
             latest = pending_trs[-1]
-            mode_name = "协作 Session" if latest.get("to_mode") == "collab" else "普通 Session"
-            preamble = (
-                f"{_LLM_TRANSITION_START}\n"
-                f"本会话已转换为「{mode_name}」。\n"
-                f"模式说明：{latest.get('detail') or ''}\n"
-                f"{_LLM_TRANSITION_END}\n\n"
-            )
+            if en:
+                mode_name = "Collaborative Session" if latest.get("to_mode") == "collab" else "Solo Session"
+                preamble = (
+                    f"{_LLM_TRANSITION_START}\n"
+                    f"This session has switched to [{mode_name}].\n"
+                    f"Note: {latest.get('detail') or ''}\n"
+                    f"{_LLM_TRANSITION_END}\n\n"
+                )
+            else:
+                mode_name = "协作 Session" if latest.get("to_mode") == "collab" else "普通 Session"
+                preamble = (
+                    f"{_LLM_TRANSITION_START}\n"
+                    f"本会话已转换为「{mode_name}」。\n"
+                    f"模式说明：{latest.get('detail') or ''}\n"
+                    f"{_LLM_TRANSITION_END}\n\n"
+                )
             return f"{preamble}{text}" if text else preamble.strip(), pending_ids
 
     def mark_transitions_injected(self, work_id: str, transition_ids: list[str]) -> None:

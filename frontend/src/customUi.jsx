@@ -21,7 +21,7 @@ import { PredictionBar } from "./components/PredictionBar";
 import { mediaDiffUrl, mediaRawUrl, mediaRenderUrl } from "./components/ResultViewerModal";
 import { SessionMemoryPanel } from "./components/SessionMemoryPanel";
 import { formatUsagePillText, formatUsagePillTitle } from "./components/UsageModal";
-import { getLang, setLang, toggleLang, tr, useI18n } from "./i18n";
+import { getLang, getLangMode, setLang, setLangMode, toggleLang, tr, useI18n } from "./i18n";
 import { renderMarkdown } from "./markdown";
 
 export const html = htm.bind(React.createElement);
@@ -54,7 +54,9 @@ export const CUSTOM_UI_SDK = Object.freeze({
   useI18n,
   tr,
   getLang,
+  getLangMode,
   setLang,
+  setLangMode,
   toggleLang,
   mediaRenderUrl,
   mediaDiffUrl,

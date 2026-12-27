@@ -15,6 +15,7 @@ from typing import Any, Callable
 import httpx
 
 from .config import AGY_BRAIN_DIR, DATA_DIR
+from .lang import is_english
 
 HANDOFF_START_MARKER = "---HANDOFF_START---"
 HANDOFF_END_MARKER = "---HANDOFF_END---"
@@ -649,14 +650,41 @@ def build_handoff_doc_prompt(
     source_engine: str = "",
     target_engine: str = "",
 ) -> str:
+    src_norm = str(source_engine or "").strip().lower()
+    tgt_norm = str(target_engine or "").strip().lower()
+    if is_english():
+        focus_block = (
+            f"\n- **User-specified next focus** (highlight in Section 5 with an immediately actionable opening step): {next_focus.strip()}"
+            if next_focus.strip()
+            else ""
+        )
+        proj_hint = f" (Project: {project})" if project else ""
+        cross_hint = (
+            f"The current session \"{title}\"{proj_hint} is being handed off across engines from {engine_display_name(src_norm)} to a fresh {engine_display_name(tgt_norm)} session (make all paths, branches, commands, and pitfalls completely self-contained).\n"
+            if src_norm and tgt_norm and src_norm != tgt_norm
+            else f"The current session \"{title}\"{proj_hint} has a long context and is being handed off to a clean successor session.\n"
+        )
+        return (
+            f"[Swarmunity Standard Session Handoff]\n"
+            f"{cross_hint}"
+            f"Do **NOT** edit any project code or run heavy builds/tests right now. Focus solely on writing a high-density, strictly factual Markdown handoff document:\n\n"
+            f"### Output Method (prefer writing to file)\n"
+            f"1. **Preferred**: Write the complete Markdown handoff document directly to: `{target_path}`\n"
+            f"2. **Fallback**: If directory/sandbox permissions prevent writing to that path, include the full document in your final reply wrapped between `{HANDOFF_START_MARKER}` and `{HANDOFF_END_MARKER}`.\n\n"
+            f"### Required 5 Sections (concise, factual, NEVER include plaintext passwords or API keys)\n"
+            f"1. **Collaboration Rules & Constraints**: style/persona expectations, verification iron rules, safety boundaries, and off-limits paths/resources.\n"
+            f"2. **Environment, Paths & Existing Assets**: local/remote working directories, shell/command caveats, cached artifacts and outputs ready to reuse.\n"
+            f"3. **Current Progress & Code Baseline**: completed modules & key file paths, git branch & uncommitted changes, passing test baseline.\n"
+            f"4. **Open Issues, Pain Points & Exact Metrics**: measured numbers, repro conditions, and ruled-out dead ends.\n"
+            f"5. **Immediate Next Steps**: clear prioritized TODOs and exact entry points.{focus_block}\n\n"
+            f"Once written, reply briefly with \"Handoff document ready\"."
+        )
     focus_block = (
         f"\n- **用户指定的下一步重点**（请重点写入第 5 节并给出直接可执行的起手方案）：{next_focus.strip()}"
         if next_focus.strip()
         else ""
     )
     proj_hint = f"（项目：{project}）" if project else ""
-    src_norm = str(source_engine or "").strip().lower()
-    tgt_norm = str(target_engine or "").strip().lower()
     cross_hint = (
         f"当前会话「{title}」{proj_hint}准备从 {engine_display_name(src_norm)} 跨引擎交接给 {engine_display_name(tgt_norm)} 新会话无缝接棒（请确保路径、分支、命令与避坑点完全自包含，方便新引擎直接上手）。\n"
         if src_norm and tgt_norm and src_norm != tgt_norm
@@ -692,6 +720,34 @@ def build_successor_prompt(
     src_norm = str(source_engine or "").strip().lower()
     tgt_norm = str(target_engine or "").strip().lower()
     is_cross = bool(src_norm and tgt_norm and src_norm != tgt_norm)
+    if is_english():
+        if is_cross:
+            intro_line = (
+                f"This is a successor session handed off across engines from {engine_display_name(src_norm)} session \"{old_title}\" to {engine_display_name(tgt_norm)}.\n"
+            )
+        else:
+            intro_line = f"This is a fresh successor session handed off from the previous longer session \"{old_title}\".\n"
+        if fallback_used:
+            intro_line += "(Note: Because the previous session encountered an error/quota limit or direct-fallback mode was chosen, this handoff document was synthesized automatically from local history and memos.)\n"
+        inline = str(inline_content or "").strip()
+        if inline:
+            truncated_note = ""
+            if len(inline) > MAX_INLINE_HANDOFF_CHARS:
+                inline = inline[:MAX_INLINE_HANDOFF_CHARS].rstrip()
+                truncated_note = f"\n\n(Note: Truncated to inline limit; full archive saved at `{handoff_path}`.)"
+            base = (
+                intro_line
+                + f"The handoff document is saved at `{handoff_path}`. Included inline below for convenience — please absorb all rules, environment details, cached assets, code baseline, and verified metrics (do not redo already verified/cached work):\n\n"
+                + f"{HANDOFF_START_MARKER}\n{inline}\n{HANDOFF_END_MARKER}{truncated_note}\n\n"
+            )
+        else:
+            base = (
+                intro_line
+                + f"Please read the full handoff document at `{handoff_path}` and absorb its rules, environment, cached assets, code baseline, and verified metrics (do not redo already verified/cached work).\n\n"
+            )
+        if next_focus.strip():
+            return base + f"Once absorbed, focus immediately on the user's next priority:\n{next_focus.strip()}"
+        return base + "Once absorbed, confirm your understanding of the current baseline and Section 5 next steps in 3-5 concise sentences, and wait for my go-ahead or proceed as agreed."
     if is_cross:
         intro_line = (
             f"这是从 {engine_display_name(src_norm)} 会话「{old_title}」跨引擎交接至 {engine_display_name(tgt_norm)} 接棒的新会话。\n"

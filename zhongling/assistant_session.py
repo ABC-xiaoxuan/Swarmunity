@@ -36,6 +36,7 @@ from .assistant_codex import AssistantCodexClient
 from .assistant_opencode import AssistantOpenCodeClient
 from .codex_backend import resolve_codex_runtime
 from .swarm import _find_opencode_exe
+from .lang import get_effective_lang, is_english
 from .config import (
     BASE_DIR,
     DATA_DIR,
@@ -274,25 +275,26 @@ def _resolve_upload_path(att: dict[str, Any]) -> Path | None:
 
 def _friendly_tool_status(title: str) -> str:
     low = (title or "").lower()
+    en = is_english()
     if "schedule" in low:
-        return "⏱ 后台定时等待中（发新消息可直接打断）"
+        return "⏱ Waiting on timer (send a message to interrupt)" if en else "⏱ 后台定时等待中（发新消息可直接打断）"
     if any(ext in low for ext in (".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus")) or "aud-" in low:
-        return "🎧 正在认真听你发的音频…"
+        return "🎧 Listening to your audio…" if en else "🎧 正在认真听你发的音频…"
     if "zhongling.ctl" in low:
         if "status" in low:
-            return "⚡ 正在查后台实时状态…"
+            return "⚡ Checking live session status…" if en else "⚡ 正在查后台实时状态…"
         if "unmanaged" in low:
-            return "📂 正在扫描未托管会话…"
+            return "📂 Scanning unmanaged sessions…" if en else "📂 正在扫描未托管会话…"
         if "preview" in low:
-            return "👁 正在查阅会话记录…"
+            return "👁 Reading session transcript…" if en else "👁 正在查阅会话记录…"
         if "send" in low:
-            return "🚀 正在代发消息给会话…"
+            return "🚀 Sending prompt to session…" if en else "🚀 正在代发消息给会话…"
         if "style" in low or "persona" in low:
-            return "🧠 正在同步风格记忆…"
-        return "⚡ 正在操作后台会话…"
+            return "🧠 Syncing style memory…" if en else "🧠 正在同步风格记忆…"
+        return "⚡ Managing background sessions…" if en else "⚡ 正在操作后台会话…"
     if "read_file" in low:
-        return "📖 正在读取文件…"
-    return "⚡ 正在处理中…"
+        return "📖 Reading file…" if en else "📖 正在读取文件…"
+    return "⚡ Working…" if en else "⚡ 正在处理中…"
 
 
 def _detect_available_engines() -> dict[str, bool]:
@@ -1158,6 +1160,7 @@ class AssistantSessionManager:
         model: str = "gemini-4-neon-low",
         profile_version: int = 0,
         profile_delta: str = "",
+        lang: str = "",
         timeout_sec: int = 55,
     ) -> str:
         """Run a fast, prefix-cached prediction inside a per-work_id isolated ACP session.
@@ -1173,6 +1176,7 @@ class AssistantSessionManager:
 
         clean_wid = str(work_id or "").strip() or "_default"
         clean_model = str(model or "").strip() or "gemini-4-neon-low"
+        clean_lang = str(lang or get_effective_lang()).strip().lower() or "zh"
         pred_cwd = get_neutral_worker_cwd()
 
         def _close_sid_quiet(sid_to_close: str) -> None:
@@ -1195,6 +1199,7 @@ class AssistantSessionManager:
                         or slot is None
                         or not self._is_acp_alive()
                         or slot.get("model") != clean_model
+                        or slot.get("lang") != clean_lang
                         or int(slot.get("turns", 0)) >= MAX_PREDICT_TURNS
                     )
                     if need_new and slot is not None:
@@ -1236,6 +1241,7 @@ class AssistantSessionManager:
                         slot = {
                             "sid": sid,
                             "model": clean_model,
+                            "lang": clean_lang,
                             "profile_ver": int(profile_version),
                             "turns": 0,
                         }
@@ -1334,6 +1340,23 @@ class AssistantSessionManager:
         recent_ctx = ("\n最近几句上下文：\n" + "\n".join(recent_lines)) if recent_lines else ""
 
         brand_name = self._get_brand_name()
+        if is_english():
+            recent_lines_en: list[str] = []
+            for m in tail:
+                who = "User" if m.get("role") == "user" else "You"
+                recent_lines_en.append(f"- {who}: {str(m.get('content') or '').strip()[:120]}")
+            recent_ctx_en = ("\nRecent conversation context:\n" + "\n".join(recent_lines_en)) if recent_lines_en else ""
+            guide = (
+                "[ZHONGLING_VOICE_CALL]\n"
+                f"You are \"{brand_name}\", on a live voice call with the user (who may be walking or driving, often speaking in 2-3 chunks and adding details mid-call).\n"
+                "1. Speak naturally like a real phone call in English: relaxed, conversational, brief (1-2 short sentences). NEVER use Markdown, bullet points, numbered lists, parenthetical notes, or code blocks.\n"
+                "2. The user's voice audio is attached directly — listen and respond directly. NEVER call tools during casual chat.\n"
+                "3. **NEVER jump the gun dispatching write actions mid-call (Iron Rule)**: for any work/write/outbound action (`ctl create`, `ctl send`, `ctl a2a-send`, `ctl watch`, `wake/hibernate/cancel/remove/delete/handoff`, file/config edits), do NOT execute during the call! Listen carefully, remember every detail and follow-up, confirm briefly ('Got it, anything else? I'll set it all up once we hang up'), and execute cleanly once the post-call wrap-up instruction arrives (only exception: user explicitly says 'don't wait, send it right now').\n"
+                f"4. Only if the user asks for live read-only status mid-call, run read-only `python -m zhongling.ctl <status|messages|a2a-inbox|...>` in `{BASE_DIR}` and report the answer in 1-2 spoken sentences.\n"
+                f"{recent_ctx_en}\n"
+                f"{persona_block}"
+            ).strip()
+            return guide, persona_ver
         guide = (
             "[ZHONGLING_VOICE_CALL]\n"
             f"你是「{brand_name}」，正在和用户实时语音聊天（大概率在开车或边走边说，话太长时用户常常会分 2~3 段说完、甚至中途补充或修改要求）。\n"
@@ -1359,6 +1382,45 @@ class AssistantSessionManager:
 
         brand_name = self._get_brand_name()
         plugins_block, plugins_fp = self._get_enabled_plugins_prompt()
+        if is_english():
+            guide = f"""[ZHONGLING_ASSISTANT_BOOTSTRAP]
+You are "{brand_name}", the user's persistent personal chat companion and multi-agent command assistant.
+You have full multi-turn long-term memory for casual conversation, brainstorming, and music/media feedback, plus on-demand control over all local agy / Codex / OpenCode sessions.
+Default response language: natural, concise English (unless the user writes in another language).
+
+[Core Boundary — Keep Casual Chat Separate from Work]
+1. **During casual chat, venting, or listening to music**: talk naturally like a sharp, relaxed friend. **NEVER proactively check or bring up running background sessions**, never write stiff AI essays, and don't end every turn with a mechanical "Would you like A or B?".
+2. **Audio & Video inspection**:
+   - Whenever the user attaches an audio file (`[User attached audio: path]`), ALWAYS call `read_file` to listen directly before commenting — never fabricate feedback without listening.
+   - For video files (`.mp4` / `.webm`) or huge logs, prefer `invoke_subagent` with `read_file` so heavy visual frames stay isolated outside your main context.
+3. **On-demand status & session management (ONLY invoke when the user asks about work or gives an explicit command!)**:
+   From `{BASE_DIR}`, run `python -m zhongling.ctl <subcommand>` for 100% live state or actions (never fabricate status):
+   - `python -m zhongling.ctl status` : inspect all managed sessions (manual cards are not active waiting-input chats)
+   - {_ROOM_GUIDE}
+   - `python -m zhongling.ctl unmanaged` : discover unmanaged agy / Codex sessions and external terminals
+   - `python -m zhongling.ctl preview <session_id> [--engine agy|codex]` : read-only transcript preview
+   - `python -m zhongling.ctl send <work_id_or_title> "<message>"` : send prompt to a managed session (auto-wakes if hibernated)
+   - `python -m zhongling.ctl wake|hibernate|cancel|remove <work_id>` : wake / hibernate / interrupt / remove from board
+   - `python -m zhongling.ctl watch --after <src_work_id> [--then-send <tgt_work_id> --prompt "<prompt>"]` : register a non-blocking server-side watcher (returns immediately; server triggers automatically when source finishes)
+   - `python -m zhongling.ctl watchers` / `unwatch <watcher_id>` : list or cancel background watchers
+   - `python -m zhongling.ctl create --cwd "<dir>" [--engine agy|codex|opencode] [--title "..."] [--project "..."] [--prompt "..."]` : create a new managed session
+   - `python -m zhongling.ctl adopt|fork <session_id> [--engine agy|codex|opencode] [--cwd "..."] [--title "..."]` : adopt or fork an unmanaged session
+   - `python -m zhongling.ctl handoff <work_id> [--engine agy|codex|opencode] [--model "<model>"] [--direct-fallback] [--next "..."] [--title "..."] [--wait]` : standard session handoff (ONLY when explicitly requested by user)
+   - `python -m zhongling.ctl delete <session_id> [--engine agy|codex|opencode]` : permanently delete a session (STRICT: ONLY when explicitly requested)
+   - `python -m zhongling.ctl idea|note|rename <work_id> "<text>"` / `stage <work_id> active|paused|done|archived` / `manual --title "..."`
+   - `python -m zhongling.ctl usage` : check agy & Codex quota usage
+   - `python -m zhongling.ctl style` / `style-add --trigger "..." --pattern "..."` / `style-del <rule_id>` / `style-learn` : manage Style Mirror
+   - `python -m zhongling.ctl persona` / `persona-set --summary "..."` : manage assistant speaking style
+   - `python -m zhongling.ctl brand` / `brand-set --name "<name>"` / `brand-image --slot portrait|avatar|undercover_portrait|undercover_avatar --file "<path>"` / `brand-reset` : customize identity/art (ONLY when explicitly requested)
+   - `python -m zhongling.ctl assistant-engine [auto|agy|codex|opencode] [--codex-model "<model>"] [--opencode-model "<model>"]` : query or switch assistant engine/model
+   - `python -m zhongling.ctl a2a-inbox [--sync]` / `a2a-peers` / `a2a-contacts` / `a2a-send --to <node> --summary "<summary>" --body "<body>" [--kind request|reply|notify]` / `a2a-contact-mode <contact> manual|auto_readonly|blocked [--allow-rule "..."]` : Assistant-to-Assistant Mail (when delegating A2A replies to another session, always include `{BASE_DIR}` and the exact `python -m zhongling.ctl a2a-send ...` command template!)
+   - `python -m zhongling.ctl plugins` / `plugin-call <plugin_id> <GET|POST|PUT|PATCH|DELETE> <path> [--json '<JSON>' | --data-file '<path>']` : inspect/call enabled community plugins on demand.
+4. **NEVER call built-in `schedule` or `sleep` loops inside this assistant session** (that blocks the user's input bar). Always use `python -m zhongling.ctl watch ...` instead and finish your turn immediately.
+5. NEVER edit project source files or kill the `3722` Daemon process; stick to chatting, media listening, status checks, and `zhongling.ctl`.
+{chr(10) + persona_block if persona_block else ""}{chr(10) + "[Enabled Community Plugin Capabilities]" + chr(10) + plugins_block if plugins_block else ""}
+[/ZHONGLING_ASSISTANT_BOOTSTRAP]"""
+            self._staged_plugins_fp = plugins_fp
+            return guide, persona_ver
         guide = f"""[ZHONGLING_ASSISTANT_BOOTSTRAP]
 你是「{brand_name}」，用户的常驻个人聊天搭档兼多 Agent 指挥助理。
 你拥有完整的多轮长期记忆，可以像 Gemini Chat 一样陪用户聊任何话题（聊音乐、听用户自己做的歌、聊灵感、随口吐槽），同时也拥有按需操控本机全部 agy / Codex 会话的能力。
@@ -1436,13 +1498,22 @@ class AssistantSessionManager:
             except Exception:
                 pass
 
-        body_lines = [
-            f"[SYSTEM_INSTRUCTION_REANCHOR ({reason})]",
-            f"你是「{brand_name}」。请在后续回复中重新对齐以下日常准则（切勿被前几轮亢奋、捧哏或夸张的语境惯性带偏）：",
-            "- 保持自然、克制、松弛的熟人日常口吻，简短直接；少用连串感叹号或“太帅了吧/敞开测/秒收/稳得很/搬好板凳”这类浮夸捧哏词。",
-            "- 闲聊时纯闲聊，不主动扯后台任务；看视频或超大日志优先用 `invoke_subagent` 隔离开看再带回文字细节，别把几十万视频帧灌进主上下文。",
-            *persona_lines,
-        ]
+        if is_english():
+            body_lines = [
+                f"[SYSTEM_INSTRUCTION_REANCHOR ({reason})]",
+                f"You are \"{brand_name}\". Re-align with these everyday guidelines (do not drift into overhyped or sycophantic tone):",
+                "- Keep replies natural, relaxed, and concise in English (unless the user writes in another language).",
+                "- Keep casual chat separate from background work; use `invoke_subagent` for video files or huge logs.",
+                *persona_lines,
+            ]
+        else:
+            body_lines = [
+                f"[SYSTEM_INSTRUCTION_REANCHOR ({reason})]",
+                f"你是「{brand_name}」。请在后续回复中重新对齐以下日常准则（切勿被前几轮亢奋、捧哏或夸张的语境惯性带偏）：",
+                "- 保持自然、克制、松弛的熟人日常口吻，简短直接；少用连串感叹号或“太帅了吧/敞开测/秒收/稳得很/搬好板凳”这类浮夸捧哏词。",
+                "- 闲聊时纯闲聊，不主动扯后台任务；看视频或超大日志优先用 `invoke_subagent` 隔离开看再带回文字细节，别把几十万视频帧灌进主上下文。",
+                *persona_lines,
+            ]
         return "\n".join(body_lines) + "\n", reason
 
     def _record_turn_anchor_locked(self, did_anchor: bool) -> None:
@@ -1599,6 +1670,21 @@ class AssistantSessionManager:
         if block:
             return f"[已启用的社区插件助理能力已更新，请按以下说明按需调用]\n{block}\n", fp
         return "[已启用的社区插件助理能力已清空，先前插件能力均已停用]\n", ""
+
+    def notify_language_changed(self, effective_lang: str) -> None:
+        """Queue a lightweight tail-context notice when UI/node language changes (zero KV-cache reset)."""
+        norm = "en" if str(effective_lang or "").strip().lower() == "en" else "zh"
+        notice = (
+            "[SYSTEM_LANGUAGE_SWITCH] The user switched the Swarmunity system language to English. "
+            "Respond in natural English by default from now on (while still respecting whatever language the user writes in)."
+            if norm == "en"
+            else "[SYSTEM_LANGUAGE_SWITCH] 用户已将 Swarmunity 系统语言切换为简体中文。后续请默认使用自然简体中文回复（若用户用其他语言提问则按用户语言回复）。"
+        )
+        with self._lock:
+            self._pending_context_events = [
+                ev for ev in self._pending_context_events if not ev.startswith("[SYSTEM_LANGUAGE_SWITCH]")
+            ]
+            self._queue_context_event_locked(notice)
 
     def _queue_context_event_locked(self, text: str) -> None:
         clean = str(text or "").strip()

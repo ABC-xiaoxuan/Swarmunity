@@ -72,6 +72,7 @@ from .collab import CollabManager
 from .chatgroup_node import ChatgroupNode
 from .group_assistant import GroupAssistant
 from .persona import PersonaManager
+from .lang import get_language_config, update_language_config
 from .plugins import PluginBackendASGI, PluginManager
 from .style_memory import StyleMemoryManager
 from .swarm import AGY_BRAIN_DIR, _transcript_signature, load_messages_from_transcript, load_opencode_models_cache, probe_opencode_models_cli
@@ -1831,6 +1832,28 @@ async def api_reset_character_pack():
 async def api_get_brand():
     assert brand_mgr is not None
     return brand_mgr.get_config()
+
+
+class LanguagePatchReq(BaseModel):
+    mode: str | None = None
+    browser_lang: str | None = None
+
+
+@app.get("/api/language")
+async def api_get_language():
+    return {"ok": True, **get_language_config()}
+
+
+@app.patch("/api/language")
+async def api_patch_language(body: LanguagePatchReq):
+    before = get_language_config()
+    after = update_language_config(mode=body.mode, browser_lang=body.browser_lang)
+    if after.get("effective_lang") != before.get("effective_lang") and assistant_mgr is not None:
+        try:
+            assistant_mgr.notify_language_changed(after["effective_lang"])
+        except Exception:
+            pass
+    return {"ok": True, **after}
 
 
 @app.patch("/api/brand")

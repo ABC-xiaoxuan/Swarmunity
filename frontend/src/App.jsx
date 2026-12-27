@@ -25,7 +25,7 @@ import { CollabModal, HandoffModal, ManualTaskModal, NewSessionModal, SettingsMo
 import { ResultViewerModal } from "./components/ResultViewerModal";
 import { UsageModal } from "./components/UsageModal";
 import { CUSTOM_UI_SDK, CustomUiErrorBanner, CustomUiErrorBoundary, useCustomUi } from "./customUi";
-import { useI18n } from "./i18n";
+import { applyRemoteLangMode, getBrowserLang, setLangSyncHandler, useI18n } from "./i18n";
 import {
   PluginErrorBoundary,
   PluginOnlyView,
@@ -183,6 +183,39 @@ export default function App() {
   const [chatStatusDetail, setChatStatusDetail] = useState("");
   const prevChatBusyRef = useRef(false);
   const mountedRef = useRef(true);
+  useEffect(() => {
+    const syncToServer = ({ mode, browser_lang }) => {
+      api("/api/language", {
+        method: "PATCH",
+        body: JSON.stringify({ mode, browser_lang }),
+      }).catch(() => {});
+    };
+    setLangSyncHandler(syncToServer);
+
+    let cancelled = false;
+    api("/api/language")
+      .then((res) => {
+        if (cancelled || !res || typeof res !== "object") return;
+        const serverMode = String(res.mode || "auto");
+        const browserLang = getBrowserLang();
+        if (serverMode === "zh" || serverMode === "en") {
+          applyRemoteLangMode(serverMode);
+        } else {
+          // Server is in "auto" mode: sync browser locale so backend prompts match user's system/browser language
+          applyRemoteLangMode("auto");
+          if (res.browser_lang !== browserLang) {
+            syncToServer({ mode: "auto", browser_lang: browserLang });
+          }
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      setLangSyncHandler(null);
+    };
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {

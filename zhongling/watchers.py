@@ -19,6 +19,7 @@ from typing import Any, Callable
 import httpx
 
 from .config import DATA_DIR, ensure_data_dirs
+from .lang import is_english
 
 
 WATCHERS_FILE = DATA_DIR / "watchers.json"
@@ -215,6 +216,7 @@ class WatcherManager:
         src_preview = str(src_item.get("last_agent_preview") or "").strip()[:160]
         src_state = str(src_item.get("state") or "waiting_input")
 
+        en = is_english()
         detail = ""
         ok = True
         if tgt_id and prompt:
@@ -231,7 +233,11 @@ class WatcherManager:
                         )
                         if rr.status_code >= 400:
                             raise RuntimeError(f"HTTP {rr.status_code}: {rr.text[:160]}")
-                        detail = f"已排队发给「{tgt_title}」（对方当前运行中，跑完自动接上）"
+                        detail = (
+                            f"Queued for \"{tgt_title}\" (currently running; will send automatically when idle)"
+                            if en
+                            else f"已排队发给「{tgt_title}」（对方当前运行中，跑完自动接上）"
+                        )
                     else:
                         rr = c.post(
                             f"/api/managed/{tgt_id}/send",
@@ -239,12 +245,24 @@ class WatcherManager:
                         )
                         if rr.status_code >= 400:
                             raise RuntimeError(f"HTTP {rr.status_code}: {rr.text[:160]}")
-                        detail = f"已自动发给「{tgt_title}」执行"
+                        detail = (
+                            f"Sent automatically to \"{tgt_title}\""
+                            if en
+                            else f"已自动发给「{tgt_title}」执行"
+                        )
             except Exception as exc:
                 ok = False
-                detail = f"自动通知「{tgt_title}」失败：{exc}"
+                detail = (
+                    f"Failed to notify \"{tgt_title}\": {exc}"
+                    if en
+                    else f"自动通知「{tgt_title}」失败：{exc}"
+                )
         else:
-            detail = f"「{src_title}」已完成本轮（当前状态：{src_state}）"
+            detail = (
+                f"\"{src_title}\" finished its turn (state: {src_state})"
+                if en
+                else f"「{src_title}」已完成本轮（当前状态：{src_state}）"
+            )
 
         with self._lock:
             for item in self._watchers:
@@ -256,11 +274,18 @@ class WatcherManager:
             self._save_locked()
 
         if self._notify_cb:
-            lines = [f"⚡ **后台盯盘触发**：**`{src_title}`** 已结束本轮（`{src_state}`）。"]
-            if detail:
-                lines.append(f"- {detail}")
-            if src_preview:
-                lines.append(f"- 最新收尾摘要：{src_preview}")
+            if en:
+                lines = [f"⚡ **Background Watcher Triggered**: **`{src_title}`** finished its turn (`{src_state}`)."]
+                if detail:
+                    lines.append(f"- {detail}")
+                if src_preview:
+                    lines.append(f"- Latest summary: {src_preview}")
+            else:
+                lines = [f"⚡ **后台盯盘触发**：**`{src_title}`** 已结束本轮（`{src_state}`）。"]
+                if detail:
+                    lines.append(f"- {detail}")
+                if src_preview:
+                    lines.append(f"- 最新收尾摘要：{src_preview}")
             try:
                 self._notify_cb("\n".join(lines))
             except Exception:

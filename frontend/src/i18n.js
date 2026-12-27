@@ -1,13 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 
-const STORAGE_KEY = "zl_lang";
+const STORAGE_KEY_LEGACY = "zl_lang";
+const STORAGE_KEY_MODE = "zl_lang_mode";
 const listeners = new Set();
+let syncHandler = null;
 
-function detectInitialLang() {
-  try {
-    const saved = (localStorage.getItem(STORAGE_KEY) || "").trim().toLowerCase();
-    if (saved === "en" || saved === "zh") return saved;
-  } catch (_) {}
+export function getBrowserLang() {
   try {
     const nav = (navigator.language || navigator.userLanguage || "zh").toLowerCase();
     return nav.startsWith("zh") ? "zh" : "en";
@@ -16,7 +14,30 @@ function detectInitialLang() {
   }
 }
 
-let currentLang = detectInitialLang();
+function normalizeMode(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "auto" || s === "system") return "auto";
+  if (s.startsWith("zh")) return "zh";
+  if (s.startsWith("en")) return "en";
+  return "auto";
+}
+
+function detectInitialMode() {
+  try {
+    const savedMode = localStorage.getItem(STORAGE_KEY_MODE);
+    if (savedMode) return normalizeMode(savedMode);
+    const legacy = (localStorage.getItem(STORAGE_KEY_LEGACY) || "").trim().toLowerCase();
+    if (legacy === "en" || legacy === "zh") return legacy;
+  } catch (_) {}
+  return "auto";
+}
+
+function resolveLang(mode) {
+  return mode === "zh" || mode === "en" ? mode : getBrowserLang();
+}
+
+let currentMode = detectInitialMode();
+let currentLang = resolveLang(currentMode);
 
 function syncDocumentLang(lang) {
   try {
@@ -24,6 +45,33 @@ function syncDocumentLang(lang) {
   } catch (_) {}
 }
 syncDocumentLang(currentLang);
+
+function persistLocal(mode, lang) {
+  try {
+    localStorage.setItem(STORAGE_KEY_MODE, mode);
+    if (mode === "auto") {
+      localStorage.removeItem(STORAGE_KEY_LEGACY);
+    } else {
+      localStorage.setItem(STORAGE_KEY_LEGACY, lang);
+    }
+  } catch (_) {}
+}
+
+function emitChange() {
+  listeners.forEach((fn) => {
+    try {
+      fn(currentLang, currentMode);
+    } catch (_) {}
+  });
+}
+
+export function setLangSyncHandler(fn) {
+  syncHandler = typeof fn === "function" ? fn : null;
+}
+
+export function getLangMode() {
+  return currentMode;
+}
 
 export function getLang() {
   return currentLang;
@@ -33,24 +81,45 @@ export function isEnglish() {
   return currentLang === "en";
 }
 
-export function setLang(next) {
-  const norm = String(next || "").toLowerCase().startsWith("en") ? "en" : "zh";
-  if (norm === currentLang) return norm;
-  currentLang = norm;
-  syncDocumentLang(norm);
-  try {
-    localStorage.setItem(STORAGE_KEY, norm);
-  } catch (_) {}
-  listeners.forEach((fn) => {
+export function applyRemoteLangMode(mode) {
+  const normMode = normalizeMode(mode);
+  const nextLang = resolveLang(normMode);
+  const changed = normMode !== currentMode || nextLang !== currentLang;
+  currentMode = normMode;
+  currentLang = nextLang;
+  syncDocumentLang(currentLang);
+  persistLocal(currentMode, currentLang);
+  if (changed) emitChange();
+  return currentLang;
+}
+
+export function setLangMode(nextMode, { sync = true } = {}) {
+  const normMode = normalizeMode(nextMode);
+  const nextLang = resolveLang(normMode);
+  const changed = normMode !== currentMode || nextLang !== currentLang;
+  currentMode = normMode;
+  currentLang = nextLang;
+  syncDocumentLang(currentLang);
+  persistLocal(currentMode, currentLang);
+  if (changed) emitChange();
+  if (sync && syncHandler) {
     try {
-      fn(norm);
+      syncHandler({ mode: currentMode, browser_lang: getBrowserLang(), effective_lang: currentLang });
     } catch (_) {}
-  });
-  return norm;
+  }
+  return currentLang;
+}
+
+export function setLang(next) {
+  const norm = String(next || "").trim().toLowerCase();
+  if (norm === "auto" || norm === "system") {
+    return setLangMode("auto");
+  }
+  return setLangMode(norm.startsWith("en") ? "en" : "zh");
 }
 
 export function toggleLang() {
-  return setLang(currentLang === "en" ? "zh" : "en");
+  return setLangMode(currentLang === "en" ? "zh" : "en");
 }
 
 export function tr(zh, en) {
@@ -58,20 +127,28 @@ export function tr(zh, en) {
 }
 
 export function useI18n() {
-  const [lang, setLocalLang] = useState(currentLang);
+  const [state, setState] = useState(() => ({ lang: currentLang, langMode: currentMode }));
   useEffect(() => {
-    const onChange = (next) => setLocalLang(next);
+    const onChange = (nextLang, nextMode) => {
+      setState((prev) =>
+        prev.lang === nextLang && prev.langMode === nextMode
+          ? prev
+          : { lang: nextLang, langMode: nextMode }
+      );
+    };
     listeners.add(onChange);
-    if (lang !== currentLang) setLocalLang(currentLang);
+    onChange(currentLang, currentMode);
     return () => {
       listeners.delete(onChange);
     };
   }, []);
-  const translate = useCallback((zh, en) => (lang === "en" ? en : zh), [lang]);
+  const translate = useCallback((zh, en) => (state.lang === "en" ? en : zh), [state.lang]);
   return {
-    lang,
-    isEn: lang === "en",
+    lang: state.lang,
+    langMode: state.langMode,
+    isEn: state.lang === "en",
     setLang,
+    setLangMode,
     toggleLang,
     tr: translate,
   };
@@ -98,5 +175,5 @@ export function getStateLabel(state, lang = currentLang) {
         manual: "手动任务",
         idle: "空闲",
       };
-  return map[state] || state || "";
+  return map[state] || state;
 }

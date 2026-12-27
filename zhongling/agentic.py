@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import DATA_DIR, DEFAULT_AGENTIC_MODEL, ensure_data_dirs, get_neutral_worker_cwd
+from .lang import is_english
 from .models import ChatMessage, DashboardSnapshot, ManagedWorkSnapshot
 from .store import ManagedStore
 from .swarm import INTERNAL_MARKER
@@ -490,7 +491,20 @@ def generate_briefing(
     ctx = _build_snapshot_context(snapshot, unmanaged)
     persona_block = persona_mgr.build_persona_prompt() if persona_mgr is not None else ""
     persona_section = f"\n{persona_block}\n" if persona_block else ""
-    prompt = f"""你是 Swarmunity 的多 Agent 总控助理。
+    if is_english():
+        prompt = f"""You are the multi-agent command assistant for Swarmunity.
+User rule: every session waiting for input deserves attention.
+Give a concise, direct inspection briefing in English based on all managed and unmanaged sessions below:
+1. List managed sessions currently waiting for input first;
+2. Then summarize running / hibernated managed sessions;
+3. Mention any notable unmanaged sessions (especially active external terminals) in one line if worth adopting;
+4. End with a clear recommended order of action.
+Do NOT call any tools. Output strictly according to the JSON Schema (return an empty `actions` array).
+{persona_section}
+{ctx}
+"""
+    else:
+        prompt = f"""你是 Swarmunity 的多 Agent 总控助理。
 用户规则：所有等待输入的都该管。
 请根据目前所有已托管会话以及本机未托管会话的状态，给出简短、直接的中文巡检简报：
 1. 先列「等你输入」的托管会话；
@@ -524,7 +538,39 @@ def chat_with_zhongling(
     persona_block = persona_mgr.build_persona_prompt() if persona_mgr is not None else ""
     persona_section = f"\n{persona_block}\n" if persona_block else ""
 
-    prompt = f"""你是用户的个人多 Agent 指挥台助理，拥有已托管与未托管 agy/Codex 会话的管理权限、用户个人办事风格档案（思维镜像）的读写权限，以及自身说话风格的读写权限。
+    en = is_english()
+    if en:
+        prompt = f"""You are the user's personal multi-agent command assistant with permissions to manage agy/Codex sessions, read/write the user's Style Mirror profile, and update your own speaking persona.
+Do NOT call any external tools. Output strictly valid JSON matching the JSON Schema. Reply in natural, concise English (unless the user explicitly writes in another language).
+
+[Core Boundary — Separate Casual Chat from Work]
+- The session list, statuses, and style profile below are silent reference context, NOT a report to recite every turn.
+- During casual chat or brainstorming, respond naturally like a sharp, relaxed companion — NEVER randomly bring up running background sessions.
+- Keep casual replies crisp and human; avoid stiff AI essay templates.
+- Only cite session data or emit `actions` when the user asks about progress, troubleshooting, dispatching, or managing sessions/memory/persona.
+{persona_section}
+[Available Actions]
+1. Memory (managed work_id): `add_idea`, `update_status`, `set_stage`, `rename_work`, `create_manual_task`
+2. User Style Mirror: `add_style_rule`, `update_style_rule`, `delete_style_rule`, `update_style_summary`, `trigger_style_learn`
+3. Assistant Persona: `update_persona` (enabled?, text?, address_user?, tone_rules?, catchphrases?, avoid_rules?)
+4. Managed sessions: `create_session`, `wake_session`, `hibernate_session`, `interrupt_session`, `send_prompt`, `remove_managed`
+5. Global / unmanaged sessions (must use real session_id from below): `inspect_session` (up to 6 read-only inspections), `adopt_session`, `fork_session`, `delete_session` (STRICT SAFETY: ONLY when user explicitly asks to permanently delete specific session(s)).
+
+Never invent IDs. For pure status questions, return `actions: []`.
+
+[Style Mirror Profile]
+{style_ctx}
+
+{ctx}
+
+[Recent Chat]
+{chr(10).join(chat_lines) if chat_lines else '(none)'}
+
+[User Message]
+{user_message}
+"""
+    else:
+        prompt = f"""你是用户的个人多 Agent 指挥台助理，拥有已托管与未托管 agy/Codex 会话的管理权限、用户个人办事风格档案（思维镜像）的读写权限，以及自身说话风格的读写权限。
 不要调用任何外部工具，直接输出符合 JSON Schema 的 JSON。
 
 【最重要的聊天分寸 — 区分“闲聊”和“干活”】
@@ -577,7 +623,7 @@ def chat_with_zhongling(
 {user_message}
 """
     res = _run_agy_structured(prompt, CHAT_SCHEMA, store, model=model)
-    reply = str(res.get("reply") or "已收到。").strip()
+    reply = str(res.get("reply") or ("Got it." if en else "已收到。")).strip()
     raw_actions = res.get("actions") or []
     known_managed = {it.work_id: it for it in snapshot.items}
     known_unmanaged = {str(s.get("session_id") or ""): s for s in unmanaged if s.get("session_id")}
@@ -646,7 +692,20 @@ def chat_with_zhongling(
                 })
 
         if inspected_blocks:
-            synth_prompt = f"""你刚刚已经按用户要求读取了以下会话的真实对话记录。
+            if en:
+                synth_prompt = f"""You just read the real transcripts of the sessions requested by the user.
+Do **NOT** call any external tools, shell commands, or file readers — output `reply` (in concise English) and `actions` strictly matching the JSON Schema!
+Answer the user's question directly and factually based on these transcripts (what each session is doing, key outcomes/blockers; if something wasn't found, say so plainly).
+Do not invent facts. Do not emit `inspect_session` again; return `actions: []` unless the user explicitly asked for another action.
+{persona_section}
+[User Message]
+{user_message}
+
+[Inspected Session Transcripts]
+{chr(10).join(inspected_blocks)}
+"""
+            else:
+                synth_prompt = f"""你刚刚已经按用户要求读取了以下会话的真实对话记录。
 **绝对不要调用任何外部工具、终端命令或文件读取工具**，直接严格按照 JSON Schema 输出 `reply` 和 `actions`！
 请根据这些真实记录，直接、清晰地回答用户的问题（说明每个会话具体在干嘛、关键结论/停顿点；如果记录里没查到用户问的信息，直接如实告知即可）。
 不要编造未出现的信息。不要再输出 `inspect_session` 动作；除非用户本轮明确下达了其他操作，否则 `actions` 返回 `[]`。

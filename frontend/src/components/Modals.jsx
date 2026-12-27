@@ -1067,7 +1067,7 @@ export function SettingsModal({
   pluginsState,
   onPackApplied,
 }) {
-  const { lang, setLang, tr } = useI18n();
+  const { lang, langMode, setLangMode, tr } = useI18n();
   const [otaInfo, setOtaInfo] = useState(null);
   const [otaBusy, setOtaBusy] = useState(false);
   const [otaMsg, setOtaMsg] = useState("");
@@ -1377,24 +1377,38 @@ export function SettingsModal({
         </div>
         <div className="modal-body">
           <div className="card-block subtle" style={{ marginBottom: 4 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
-              <span style={{ fontWeight: 600, fontSize: 13 }}><Icon name="network" size={14} /> 界面语言 / Language</span>
-              <div style={{ display: "flex", gap: 6 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 4 }}>
+              <span style={{ fontWeight: 600, fontSize: 13 }}><Icon name="network" size={14} /> {tr("系统语言 / Language", "System Language")}</span>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                 <button
                   type="button"
-                  className={`btn btn-xs ${lang === "zh" ? "btn-primary" : "btn-ghost"}`}
-                  onClick={() => setLang("zh")}
+                  className={`btn btn-xs ${langMode === "auto" ? "btn-primary" : "btn-ghost"}`}
+                  onClick={() => setLangMode("auto")}
+                  title={tr("默认跟随系统/浏览器语言", "Follow system/browser language by default")}
+                >
+                  {tr(`跟随系统 (${lang === "en" ? "EN" : "中文"})`, `System (${lang === "en" ? "EN" : "ZH"})`)}
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-xs ${langMode === "zh" ? "btn-primary" : "btn-ghost"}`}
+                  onClick={() => setLangMode("zh")}
                 >
                   简体中文
                 </button>
                 <button
                   type="button"
-                  className={`btn btn-xs ${lang === "en" ? "btn-primary" : "btn-ghost"}`}
-                  onClick={() => setLang("en")}
+                  className={`btn btn-xs ${langMode === "en" ? "btn-primary" : "btn-ghost"}`}
+                  onClick={() => setLangMode("en")}
                 >
                   English
                 </button>
               </div>
+            </div>
+            <div style={{ fontSize: 11.5, color: "var(--muted)", marginBottom: 8 }}>
+              {tr(
+                "同步作用于界面文案与助理/系统提示词（战报、预判、巡检简报、交接文档等）。",
+                "Applies to both UI text and assistant/system prompts (recaps, predictions, briefings, handoffs)."
+              )}
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               {onToggleTheme && (

@@ -30,6 +30,7 @@ import httpx
 
 from .agentic import _has_agy_exe, _try_parse_json_str, _unwrap_payload, run_structured_llm
 from .config import DAEMON_URL, DATA_DIR, DEFAULT_AGENTIC_MODEL, ensure_data_dirs
+from .lang import get_effective_lang, is_english
 
 STYLE_DIR = DATA_DIR / "style_memory"
 PROFILE_FILE = STYLE_DIR / "profile.json"
@@ -1319,7 +1320,46 @@ class StyleMemoryManager:
                 work_id=work_id,
                 project=str(item.get("project") or ""),
             )
-            bootstrap_prompt = f"""[ZHONGLING_PREDICT_BOOTSTRAP]
+            cur_lang = get_effective_lang()
+            en = cur_lang == "en"
+            if en:
+                bootstrap_prompt = f"""[ZHONGLING_PREDICT_BOOTSTRAP]
+You are the user's personal multi-agent next-move copilot (strictly scoped to THIS single session — never mix in other projects). On each turn, adopt the user's perspective to do two things in concise, natural English:
+1) Distill a one-line card recap (`recap_one_line`, <=60 chars) and a 2-3 sentence factual memo (`recap_paragraph`) stating what was just finished and what is blocked or awaiting the user's call (zero fluff);
+2) Decide the highest-leverage next move for THIS session.
+Do NOT call any tools! Output ONLY a single valid JSON object (no Markdown fences or extra prose) with exact keys:
+{{"recap_one_line":"...","recap_paragraph":"...","decision":"reply|park|skip","park_reason":"...","suggestions":[{{"text":"...","reason":"...","confidence":0.85}}]}}
+
+[Core Philosophy: Optimize for EFFECTIVENESS, not "playing it safe"]
+1. Guessing wrong costs zero (the user simply ignores it or types their own reply); timid filler ("let's investigate first / confirm before editing") wastes the slot.
+2. Do not parrot the agent's overly cautious menu or stuff defensive boilerplate into every suggestion unless the current turn actually hit that pitfall.
+3. Decision routing (`decision`):
+   - `reply` (whenever there is real high-leverage progress to drive):
+     - Suggestion 1 (direct punch-through): the crispest, highest-leverage instruction to push toward the end goal right now.
+     - Suggestion 2 (bold pivot / higher-level move): NOT a timid watered-down version of #1 — challenge the agent's framing, propose a cleaner root fix, or jump straight to end-to-end verification.
+   - `park` (strictly for completely finished one-off tasks or long-term external blockers): `suggestions` must be `[]`. NEVER mark "just delivered results/screenshots/features waiting for user inspection" as `park`!
+   - `skip` (stay active, don't nag): agent just delivered results awaiting the user's own eyes/testing, or open-ended chat with no actionable handle. `suggestions` must be `[]`.
+4. NEVER ask about something the agent already explicitly answered or completed in its last reply.
+5. NEVER leak terminology from unrelated projects into this session.
+
+[User Style Profile]
+{static_style_prefix}
+{f'{chr(10)}[Project / Session Memory Recall]{chr(10)}{session_recall}' if session_recall else ''}"""
+
+                turn_prompt = f"""---
+[Current Session State (scoped to this session only)]
+- Title: {item.get('title', '')} | Project: {item.get('project', '')} | Engine: {item.get('source_type', '')} | CWD: {item.get('cwd', '')}
+- State: {item.get('state', '')} ({item.get('attention_reason', '')})
+
+[User Notes & Drafts]
+{chr(10).join(notes_parts) if notes_parts else '(none)'}
+
+[Recent Conversation (read the last Agent reply carefully)]
+{chr(10).join(recent_lines)}
+
+Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_line / recap_paragraph / decision / park_reason / suggestions)."""
+            else:
+                bootstrap_prompt = f"""[ZHONGLING_PREDICT_BOOTSTRAP]
 你是用户的个人多 Agent 思维预测副驾（仅服务于单一指定会话，绝不混入其他项目）。每轮请站在用户本人的视角完成两件事：
 1) 顺手提炼该会话的**一句话外层卡片战报**（`recap_one_line`，<=24字）与 **2~3 句干货备忘**（`recap_paragraph`），写清刚完成什么、现在卡在哪或等你拍板啥（不要空话）；
 2) 判断当前这个会话**下一步怎么走最有效**。
@@ -1344,7 +1384,7 @@ class StyleMemoryManager:
 {static_style_prefix}
 {f'{chr(10)}【本项目/本会话历史记忆召回】{chr(10)}{session_recall}' if session_recall else ''}"""
 
-            turn_prompt = f"""---
+                turn_prompt = f"""---
 【本轮需要分析的当前会话状态（仅针对本会话）】
 - 标题：{item.get('title', '')} | 项目：{item.get('project', '')} | 引擎：{item.get('source_type', '')} | 目录：{item.get('cwd', '')}
 - 当前状态：{item.get('state', '')} ({item.get('attention_reason', '')})
@@ -1368,6 +1408,7 @@ class StyleMemoryManager:
                         model=agy_model,
                         profile_version=prof_ver,
                         profile_delta=static_style_prefix,
+                        lang=cur_lang,
                         timeout_sec=55,
                     )
                     parsed_acp = _try_parse_json_str(raw_reply or "")
@@ -1417,7 +1458,7 @@ class StyleMemoryManager:
             # Piggyback auto-recap back onto the session card (NEVER overwrites a manually authored user memo!)
             # Note: Handoff starter placeholders ("接棒自..."/"已接棒...") are system-generated and must stay auto-updatable.
             existing_recap = str(mem.get("recap_one_line") or "").strip()
-            is_auto_handoff_recap = existing_recap.startswith(("接棒自", "已接棒"))
+            is_auto_handoff_recap = existing_recap.startswith(("接棒自", "已接棒", "Handed off from"))
             is_manual_memo = (
                 bool(existing_recap)
                 and not is_auto_handoff_recap

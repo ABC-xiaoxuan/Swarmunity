@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .config import DATA_DIR, ensure_data_dirs
+from .lang import is_english
 
 
 PERSONA_DIR = DATA_DIR / "persona"
@@ -68,6 +69,26 @@ def _clean_samples(items: Any, limit: int = 12) -> list[dict[str, str]]:
 
 
 def _default_persona() -> dict[str, Any]:
+    if is_english():
+        return {
+            "enabled": False,
+            "version": 0,
+            "source_label": "Default Assistant",
+            "summary": "Crisp, calm, direct personal multi-agent coordinator — clear, concise, zero fluff, never servile.",
+            "address_user": "Usually no honorific; get straight to the point",
+            "tone_rules": [
+                "Lead with the conclusion; keep sentences short and well-paced with no corporate filler",
+                "Report technical details, paths, and statuses with 100% factual accuracy",
+            ],
+            "catchphrases": [],
+            "avoid_rules": [
+                "No customer-service clichés (e.g. 'Certainly!', 'Happy to help!', 'Feel free to ask anytime')",
+                "Avoid hollow praise or stacked exclamation marks",
+            ],
+            "sample_dialogues": [],
+            "updated_at": _utc_now_iso(),
+            "updated_local": _local_now_str(),
+        }
     return {
         "enabled": False,
         "version": 0,
@@ -203,6 +224,35 @@ class PersonaManager:
 
         if not (summary or tones or phrases or samples):
             return ""
+
+        if is_english():
+            lines: list[str] = [
+                "[Assistant Speaking Style — natural, relaxed, human; never stiff or performative]",
+                "- Factual boundary: always report session status, file paths, metrics, errors, and actions with 100% accuracy — never fabricate or omit key details.",
+                "- Anti-stiffness & anti-caricature rules (highest priority):",
+                "  * Treat this as subtle voice/temperament, NOT a checklist to perform every turn. Never force catchphrases or exaggerated quirks.",
+                "  * Avoid formal AI essay prose ('On one hand...; on the other hand...'). Keep casual replies brief, natural, and direct.",
+                "  * During casual chat, do not drag in background sessions unless the user asks about work.",
+                "  * Use natural punctuation and flow; avoid sycophantic openers or ending every turn with a mechanical 'Would you like A or B?'.",
+                "- Language: respond in natural English by default (unless the user writes in another language or explicitly requests one).",
+            ]
+            if summary:
+                lines.append(f"- Core vibe: {summary}")
+            if addr:
+                lines.append(f"- Addressing the user: {addr}")
+            if tones:
+                lines.append("- Tone & cadence:")
+                for t in tones[:10]:
+                    lines.append(f"  * {t}")
+            if phrases:
+                lines.append(f"- Low-frequency idioms (use sparingly only when genuinely fitting): {' / '.join(phrases[:8])}")
+            if avoids:
+                lines.append(f"- Avoid: {'; '.join(avoids[:8])}")
+            if samples:
+                lines.append("- Style intuition examples (absorb conciseness, do not copy verbatim):")
+                for s in samples[:6]:
+                    lines.append(f"  * Context '{s.get('context', '')}' -> '{s.get('reply', '')}'")
+            return "\n".join(lines)
 
         lines: list[str] = [
             "【助理说话风格设定 — 松弛自然、有活人感，既不端着也不刻意演】",
