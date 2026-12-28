@@ -1,0 +1,33 @@
+"""Regression tests for StyleMemoryManager `based_on_notes` detection."""
+
+from __future__ import annotations
+
+from zhongling.style_memory import _has_user_notes
+
+
+def test_has_user_notes_ignores_auto_recaps_and_handoff_banners() -> None:
+    # Auto-generated recap_one_line / recap_paragraph should NOT trigger "含笔记"
+    assert _has_user_notes({
+        "recap_one_line": "V3硬伤已清空，冷审V4偏正向3分待批冲4",
+        "recap_paragraph": "详细战报内容",
+        "current_status_note": "",
+        "suggested_next": "",
+        "ideas": [],
+    }) is False
+
+    # Auto-populated Handoff banners in current_status_note should NOT trigger "含笔记"
+    assert _has_user_notes({
+        "recap_one_line": "前情摘要",
+        "current_status_note": "🔁 接棒自「PGG3D」(774a6cac) · 交接文档：G:\\Zhongling\\data\\handoffs\\handoff_x.md",
+        "ideas": [],
+    }) is False
+    assert _has_user_notes({
+        "current_status_note": "🔁 已交接至新会话「PGG3D」(5e7b9a05)",
+        "ideas": [{"text": "已发出的旧消息", "status": "sent"}],
+    }) is False
+
+
+def test_has_user_notes_detects_real_user_notes_and_drafts() -> None:
+    assert _has_user_notes({"ideas": [{"text": "记得补收敛曲线", "status": "draft"}]}) is True
+    assert _has_user_notes({"suggested_next": "先跑16k GT"}) is True
+    assert _has_user_notes({"current_status_note": "今天优先把表4修完"}) is True

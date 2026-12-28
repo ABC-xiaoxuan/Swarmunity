@@ -509,6 +509,28 @@ def _dedup_append_str(existing: list[str], additions: list[str], limit: int = 30
     return out[-limit:]
 
 
+_AUTO_NOTE_PREFIXES = ("🔁 接棒自", "🔁 已交接至", "交接启动报错：")
+
+
+def _has_user_notes(mem: dict[str, Any] | None) -> bool:
+    """Return True only when the session has genuine user-authored notes or draft ideas.
+
+    Excludes system-generated recaps (`recap_one_line` / `recap_paragraph`) and
+    auto-populated Handoff status banners in `current_status_note`.
+    """
+    if not isinstance(mem, dict):
+        return False
+    drafts = [str(i.get("text") or "").strip() for i in (mem.get("ideas") or []) if isinstance(i, dict) and i.get("status") == "draft"]
+    if any(drafts):
+        return True
+    if str(mem.get("suggested_next") or "").strip():
+        return True
+    status_note = str(mem.get("current_status_note") or "").strip()
+    if status_note and not status_note.startswith(_AUTO_NOTE_PREFIXES):
+        return True
+    return False
+
+
 class StyleMemoryManager:
     def __init__(self, daemon_url_fn=None, engine_cfg_fn=None, acp_predict_fn=None) -> None:
         ensure_data_dirs()
@@ -1289,7 +1311,7 @@ class StyleMemoryManager:
                 notes_parts.append(f"- 用户记录的计划下一步：{str(mem['suggested_next'])[:200]}")
             if drafts:
                 notes_parts.append("- 用户未发草稿便签：\n" + "\n".join(f"  * {d[:180]}" for d in drafts[:5]))
-            has_notes = bool(notes_parts)
+            has_notes = _has_user_notes(mem)
 
             recent_lines: list[str] = []
             tail_msgs = messages[-8:]
