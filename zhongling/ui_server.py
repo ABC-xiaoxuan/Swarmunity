@@ -1316,19 +1316,21 @@ def _enrich_agy_messages_with_progress(work_id: str, payload: dict[str, Any]) ->
         return re.sub(r"\s+", "", s or "")
 
     disk_by_id = {dm.id: dm for dm in disk_msgs}
-    disk_asst = [dm for dm in disk_msgs if dm.role == "assistant" and dm.progress_logs]
+    disk_asst_all = [dm for dm in disk_msgs if dm.role == "assistant" and (dm.progress_logs or dm.text)]
+    disk_asst = [dm for dm in disk_asst_all if dm.progress_logs]
 
-    by_id = {dm.id: dm for dm in disk_asst}
+    by_id = {dm.id: dm for dm in disk_asst_all}
     by_compact: dict[str, Any] = {}
     disk_entries: list[tuple[Any, str, str]] = []
-    for dm in disk_asst:
+    for dm in disk_asst_all:
         joined = "\n\n".join([*dm.progress_logs, dm.text] if dm.text else dm.progress_logs).strip()
         cj = _compact(joined)
         if cj:
             by_compact[cj] = dm
-        p0 = _compact(dm.progress_logs[0])[:48]
-        t_end = _compact(dm.text)[-48:] if dm.text else ""
-        disk_entries.append((dm, p0, t_end))
+        if dm.progress_logs:
+            p0 = _compact(dm.progress_logs[0])[:48]
+            t_end = _compact(dm.text)[-48:] if dm.text else ""
+            disk_entries.append((dm, p0, t_end))
 
     for m in msgs:
         if not isinstance(m, dict):
@@ -1359,7 +1361,7 @@ def _enrich_agy_messages_with_progress(work_id: str, payload: dict[str, Any]) ->
 
         if m.get("role") != "assistant":
             continue
-        if not disk_asst or not raw_txt:
+        if not disk_asst_all or (not raw_txt and not raw_progs):
             continue
         combined_raw = "\n\n".join([*(str(p or "") for p in raw_progs), raw_txt]) if raw_progs else raw_txt
         c_raw = _compact(combined_raw)
@@ -1371,7 +1373,7 @@ def _enrich_agy_messages_with_progress(work_id: str, payload: dict[str, Any]) ->
                     dm = cand
                     break
         if dm is not None:
-            if len(dm.progress_logs) > len(raw_progs) or not raw_progs:
+            if not m.get("streaming") or len(dm.progress_logs) > len(raw_progs) or not raw_progs:
                 m["progress_logs"] = list(dm.progress_logs)
                 m["text"] = dm.text
             continue

@@ -236,9 +236,23 @@ export const SingleMessage = React.memo(function SingleMessage({ msg, onCopyText
     if (!msg.streaming && !text.trim() && rawProgress.length > 0) {
       text = rawProgress[rawProgress.length - 1];
       progress = rawProgress.slice(0, -1);
+    } else if (!msg.streaming && text.trim() && rawProgress.length > 0) {
+      // Safeguard for live SSE messages where a trailing bookkeeping tool (update_steps) demoted the full report
+      const tools = Array.isArray(msg.tools) ? msg.tools : [];
+      const lastToolTitle = String(tools[tools.length - 1]?.title || "").trim();
+      const lastProg = String(rawProgress[rawProgress.length - 1] || "").trim();
+      const tailTrim = text.trim();
+      if (
+        /^(?:run\s+)?(?:update_steps|task_boundary)(?:\b|:)/i.test(lastToolTitle) &&
+        tailTrim.length <= 160 &&
+        lastProg.length >= Math.max(160, tailTrim.length * 2)
+      ) {
+        text = `${lastProg}\n\n${tailTrim}`;
+        progress = rawProgress.slice(0, -1);
+      }
     }
     return { effectiveText: text, effectiveProgress: progress };
-  }, [msg.text, msg.streaming, msg.progress_logs]);
+  }, [msg.text, msg.streaming, msg.progress_logs, msg.tools]);
 
   const html = useMemo(
     () => (msg.role === "assistant" && effectiveText ? renderMarkdown(effectiveText) : ""),

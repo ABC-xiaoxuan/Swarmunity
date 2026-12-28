@@ -105,6 +105,15 @@ _DISCONNECT_RPC_ERR_MARKERS = (
 )
 
 
+_BOOKKEEPING_TOOL_RE = re.compile(r"^(?:run\s+)?(?:update_steps|task_boundary)(?:\b|:)", re.IGNORECASE)
+
+
+def _is_bookkeeping_tool(name_or_title: str) -> bool:
+    """Checklist / UI-only bookkeeping tools should not demote a final report into progress_logs."""
+    s = str(name_or_title or "").strip()
+    return bool(s and _BOOKKEEPING_TOOL_RE.match(s))
+
+
 def _is_nonfatal_internal_error(err_txt: str) -> bool:
     """Return True for internal non-fatal helper errors that must never surface as session failures."""
     low = (err_txt or "").strip().lower()
@@ -916,8 +925,11 @@ def load_messages_from_transcript(session_id: str, limit: int = 80) -> list[Chat
             text = raw_content.strip()
             thinking = str(obj.get("thinking") or "").strip()
             tcs = []
+            has_work_tcs = False
             for tc in obj.get("tool_calls") or []:
                 tname = str(tc.get("name") or "tool")
+                if not _is_bookkeeping_tool(tname):
+                    has_work_tcs = True
                 targs = tc.get("args") or {}
                 hint = ""
                 for k in ("Path", "CommandLine", "toolSummary", "Description", "Action"):
@@ -958,18 +970,19 @@ def load_messages_from_transcript(session_id: str, limit: int = 80) -> list[Chat
                     tools=tcs,
                     created_at=created_at,
                 )
-                cur_text_is_progress = bool(text and tcs)
+                cur_text_is_progress = bool(text and has_work_tcs)
                 messages.append(cur_assistant)
             else:
-                if tcs:
-                    # Any earlier narration followed by further tool calls is genuine intermediate progress.
+                if has_work_tcs:
+                    # Any earlier narration followed by further real work tool calls is genuine intermediate progress.
                     if cur_assistant.text:
                         cur_assistant.progress_logs.append(cur_assistant.text)
                         cur_assistant.text = ""
                         cur_text_is_progress = False
+                if tcs:
                     cur_assistant.tools.extend(tcs)
                 if text:
-                    if tcs:
+                    if has_work_tcs:
                         cur_assistant.text = text
                         cur_text_is_progress = True
                     elif cur_assistant.text:
@@ -983,7 +996,7 @@ def load_messages_from_transcript(session_id: str, limit: int = 80) -> list[Chat
                             cur_text_is_progress = False
                         else:
                             # Consecutive tool-less replies where earlier text is already a substantial report
-                            # (e.g. main report + trailing short background-task ack): keep both in final text!
+                            # (e.g. main report + trailing short background-task/update_steps ack): keep both in final text!
                             cur_assistant.text = f"{cur_assistant.text}\n\n{text}"
                     else:
                         cur_assistant.text = text
@@ -2354,6 +2367,11 @@ class SwarmManager:
                 if not replaying and not w._in_prompt_turn and w.status not in ("running", "waiting_permission"):
                     pass
                 else:
+                    tc_id = str(upd.get("toolCallId") or upd.get("id") or uuid.uuid4().hex[:6])
+                    tool_name = str(upd.get("name") or "")
+                    title = str(upd.get("title") or tool_name or "")
+                    status = str(upd.get("status") or ("in_progress" if utype == "tool_call" else ""))
+                    is_bookkeeping = _is_bookkeeping_tool(tool_name) or _is_bookkeeping_tool(title)
                     if w.streaming_message is None:
                         w.streaming_message = ChatMessage(
                             id=f"msg-{uuid.uuid4().hex[:8]}",
@@ -2362,13 +2380,10 @@ class SwarmManager:
                             created_at=str(meta_kiro.get("timestamp") or now),
                             streaming=not replaying,
                         )
-                    elif utype == "tool_call" and w.streaming_message.text.strip():
+                    elif utype == "tool_call" and w.streaming_message.text.strip() and not is_bookkeeping:
                         # Move pre-tool narration into progress_logs so final report stays clean!
                         w.streaming_message.progress_logs.append(w.streaming_message.text.strip())
                         w.streaming_message.text = ""
-                    tc_id = str(upd.get("toolCallId") or upd.get("id") or uuid.uuid4().hex[:6])
-                    title = str(upd.get("title") or upd.get("name") or "")
-                    status = str(upd.get("status") or ("in_progress" if utype == "tool_call" else ""))
                     existing = next((t for t in w.streaming_message.tools if t["id"] == tc_id), None)
                     if existing:
                         if title:
