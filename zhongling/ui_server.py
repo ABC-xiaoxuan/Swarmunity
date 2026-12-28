@@ -1723,7 +1723,7 @@ async def ui_create_assistant_guest_room(body: AssistantGuestRoomReq):
     # Ensure clean title and strict read-only / non-auto-approve settings even on an un-restarted 3722 daemon
     try:
         pr = await http_client.patch(
-            f"{_get_daemon_url()}/api/managed/{new_work_id}",
+            f"{_get_daemon_url()}/api/managed/{new_work_id}/memory",
             json={
                 "title": clean_title,
                 "project": "助理会客",

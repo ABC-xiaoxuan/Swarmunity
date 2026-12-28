@@ -407,6 +407,9 @@ def test_ui_create_assistant_guest_room_and_permission_guard(tmp_path: Path, mon
     assert fork_body["mode"] == "plan"
     assert fork_body["auto_approve"] is False
     assert fork_body["guest_readonly"] is True
+    assert patched and patched[0][0].endswith("/api/managed/forked-guest-99/memory")
+    assert patched[0][1]["title"] == "钟灵的会客厅"
+    assert patched[0][1]["auto_approve"] is False
 
     # Verify charter includes strict read-only rules and owner intro
     charter = build_assistant_guest_charter(assistant_name="钟灵", host_name="swfly", memory_dir=mem_dir, guest_intro="多聊聊渲染项目")
