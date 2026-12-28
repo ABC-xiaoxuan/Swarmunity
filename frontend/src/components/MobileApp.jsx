@@ -586,6 +586,7 @@ export function MobileApp({
   onReloadUi,
   onLogout,
   onOpenNewModal,
+  onNewInSameCwd,
   onConvertManualToAgent,
   onOpenSettings,
   onOpenStyleMirror,
@@ -1244,6 +1245,18 @@ export function MobileApp({
                       </>
                     )}
                     <div className="m-sheet-btn-grid">
+                      {selectedItem.cwd && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          onClick={() => {
+                            setShowMoreSheet(false);
+                            onNewInSameCwd?.(selectedItem);
+                          }}
+                        >
+                          <Icon name="plus" size={14} /> {tr("同目录新建会话", "New Session in Same Folder")}
+                        </button>
+                      )}
                       {selectedItem.cwd && (
                         <button
                           type="button"

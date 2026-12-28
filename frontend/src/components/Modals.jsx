@@ -86,12 +86,18 @@ export function NewSessionModal({
       setProject(prefill.project || "");
       setPrompt(prefill.prompt || "");
       if (prefill.cwd) setCwd(prefill.cwd);
-      if (prefill.engine) setEngine(prefill.engine);
+      const nextEng = prefill.engine || "agy";
+      setEngine(nextEng);
+      setModel(prefill.model || "");
+      setMode(prefill.mode || (nextEng === "opencode" ? "build" : nextEng === "kiro" ? "vibe" : "auto"));
+      setEffort(prefill.reasoning_effort || "");
       setShowAdvanced(Boolean(prefill.engine && prefill.engine !== "agy"));
     } else {
       setTitle("");
       setProject("");
       setPrompt("");
+      setModel("");
+      setMode("auto");
       setEffort("");
       setShowAdvanced(false);
     }
@@ -312,7 +318,13 @@ export function NewSessionModal({
     <div className="modal-backdrop" {...newBackdrop}>
       <div className="modal modal-wide">
         <div className="modal-head">
-          <h3>{prefill?.convertManualItem ? <><Icon name="rocket" size={13} /> {tr("转为 AI 对话", " Convert to AI Session")}</> : tr("+ 新建对话", "+ New Session")}</h3>
+          <h3>
+            {prefill?.convertManualItem
+              ? <><Icon name="rocket" size={13} /> {tr("转为 AI 对话", " Convert to AI Session")}</>
+              : prefill?.sameCwdFrom
+              ? <><Icon name="plus" size={13} /> {tr("同目录新建对话", " New Session in Same Folder")}</>
+              : tr("+ 新建对话", "+ New Session")}
+          </h3>
           <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
             <Icon name="close" size={15} />
           </button>

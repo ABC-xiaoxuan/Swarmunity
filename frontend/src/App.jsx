@@ -2615,6 +2615,23 @@ export default function App() {
     onReloadUi: handleReloadUi,
     onLogout: handleLogout,
     onOpenNewModal: (tab = "fresh", prefill = null) => setNewModal({ open: true, tab, prefill }),
+    onNewInSameCwd: (it) => {
+      if (!it?.cwd) return;
+      const eng = ["agy", "codex", "opencode", "kiro"].includes(it.source_type) ? it.source_type : "agy";
+      setNewModal({
+        open: true,
+        tab: "fresh",
+        prefill: {
+          cwd: it.cwd,
+          project: it.project || "",
+          engine: eng,
+          model: it.model || "",
+          mode: it.mode || (eng === "opencode" ? "build" : eng === "kiro" ? "vibe" : "auto"),
+          reasoning_effort: it.reasoning_effort || "",
+          sameCwdFrom: it.title || it.cwd,
+        },
+      });
+    },
     refreshSnapshot,
     onOpenManualModal: () => setManualOpen(true),
     onConvertManualToAgent: handleConvertManualToAgent,

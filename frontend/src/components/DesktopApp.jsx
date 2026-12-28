@@ -866,6 +866,7 @@ export function DesktopApp({
   reloadingUi,
   onLogout,
   onOpenNewModal,
+  onNewInSameCwd,
   onOpenManualModal,
   onConvertManualToAgent,
   onOpenSettings,
@@ -1800,6 +1801,16 @@ export function DesktopApp({
             </div>
 
             <div className="drawer-header-actions">
+              {selectedItem.cwd && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => onNewInSameCwd?.(selectedItem)}
+                  title={tr(`在相同目录 (${selectedItem.cwd}) 快速拉起一个全新会话`, `Start a fresh session in ${selectedItem.cwd}`)}
+                >
+                  <Icon name="plus" size={13} /> {tr("同目录新聊", "New Here")}
+                </button>
+              )}
               {selectedItem.cwd && (
                 <button
                   type="button"
