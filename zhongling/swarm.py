@@ -1281,8 +1281,9 @@ class _WorkerRuntime:
         self.connected = False
         self.status: str = "hibernated"  # idle | running | waiting_permission | error | hibernated
         self.status_detail: str = "已休眠（发送消息自动秒级恢复）"
-        self.auto_approve: bool = rec.auto_approve
+        self.auto_approve: bool = False if rec.guest_readonly else rec.auto_approve
         self.auto_queue_ideas: bool = rec.auto_queue_ideas
+        self.guest_readonly: bool = bool(rec.guest_readonly)
         self.model: str | None = rec.model
         self.mode: str = rec.mode or "auto"
         self.reasoning_effort: str | None = (rec.reasoning_effort or "").strip() or None
@@ -1327,6 +1328,7 @@ class _WorkerRuntime:
             status_detail=self.status_detail,
             auto_approve=self.auto_approve,
             auto_queue_ideas=self.auto_queue_ideas,
+            guest_readonly=self.guest_readonly,
             model=self.model,
             mode=self.mode,
             reasoning_effort=self.reasoning_effort,
@@ -1863,7 +1865,24 @@ class SwarmManager:
 
             with self._lock:
                 w = self._workers.get(sid)
-                auto_approve = (w.auto_approve and not w.group_turn) if w else True
+                guest_readonly = bool(w and w.guest_readonly)
+                auto_approve = (w.auto_approve and not w.group_turn and not guest_readonly) if w else True
+
+            if guest_readonly:
+                from .collab import is_allowed_guest_memory_permission
+
+                if is_allowed_guest_memory_permission(tool_call, DATA_DIR / "memory"):
+                    chosen = self._pick_allow_option(options)
+                else:
+                    chosen = self._pick_reject_option(options)
+                self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": {"outcome": {"outcome": "selected", "optionId": chosen}},
+                    }
+                )
+                return
 
             if auto_approve:
                 chosen = self._pick_allow_option(options)
@@ -1916,6 +1935,19 @@ class SwarmManager:
             if isinstance(o, dict) and o.get("optionId"):
                 return str(o["optionId"])
         return "allow_once"
+
+    @staticmethod
+    def _pick_reject_option(options: list[Any]) -> str:
+        for preferred in ("reject_once", "reject_always", "cancel", "deny"):
+            for o in options:
+                if isinstance(o, dict) and str(o.get("kind") or "").lower() == preferred and o.get("optionId"):
+                    return str(o["optionId"])
+        for o in options:
+            if isinstance(o, dict) and o.get("optionId"):
+                oid = str(o["optionId"])
+                if any(k in oid.lower() for k in ("reject", "deny", "decline", "cancel")):
+                    return oid
+        return "reject_once"
 
     def resolve_permission(
         self,
@@ -2819,6 +2851,8 @@ class SwarmManager:
         project: str = "",
         auto_approve: bool = True,
         mode: str = "auto",
+        *,
+        guest_readonly: bool = False,
     ) -> ManagedRecord:
         """Fork an existing session via ACP `session/fork` without disturbing any running external terminal."""
         run_cwd = cwd.strip() if (cwd and Path(cwd.strip()).is_dir()) else str(Path.home())
@@ -2835,14 +2869,20 @@ class SwarmManager:
         if not new_sid:
             raise RuntimeError("ACP session/fork 未返回新的 sessionId")
 
-        fork_title = f"{title.strip()} (Fork)" if title.strip() else f"Fork {session_id[:8]}"
+        fork_title = (
+            title.strip()
+            if (guest_readonly and title.strip())
+            else (f"{title.strip()} (Fork)" if title.strip() else f"Fork {session_id[:8]}")
+        )
+        eff_mode = "plan" if guest_readonly else mode
         rec = self._store.register_managed(
             work_id=new_sid,
             cwd=run_cwd,
             title=fork_title,
             project=project,
-            mode=mode,
-            auto_approve=auto_approve,
+            mode=eff_mode,
+            auto_approve=False if guest_readonly else auto_approve,
+            guest_readonly=guest_readonly,
             source_type=self.engine,
         )
         w = _WorkerRuntime(new_sid, run_cwd, rec)

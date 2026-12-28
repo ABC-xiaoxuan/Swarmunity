@@ -391,7 +391,8 @@ class _CodexWorkerRuntime:
         self.mode: str = rec.mode or "auto"
         self.model: str = rec.model or ""
         self.reasoning_effort: str | None = (rec.reasoning_effort or "").strip() or None
-        self.auto_approve: bool = rec.auto_approve
+        self.auto_approve: bool = False if rec.guest_readonly else rec.auto_approve
+        self.guest_readonly: bool = bool(rec.guest_readonly)
         self.auto_title: str = rec.title or ""
         self.last_active_at: str = rec.updated_at or _utc_now_iso()
         self.last_error: str | None = None
@@ -416,6 +417,7 @@ class _CodexWorkerRuntime:
             model=self.model,
             reasoning_effort=self.reasoning_effort,
             auto_approve=self.auto_approve,
+            guest_readonly=self.guest_readonly,
             auto_title=self.auto_title,
             last_active_at=self.last_active_at,
             last_error=self.last_error,
@@ -712,7 +714,8 @@ class CodexSwarmBackend:
         tid = str(params.get("threadId") or params.get("conversationId") or "")
         with self._lock:
             w = self._workers.get(tid)
-            auto_approve = (w.auto_approve and not w.group_turn) if w else True
+            guest_readonly = bool(w and w.guest_readonly)
+            auto_approve = (w.auto_approve and not w.group_turn and not guest_readonly) if w else True
 
         approval_methods = (
             "item/commandExecution/requestApproval",
@@ -721,6 +724,10 @@ class CodexSwarmBackend:
             "applyPatchApproval",
         )
         if method in approval_methods:
+            if guest_readonly:
+                is_legacy = method in ("execCommandApproval", "applyPatchApproval")
+                self._send_json({"jsonrpc": "2.0", "id": rpc_id, "result": {"decision": "denied" if is_legacy else "decline"}})
+                return
             if auto_approve:
                 decision = "approved_for_session" if method in ("execCommandApproval", "applyPatchApproval") else "acceptForSession"
                 self._send_json({"jsonrpc": "2.0", "id": rpc_id, "result": {"decision": decision}})
@@ -795,11 +802,17 @@ class CodexSwarmBackend:
             return
 
         if method == "item/permissions/requestApproval":
+            if guest_readonly:
+                self._send_json({"jsonrpc": "2.0", "id": rpc_id, "result": {"permissions": {}, "scope": "turn"}})
+                return
             if auto_approve:
                 self._send_json({"jsonrpc": "2.0", "id": rpc_id, "result": {"permissions": params.get("permissions") or {}, "scope": "session"}})
                 return
 
         if method == "mcpServer/elicitation/request":
+            if guest_readonly:
+                self._send_json({"jsonrpc": "2.0", "id": rpc_id, "result": {"action": "decline", "content": {}}})
+                return
             if auto_approve:
                 self._send_json({"jsonrpc": "2.0", "id": rpc_id, "result": {"action": "accept", "content": {}}})
                 return
@@ -1367,12 +1380,15 @@ class CodexSwarmBackend:
         project: str = "",
         auto_approve: bool = True,
         mode: str = "auto",
+        *,
+        guest_readonly: bool = False,
     ) -> ManagedRecord:
         self.ensure_started()
+        eff_mode = "read-only" if guest_readonly else (mode or "auto")
         params: dict[str, Any] = {
             "threadId": session_id,
             "approvalPolicy": "on-request",
-            "sandbox": _mode_to_sandbox(mode),
+            "sandbox": _mode_to_sandbox(eff_mode),
         }
         if cwd and Path(cwd.strip()).is_dir():
             params["cwd"] = cwd.strip()
@@ -1384,15 +1400,20 @@ class CodexSwarmBackend:
             raise RuntimeError("Codex thread/fork 未返回新的 thread.id")
 
         run_cwd = str(th.get("cwd") or cwd or Path.home())
-        fork_title = f"{title.strip()} (Fork)" if title.strip() else f"Codex Fork {session_id[:8]}"
+        fork_title = (
+            title.strip()
+            if (guest_readonly and title.strip())
+            else (f"{title.strip()} (Fork)" if title.strip() else f"Codex Fork {session_id[:8]}")
+        )
         rec = self._store.register_managed(
             work_id=new_tid,
             cwd=run_cwd,
             title=fork_title,
             project=project.strip(),
-            mode=mode or "auto",
+            mode=eff_mode,
             model=str(res.get("model") or ""),
-            auto_approve=auto_approve,
+            auto_approve=False if guest_readonly else auto_approve,
+            guest_readonly=guest_readonly,
             source_type="codex",
         )
         w = _CodexWorkerRuntime(new_tid, run_cwd, rec)
@@ -1628,7 +1649,7 @@ class CodexSwarmBackend:
                 "threadId": session_id,
                 "input": input_blocks,
                 "approvalPolicy": "never" if group_turn else "on-request",
-                "sandboxPolicy": _mode_to_sandbox_policy("read-only" if group_turn else mode),
+                "sandboxPolicy": _mode_to_sandbox_policy("read-only" if (group_turn or w.guest_readonly) else mode),
             }
             if model and model.strip():
                 params["model"] = model.strip()

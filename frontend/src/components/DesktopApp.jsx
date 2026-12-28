@@ -874,6 +874,7 @@ export function DesktopApp({
   a2aConfigured = false,
   a2aUnreadCount,
   onOpenPersona,
+  onOpenAssistantGuest,
   usageData,
   onOpenUsage,
   drainState,
@@ -2216,6 +2217,14 @@ export function DesktopApp({
               )}
               <button type="button" className="btn btn-sm btn-ghost" onClick={() => onOpenPersona?.()} title={tr("定义助理回复风格", "Customize assistant persona")}>
                 <Icon name="mic" size={14} /> {tr("风格", "Tone")}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => onOpenAssistantGuest?.()}
+                title={tr("分叉只读助理镜像进协作房间，让朋友直接和它聊聊天", "Fork a read-only assistant mirror into a guest collab room")}
+              >
+                <Icon name="users" size={14} /> {tr("接客", "Host")}
               </button>
               <button
                 type="button"

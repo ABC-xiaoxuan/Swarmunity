@@ -99,6 +99,7 @@ class ForkManagedReq(BaseModel):
     project: str = ""
     mode: str = "auto"
     auto_approve: bool = True
+    guest_readonly: bool = False
 
 
 class ImageInput(BaseModel):
@@ -928,6 +929,7 @@ async def fork_managed_existing(body: ForkManagedReq):
                 body.project,
                 body.auto_approve,
                 body.mode,
+                guest_readonly=body.guest_readonly,
             )
         elif body.engine == "opencode":
             rec = await asyncio.to_thread(
@@ -938,6 +940,7 @@ async def fork_managed_existing(body: ForkManagedReq):
                 body.project,
                 body.auto_approve,
                 body.mode,
+                guest_readonly=body.guest_readonly,
             )
         elif body.engine == "kiro":
             rec = await asyncio.to_thread(
@@ -948,6 +951,7 @@ async def fork_managed_existing(body: ForkManagedReq):
                 body.project,
                 body.auto_approve,
                 body.mode,
+                guest_readonly=body.guest_readonly,
             )
         else:
             rec = await asyncio.to_thread(
@@ -958,6 +962,7 @@ async def fork_managed_existing(body: ForkManagedReq):
                 body.project,
                 body.auto_approve,
                 body.mode,
+                guest_readonly=body.guest_readonly,
             )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc

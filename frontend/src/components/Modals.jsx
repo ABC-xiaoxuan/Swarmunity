@@ -2348,6 +2348,7 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
   const { tr } = useI18n();
   const [hostName, setHostName] = useState("");
   const [allowedText, setAllowedText] = useState("");
+  const [isPublic, setIsPublic] = useState(false);
   const [busy, setBusy] = useState(false);
   const backdrop = useBackdropClose(onClose);
 
@@ -2357,8 +2358,9 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
     if (!open || !item) return;
     setHostName(collabInfo?.host_name || "");
     setAllowedText(Array.isArray(collabInfo?.allowed_nodes) ? collabInfo.allowed_nodes.join(", ") : "");
+    setIsPublic(Boolean(collabInfo?.is_public));
     setBusy(false);
-  }, [open, item?.work_id, collabInfo?.mode, collabInfo?.host_name]);
+  }, [open, item?.work_id, collabInfo?.mode, collabInfo?.host_name, collabInfo?.is_public]);
 
   if (!open || !item) return null;
 
@@ -2377,6 +2379,7 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
         mode: targetMode,
         host_name: hostName.trim(),
         allowed_nodes: parseAllowed(),
+        is_public: targetMode === "collab" ? Boolean(isPublic) : false,
       });
     } finally {
       setBusy(false);
@@ -2398,11 +2401,16 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
               <strong>{tr("当前会话", "Current Session")}</strong>
               {tr("：", ": ")}
               {item.title} · <strong>{isCollab ? <><Icon name="users" size={13} /> {tr("协作 Session", " Collab Session")}</> : <><Icon name="user" size={13} /> {tr("普通 Session", " Solo Session")}</>}</strong>
+              {collabInfo?.guest_mirror && (
+                <span className="tag-chip" style={{ marginLeft: 6 }}>
+                  {tr("助理只读接客镜像", "Assistant Read-Only Mirror")}
+                </span>
+              )}
             </div>
             <div className="muted-sm" style={{ marginTop: 4 }}>
               {tr(
-                "模式切换会在上下文末端自动插入一条模式转换说明；处于协作模式时，每位参与者的发言都会自动附带「发言人：」署名，且协作者仅能访问这单个会话。",
-                "Switching modes inserts a transition note at the end of context. In Collab mode, each message is attributed to its speaker, and collaborators can only access this single session."
+                "模式切换会在上下文末端自动插入一条模式转换说明；处于协作模式时，每位参与者的发言都会自动附带「发言人：」署名，且访客仅能看到开启协作之后的新消息。",
+                "Switching modes inserts a transition note at the end of context. In Collab mode, each message is attributed to its speaker, and visitors only see messages after collab started."
               )}
             </div>
           </div>
@@ -2410,7 +2418,10 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
           {isCollab && collabInfo?.share_url && (
             <div className="card-block" style={{ borderColor: "var(--amber-border)", background: "var(--amber-bg)", fontSize: 12.5 }}>
               <div style={{ fontWeight: 600, marginBottom: 6 }}>
-                <Icon name="link" size={14} /> {tr("协作房间链接（发给中继好友即可加入）", " Collab Room Link (share with relay peers to join)")}
+                <Icon name="link" size={14} />{" "}
+                {collabInfo.is_public
+                  ? tr("公开协作链接（任何人免登录即可直接打开）", "Public Collab Link (anyone can join without login)")
+                  : tr("协作房间链接（发给名单内好友即可加入）", "Collab Room Link (share with allowed peers)")}
               </div>
               <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                 <input
@@ -2462,17 +2473,42 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
             />
           </div>
 
-          <div>
-            <label className="field-label">
-              {tr("允许加入的中继节点（必填，逗号分隔，不支持公开房间）", "Allowed Relay Nodes (Required, comma-separated; allowlist only)")}
-            </label>
+          <label
+            className="card-block subtle"
+            style={{ display: "flex", alignItems: "flex-start", gap: 10, cursor: "pointer", fontSize: 12.5 }}
+          >
             <input
-              type="text"
-              value={allowedText}
-              onChange={(e) => setAllowedText(e.target.value)}
-              placeholder={tr("如 alice, mike（逗号分隔）", "e.g., alice, mike")}
+              type="checkbox"
+              checked={isPublic}
+              onChange={(e) => setIsPublic(e.target.checked)}
+              style={{ marginTop: 2, width: 15, height: 15, flexShrink: 0 }}
             />
-          </div>
+            <div>
+              <div style={{ fontWeight: 600 }}>
+                {tr("Public 公开房间（所有人可进入，含非 SMU 匿名访客）", "Public Room (anyone can join, including anonymous visitors)")}
+              </div>
+              <div className="muted-sm" style={{ marginTop: 3 }}>
+                {tr(
+                  "勾选后，任何拿到链接的人无需 Swarmunity 账号即可直接访问和发言；随时取消勾选或切回普通会话可立即收回。",
+                  "Anyone with the link can join and chat without a Swarmunity account. Uncheck or switch back to Solo anytime to revoke."
+                )}
+              </div>
+            </div>
+          </label>
+
+          {!isPublic && (
+            <div>
+              <label className="field-label">
+                {tr("允许加入的中继节点（必填，逗号分隔）", "Allowed Relay Nodes (Required, comma-separated)")}
+              </label>
+              <input
+                type="text"
+                value={allowedText}
+                onChange={(e) => setAllowedText(e.target.value)}
+                placeholder={tr("如 alice, mike（逗号分隔）", "e.g., alice, mike")}
+              />
+            </div>
+          )}
 
           <div className="modal-actions" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
             {isCollab ? (
@@ -2506,6 +2542,234 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
               </>
             )}
           </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function AssistantGuestModal({ open, assistantName, onClose, onCreated, onOpenWork, onCopyText }) {
+  const { tr } = useI18n();
+  const asst = assistantName && assistantName !== "Swarmunity" ? assistantName : tr("助理", "Assistant");
+  const [title, setTitle] = useState("");
+  const [hostName, setHostName] = useState("");
+  const [guestIntro, setGuestIntro] = useState("");
+  const [isPublic, setIsPublic] = useState(true);
+  const [allowedText, setAllowedText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [errMsg, setErrMsg] = useState("");
+  const [createdResult, setCreatedResult] = useState(null);
+  const backdrop = useBackdropClose(onClose);
+
+  useEffect(() => {
+    if (!open) return;
+    setTitle(`${asst}的接客室`);
+    setHostName("");
+    setGuestIntro("");
+    setIsPublic(true);
+    setAllowedText("");
+    setBusy(false);
+    setErrMsg("");
+    setCreatedResult(null);
+  }, [open, asst]);
+
+  if (!open) return null;
+
+  const parseAllowed = () =>
+    allowedText
+      .replace(/，/g, ",")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  async function handleCreate(e) {
+    e?.preventDefault?.();
+    if (busy) return;
+    const allowed = parseAllowed();
+    if (!isPublic && allowed.length === 0) {
+      setErrMsg(tr("请勾选「公开房间」或填写允许加入的节点名", "Check Public Room or enter allowed node names"));
+      return;
+    }
+    setBusy(true);
+    setErrMsg("");
+    try {
+      const res = await api("/api/assistant/guest-room", {
+        method: "POST",
+        body: JSON.stringify({
+          title: title.trim() || `${asst}的接客室`,
+          host_name: hostName.trim(),
+          guest_intro: guestIntro.trim(),
+          is_public: isPublic,
+          allowed_nodes: allowed,
+        }),
+      });
+      setCreatedResult(res);
+      onCreated?.(res);
+    } catch (err) {
+      setErrMsg(err?.message || tr("创建接客室失败", "Failed to create guest room"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" {...backdrop}>
+      <div className="modal" style={{ maxWidth: 500 }}>
+        <div className="modal-head">
+          <h3><Icon name="users" size={14} /> {tr(`让${asst}出去接客`, `Host Guests with ${asst}`)}</h3>
+          <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+        <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="card-block subtle" style={{ fontSize: 12.5, lineHeight: 1.6 }}>
+            <div>
+              {tr(
+                `从当前「${asst}」主会话分叉（Fork）一个独立镜像进入协作房间，保留此刻的人设风格与对你的了解，让朋友直接和它聊聊天。`,
+                `Forks your active "${asst}" session into a standalone guest collab room, keeping its current persona and familiarity with you.`
+              )}
+            </div>
+            <div className="muted-sm" style={{ marginTop: 4 }}>
+              {tr(
+                "安全隔离：仅保留「只读个人记忆」能力，自动锁定只读沙箱并拒绝一切写文件、跑命令及操作 Swarmunity 的请求；分叉前的私聊记录对访客完全不可见。",
+                "Sandboxed: read-only personal memory access only. Writes, shell commands, and Swarmunity actions are blocked, and pre-fork private chats stay hidden."
+              )}
+            </div>
+          </div>
+
+          {createdResult ? (
+            <>
+              <div className="card-block" style={{ borderColor: "var(--amber-border)", background: "var(--amber-bg)", fontSize: 12.5 }}>
+                <div style={{ fontWeight: 600, marginBottom: 6 }}>
+                  <Icon name="link" size={14} />{" "}
+                  {createdResult.collab?.share_url
+                    ? tr("接客室已就绪，复制链接发给朋友即可开聊", "Guest room ready — copy the link to share")
+                    : tr("接客室已创建（本地协作模式）", "Guest room created (local collab mode)")}
+                </div>
+                {createdResult.collab?.share_url ? (
+                  <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                    <input
+                      type="text"
+                      readOnly
+                      value={createdResult.collab.share_url}
+                      style={{ flex: 1, fontSize: 12, fontFamily: "monospace" }}
+                      onFocus={(e) => e.target.select()}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-primary"
+                      onClick={() => onCopyText?.(createdResult.collab.share_url, tr("接客室链接", "Guest room link"))}
+                    >
+                      <Icon name="copy" size={14} /> {tr("复制", "Copy")}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="muted-sm" style={{ color: "var(--coral)" }}>
+                    {createdResult.collab?.relay_error || tr("未配置中继，暂无法生成外网链接", "Relay not configured")}
+                  </div>
+                )}
+              </div>
+              <div className="modal-actions" style={{ justifyContent: "flex-end", gap: 8 }}>
+                <button type="button" className="btn btn-ghost" onClick={onClose}>
+                  {tr("关闭", "Close")}
+                </button>
+                {createdResult.work_id && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => {
+                      onOpenWork?.(createdResult.work_id);
+                      onClose?.();
+                    }}
+                  >
+                    {tr("进入会话查看", "Open Session")}
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <form onSubmit={handleCreate} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div>
+                <label className="field-label">{tr("房间名称", "Room Title")}</label>
+                <input
+                  type="text"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder={`${asst}的接客室`}
+                  maxLength={120}
+                />
+              </div>
+
+              <div>
+                <label className="field-label">{tr("你的称呼（留空默认用节点名）", "Your Name (optional)")}</label>
+                <input
+                  type="text"
+                  value={hostName}
+                  onChange={(e) => setHostName(e.target.value)}
+                  placeholder={tr("如 swfly / 小明", "e.g., Alex")}
+                  maxLength={40}
+                />
+              </div>
+
+              <div>
+                <label className="field-label">{tr("给助理的接客嘱咐（可选）", "Hosting Note for Assistant (optional)")}</label>
+                <textarea
+                  rows={2}
+                  value={guestIntro}
+                  onChange={(e) => setGuestIntro(e.target.value)}
+                  placeholder={tr("如：可以跟朋友聊聊我最近做的项目和兴趣，私人琐事少提", "e.g., Feel free to talk about my projects and hobbies")}
+                  maxLength={500}
+                />
+              </div>
+
+              <label
+                className="card-block subtle"
+                style={{ display: "flex", alignItems: "flex-start", gap: 10, cursor: "pointer", fontSize: 12.5 }}
+              >
+                <input
+                  type="checkbox"
+                  checked={isPublic}
+                  onChange={(e) => setIsPublic(e.target.checked)}
+                  style={{ marginTop: 2, width: 15, height: 15, flexShrink: 0 }}
+                />
+                <div>
+                  <div style={{ fontWeight: 600 }}>
+                    {tr("Public 公开房间（任何人免登录可进，适合发给非 SMU 朋友）", "Public Room (anyone can join without login)")}
+                  </div>
+                  <div className="muted-sm" style={{ marginTop: 3 }}>
+                    {tr("随时可在该会话的「协作」设置里取消公开或切回普通会话关闭链接。", "You can uncheck Public or close the room anytime in its Collab settings.")}
+                  </div>
+                </div>
+              </label>
+
+              {!isPublic && (
+                <div>
+                  <label className="field-label">{tr("允许加入的中继节点（逗号分隔）", "Allowed Relay Nodes (comma-separated)")}</label>
+                  <input
+                    type="text"
+                    value={allowedText}
+                    onChange={(e) => setAllowedText(e.target.value)}
+                    placeholder={tr("如 alice, mike", "e.g., alice, mike")}
+                  />
+                </div>
+              )}
+
+              {errMsg && (
+                <div className="muted-sm" style={{ color: "var(--coral)", fontSize: 12.5 }}>
+                  <Icon name="alert" size={14} /> {errMsg}
+                </div>
+              )}
+
+              <div className="modal-actions" style={{ justifyContent: "flex-end", gap: 8 }}>
+                <button type="button" className="btn btn-ghost" onClick={onClose} disabled={busy}>
+                  {tr("取消", "Cancel")}
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={busy}>
+                  {busy ? tr("正在分叉镜像…", "Forking Mirror…") : <><Icon name="users" size={13} /> {tr("创建接客室", "Create Guest Room")}</>}
+                </button>
+              </div>
+            </form>
+          )}
         </div>
       </div>
     </div>

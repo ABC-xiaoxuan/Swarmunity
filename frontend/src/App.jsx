@@ -21,7 +21,7 @@ import {
 } from "./api";
 import { DesktopApp } from "./components/DesktopApp";
 import { MobileApp } from "./components/MobileApp";
-import { CollabModal, HandoffModal, ManualTaskModal, NewSessionModal, SettingsModal } from "./components/Modals";
+import { AssistantGuestModal, CollabModal, HandoffModal, ManualTaskModal, NewSessionModal, SettingsModal } from "./components/Modals";
 import { ResultViewerModal } from "./components/ResultViewerModal";
 import { UsageModal } from "./components/UsageModal";
 import { CUSTOM_UI_SDK, CustomUiErrorBanner, CustomUiErrorBoundary, useCustomUi } from "./customUi";
@@ -292,6 +292,7 @@ export default function App() {
   const [chatgroupLocalOnly, setChatgroupLocalOnly] = useState(false);
   const [activeExternalCollab, setActiveExternalCollab] = useState(null);
   const [collabModalItem, setCollabModalItem] = useState(null);
+  const [assistantGuestOpen, setAssistantGuestOpen] = useState(false);
   const [jumpAssistantSeq, setJumpAssistantSeq] = useState(0);
   const [personaOpen, setPersonaOpen] = useState(false);
   const [personaData, setPersonaData] = useState(null);
@@ -1037,6 +1038,8 @@ export default function App() {
           setHandoffModalState(null);
         } else if (collabModalItem) {
           setCollabModalItem(null);
+        } else if (assistantGuestOpen) {
+          setAssistantGuestOpen(false);
         } else if (manualOpen) {
           setManualOpen(false);
         } else if (newModal.open) {
@@ -2626,6 +2629,7 @@ export default function App() {
     a2aUnreadCount,
     jumpAssistantSeq,
     onOpenPersona: handleOpenPersona,
+    onOpenAssistantGuest: () => setAssistantGuestOpen(true),
     usageData,
     onOpenUsage: handleOpenUsage,
     drainState,
@@ -2880,6 +2884,31 @@ export default function App() {
         activeJob={handoffModalState?.item ? handoffJobs[handoffModalState.item.work_id] : null}
         onClose={() => setHandoffModalState(null)}
         onStart={handleStartHandoff}
+      />
+
+      <AssistantGuestModal
+        open={assistantGuestOpen}
+        assistantName={brandConfig?.name || ""}
+        onClose={() => setAssistantGuestOpen(false)}
+        onCopyText={handleCopyText}
+        onCreated={(res) => {
+          const wid = res?.work_id;
+          const rec = res?.collab;
+          if (wid && rec?.mode === "collab") {
+            setCollabMap((prev) => ({ ...prev, [wid]: rec }));
+          }
+          toast(
+            rec?.share_url
+              ? "助理接客室已开启（只读记忆镜像），可复制链接分享给朋友"
+              : "助理接客室已创建（只读记忆镜像）",
+            "ok"
+          );
+        }}
+        onOpenWork={(wid) => {
+          if (!wid) return;
+          setChatOpen(false);
+          handleSelectWork(wid);
+        }}
       />
 
       <CollabModal

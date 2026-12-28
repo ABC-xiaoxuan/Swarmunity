@@ -57,6 +57,7 @@ class ManagedRecord(BaseModel):
     priority: Literal["high", "normal", "low"] = "normal"
     auto_approve: bool = True
     auto_queue_ideas: bool = False
+    guest_readonly: bool = False
     recap_one_line: str = ""
     recap_paragraph: str = ""
     current_status_note: str = ""
@@ -78,6 +79,7 @@ class SwarmWorkerState(BaseModel):
     status_detail: str = ""
     auto_approve: bool = True
     auto_queue_ideas: bool = False
+    guest_readonly: bool = False
     model: str | None = None
     mode: str = "auto"
     reasoning_effort: str | None = None

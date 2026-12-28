@@ -186,6 +186,7 @@ class ManagedStore:
         mode: str = "auto",
         reasoning_effort: str | None = None,
         auto_approve: bool = True,
+        guest_readonly: bool = False,
         source_type: str = "agy",
     ) -> ManagedRecord:
         with self._lock:
@@ -219,7 +220,8 @@ class ManagedStore:
                 model=model,
                 mode=mode or "auto",
                 reasoning_effort=(reasoning_effort.strip() or None) if isinstance(reasoning_effort, str) else None,
-                auto_approve=auto_approve,
+                auto_approve=False if guest_readonly else auto_approve,
+                guest_readonly=bool(guest_readonly),
                 created_at=now,
                 updated_at=now,
             )

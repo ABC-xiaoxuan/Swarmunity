@@ -139,6 +139,15 @@ class CollabModeReq(BaseModel):
     mode: str = Field(pattern="^(solo|collab)$")
     host_name: str = ""
     allowed_nodes: list[str] | None = None
+    is_public: bool = False
+
+
+class AssistantGuestRoomReq(BaseModel):
+    title: str = Field(default="", max_length=120)
+    host_name: str = Field(default="", max_length=40)
+    guest_intro: str = Field(default="", max_length=500)
+    is_public: bool = True
+    allowed_nodes: list[str] = Field(default_factory=list)
 
 
 class CollabRoomSendReq(BaseModel):
@@ -1471,6 +1480,8 @@ async def ui_send_managed_message(work_id: str, request: Request):
         )
         body = {**body, "prompt": formatted}
         body.pop("sender", None)
+        if collab_mgr.get_session(work_id).get("guest_mirror"):
+            body["auto_approve"] = False
 
     r = await http_client.post(f"{_get_daemon_url()}/api/managed/{work_id}/send", json=body, timeout=30.0)
     if r.status_code >= 400:
@@ -1551,8 +1562,8 @@ async def ui_set_session_collab_mode(work_id: str, body: CollabModeReq):
 
 async def _set_session_collab_mode(work_id: str, body: CollabModeReq):
     assert http_client is not None and collab_mgr is not None
-    if body.mode == "collab" and not any(n.strip() for n in body.allowed_nodes or []):
-        raise HTTPException(400, "请明确填写允许加入的节点名，不支持公开房间")
+    if body.mode == "collab" and not body.is_public and not any(n.strip() for n in body.allowed_nodes or []):
+        raise HTTPException(400, "请勾选「公开房间」或明确填写允许加入的节点名")
     found = False
     title = ""
     after_msg_id = ""
@@ -1598,12 +1609,182 @@ async def _set_session_collab_mode(work_id: str, body: CollabModeReq):
             title=title,
             host_name=body.host_name,
             allowed_nodes=body.allowed_nodes,
+            is_public=body.is_public,
             after_msg_id=after_msg_id,
             after_msg_count=after_msg_count,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True, "collab": rec}
+
+
+async def _enforce_guest_mirror_permission(work_id: str, pending: dict[str, Any]) -> None:
+    """Zero-restart 3721 safety net: auto-reject any non-memory tool permission on a guest mirror session."""
+    assert http_client is not None
+    perm_id = str(pending.get("perm_id") or "").strip()
+    if not perm_id:
+        return
+    from .collab import is_allowed_guest_memory_permission
+
+    tool_title = str(pending.get("tool_title") or "")
+    options = pending.get("options") or []
+    allowed = is_allowed_guest_memory_permission(tool_title, DATA_DIR / "memory")
+    chosen = ""
+    if allowed:
+        for pref in ("allow_once", "allow_always"):
+            for o in options:
+                if isinstance(o, dict) and str(o.get("kind") or "").lower() == pref and o.get("option_id"):
+                    chosen = str(o["option_id"])
+                    break
+            if chosen:
+                break
+    else:
+        for pref in ("reject_once", "reject_always", "cancel", "deny"):
+            for o in options:
+                if isinstance(o, dict) and str(o.get("kind") or "").lower() == pref and o.get("option_id"):
+                    chosen = str(o["option_id"])
+                    break
+            if chosen:
+                break
+        if not chosen:
+            for o in options:
+                if isinstance(o, dict) and o.get("option_id"):
+                    oid = str(o["option_id"])
+                    if any(k in oid.lower() for k in ("reject", "deny", "decline", "cancel")):
+                        chosen = oid
+                        break
+    if not chosen:
+        chosen = "allow_once" if allowed else "reject_once"
+    try:
+        await http_client.post(
+            f"{_get_daemon_url()}/api/managed/{work_id}/permission",
+            json={"perm_id": perm_id, "option_id": chosen},
+            timeout=10.0,
+        )
+    except Exception:
+        pass
+
+
+@app.post("/api/assistant/guest-room")
+async def ui_create_assistant_guest_room(body: AssistantGuestRoomReq):
+    """Fork the active assistant session into a strictly read-only memory-only collab guest room."""
+    assert http_client is not None and collab_mgr is not None and assistant_mgr is not None
+    clean_allowed = [str(n).strip() for n in (body.allowed_nodes or []) if str(n).strip()]
+    if not body.is_public and not clean_allowed:
+        raise HTTPException(status_code=400, detail="请勾选「公开房间」或填写允许加入的节点名")
+
+    st = await asyncio.to_thread(assistant_mgr.get_state, False)
+    engine = str(st.get("effective_engine") or "agy").strip().lower()
+    asst_sid = str(st.get("session_id") or "").strip()
+    if not asst_sid:
+        raise HTTPException(status_code=409, detail="助理主会话尚未初始化，请先和助理发一句消息后再开启接客室")
+    if engine not in ("agy", "codex", "opencode"):
+        raise HTTPException(status_code=400, detail=f"当前助理引擎「{engine}」暂不支持分叉镜像")
+
+    brand_name = ""
+    if brand_mgr is not None:
+        try:
+            brand_name = str(brand_mgr.get_config().get("name") or "").strip()
+        except Exception:
+            brand_name = ""
+    assistant_name = brand_name if (brand_name and brand_name != "Swarmunity") else "助理"
+    host_name = body.host_name.strip() or collab_mgr._default_host_name()
+    clean_title = body.title.strip() or f"{assistant_name}的接客室"
+
+    memory_dir = DATA_DIR / "memory"
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    fork_mode = "read-only" if engine == "codex" else "plan"
+
+    fr = await http_client.post(
+        f"{_get_daemon_url()}/api/managed/fork",
+        json={
+            "session_id": asst_sid,
+            "engine": engine,
+            "cwd": str(memory_dir),
+            "title": clean_title,
+            "project": "助理接客",
+            "mode": fork_mode,
+            "auto_approve": False,
+            "guest_readonly": True,
+        },
+        timeout=50.0,
+    )
+    if fr.status_code >= 400:
+        try:
+            detail = fr.json().get("detail") or fr.text[:240]
+        except Exception:
+            detail = fr.text[:240]
+        raise HTTPException(status_code=fr.status_code, detail=f"分叉助理会话失败：{detail}")
+    fork_rec = fr.json()
+    new_work_id = str(fork_rec.get("work_id") or "").strip()
+    if not new_work_id:
+        raise HTTPException(status_code=500, detail="分叉助理会话未返回有效的 work_id")
+
+    # Ensure clean title and strict read-only / non-auto-approve settings even on an un-restarted 3722 daemon
+    try:
+        pr = await http_client.patch(
+            f"{_get_daemon_url()}/api/managed/{new_work_id}",
+            json={
+                "title": clean_title,
+                "project": "助理接客",
+                "mode": fork_mode,
+                "auto_approve": False,
+            },
+            timeout=10.0,
+        )
+        if pr.status_code == 200:
+            fork_rec = pr.json()
+    except Exception:
+        pass
+
+    after_msg_id = ""
+    after_msg_count = 0
+    try:
+        mr = await http_client.get(
+            f"{_get_daemon_url()}/api/managed/{new_work_id}/messages",
+            params={"limit": 4},
+            timeout=15.0,
+        )
+        if mr.status_code == 200:
+            mdata = mr.json()
+            mlist = mdata.get("messages") or []
+            after_msg_count = int(mdata.get("total_messages") or len(mlist))
+            if mlist:
+                after_msg_id = str(mlist[-1].get("id") or "")
+    except Exception:
+        pass
+
+    from .collab import build_assistant_guest_charter
+
+    charter = build_assistant_guest_charter(
+        assistant_name=assistant_name,
+        host_name=host_name,
+        memory_dir=memory_dir,
+        guest_intro=body.guest_intro,
+    )
+    collab_rec = await asyncio.to_thread(
+        collab_mgr.set_mode,
+        new_work_id,
+        mode="collab",
+        title=clean_title,
+        host_name=host_name,
+        allowed_nodes=clean_allowed,
+        is_public=body.is_public,
+        guest_mirror=True,
+        assistant_name=assistant_name,
+        custom_collab_title=f"🍵 {assistant_name}接客室（只读记忆镜像）",
+        custom_collab_detail=charter,
+        after_msg_id=after_msg_id,
+        after_msg_count=after_msg_count,
+    )
+    return {
+        "ok": True,
+        "work_id": new_work_id,
+        "engine": engine,
+        "assistant_name": assistant_name,
+        "record": fork_rec,
+        "collab": collab_rec,
+    }
 
 
 @app.get("/api/collab/room/{work_id}/state")
@@ -1623,6 +1804,11 @@ async def ui_collab_room_state(work_id: str, limit: int = 80):
     if item is None:
         raise HTTPException(status_code=404, detail="找不到该协作会话")
 
+    rec = collab_mgr.get_session(work_id)
+    worker = item.get("worker") or {}
+    if rec.get("guest_mirror") and worker.get("status") == "waiting_permission" and isinstance(worker.get("pending_permission"), dict):
+        await _enforce_guest_mirror_permission(work_id, worker["pending_permission"])
+
     eff_limit = max(10, min(int(limit or 80), 200))
     mr = await http_client.get(f"{_get_daemon_url()}/api/managed/{work_id}/messages", timeout=15.0)
     if mr.status_code >= 400:
@@ -1640,8 +1826,6 @@ async def ui_collab_room_state(work_id: str, limit: int = 80):
     )
     msgs = collab_mgr.guest_messages(work_id, msgs, complete_history=complete_history)[-eff_limit:]
 
-    worker = item.get("worker") or {}
-    rec = collab_mgr.get_session(work_id)
     return {
         "ok": True,
         "work_id": work_id,
@@ -1654,6 +1838,9 @@ async def ui_collab_room_state(work_id: str, limit: int = 80):
         "last_error": "",
         "host_name": rec.get("host_name") or "",
         "mode": rec.get("mode") or "collab",
+        "is_public": bool(rec.get("is_public", False)),
+        "guest_mirror": bool(rec.get("guest_mirror", False)),
+        "assistant_name": str(rec.get("assistant_name") or ""),
         "messages": msgs,
         "total_messages": len(msgs),
     }
@@ -1661,34 +1848,42 @@ async def ui_collab_room_state(work_id: str, limit: int = 80):
 
 @app.post("/api/collab/room/{work_id}/send")
 async def ui_collab_room_send(work_id: str, body: CollabRoomSendReq):
-    """Allow an authenticated relay collaborator to post a speaker-prefixed prompt into this collab session."""
+    """Allow an authorized (or public-room anonymous) collaborator to post a speaker-prefixed prompt."""
     assert http_client is not None
     if collab_mgr is None or not collab_mgr.is_collab(work_id):
         raise HTTPException(status_code=410, detail="该会话已切换回普通模式，协作已结束")
 
     # Guard against colliding with an active running turn
+    source_type = "agy"
     sr = await http_client.get(f"{_get_daemon_url()}/api/snapshot", timeout=10.0)
     if sr.status_code == 200:
         for it in sr.json().get("items") or []:
             if isinstance(it, dict) and str(it.get("work_id") or "") == work_id:
+                source_type = str(it.get("source_type") or "agy")
                 st = str((it.get("worker") or {}).get("status") or it.get("state") or "")
                 if st == "running":
                     raise HTTPException(status_code=409, detail="Agent 正在回复上一轮，请等几秒完成后再发送")
                 break
 
     room = collab_mgr.get_session(work_id)
-    if not room["relay_synced"] or body.sender_node.strip() not in room["allowed_nodes"]:
+    if not room["relay_synced"]:
+        raise HTTPException(403, "房间未同步到中继")
+    if not room.get("is_public") and body.sender_node.strip() not in room["allowed_nodes"]:
         raise HTTPException(403, "节点未获授权")
-    speaker = body.sender.strip() or body.sender_node.strip() or "协作者"
+    speaker = body.sender.strip() or body.sender_node.strip() or "访客"
     formatted, pending_ids = collab_mgr.prepare_outbound_prompt(
         work_id,
         body.prompt,
         sender_name=speaker,
         is_host=False,
     )
+    send_payload: dict[str, Any] = {"prompt": formatted, "images": body.images or []}
+    if room.get("guest_mirror"):
+        send_payload["auto_approve"] = False
+        send_payload["mode"] = "read-only" if source_type == "codex" else "plan"
     r = await http_client.post(
         f"{_get_daemon_url()}/api/managed/{work_id}/send",
-        json={"prompt": formatted, "images": body.images or []},
+        json=send_payload,
         timeout=30.0,
     )
     if r.status_code >= 400:
