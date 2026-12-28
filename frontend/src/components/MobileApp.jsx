@@ -1254,7 +1254,7 @@ export function MobileApp({
                             onNewInSameCwd?.(selectedItem);
                           }}
                         >
-                          <Icon name="plus" size={14} /> {tr("同目录新建会话", "New Session in Same Folder")}
+                          <Icon name="plus" size={14} /> {tr("在此目录新建", "New in Same Folder")}
                         </button>
                       )}
                       {selectedItem.cwd && (
@@ -1266,7 +1266,7 @@ export function MobileApp({
                             onPreviewMedia?.(selectedItem.cwd);
                           }}
                         >
-                          <Icon name="image" size={14} /> {tr("浏览目录结果画廊", "Browse Media Gallery")}
+                          <Icon name="image" size={14} /> {tr("查看目录文件", "Browse Files")}
                         </button>
                       )}
                       {selectedItem.source_type !== "manual" && (
@@ -1279,7 +1279,7 @@ export function MobileApp({
                             onForkManaged?.(selectedItem);
                           }}
                         >
-                          <Icon name="branch" size={14} /> {forkingWorkId === selectedItem.work_id ? tr("正在分支…", "Forking…") : tr("分支新聊 (Fork)", "Fork Session")}
+                          <Icon name="branch" size={14} /> {forkingWorkId === selectedItem.work_id ? tr("分叉中…", "Forking…") : tr("分叉会话", "Fork Session")}
                         </button>
                       )}
                       {selectedItem.source_type !== "manual" && (
@@ -1294,8 +1294,8 @@ export function MobileApp({
                           }}
                         >
                           {collabMap?.[selectedItem.work_id]?.mode === "collab"
-                            ? <><Icon name="users" size={14} /> {tr("协作设置（当前：协作 Session）", "Collab Settings (Active)")}</>
-                            : <><Icon name="users" size={14} /> {tr("转换为协作 Session", "Switch to Collab Session")}</>}
+                            ? <><Icon name="users" size={14} /> {tr("协作设置（协作中）", "Collab Settings (Active)")}</>
+                            : <><Icon name="users" size={14} /> {tr("多人协作", "Collaborate")}</>}
                         </button>
                       )}
                       {selectedItem.source_type !== "manual" && (
@@ -1315,8 +1315,8 @@ export function MobileApp({
                           }}
                         >
                           {handoffJobs?.[selectedItem.work_id]?.status === "running"
-                            ? <><Icon name="hourglass" size={14} /> {tr("正在交接…", "Handoff running…")}</>
-                            : <><Icon name="repeat" size={14} /> {tr("交接开新（支持换引擎）", "Handoff / Switch Engine")}</>}
+                            ? <><Icon name="hourglass" size={14} /> {tr("交接中…", "Handoff running…")}</>
+                            : <><Icon name="repeat" size={14} /> {tr("交接新会话", "Hand Off to New")}</>}
                         </button>
                       )}
                       {selectedItem.source_type === "manual" && (
@@ -1328,7 +1328,7 @@ export function MobileApp({
                             onConvertManualToAgent(selectedItem);
                           }}
                         >
-                          <Icon name="rocket" size={14} /> {tr("转为 Agent 会话", "Convert to Agent")}
+                          <Icon name="rocket" size={14} /> {tr("转为 AI 会话", "Convert to AI")}
                         </button>
                       )}
                       {isHibernatedItem(selectedItem) ? (
@@ -1340,7 +1340,7 @@ export function MobileApp({
                             onWake(selectedItem.work_id);
                           }}
                         >
-                          <Icon name="bolt" size={14} /> {selectedItem.source_type === "manual" ? tr("恢复活跃", "Restore Active") : tr("唤醒回活跃区", "Wake Session")}
+                          <Icon name="bolt" size={14} /> {selectedItem.source_type === "manual" ? tr("恢复", "Restore") : tr("唤醒", "Wake")}
                         </button>
                       ) : (
                         <button
@@ -1351,7 +1351,7 @@ export function MobileApp({
                             onHibernate(selectedItem.work_id);
                           }}
                         >
-                          <Icon name="sleep" size={14} /> {tr("休眠（放一放）", "Hibernate")}
+                          <Icon name="sleep" size={14} /> {tr("休眠", "Hibernate")}
                         </button>
                       )}
                       <button
@@ -1362,7 +1362,7 @@ export function MobileApp({
                           onRemoveManaged(selectedItem.work_id);
                         }}
                       >
-                        移出列表
+                        {tr("移出列表", "Remove from List")}
                       </button>
                       <button
                         type="button"

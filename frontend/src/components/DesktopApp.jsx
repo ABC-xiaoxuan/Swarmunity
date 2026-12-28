@@ -973,6 +973,8 @@ export function DesktopApp({
   const [drawerTab, setDrawerTab] = useState("session");
   const [recapOpen, setRecapOpen] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
+  const [drawerMenuOpen, setDrawerMenuOpen] = useState(false);
+  const drawerMenuRef = useRef(null);
   const [sessionScrollTick, setSessionScrollTick] = useState(0);
   const [composerFocusTick, setComposerFocusTick] = useState(0);
   const sessionDraftRef = useRef({ workId: null, text: "", images: [], files: [], pickedPred: "", lastFocusTick: 0 });
@@ -1009,6 +1011,28 @@ export function DesktopApp({
     };
   }, [moreMenuOpen]);
 
+  useEffect(() => {
+    if (!drawerMenuOpen) return;
+    const onDocClick = (e) => {
+      if (drawerMenuRef.current && !drawerMenuRef.current.contains(e.target)) {
+        setDrawerMenuOpen(false);
+        setConfirmDel(false);
+      }
+    };
+    const onEsc = (e) => {
+      if (e.key === "Escape") {
+        setDrawerMenuOpen(false);
+        setConfirmDel(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    document.addEventListener("keydown", onEsc);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      document.removeEventListener("keydown", onEsc);
+    };
+  }, [drawerMenuOpen]);
+
   const items = snapshot?.items || [];
   const counts = snapshot?.counts || {};
   const brand = getBrandAssets(undercover, brandConfig);
@@ -1018,6 +1042,7 @@ export function DesktopApp({
     setDrawerTab("session");
     setRecapOpen(false);
     setConfirmDel(false);
+    setDrawerMenuOpen(false);
     sessionDraftRef.current = {
       workId: selectedWorkId,
       text: "",
@@ -1801,117 +1826,197 @@ export function DesktopApp({
             </div>
 
             <div className="drawer-header-actions">
-              {selectedItem.cwd && (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost"
-                  onClick={() => onNewInSameCwd?.(selectedItem)}
-                  title={tr(`在相同目录 (${selectedItem.cwd}) 快速拉起一个全新会话`, `Start a fresh session in ${selectedItem.cwd}`)}
-                >
-                  <Icon name="plus" size={13} /> {tr("同目录新聊", "New Here")}
-                </button>
-              )}
-              {selectedItem.cwd && (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost"
-                  onClick={() => onPreviewMedia?.(selectedItem.cwd)}
-                  title={tr("浏览该项目目录里的图片 / EXR / HTML 报告", "Browse images / EXR / HTML reports in workspace")}
-                >
-                  <Icon name="image" size={14} /> {tr("画廊", "Gallery")}
-                </button>
-              )}
-              {selectedItem.source_type !== "manual" && (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost"
-                  disabled={Boolean(forkingWorkId)}
-                  onClick={() => onForkManaged?.(selectedItem)}
-                  title={tr("保留完整对话上下文，分支出一个独立并行对话（Fork，不干扰当前对话）", "Fork into an independent parallel session")}
-                >
-                  <Icon name="branch" size={13} /> {forkingWorkId === selectedItem.work_id ? tr("分支中…", "Forking…") : tr("分支新聊", "Fork")}
-                </button>
-              )}
-              {selectedItem.source_type !== "manual" && (
-                <button
-                  type="button"
-                  className={`btn btn-sm ${
-                    collabMap?.[selectedItem.work_id]?.mode === "collab" ? "btn-handoff-suggest" : "btn-ghost"
-                  }`}
-                  onClick={() => onOpenCollab?.(selectedItem)}
-                  title={tr("切换普通 Session / 协作 Session（协作模式支持通过中继链接多人共同参与，发言自动带署名）", "Toggle Solo / Collaborative session")}
-                >
-                  {collabMap?.[selectedItem.work_id]?.mode === "collab" ? <><Icon name="users" size={13} /> {tr("协作中", "Collab")}</> : <><Icon name="user" size={13} /> {tr("普通", "Solo")}</>}
-                </button>
-              )}
-              {selectedItem.source_type !== "manual" && (
-                <button
-                  type="button"
-                  className={`btn btn-sm ${
-                    handoffJobs?.[selectedItem.work_id]?.status === "running" ||
-                    selectedItem.state === "error" ||
-                    w?.status === "error" ||
-                    getHandoffSuggestion(selectedItem)
-                      ? "btn-handoff-suggest"
-                      : "btn-ghost"
-                  }`}
-                  disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
-                  onClick={() => onOpenHandoff?.(selectedItem)}
-                  title={tr("标准交接开新（Handoff）：同引擎开新或切换至其他可用引擎接力，继承目录与草稿（报错自动本地兜底）", "Handoff to a fresh session or switch engine")}
-                >
-                  {handoffJobs?.[selectedItem.work_id]?.status === "running"
-                    ? <><Icon name="hourglass" size={13} /> {tr("交接中…", "Handoff…")}</>
-                    : getHandoffSuggestion(selectedItem)
-                    ? <><Icon name="repeat" size={13} /> {tr("建议交接", "Handoff Suggested")}</>
-                    : <><Icon name="repeat" size={13} /> {tr("交接开新", "Handoff")}</>}
+              {w?.status === "running" && (
+                <button type="button" className="btn btn-sm btn-danger" onClick={() => onCancel(selectedItem.work_id)}>
+                  <Icon name="stop" size={14} /> {tr("停止", "Stop")}
                 </button>
               )}
               {selectedItem.source_type === "manual" && (
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => onConvertManualToAgent(selectedItem)}>
-                  <Icon name="rocket" size={14} /> {tr("转为 Agent 会话", "Convert to Agent")}
+                  <Icon name="rocket" size={14} /> {tr("转为 AI 会话", "Convert to AI")}
                 </button>
               )}
-              {w?.status === "running" && (
-                <button type="button" className="btn btn-sm btn-danger" onClick={() => onCancel(selectedItem.work_id)}>
-                  <Icon name="stop" size={14} /> {tr("打断", "Stop")}
-                </button>
-              )}
-              {isHibernatedItem(selectedItem) ? (
+              {isHibernatedItem(selectedItem) && (
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
                   onClick={() => onWake(selectedItem.work_id)}
-                  title={tr("拉回活跃区继续推进", "Restore to active workspace")}
+                  title={tr("恢复到活跃列表", "Restore to active workspace")}
                 >
-                  <Icon name="bolt" size={13} /> {selectedItem.source_type === "manual" ? tr("恢复活跃", "Restore") : tr("唤醒", "Wake")}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost"
-                  onClick={() => onHibernate(selectedItem.work_id)}
-                  title={tr("先放一放：休眠释放进程并移出活跃区（随时发消息或点唤醒即可回来）", "Hibernate to release process (send a message anytime to wake)")}
-                >
-                  <Icon name="sleep" size={14} /> {tr("休眠", "Hibernate")}
+                  <Icon name="bolt" size={13} /> {selectedItem.source_type === "manual" ? tr("恢复", "Restore") : tr("唤醒", "Wake")}
                 </button>
               )}
-              <button type="button" className="btn btn-sm btn-ghost" onClick={() => onRemoveManaged(selectedItem.work_id)}>
-                {tr("移出", "Remove")}
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-danger"
-                onClick={() => {
-                  if (!confirmDel) {
-                    setConfirmDel(true);
-                    setTimeout(() => setConfirmDel(false), 3500);
-                    return;
-                  }
-                  onDeletePermanent(selectedItem);
-                }}
-              >
-                {confirmDel ? tr("确认删?", "Confirm?") : <><Icon name="trash" size={13} /> {tr("删", "Del")}</>}
-              </button>
+              {selectedItem.source_type !== "manual" && collabMap?.[selectedItem.work_id]?.mode === "collab" && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-handoff-suggest"
+                  onClick={() => onOpenCollab?.(selectedItem)}
+                  title={tr("当前正在多人协作，点击查看链接或修改设置", "Collab active — click to view link or settings")}
+                >
+                  <Icon name="users" size={13} /> {tr("协作中", "Collab")}
+                </button>
+              )}
+              {selectedItem.source_type !== "manual" &&
+                (handoffJobs?.[selectedItem.work_id]?.status === "running" ||
+                  selectedItem.state === "error" ||
+                  w?.status === "error" ||
+                  getHandoffSuggestion(selectedItem)) && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-handoff-suggest"
+                    disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
+                    onClick={() => onOpenHandoff?.(selectedItem)}
+                    title={tr("总结当前上下文并交接到新会话（支持换引擎）", "Summarize context and hand off to a fresh session")}
+                  >
+                    {handoffJobs?.[selectedItem.work_id]?.status === "running"
+                      ? <><Icon name="hourglass" size={13} /> {tr("交接中…", "Handoff…")}</>
+                      : <><Icon name="repeat" size={13} /> {tr("建议交接", "Handoff")}</>}
+                  </button>
+                )}
+
+              <div className="topbar-more-wrap" ref={drawerMenuRef}>
+                <button
+                  type="button"
+                  className={`btn btn-sm btn-icon ${drawerMenuOpen ? "active" : ""}`}
+                  onClick={() => {
+                    setDrawerMenuOpen((v) => !v);
+                    setConfirmDel(false);
+                  }}
+                  title={tr("更多操作", "More actions")}
+                  aria-label={tr("更多操作", "More actions")}
+                >
+                  ⋯
+                </button>
+                {drawerMenuOpen && (
+                  <div className="topbar-menu" style={{ minWidth: 184 }}>
+                    {selectedItem.cwd && (
+                      <button
+                        type="button"
+                        className="topbar-menu-item"
+                        onClick={() => {
+                          setDrawerMenuOpen(false);
+                          onNewInSameCwd?.(selectedItem);
+                        }}
+                      >
+                        <Icon name="plus" size={14} />
+                        <span>{tr("在此目录新建", "New in Same Folder")}</span>
+                      </button>
+                    )}
+                    {selectedItem.source_type !== "manual" && (
+                      <button
+                        type="button"
+                        className="topbar-menu-item"
+                        disabled={Boolean(forkingWorkId)}
+                        onClick={() => {
+                          setDrawerMenuOpen(false);
+                          onForkManaged?.(selectedItem);
+                        }}
+                      >
+                        <Icon name="branch" size={14} />
+                        <span>
+                          {forkingWorkId === selectedItem.work_id
+                            ? tr("分叉中…", "Forking…")
+                            : tr("分叉会话", "Fork Session")}
+                        </span>
+                      </button>
+                    )}
+                    {selectedItem.source_type !== "manual" && (
+                      <button
+                        type="button"
+                        className="topbar-menu-item"
+                        disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
+                        onClick={() => {
+                          setDrawerMenuOpen(false);
+                          onOpenHandoff?.(selectedItem);
+                        }}
+                      >
+                        <Icon name="repeat" size={14} />
+                        <span>
+                          {handoffJobs?.[selectedItem.work_id]?.status === "running"
+                            ? tr("交接中…", "Handoff…")
+                            : tr("交接新会话", "Hand Off to New")}
+                        </span>
+                      </button>
+                    )}
+                    {(selectedItem.source_type !== "manual" || selectedItem.cwd) && (
+                      <div className="topbar-menu-div" />
+                    )}
+                    {selectedItem.source_type !== "manual" && (
+                      <button
+                        type="button"
+                        className="topbar-menu-item"
+                        onClick={() => {
+                          setDrawerMenuOpen(false);
+                          onOpenCollab?.(selectedItem);
+                        }}
+                      >
+                        <Icon name="users" size={14} />
+                        <span>
+                          {collabMap?.[selectedItem.work_id]?.mode === "collab"
+                            ? tr("协作设置", "Collab Settings")
+                            : tr("多人协作", "Collaborate")}
+                        </span>
+                      </button>
+                    )}
+                    {selectedItem.cwd && (
+                      <button
+                        type="button"
+                        className="topbar-menu-item"
+                        onClick={() => {
+                          setDrawerMenuOpen(false);
+                          onPreviewMedia?.(selectedItem.cwd);
+                        }}
+                      >
+                        <Icon name="image" size={14} />
+                        <span>{tr("查看目录文件", "Browse Files")}</span>
+                      </button>
+                    )}
+                    <div className="topbar-menu-div" />
+                    {!isHibernatedItem(selectedItem) && (
+                      <button
+                        type="button"
+                        className="topbar-menu-item"
+                        onClick={() => {
+                          setDrawerMenuOpen(false);
+                          onHibernate(selectedItem.work_id);
+                        }}
+                      >
+                        <Icon name="sleep" size={14} />
+                        <span>{tr("休眠", "Hibernate")}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="topbar-menu-item"
+                      onClick={() => {
+                        setDrawerMenuOpen(false);
+                        onRemoveManaged(selectedItem.work_id);
+                      }}
+                    >
+                      <Icon name="close" size={14} />
+                      <span>{tr("移出列表", "Remove from List")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="topbar-menu-item danger"
+                      onClick={() => {
+                        if (!confirmDel) {
+                          setConfirmDel(true);
+                          setTimeout(() => setConfirmDel(false), 3500);
+                          return;
+                        }
+                        setDrawerMenuOpen(false);
+                        setConfirmDel(false);
+                        onDeletePermanent(selectedItem);
+                      }}
+                    >
+                      <Icon name="trash" size={14} />
+                      <span>{confirmDel ? tr("再点一次确认删除", "Click again to delete") : tr("彻底删除", "Delete Permanently")}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
               <button type="button" className="btn btn-sm btn-icon" onClick={onCloseWork}>
                 <Icon name="close" size={15} />
               </button>
