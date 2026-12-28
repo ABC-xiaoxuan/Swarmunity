@@ -142,3 +142,104 @@ def test_bridge_supervisor_auto_revives_dead_daemon_after_threshold():
     assert sup.check_daemon_once() is True
     assert len(revived) == 1
 
+
+def test_bridge_supervisor_reuses_external_bridge_and_takes_over_when_it_exits(capsys):
+    spawned: list[_FakeProc] = []
+    ext_pids: list[int] = [4242]
+    cfg = {
+        "enabled": True,
+        "relay_url": "https://r1.smucloud.com",
+        "node_id": "swfly",
+        "secret": "test-secret",
+    }
+
+    sup = run_mod._BridgeSupervisor(
+        "http://127.0.0.1:3721",
+        min_backoff_sec=0.1,
+        spawn_fn=lambda _cfg: (spawned.append(_FakeProc()) or spawned[-1]),
+        config_loader=lambda: cfg,
+        external_bridge_finder=lambda _nid, _excl: list(ext_pids),
+    )
+
+    assert sup.ensure_once(force=True) is True
+    assert sup.ensure_once(force=False) is True
+    assert sup.ensure_once(force=False) is True
+    assert len(spawned) == 0
+
+    out = capsys.readouterr().out
+    assert out.count("复用现有连接并持续监护") == 1
+    assert "公网中转桥接已退出" not in out
+
+    # External bridge disappears -> supervisor immediately takes over
+    ext_pids.clear()
+    assert sup.ensure_once(force=False) is True
+    assert len(spawned) == 1
+    out2 = capsys.readouterr().out
+    assert "自动接管拉起" in out2
+
+
+def test_bridge_supervisor_handles_already_running_exit_without_crash_loop(capsys):
+    assert run_mod._BRIDGE_EXIT_ALREADY_RUNNING == bridge.EXIT_ALREADY_RUNNING
+    spawned: list[_FakeProc] = []
+    ext_pids: list[int] = []
+    cfg = {
+        "enabled": True,
+        "relay_url": "https://r1.smucloud.com",
+        "node_id": "swfly",
+        "secret": "test-secret",
+    }
+
+    sup = run_mod._BridgeSupervisor(
+        "http://127.0.0.1:3721",
+        min_backoff_sec=0.05,
+        spawn_fn=lambda _cfg: (spawned.append(_FakeProc()) or spawned[-1]),
+        config_loader=lambda: cfg,
+        external_bridge_finder=lambda _nid, _excl: list(ext_pids),
+    )
+
+    assert sup.ensure_once(force=True) is True
+    assert len(spawned) == 1
+
+    # Simulate race: another bridge grabbed the mutex and child exited with EXIT_ALREADY_RUNNING
+    ext_pids.append(7777)
+    spawned[0].rc = bridge.EXIT_ALREADY_RUNNING
+    assert sup.ensure_once(force=False) is True
+    assert sup.ensure_once(force=False) is True
+    assert len(spawned) == 1
+
+    out = capsys.readouterr().out
+    assert "公网中转桥接已退出" not in out
+    assert "PID 7777" in out
+
+
+def test_ensure_daemon_running_never_force_kills_busy_or_recovered_live_daemon(monkeypatch):
+    """Regression: watchdog must NEVER kill a live listening 3722 daemon during transient latency spikes."""
+    killed: list[tuple[int, ...]] = []
+    spawned: list[object] = []
+
+    # Case 1: Watchdog call (allow_force_kill=False) when probe timed out once but port still has a live listener
+    monkeypatch.setattr(run_mod, "_probe_daemon_health", lambda _url: (None, None))
+    monkeypatch.setattr(run_mod, "_find_port_listener_pids", lambda _ports: {187824})
+    monkeypatch.setattr(run_mod, "_kill_port_listeners", lambda ports: killed.append(ports))
+    monkeypatch.setattr(run_mod.subprocess, "Popen", lambda *a, **kw: spawned.append(a))
+
+    info = run_mod._ensure_daemon_running("127.0.0.1", 3722, allow_force_kill=False)
+    assert info["pid"] == 187824
+    assert killed == []
+    assert spawned == []
+
+    # Case 2: Even with allow_force_kill=True, if daemon recovers with 200 OK during exit wait,
+    # MUST reuse it instead of calling _kill_port_listeners!
+    probe_seq = iter([
+        (None, None),  # initial probe timed out
+        (200, {"pid": 187824, "status": "ok", "shutting_down": False}),  # recovered before kill!
+    ])
+    monkeypatch.setattr(run_mod, "_probe_daemon_health", lambda _url: next(probe_seq))
+    monkeypatch.setattr(run_mod, "_wait_for_daemon_exit", lambda *a, **kw: False)
+
+    info2 = run_mod._ensure_daemon_running("127.0.0.1", 3722, allow_force_kill=True)
+    assert info2["pid"] == 187824
+    assert killed == []
+    assert spawned == []
+
+

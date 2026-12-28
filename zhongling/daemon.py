@@ -674,7 +674,8 @@ async def daemon_shutdown():
 
 @app.get("/api/snapshot")
 async def get_snapshot():
-    return daemon_runtime.build_snapshot().model_dump()
+    snap = await asyncio.to_thread(daemon_runtime.build_snapshot)
+    return snap.model_dump()
 
 
 @app.get("/api/events")
@@ -684,7 +685,7 @@ async def sse_events(request: Request):
 
     async def gen():
         try:
-            snap = daemon_runtime.build_snapshot()
+            snap = await asyncio.to_thread(daemon_runtime.build_snapshot)
             yield f"event: snapshot\ndata: {json.dumps(snap.model_dump(), ensure_ascii=False, separators=(',', ':'))}\n\n"
             while True:
                 if await request.is_disconnected():

@@ -26,9 +26,9 @@ from zhongling.config import (
 )
 
 
-def _probe_daemon_health(daemon_url: str) -> tuple[int | None, dict | None]:
+def _probe_daemon_health(daemon_url: str, timeout: float = 4.0) -> tuple[int | None, dict | None]:
     try:
-        with httpx.Client(trust_env=False, timeout=1.2) as c:
+        with httpx.Client(trust_env=False, timeout=timeout) as c:
             r = c.get(f"{daemon_url}/daemon/health")
             try:
                 data = r.json()
@@ -39,11 +39,18 @@ def _probe_daemon_health(daemon_url: str) -> tuple[int | None, dict | None]:
         return None, None
 
 
+def _is_healthy_daemon_payload(status: int | None, data: dict | None) -> bool:
+    return bool(
+        status == 200
+        and isinstance(data, dict)
+        and not data.get("shutting_down")
+        and str(data.get("status") or "").lower() != "shutting_down"
+    )
+
+
 def _check_daemon(daemon_url: str) -> dict | None:
     status, data = _probe_daemon_health(daemon_url)
-    if status == 200 and isinstance(data, dict):
-        if data.get("shutting_down") or str(data.get("status") or "").lower() == "shutting_down":
-            return None
+    if _is_healthy_daemon_payload(status, data):
         return data
     return None
 
@@ -72,19 +79,54 @@ def _wait_for_daemon_exit(host: str, port: int, old_pid: int | None = None, time
     return False
 
 
-def _ensure_daemon_running(host: str, port: int) -> dict:
+def _ensure_daemon_running(host: str, port: int, *, allow_force_kill: bool = True) -> dict:
     url = f"http://{host}:{port}"
     status, data = _probe_daemon_health(url)
-    if status == 200 and isinstance(data, dict) and not data.get("shutting_down") and str(data.get("status") or "").lower() != "shutting_down":
+    if _is_healthy_daemon_payload(status, data):
         print(f"  ✓ 复用底层 Swarm Daemon (PID {data.get('pid')}) -> {url}")
         return data
 
+    # Distinguish a genuinely shutting-down daemon (503 / shutting_down) from a live busy daemon!
+    is_shutting_down = bool(
+        isinstance(data, dict)
+        and (data.get("shutting_down") or str(data.get("status") or "").lower() == "shutting_down")
+    )
+    old_pid = int(data.get("pid") or 0) or None if isinstance(data, dict) else None
+    listeners = _find_port_listener_pids((port,))
+
+    # Watchdog self-heal (allow_force_kill=False) MUST NEVER kill a live listening daemon!
+    # A transient latency spike while 10+ workers run must NOT wipe out all active tasks.
+    if not allow_force_kill and listeners and not is_shutting_down:
+        status2, data2 = _probe_daemon_health(url)
+        if _is_healthy_daemon_payload(status2, data2):
+            return data2
+        print(
+            f"  ⚠️ [Supervisor] 端口 {port} 仍有存活进程 (PID {sorted(listeners)})，"
+            "疑似瞬时繁忙而非崩溃，跳过强杀以保护正在运行的任务。",
+            flush=True,
+        )
+        return {"pid": sorted(listeners)[0], "status": "busy_alive"}
+
     # If an old daemon is mid-shutdown (503 / shutting_down) or still releasing the port,
     # wait for it to fully exit before spawning a new daemon so we don't hit EADDRINUSE.
-    old_pid = int(data.get("pid") or 0) or None if isinstance(data, dict) else None
-    if status is not None or _find_port_listener_pids((port,)):
+    if status is not None or listeners:
         print(f"  ⏳ 检测到旧 Swarm Daemon 正在退出（端口 {port}），等待释放后拉起新进程...", flush=True)
         if not _wait_for_daemon_exit(host, port, old_pid=old_pid, timeout_sec=10.0):
+            # Final safety guard: re-probe BEFORE ever force-killing!
+            # If the daemon recovered and answers 200 OK (not shutting_down), reuse it instead of killing it!
+            re_status, re_data = _probe_daemon_health(url)
+            if _is_healthy_daemon_payload(re_status, re_data):
+                print(
+                    f"  ✓ 底层 Swarm Daemon 已恢复响应 (PID {re_data.get('pid')})，取消清理并直接复用。",
+                    flush=True,
+                )
+                return re_data
+            if not allow_force_kill:
+                print(
+                    f"  ⚠️ [Supervisor] 端口 {port} 仍被占用且禁止强杀，跳过重启以免误杀运行中任务。",
+                    flush=True,
+                )
+                return {"pid": old_pid or 0, "status": "busy_alive"}
             print(f"  ⚠️ 旧 Swarm Daemon 超时未退出，清理端口 {port} 残留监听...", flush=True)
             _kill_port_listeners((port,))
             _wait_for_daemon_exit(host, port, old_pid=old_pid, timeout_sec=3.0)
@@ -219,6 +261,41 @@ def _kill_port_listeners(ports: tuple[int, ...]) -> None:
             continue
 
 
+_BRIDGE_EXIT_ALREADY_RUNNING = 78
+
+
+def _find_external_bridge_pids(node_id: str = "", exclude_pids: set[int] | None = None) -> list[int]:
+    """Find live external `zhongling.bridge` processes (matching node_id if specified on cmdline)."""
+    skip = {os.getpid(), os.getppid()}
+    if exclude_pids:
+        skip.update(exclude_pids)
+    target_nid = str(node_id or "").strip()
+    found: list[int] = []
+    for proc in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            pid = int(proc.info["pid"])
+            if pid in skip:
+                continue
+            raw_cmd = proc.info.get("cmdline") or []
+            if not any("zhongling.bridge" in str(arg).lower() for arg in raw_cmd):
+                continue
+            if target_nid:
+                explicit_nid = ""
+                for idx, arg in enumerate(raw_cmd):
+                    if arg == "--node-id" and idx + 1 < len(raw_cmd):
+                        explicit_nid = str(raw_cmd[idx + 1]).strip()
+                        break
+                    if str(arg).startswith("--node-id="):
+                        explicit_nid = str(arg).split("=", 1)[1].strip()
+                        break
+                if explicit_nid and explicit_nid != target_nid:
+                    continue
+            found.append(pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
+            continue
+    return sorted(found)
+
+
 def _kill_existing_bridges() -> None:
     """Clean up any leftover `zhongling.bridge` processes (they don't listen on ports)."""
     my_pid = os.getpid()
@@ -271,11 +348,12 @@ class _BridgeSupervisor:
         daemon_port: int = 0,
         poll_interval_sec: float = 5.0,
         min_backoff_sec: float = 2.0,
-        daemon_miss_threshold: int = 4,
+        daemon_miss_threshold: int = 6,
         spawn_fn: Any = None,
         config_loader: Any = None,
         daemon_probe_fn: Any = None,
         daemon_revive_fn: Any = None,
+        external_bridge_finder: Any = None,
     ) -> None:
         self._local_ui_url = local_ui_url
         self._daemon_host = daemon_host
@@ -286,10 +364,21 @@ class _BridgeSupervisor:
         self._spawn_fn = spawn_fn or self._default_spawn
         self._config_loader = config_loader or self._default_load_cfg
         self._daemon_probe_fn = daemon_probe_fn or _probe_daemon_health
-        self._daemon_revive_fn = daemon_revive_fn or _ensure_daemon_running
+        self._daemon_revive_fn = daemon_revive_fn or (
+            lambda h, p: _ensure_daemon_running(h, p, allow_force_kill=False)
+        )
+        if external_bridge_finder is not None:
+            self._external_bridge_finder = external_bridge_finder
+        elif spawn_fn is not None:
+            # Avoid scanning real host bridge processes in unit tests that inject a custom spawn_fn
+            self._external_bridge_finder = lambda _nid="", _excl=None: []
+        else:
+            self._external_bridge_finder = _find_external_bridge_pids
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._proc: Any = None
+        self._external_pid: int | None = None
+        self._already_running_logged: bool = False
         self._started_at: float = 0.0
         self._backoff_sec: float = self._min_backoff
         self._next_retry_at: float = 0.0
@@ -358,6 +447,13 @@ class _BridgeSupervisor:
             and bcfg.get("secret")
         )
 
+    def _find_external_bridges(self, node_id: str = "", exclude_pids: set[int] | None = None) -> list[int]:
+        try:
+            res = self._external_bridge_finder(node_id, exclude_pids)
+            return [int(p) for p in (res or []) if p]
+        except Exception:
+            return []
+
     def ensure_once(self, *, force: bool = False) -> bool:
         now = time.monotonic()
         with self._lock:
@@ -366,12 +462,43 @@ class _BridgeSupervisor:
             if self._proc is not None:
                 rc = self._proc.poll()
                 if rc is None:
+                    self._already_running_logged = False
                     if (now - self._started_at) >= 30.0:
                         self._backoff_sec = self._min_backoff
                     return True
-                # Previous bridge process exited unexpectedly
+                # Previous bridge process exited
                 uptime = now - self._started_at
+                old_pid = getattr(self._proc, "pid", None)
                 self._proc = None
+
+                # Check whether the exit was simply the single-instance mutex yielding to an existing bridge
+                try:
+                    cur_cfg = self._config_loader()
+                except Exception:
+                    cur_cfg = {}
+                cur_nid = str((cur_cfg or {}).get("node_id") or "")
+                ext_pids = self._find_external_bridges(cur_nid, {int(old_pid)} if old_pid else None)
+                if rc == _BRIDGE_EXIT_ALREADY_RUNNING or (rc == 0 and ext_pids):
+                    self._backoff_sec = self._min_backoff
+                    if ext_pids:
+                        self._external_pid = ext_pids[0]
+                        self._next_retry_at = 0.0
+                        self._already_running_logged = False
+                        print(
+                            f"  🌐 检测到已有公网中转桥接在运行 (PID {ext_pids[0]}, node_id={cur_nid or 'default'})，复用现有连接并持续监护",
+                            flush=True,
+                        )
+                    else:
+                        self._next_retry_at = now + 30.0
+                        if not self._already_running_logged:
+                            self._already_running_logged = True
+                            print(
+                                f"  🌐 检测到公网中转桥接已在后台运行中 (node_id={cur_nid or 'default'})，静默待命（原进程退出后将自动接管）",
+                                flush=True,
+                            )
+                    return True
+
+                self._already_running_logged = False
                 if uptime >= 30.0:
                     self._backoff_sec = self._min_backoff
                 else:
@@ -385,9 +512,6 @@ class _BridgeSupervisor:
                     )
                     return False
 
-            if not force and now < self._next_retry_at:
-                return False
-
             try:
                 bcfg = self._config_loader()
             except Exception as exc:
@@ -396,6 +520,35 @@ class _BridgeSupervisor:
                 return False
 
             if not self._is_enabled(bcfg):
+                self._external_pid = None
+                self._already_running_logged = False
+                return False
+
+            ext_pids = self._find_external_bridges(str(bcfg.get("node_id") or ""), None)
+            if ext_pids:
+                if self._external_pid not in ext_pids:
+                    self._external_pid = ext_pids[0]
+                    self._backoff_sec = self._min_backoff
+                    self._next_retry_at = 0.0
+                    self._already_running_logged = False
+                    print(
+                        f"  🌐 检测到已有公网中转桥接在运行 (PID {ext_pids[0]}, node_id={bcfg['node_id']})，复用现有连接并持续监护",
+                        flush=True,
+                    )
+                return True
+
+            if self._external_pid is not None:
+                old_ext = self._external_pid
+                self._external_pid = None
+                self._backoff_sec = self._min_backoff
+                self._next_retry_at = 0.0
+                self._already_running_logged = False
+                print(
+                    f"  ⚠️ [Supervisor] 原外部公网中转桥接 (PID {old_ext}) 已退出，正在自动接管拉起…",
+                    flush=True,
+                )
+
+            if not force and now < self._next_retry_at:
                 return False
 
             try:
@@ -544,6 +697,7 @@ def main() -> None:
                     print(f"  ⚠️ 旧 Swarm Daemon 超过 10s 未退出，清理端口 {args.daemon_port} 后重启...", flush=True)
                     _kill_port_listeners((args.daemon_port,))
                     _wait_for_daemon_exit(args.daemon_host, args.daemon_port, timeout_sec=3.0)
+                _kill_existing_bridges()
                 should_reexec = not bool(os.environ.get("INVOCATION_ID"))
                 break
             break
