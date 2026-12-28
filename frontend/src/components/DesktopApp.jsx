@@ -883,6 +883,8 @@ export function DesktopApp({
   onCancelDrain,
   watchers,
   onCancelWatcher,
+  routinesState,
+  onOpenRoutines,
   brandConfig,
   assistantEngineCfg,
   onChangeAssistantEngine,
@@ -1373,6 +1375,22 @@ export function DesktopApp({
                 >
                   <span><Icon name="sparkle" size={14} /> {tr("生成巡检简报", "Run Status Briefing")}</span>
                 </button>
+                <button
+                  type="button"
+                  className="topbar-menu-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    onOpenRoutines?.();
+                  }}
+                >
+                  <span>
+                    <Icon name="clock" size={14} />{" "}
+                    {tr("盯盘与定时", "Watchers & Routines")}
+                    {((watchers?.length || 0) + (routinesState?.active_count || 0)) > 0
+                      ? ` (${(watchers?.length || 0) + (routinesState?.active_count || 0)})`
+                      : ""}
+                  </span>
+                </button>
                 <div className="topbar-menu-row">
                   <button
                     type="button"
@@ -1524,7 +1542,13 @@ export function DesktopApp({
           )}
 
           {/* Non-blocking Active Watchers Strip (only visible when watching) */}
-          <WatchersStrip watchers={watchers} onCancelWatcher={onCancelWatcher} />
+          <WatchersStrip
+            watchers={watchers}
+            routinesCount={routinesState?.active_count || 0}
+            routinesPausedAll={Boolean(routinesState?.paused_all)}
+            onCancelWatcher={onCancelWatcher}
+            onOpenRoutines={onOpenRoutines}
+          />
 
           {items.length === 0 && joinedCollabRooms.length === 0 && chatgroupRooms.length === 0 ? (
             <section className="empty-hero">
@@ -2374,7 +2398,14 @@ export function DesktopApp({
             </div>
           </div>
 
-          <WatchersStrip watchers={watchers} onCancelWatcher={onCancelWatcher} compact={true} />
+          <WatchersStrip
+            watchers={watchers}
+            routinesCount={routinesState?.active_count || 0}
+            routinesPausedAll={Boolean(routinesState?.paused_all)}
+            onCancelWatcher={onCancelWatcher}
+            onOpenRoutines={onOpenRoutines}
+            compact={true}
+          />
 
           <div
             className="chat-messages"

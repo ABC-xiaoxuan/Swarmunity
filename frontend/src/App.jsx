@@ -22,6 +22,7 @@ import {
 import { DesktopApp } from "./components/DesktopApp";
 import { MobileApp } from "./components/MobileApp";
 import { AssistantGuestModal, CollabModal, HandoffModal, ManualTaskModal, NewSessionModal, SettingsModal } from "./components/Modals";
+import { RoutinesModal } from "./components/RoutinesModal";
 import { ResultViewerModal } from "./components/ResultViewerModal";
 import { UsageModal } from "./components/UsageModal";
 import { CUSTOM_UI_SDK, CustomUiErrorBanner, CustomUiErrorBoundary, useCustomUi } from "./customUi";
@@ -301,6 +302,9 @@ export default function App() {
   const [usageLoading, setUsageLoading] = useState(false);
   const [drainState, setDrainState] = useState(null);
   const [watchers, setWatchers] = useState([]);
+  const [routinesState, setRoutinesState] = useState({ paused_all: false, active_count: 0, routines: [], history: [] });
+  const [routinesOpen, setRoutinesOpen] = useState(false);
+  const lastRoutineHistIdRef = useRef("");
   const [brandConfig, setBrandConfig] = useState(() => {
     const cached = loadCachedBrand();
     if (cached) setActiveBrandConfig(cached);
@@ -1040,6 +1044,8 @@ export default function App() {
           setCollabModalItem(null);
         } else if (assistantGuestOpen) {
           setAssistantGuestOpen(false);
+        } else if (routinesOpen) {
+          setRoutinesOpen(false);
         } else if (manualOpen) {
           setManualOpen(false);
         } else if (newModal.open) {
@@ -1178,6 +1184,33 @@ export default function App() {
     } catch (_) {}
   }, []);
 
+  const refreshRoutines = useCallback(async () => {
+    try {
+      const res = await api("/api/routines");
+      if (res && typeof res === "object" && Array.isArray(res.routines)) {
+        const latestHist = Array.isArray(res.history) && res.history.length > 0 ? res.history[0] : null;
+        if (
+          latestHist?.id &&
+          lastRoutineHistIdRef.current &&
+          latestHist.id !== lastRoutineHistIdRef.current &&
+          latestHist.status === "ok"
+        ) {
+          api("/api/chat").then((d) => applyChatState(d)).catch(() => {});
+          toast(`⏰ 定时提醒：${latestHist.title || "已触发"}`, "ok");
+        }
+        if (latestHist?.id) {
+          lastRoutineHistIdRef.current = latestHist.id;
+        }
+        setRoutinesState({
+          paused_all: Boolean(res.paused_all),
+          active_count: Number(res.active_count || 0),
+          routines: res.routines,
+          history: Array.isArray(res.history) ? res.history : [],
+        });
+      }
+    } catch (_) {}
+  }, [applyChatState, toast]);
+
   const refreshBrandAndEngine = useCallback(async () => {
     await Promise.allSettled([
       api("/api/brand").then((b) => {
@@ -1284,11 +1317,20 @@ export default function App() {
     [refreshWatchers, toast]
   );
 
-  // Sync active watchers right after initial snapshot paints and gently poll while any watcher is live
+  // Sync active watchers & scheduled routines right after initial snapshot paints and gently poll while active
   useEffect(() => {
     if (!bootReady) return;
     refreshWatchers();
-  }, [bootReady, refreshWatchers]);
+    refreshRoutines();
+  }, [bootReady, refreshWatchers, refreshRoutines]);
+
+  useEffect(() => {
+    if (!routinesState.active_count || routinesState.paused_all) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) refreshRoutines();
+    }, 20000);
+    return () => clearInterval(timer);
+  }, [routinesState.active_count, routinesState.paused_all, refreshRoutines]);
 
   useEffect(() => {
     if (watchers.length === 0) return;
@@ -2654,6 +2696,8 @@ export default function App() {
     onCancelDrain: handleCancelDrain,
     watchers,
     onCancelWatcher: handleCancelWatcher,
+    routinesState,
+    onOpenRoutines: () => setRoutinesOpen(true),
     brandConfig,
     assistantEngineCfg,
     onChangeAssistantEngine: handleChangeAssistantEngine,
@@ -2901,6 +2945,16 @@ export default function App() {
         activeJob={handoffModalState?.item ? handoffJobs[handoffModalState.item.work_id] : null}
         onClose={() => setHandoffModalState(null)}
         onStart={handleStartHandoff}
+      />
+
+      <RoutinesModal
+        open={routinesOpen}
+        routinesState={routinesState}
+        watchers={watchers}
+        onClose={() => setRoutinesOpen(false)}
+        onRefreshRoutines={refreshRoutines}
+        onCancelWatcher={handleCancelWatcher}
+        toast={toast}
       />
 
       <AssistantGuestModal

@@ -93,6 +93,7 @@ except ImportError:  # Standalone node deployment kits omit OTA updater cleanly
 from .usage_monitor import UsageMonitor
 from .voice import VoiceManager, pick_fast_voice_model
 from .watchers import WatcherManager
+from .routines import RoutineManager
 
 UI_RELOAD_EXIT_CODE = 75
 
@@ -195,6 +196,35 @@ class WatcherCreateReq(BaseModel):
     target_work_id: str = ""
     prompt: str = ""
     note: str = ""
+
+
+class RoutineCreateReq(BaseModel):
+    kind: str = "once"  # once | recurring
+    title: str = ""
+    text: str = Field(min_length=1, max_length=4000)
+    action_mode: str = "notify"  # notify | assistant_prompt
+    run_at: str = ""
+    delay: str = ""
+    schedule_type: str = ""  # daily | weekdays | interval
+    time_of_day: str = ""
+    interval_minutes: int = 0
+    enabled: bool = True
+
+
+class RoutinePatchReq(BaseModel):
+    title: str | None = None
+    text: str | None = None
+    action_mode: str | None = None
+    run_at: str | None = None
+    delay: str | None = None
+    schedule_type: str | None = None
+    time_of_day: str | None = None
+    interval_minutes: int | None = None
+    enabled: bool | None = None
+
+
+class RoutinePauseAllReq(BaseModel):
+    paused: bool = True
 
 
 class ChatConfigPatchReq(BaseModel):
@@ -690,6 +720,7 @@ drain_mgr: DaemonDrainManager | None = None
 assistant_mgr: AssistantSessionManager | None = None
 voice_mgr: VoiceManager | None = None
 watcher_mgr: WatcherManager | None = None
+routine_mgr: RoutineManager | None = None
 brand_mgr: BrandManager | None = None
 a2a_mgr: A2AManager | None = None
 handoff_mgr: HandoffManager | None = None
@@ -781,7 +812,7 @@ def _get_local_ui_url() -> str:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global http_client, style_mgr, memory_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, brand_mgr, a2a_mgr, handoff_mgr, plugin_mgr, collab_mgr, node_updater
+    global http_client, style_mgr, memory_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, routine_mgr, brand_mgr, a2a_mgr, handoff_mgr, plugin_mgr, collab_mgr, node_updater
     http_client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0), trust_env=False)
     handoff_mgr = HandoffManager(_get_daemon_url)
     plugin_mgr = PluginManager(daemon_url_getter=_get_daemon_url, ui_url_getter=_get_local_ui_url)
@@ -811,6 +842,15 @@ async def lifespan(_app: FastAPI):
     watcher_mgr = WatcherManager(
         daemon_url_fn=_get_daemon_url,
         notify_cb=lambda txt: assistant_mgr.append_system_notice(txt) if assistant_mgr else None,
+    )
+    routine_mgr = RoutineManager(
+        notify_cb=lambda txt: assistant_mgr.append_system_notice(txt) if assistant_mgr else None,
+        prompt_cb=lambda wrapped, disp: assistant_mgr.send_message(
+            message=wrapped,
+            display_content=disp,
+        )
+        if assistant_mgr
+        else None,
     )
     a2a_mgr = A2AManager(
         daemon_url_fn=_get_daemon_url,
@@ -851,6 +891,9 @@ async def lifespan(_app: FastAPI):
         if watcher_mgr:
             watcher_mgr.shutdown()
             watcher_mgr = None
+        if routine_mgr:
+            routine_mgr.shutdown()
+            routine_mgr = None
         if a2a_mgr:
             a2a_mgr.shutdown()
             a2a_mgr = None
@@ -1052,6 +1095,15 @@ async def api_export_plugin(plugin_id: str):
             "Cache-Control": "no-store",
         },
     )
+
+
+@app.get("/api/plugins/{plugin_id}/assistant-guide")
+async def api_plugin_assistant_guide(plugin_id: str):
+    mgr = _get_plugin_mgr()
+    guide = mgr.get_assistant_guide(plugin_id)
+    if guide is None:
+        raise HTTPException(status_code=404, detail=f"未找到已启用且包含助理调用指南的插件：{plugin_id}")
+    return {"ok": True, **guide}
 
 
 @app.get("/api/plugins/files/{plugin_id}/{file_path:path}")
@@ -2483,6 +2535,79 @@ async def api_delete_watcher(watcher_id: str):
     if not ok:
         raise HTTPException(status_code=404, detail="未找到活跃盯盘任务")
     return {"ok": True, "cancelled": True}
+
+
+# --- Native Scheduled Reminders & Lightweight Recurring Routines (3721) ---
+
+
+@app.get("/api/routines")
+async def api_list_routines(include_done: bool = True):
+    assert routine_mgr is not None
+    return {"ok": True, **routine_mgr.get_state(include_done=include_done)}
+
+
+@app.post("/api/routines")
+async def api_create_routine(body: RoutineCreateReq):
+    assert routine_mgr is not None
+    try:
+        item = await asyncio.to_thread(
+            routine_mgr.add_routine,
+            kind=body.kind,
+            text=body.text,
+            title=body.title,
+            action_mode=body.action_mode,
+            run_at=body.run_at,
+            delay=body.delay,
+            schedule_type=body.schedule_type,
+            time_of_day=body.time_of_day,
+            interval_minutes=body.interval_minutes,
+            enabled=body.enabled,
+        )
+        return {"ok": True, "routine": item, **routine_mgr.get_state()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.patch("/api/routines/{routine_id}")
+async def api_patch_routine(routine_id: str, body: RoutinePatchReq):
+    assert routine_mgr is not None
+    try:
+        item = await asyncio.to_thread(
+            routine_mgr.update_routine,
+            routine_id,
+            body.model_dump(exclude_none=True),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if item is None:
+        raise HTTPException(status_code=404, detail="未找到该定时提醒/例程")
+    return {"ok": True, "routine": item, **routine_mgr.get_state()}
+
+
+@app.delete("/api/routines/{routine_id}")
+async def api_delete_routine(routine_id: str):
+    assert routine_mgr is not None
+    ok = await asyncio.to_thread(routine_mgr.delete_routine, routine_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="未找到该定时提醒/例程")
+    return {"ok": True, "deleted": True, **routine_mgr.get_state()}
+
+
+@app.post("/api/routines/pause-all")
+async def api_pause_all_routines(body: RoutinePauseAllReq):
+    assert routine_mgr is not None
+    st = await asyncio.to_thread(routine_mgr.set_paused_all, body.paused)
+    return {"ok": True, **st}
+
+
+@app.post("/api/routines/{routine_id}/run-now")
+async def api_run_routine_now(routine_id: str):
+    assert routine_mgr is not None
+    try:
+        res = await asyncio.to_thread(routine_mgr.run_now, routine_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return res
 
 
 @app.post("/api/chat/cancel")

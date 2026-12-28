@@ -38,22 +38,27 @@ def _req(method: str, path: str, body: dict[str, Any] | None = None, timeout: fl
         return r.json()
 
 
-def _resolve_work_id(raw_id: str, items: list[dict[str, Any]]) -> str:
+def _resolve_work_entry(raw_id: str, items: list[dict[str, Any]]) -> tuple[str, str]:
+    """Resolve exact ID, unique prefix, or unique title substring against managed items -> (work_id, engine)."""
     rid = raw_id.strip()
     if not rid:
-        return ""
+        return "", ""
     for it in items:
         if it.get("work_id") == rid:
-            return rid
-    matches = [str(it.get("work_id")) for it in items if str(it.get("work_id") or "").startswith(rid)]
+            return rid, str(it.get("source_type") or "")
+    matches = [it for it in items if str(it.get("work_id") or "").startswith(rid)]
     if len(matches) == 1:
-        return matches[0]
-    # Also allow unique case-insensitive title substring match
+        return str(matches[0].get("work_id") or rid), str(matches[0].get("source_type") or "")
     low = rid.lower()
-    t_matches = [str(it.get("work_id")) for it in items if low in str(it.get("title") or "").lower()]
+    t_matches = [it for it in items if low in str(it.get("title") or "").lower()]
     if len(t_matches) == 1:
-        return t_matches[0]
-    return rid
+        return str(t_matches[0].get("work_id") or rid), str(t_matches[0].get("source_type") or "")
+    return rid, ""
+
+
+def _resolve_work_id(raw_id: str, items: list[dict[str, Any]]) -> str:
+    wid, _ = _resolve_work_entry(raw_id, items)
+    return wid
 
 
 def _cmd_status(_args: argparse.Namespace) -> None:
@@ -121,8 +126,22 @@ def _cmd_unmanaged(args: argparse.Namespace) -> None:
 
 
 def _cmd_preview(args: argparse.Namespace) -> None:
-    qs = f"?limit={int(args.limit)}" + (f"&engine={args.engine}" if args.engine else "")
-    pv = _req("GET", f"/api/sessions/{args.session_id}{qs}" if "/preview" in args.session_id else f"/api/sessions/{args.session_id}/preview{qs}")
+    raw_sid = str(args.session_id or "").strip()
+    resolved_sid = raw_sid
+    resolved_engine = str(args.engine or "").strip().lower()
+    if raw_sid and "/preview" not in raw_sid:
+        try:
+            snap = _req("GET", "/api/snapshot")
+            wid, eng = _resolve_work_entry(raw_sid, snap.get("items") or [])
+            if wid:
+                resolved_sid = wid
+            if not resolved_engine and eng in ("agy", "codex", "opencode", "kiro"):
+                resolved_engine = eng
+        except Exception:
+            pass
+    qs = f"?limit={int(args.limit)}" + (f"&engine={resolved_engine}" if resolved_engine else "")
+    path = f"/api/sessions/{resolved_sid}{qs}" if "/preview" in resolved_sid else f"/api/sessions/{resolved_sid}/preview{qs}"
+    pv = _req("GET", path)
     msgs = []
     for m in (pv.get("messages") or [])[-16:]:
         msgs.append(
@@ -506,6 +525,65 @@ def _cmd_watchers(args: argparse.Namespace) -> None:
         print(json.dumps(res, ensure_ascii=False))
 
 
+def _cmd_routines(args: argparse.Namespace) -> None:
+    if args.cmd == "reminders":
+        inc = "true" if getattr(args, "all", False) else "false"
+        res = _req("GET", f"/api/routines?include_done={inc}")
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    if args.cmd == "remind":
+        mode = "assistant_prompt" if args.mode == "prompt" else "notify"
+        payload = {
+            "kind": "once",
+            "title": args.title or "",
+            "text": args.text,
+            "action_mode": mode,
+            "run_at": args.at or "",
+            "delay": args.delay or "",
+        }
+        res = _req("POST", "/api/routines", payload)
+        print(json.dumps({"ok": True, "routine": res.get("routine")}, ensure_ascii=False, indent=2))
+        return
+    if args.cmd == "unremind":
+        res = _req("DELETE", f"/api/routines/{urllib.parse.quote(args.routine_id, safe='')}")
+        print(json.dumps({"ok": True, "deleted": res.get("deleted", True), "id": args.routine_id}, ensure_ascii=False))
+        return
+    if args.cmd == "routine-add":
+        mode = "assistant_prompt" if args.mode == "prompt" else "notify"
+        payload = {
+            "kind": "recurring",
+            "title": args.title or "",
+            "text": args.text,
+            "action_mode": mode,
+            "schedule_type": args.schedule,
+            "time_of_day": args.time or "",
+            "interval_minutes": int(args.interval or 0),
+        }
+        res = _req("POST", "/api/routines", payload)
+        print(json.dumps({"ok": True, "routine": res.get("routine")}, ensure_ascii=False, indent=2))
+        return
+    if args.cmd == "routine-toggle":
+        rid = args.routine_id.strip()
+        if args.on:
+            target_enabled = True
+        elif args.off:
+            target_enabled = False
+        else:
+            st = _req("GET", "/api/routines?include_done=true")
+            cur = next((r for r in (st.get("routines") or []) if r.get("id") == rid), None)
+            if cur is None:
+                raise RuntimeError(f"未找到例程：{rid}")
+            target_enabled = not bool(cur.get("enabled"))
+        res = _req("PATCH", f"/api/routines/{urllib.parse.quote(rid, safe='')}", {"enabled": target_enabled})
+        print(json.dumps({"ok": True, "routine": res.get("routine")}, ensure_ascii=False, indent=2))
+        return
+    if args.cmd == "routine-pause-all":
+        paused = args.state == "on"
+        res = _req("POST", "/api/routines/pause-all", {"paused": paused})
+        print(json.dumps({"ok": True, "paused_all": res.get("paused_all")}, ensure_ascii=False))
+        return
+
+
 def _cmd_brand(args: argparse.Namespace) -> None:
     if args.cmd == "brand":
         print(json.dumps(_req("GET", "/api/brand"), ensure_ascii=False, indent=2))
@@ -739,6 +817,12 @@ def _cmd_plugins(args: argparse.Namespace) -> None:
             for p in (data.get("plugins") or [])
         ]
         print(json.dumps({"ok": True, "plugins": items}, ensure_ascii=False, indent=2))
+        return
+
+    if args.cmd == "plugin-help":
+        pid = str(args.plugin_id or "").strip().lower()
+        res = _req("GET", f"/api/plugins/{urllib.parse.quote(pid, safe='')}/assistant-guide", timeout=15.0)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
         return
 
     pid = str(args.plugin_id or "").strip().lower()
@@ -1542,6 +1626,45 @@ def main() -> None:
     ad.set_defaults(func=_cmd_a2a)
 
     sub.add_parser("plugins", help="List installed Swarmunity plugins and assistant capabilities").set_defaults(func=_cmd_plugins)
+
+    ph = sub.add_parser("plugin-help", help="Get full assistant usage guide for an enabled plugin")
+    ph.add_argument("plugin_id", help="Target plugin ID")
+    ph.set_defaults(func=_cmd_plugins)
+
+    rm = sub.add_parser("remind", help="Create a one-shot scheduled reminder")
+    rm.add_argument("--at", default="", help="Absolute local time, e.g. '2026-12-29 11:00' or '11:00'")
+    rm.add_argument("--in", dest="delay", default="", help="Relative delay, e.g. '45m', '2h', '1h30m'")
+    rm.add_argument("--text", required=True, help="Reminder text or prompt")
+    rm.add_argument("--title", default="", help="Optional short title")
+    rm.add_argument("--mode", default="notify", choices=["notify", "prompt"], help="notify (0-token, default) or prompt")
+    rm.set_defaults(func=_cmd_routines)
+
+    rms = sub.add_parser("reminders", help="List active reminders and recurring routines")
+    rms.add_argument("--all", action="store_true", help="Include completed/expired items")
+    rms.set_defaults(func=_cmd_routines)
+
+    urm = sub.add_parser("unremind", help="Delete a reminder or recurring routine by ID")
+    urm.add_argument("routine_id")
+    urm.set_defaults(func=_cmd_routines)
+
+    ra = sub.add_parser("routine-add", help="Create a lightweight recurring routine (daily/weekdays/interval)")
+    ra.add_argument("--schedule", required=True, choices=["daily", "weekdays", "interval"])
+    ra.add_argument("--time", default="", help="Local wall-clock HH:MM for daily/weekdays")
+    ra.add_argument("--interval", type=int, default=0, help="Interval in minutes (>= 15) for interval schedule")
+    ra.add_argument("--text", required=True, help="Reminder text or prompt")
+    ra.add_argument("--title", default="", help="Optional short title")
+    ra.add_argument("--mode", default="notify", choices=["notify", "prompt"], help="notify (0-token, default) or prompt")
+    ra.set_defaults(func=_cmd_routines)
+
+    rt = sub.add_parser("routine-toggle", help="Enable/disable a reminder or recurring routine")
+    rt.add_argument("routine_id")
+    rt.add_argument("--on", action="store_true")
+    rt.add_argument("--off", action="store_true")
+    rt.set_defaults(func=_cmd_routines)
+
+    rp = sub.add_parser("routine-pause-all", help="Globally pause or resume all scheduled routines")
+    rp.add_argument("state", choices=["on", "off"])
+    rp.set_defaults(func=_cmd_routines)
 
     pc = sub.add_parser("plugin-call", help="Call an enabled plugin's backend API")
     pc.add_argument("plugin_id", help="Target plugin ID")

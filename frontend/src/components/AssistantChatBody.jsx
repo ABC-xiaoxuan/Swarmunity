@@ -259,15 +259,26 @@ export const AssistantMessageBubble = React.memo(function AssistantMessageBubble
   );
 }, areAssistantMsgEqual);
 
-export const WatchersStrip = React.memo(function WatchersStrip({ watchers = [], onCancelWatcher, compact = false }) {
+export const WatchersStrip = React.memo(function WatchersStrip({
+  watchers = [],
+  routinesCount = 0,
+  routinesPausedAll = false,
+  onCancelWatcher,
+  onOpenRoutines,
+  compact = false,
+}) {
   const { tr } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const list = Array.isArray(watchers) ? watchers : [];
-  if (list.length === 0) return null;
+  if (list.length === 0 && !routinesCount) return null;
 
   const first = list[0];
   const summary =
-    list.length === 1
+    list.length === 0
+      ? routinesPausedAll
+        ? tr(`${routinesCount} 条定时（已暂停）`, `${routinesCount} routines (paused)`)
+        : tr(`${routinesCount} 条待触发定时`, `${routinesCount} scheduled`)
+      : list.length === 1
       ? `${first.source_title || first.source_work_id?.slice(0, 8)}${
           first.target_title ? ` → ${first.target_title}` : tr("（完成后提醒）", " (remind when done)")
         }`
@@ -276,11 +287,36 @@ export const WatchersStrip = React.memo(function WatchersStrip({ watchers = [], 
   return (
     <div className={`watchers-strip ${compact ? "compact" : ""}`}>
       <div className="watchers-strip-head">
-        <button type="button" className="watchers-strip-toggle" onClick={() => setExpanded((v) => !v)}>
-          <span className="watchers-badge"><Icon name="eye" size={13} /> {tr(`盯盘中 (${list.length})`, `Watching (${list.length})`)}</span>
+        <button
+          type="button"
+          className="watchers-strip-toggle"
+          onClick={() => {
+            if (list.length === 0 && onOpenRoutines) {
+              onOpenRoutines();
+            } else {
+              setExpanded((v) => !v);
+            }
+          }}
+        >
+          <span className="watchers-badge">
+            <Icon name={list.length > 0 ? "eye" : "clock"} size={13} />{" "}
+            {list.length > 0
+              ? tr(`盯盘中 (${list.length})`, `Watching (${list.length})`)
+              : tr(`定时 (${routinesCount})`, `Routines (${routinesCount})`)}
+          </span>
           <span className="watchers-summary">{summary}</span>
-          <span className="watchers-chev">{expanded ? "▴" : "▾"}</span>
+          {list.length > 0 && <span className="watchers-chev">{expanded ? "▴" : "▾"}</span>}
         </button>
+        {onOpenRoutines && (
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost"
+            onClick={() => onOpenRoutines()}
+            title={tr("管理后台盯盘与定时提醒", "Manage watchers & scheduled routines")}
+          >
+            {tr("管理", "Manage")}
+          </button>
+        )}
         {!expanded && list.length === 1 && onCancelWatcher && (
           <button
             type="button"

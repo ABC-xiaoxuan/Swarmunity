@@ -230,9 +230,25 @@ class PluginManagerTests(unittest.TestCase):
             )
             mgr.import_zip(zbytes)
             block, fp = mgr.build_assistant_plugins_prompt()
+            # Progressive disclosure: bootstrap catalog only lists id + summary + plugin-help instruction
             self.assertIn("smart-tool", block)
-            self.assertIn("plugin-call smart-tool POST /run", block)
+            self.assertIn("执行某个快捷动作", block)
+            self.assertIn("plugin-help <plugin_id>", block)
+            self.assertNotIn("plugin-call smart-tool POST /run", block)
             self.assertTrue(len(fp) == 16)
+
+            # Full guide is fetched on demand via get_assistant_guide() / REST endpoint
+            guide = mgr.get_assistant_guide("smart-tool")
+            self.assertIsNotNone(guide)
+            assert guide is not None
+            self.assertIn("plugin-call smart-tool POST /run", guide["assistant_prompt"])
+
+            with mock.patch.object(ui_server, "plugin_mgr", mgr):
+                client = TestClient(ui_server.app, raise_server_exceptions=False)
+                r_guide = client.get("/api/plugins/smart-tool/assistant-guide")
+                self.assertEqual(r_guide.status_code, 200)
+                self.assertIn("plugin-call smart-tool POST /run", r_guide.json()["assistant_prompt"])
+                self.assertEqual(client.get("/api/plugins/missing-plugin/assistant-guide").status_code, 404)
 
             amgr = AssistantSessionManager(
                 daemon_url_fn=lambda: "http://127.0.0.1:3722",

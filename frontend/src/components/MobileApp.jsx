@@ -603,6 +603,8 @@ export function MobileApp({
   onCancelDrain,
   watchers,
   onCancelWatcher,
+  routinesState,
+  onOpenRoutines,
   brandConfig,
   agenticModel = "",
   onChangeAgenticModel,
@@ -1454,7 +1456,14 @@ export function MobileApp({
           </div>
         </header>
 
-        <WatchersStrip watchers={watchers} onCancelWatcher={onCancelWatcher} compact={true} />
+        <WatchersStrip
+          watchers={watchers}
+          routinesCount={routinesState?.active_count || 0}
+          routinesPausedAll={Boolean(routinesState?.paused_all)}
+          onCancelWatcher={onCancelWatcher}
+          onOpenRoutines={onOpenRoutines}
+          compact={true}
+        />
 
         <div
           ref={chatScrollRef}
@@ -1589,6 +1598,20 @@ export function MobileApp({
                       }}
                     >
                       <Icon name="brain" size={14} /> {tr("记忆与镜像", "Memory & Mirror")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => {
+                        setShowAsstSheet(false);
+                        onOpenRoutines?.();
+                      }}
+                    >
+                      <Icon name="clock" size={14} />{" "}
+                      {tr("盯盘与定时", "Watchers & Routines")}
+                      {((watchers?.length || 0) + (routinesState?.active_count || 0)) > 0
+                        ? ` (${(watchers?.length || 0) + (routinesState?.active_count || 0)})`
+                        : ""}
                     </button>
                     <button
                       type="button"

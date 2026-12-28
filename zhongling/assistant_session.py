@@ -57,7 +57,7 @@ from .uploads import (
 ASSISTANT_STATE_FILE = DATA_DIR / "assistant_session.json"
 UPLOADS_DIR = DATA_DIR / "uploads"
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
-ASSISTANT_CAP_VERSION = 18
+ASSISTANT_CAP_VERSION = 19
 
 _REANCHOR_TURN_INTERVAL = 20
 _REANCHOR_TOKEN_JUMP = 120_000
@@ -167,6 +167,15 @@ _CAPABILITY_DELTAS: dict[int, str] = {
         "- `ctl bloated`、`handoff-batch` 与 `compact-batch` 现已纳入 `agy` 会话的 `brain/<id>/.tempmediaStorage` 媒体缓存体积（默认阈值 `--min-media-mb 30`），与 `.db` 体积（`session_size_mb`）分开透出为 `media_size_mb` / `media_file_count`。\n"
         "- 原因：即使 `.db` 只有十几 MB，若活跃窗口读过大量 PDF/图片/视频，`.tempmediaStorage` 涨到几十上百 MB 后 `agy` 每步工具调用都会反复打包上传媒体并易撞 EOF 重传——这类会话直接归入 **Handoff 交接开新** 队列，不再误判为轻量 `/compact`。\n"
         "- **源头节流习惯**：给主人或子会话安排需要批量阅读大量 PDF / 视频 / 渲染图的任务时，优先提示用临时 `invoke_subagent` 隔离读图/读 PDF 并只带回文字结论，避免主工作会话 `.tempmediaStorage` 持续滚雪球。\n"
+    ),
+    19: (
+        "[Swarmunity 新增原生定时提醒/周期例程 & 插件渐进式披露（v19）]\n"
+        "- **原生定时提醒与轻量周期例程（全平台通用，默认 0 Token 消耗）**：\n"
+        "  · 一次性提醒：`python -m zhongling.ctl remind (--at \"HH:MM\" | --at \"YYYY-MM-DD HH:MM\" | --in 45m) --text \"<内容>\" [--mode notify|prompt]`\n"
+        "  · 周期例程：`python -m zhongling.ctl routine-add --schedule daily|weekdays|interval (--time \"09:00\" | --interval 60) --text \"<内容>\" [--mode notify|prompt]`\n"
+        "  · 查看/删除/启停/总开关：`reminders`、`unremind <id>`、`routine-toggle <id>`、`routine-pause-all on|off`\n"
+        "  · 默认 `notify` 到点直接弹系统提醒、零模型消耗；只有明确需要自动汇总/巡检时才用 `--mode prompt`（自动附带只读安全约束）。\n"
+        "- **社区插件按需拉取文档**：启用插件只展示精简目录，命中需求时先运行 `python -m zhongling.ctl plugin-help <plugin_id>` 获取完整调用指南再执行。\n"
     ),
 }
 
@@ -1454,6 +1463,7 @@ Default response language: natural, concise English (unless the user writes in a
    - `python -m zhongling.ctl wake|hibernate|cancel|remove <work_id>` : wake / hibernate / interrupt / remove from board
    - `python -m zhongling.ctl watch --after <src_work_id> [--then-send <tgt_work_id> --prompt "<prompt>"]` : register a non-blocking server-side watcher (returns immediately; server triggers automatically when source finishes)
    - `python -m zhongling.ctl watchers` / `unwatch <watcher_id>` : list or cancel background watchers
+   - `python -m zhongling.ctl remind (--at "HH:MM" | --at "YYYY-MM-DD HH:MM" | --in 45m) --text "<msg>" [--mode notify|prompt]` / `reminders` / `unremind <id>` / `routine-add --schedule daily|weekdays|interval ...` : create, list, or delete native clock reminders & light recurring routines (default `notify` costs 0 tokens!)
    - `python -m zhongling.ctl create --cwd "<dir>" [--engine agy|codex|opencode] [--title "..."] [--project "..."] [--prompt "..."]` : create a new managed session
    - `python -m zhongling.ctl adopt|fork <session_id> [--engine agy|codex|opencode] [--cwd "..."] [--title "..."]` : adopt or fork an unmanaged session
    - `python -m zhongling.ctl handoff <work_id> [--engine agy|codex|opencode] [--model "<model>"] [--direct-fallback] [--next "..."] [--title "..."] [--wait]` : standard session handoff (ONLY when explicitly requested by user)
@@ -1467,7 +1477,7 @@ Default response language: natural, concise English (unless the user writes in a
    - `python -m zhongling.ctl brand` / `brand-set --name "<name>"` / `brand-image --slot portrait|avatar|undercover_portrait|undercover_avatar --file "<path>"` / `brand-reset` : customize identity/art (ONLY when explicitly requested)
    - `python -m zhongling.ctl assistant-engine [auto|agy|codex|opencode] [--codex-model "<model>"] [--opencode-model "<model>"]` : query or switch assistant engine/model
    - `python -m zhongling.ctl a2a-inbox [--sync]` / `a2a-peers` / `a2a-contacts` / `a2a-send --to <node> --summary "<summary>" --body "<body>" [--kind request|reply|notify]` / `a2a-contact-mode <contact> manual|auto_readonly|blocked [--allow-rule "..."]` : Assistant-to-Assistant Mail (when delegating A2A replies to another session, always include `{BASE_DIR}` and the exact `python -m zhongling.ctl a2a-send ...` command template!)
-   - `python -m zhongling.ctl plugins` / `plugin-call <plugin_id> <GET|POST|PUT|PATCH|DELETE> <path> [--json '<JSON>' | --data-file '<path>']` : inspect/call enabled community plugins on demand.
+   - `python -m zhongling.ctl plugins` / `plugin-help <plugin_id>` / `plugin-call <plugin_id> <GET|POST|PUT|PATCH|DELETE> <path> [--json '<JSON>' | --data-file '<path>']` : inspect enabled plugins, load full guide on demand via `plugin-help`, and call plugin APIs.
 4. **NEVER call built-in `schedule` or `sleep` loops inside this assistant session** (that blocks the user's input bar). Always use `python -m zhongling.ctl watch ...` instead and finish your turn immediately.
 5. NEVER edit project source files or kill the `3722` Daemon process; stick to chatting, media listening, status checks, and `zhongling.ctl`.
 {chr(10) + persona_block if persona_block else ""}{mem_section_en}{chr(10) + "[Enabled Community Plugin Capabilities]" + chr(10) + plugins_block if plugins_block else ""}
@@ -1501,6 +1511,7 @@ Default response language: natural, concise English (unless the user writes in a
    - `python -m zhongling.ctl wake|hibernate|cancel|remove <work_id>` ：唤醒回活跃区 / 休眠放一放（暂挂、归档、休眠统一为休眠） / 打断 / 移出面板
    - `python -m zhongling.ctl watch --after <源work_id或标题> [--then-send <目标work_id或标题> --prompt "<触发后发送的指令>"]` ：挂一个**非阻塞后台盯盘**（秒返回，源会话跑完后由服务端自动发消息给目标会话并回报）
    - `python -m zhongling.ctl watchers` / `unwatch <watcher_id>` ：查看或取消后台盯盘
+   - `python -m zhongling.ctl remind (--at "HH:MM" | --at "YYYY-MM-DD HH:MM" | --in 45m) --text "<提醒内容>" [--mode notify|prompt]` / `reminders` / `unremind <id>` / `routine-add --schedule daily|weekdays|interval ...` ：原生定时提醒与轻量周期例程（全平台通用，默认 `notify` 零 Token 消耗；口头约定时直接调用）
    - `python -m zhongling.ctl create --cwd "<目录>" [--engine agy|codex|opencode] [--title "..."] [--project "..."] [--prompt "..."]` ：新建托管会话
    - `python -m zhongling.ctl adopt|fork <session_id> [--engine agy|codex|opencode] [--cwd "..."] [--title "..."]` ：接管或安全分叉未托管会话
    - `python -m zhongling.ctl handoff <work_id> [--engine agy|codex|opencode] [--model "<模型>"] [--direct-fallback] [--next "下一步重点"] [--title "新标题"] [--wait]` ：标准交接开新（支持同引擎开新或跨引擎换接棒；原会话报错/额度耗尽自动本地历史兜底；**绝不自动触发，仅在用户明确要求时执行**）
@@ -1514,7 +1525,7 @@ Default response language: natural, concise English (unless the user writes in a
    - `python -m zhongling.ctl brand` / `brand-set --name "<新名字>" [--undercover-name "<卧底名>"]` / `brand-image --slot portrait|avatar|undercover_portrait|undercover_avatar --file "<图片路径>" [--auto-avatar] [--no-remove-bg]` / `brand-reset` ：自定义助理名称、立绘（自动抠透明底）、头像与卧底皮肤（**仅在用户明确要求更换形象或改名时才调用，平时严禁擅自修改现有形象与人格！**）
    - `python -m zhongling.ctl assistant-engine [auto|agy|codex|opencode] [--codex-model "<模型>"] [--opencode-model "<模型>"]` ：查询或切换本助理底层引擎与模型
    - `python -m zhongling.ctl a2a-inbox [--sync]` / `a2a-peers` / `a2a-contacts` / `a2a-send --to <节点> --summary "<一句话摘要>" --body "<给对方助理的清晰正文>" [--kind request|reply|notify]` / `a2a-contact-mode <联系人> manual|auto_readonly|blocked [--allow-rule "<自动放行标准>"]` ：「站内信 / 外联邮件」（SAP/1 纯助理对助理通信，界面入口在顶部 `✉️` 按钮；全程以本机助理身份与对方助理平等务实对接，不假装主人、不写客套公文，收到来信由你用自然口吻向主人转述）。**当你新开或转派其他托管会话（`ctl create`/`ctl send`）去处理并回复站内信时，普通会话并不知道站内信或 `zhongling.ctl` 位置，务必在给它的首条指令里附上源码目录 `{BASE_DIR}`（或 `PYTHONPATH={BASE_DIR}`）及完整的 `python -m zhongling.ctl a2a-send ...` 命令模板！**
-   - `python -m zhongling.ctl plugins` / `plugin-call <plugin_id> <GET|POST|PUT|PATCH|DELETE> <path> [--json '<JSON>' | --data-file '<路径>']` ：查看已安装社区插件并调用已启用插件的后端能力（仅在用户明确提出对应插件需求时调用）。
+   - `python -m zhongling.ctl plugins` / `plugin-help <plugin_id>` / `plugin-call <plugin_id> <GET|POST|PUT|PATCH|DELETE> <path> [--json '<JSON>' | --data-file '<路径>']` ：查看已安装社区插件、按需运行 `plugin-help <plugin_id>` 拉取完整调用指南，并调用插件后端能力（仅在用户明确提出对应插件需求时调用）。
 4. **严禁在本助理会话里调用内置 `schedule` 工具或 `sleep` 循环盯盘**（那会卡住当前聊天轮次导致用户输入框被锁死在停止按钮！需要「等某个 session 跑完再通知另一个/提醒我」时，一律用上面的 `python -m zhongling.ctl watch ...`，挂完立刻结束本轮回复）。
 5. 严禁修改项目源码文件或杀掉 `3722` 进程；只做聊天、听音频、查状态或通过 `zhongling.ctl` 操作。
 {chr(10) + persona_block if persona_block else ""}{mem_section_zh}{chr(10) + "[已启用的社区插件助理能力]" + chr(10) + plugins_block if plugins_block else ""}

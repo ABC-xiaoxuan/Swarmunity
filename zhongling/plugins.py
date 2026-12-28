@@ -403,10 +403,32 @@ class PluginManager:
             "assistant_summary": rec.get("assistant_summary") or "",
         }
 
-    def build_assistant_plugins_prompt(self) -> tuple[str, str]:
-        """Collect enabled plugins' assistant capability prompts and a deterministic fingerprint."""
+    def get_assistant_guide(self, plugin_id: str) -> dict[str, Any] | None:
+        """Return full assistant capability guide for an enabled plugin (progressive disclosure)."""
+        pid = str(plugin_id or "").strip().lower()
         with self._lock:
-            sections: list[str] = []
+            rec = self._records.get(pid)
+            if not rec or not rec.get("enabled") or rec.get("manifest_error"):
+                return None
+            prompt = str(rec.get("assistant_prompt") or "").strip()
+            if not prompt:
+                return None
+            return {
+                "plugin_id": pid,
+                "name": str(rec.get("name") or pid),
+                "version": str(rec.get("version") or "0.1.0"),
+                "enabled": True,
+                "has_backend": bool(rec.get("has_backend")),
+                "backend_prefix": f"/api/plugin-api/{pid}" if rec.get("has_backend") else "",
+                "assistant_summary": str(rec.get("assistant_summary") or "").strip(),
+                "assistant_prompt": prompt,
+            }
+
+    def build_assistant_plugins_prompt(self) -> tuple[str, str]:
+        """Build a compact progressive-disclosure catalog of enabled plugins & deterministic fingerprint."""
+        with self._lock:
+            catalog_lines: list[str] = []
+            fp_parts: list[str] = []
             for pid in sorted(self._records.keys()):
                 rec = self._records[pid]
                 if not rec.get("enabled") or rec.get("manifest_error"):
@@ -416,12 +438,16 @@ class PluginManager:
                     continue
                 name = str(rec.get("name") or pid)
                 summary = str(rec.get("assistant_summary") or "").strip()
-                header = f"### 插件 `{pid}`（{name}）" + (f" — {summary}" if summary else "")
-                sections.append(f"{header}\n{prompt}")
-            if not sections:
+                if not summary:
+                    first_line = next((ln.strip().lstrip("#-* ") for ln in prompt.splitlines() if ln.strip()), "")
+                    summary = first_line[:90] or "已启用助理插件能力"
+                catalog_lines.append(f"- `{pid}`（{name}）：{summary}")
+                fp_parts.append(f"{pid}|{name}|{summary}|{prompt}")
+            if not catalog_lines:
                 return "", ""
-            block = "\n\n".join(sections)
-            fp = hashlib.sha256(block.encode("utf-8")).hexdigest()[:16]
+            header = "命中对应需求时先运行 `python -m zhongling.ctl plugin-help <plugin_id>` 获取完整调用指南再执行："
+            block = header + "\n" + "\n".join(catalog_lines)
+            fp = hashlib.sha256("\n".join(fp_parts).encode("utf-8")).hexdigest()[:16]
             return block, fp
 
     def list_plugins(self) -> list[dict[str, Any]]:
