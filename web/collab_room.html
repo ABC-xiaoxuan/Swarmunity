@@ -332,7 +332,7 @@
       document.title = T("Swarmunity · 协作 Session", "Swarmunity · Collab Session");
       btnLang.textContent = lang === "en" ? "🌐 中文" : "🌐 EN";
       badgeCollab.textContent = lastData && lastData.guest_mirror
-        ? T("🍵 助理接客室", "🍵 Assistant Lounge")
+        ? T("🍵 助理会客厅", "🍵 Assistant Lounge")
         : T("👥 协作 Session", "👥 Collab Session");
       badgePublic.textContent = T("🌐 公开房间", "🌐 Public");
       document.getElementById("lbl-nick").textContent = T("我的署名", "Your Name");
@@ -396,7 +396,7 @@
       lnkBack.style.display = data.is_anonymous ? "none" : "";
       badgePublic.classList.toggle("hidden", !data.is_public);
       badgeCollab.textContent = data.guest_mirror
-        ? T("🍵 助理接客室", "🍵 Assistant Lounge")
+        ? T("🍵 助理会客厅", "🍵 Assistant Lounge")
         : T("👥 协作 Session", "👥 Collab Session");
       refreshSpeakerHint();
 
@@ -440,7 +440,7 @@
         emptyDiv.className = "r-mode-divider";
         const st = document.createElement("strong");
         st.textContent = data.guest_mirror
-          ? T(`🍵 欢迎来到 ${data.host_name || "房主"} 的助理接客室`, `🍵 Welcome to ${data.host_name || "Host"}'s Assistant Lounge`)
+          ? T(`🍵 欢迎来到 ${data.host_name || "房主"} 的助理会客厅`, `🍵 Welcome to ${data.host_name || "Host"}'s Assistant Lounge`)
           : T("👥 协作会话已就绪", "👥 Collab Session Ready");
         emptyDiv.appendChild(st);
         const p = document.createElement("span");

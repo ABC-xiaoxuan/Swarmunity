@@ -1535,7 +1535,7 @@ export function MobileApp({
             onClick={() => onOpenAssistantGuest?.()}
             title="分叉只读助理镜像进协作房间，让朋友来聊聊天"
           >
-            <Icon name="users" size={14} /> 接客
+            <Icon name="users" size={14} /> 会客
           </button>
           <button type="button" className="m-chip-btn" onClick={onOpenStyleMirror}>
             <Icon name="brain" size={14} /> 镜像

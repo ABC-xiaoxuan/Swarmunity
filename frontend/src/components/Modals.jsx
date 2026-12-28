@@ -2403,7 +2403,7 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
               {item.title} · <strong>{isCollab ? <><Icon name="users" size={13} /> {tr("协作 Session", " Collab Session")}</> : <><Icon name="user" size={13} /> {tr("普通 Session", " Solo Session")}</>}</strong>
               {collabInfo?.guest_mirror && (
                 <span className="tag-chip" style={{ marginLeft: 6 }}>
-                  {tr("助理只读接客镜像", "Assistant Read-Only Mirror")}
+                  {tr("助理只读会客镜像", "Assistant Read-Only Mirror")}
                 </span>
               )}
             </div>
@@ -2563,7 +2563,7 @@ export function AssistantGuestModal({ open, assistantName, onClose, onCreated, o
 
   useEffect(() => {
     if (!open) return;
-    setTitle(`${asst}的接客室`);
+    setTitle(`${asst}的会客厅`);
     setHostName("");
     setGuestIntro("");
     setIsPublic(true);
@@ -2596,7 +2596,7 @@ export function AssistantGuestModal({ open, assistantName, onClose, onCreated, o
       const res = await api("/api/assistant/guest-room", {
         method: "POST",
         body: JSON.stringify({
-          title: title.trim() || `${asst}的接客室`,
+          title: title.trim() || `${asst}的会客厅`,
           host_name: hostName.trim(),
           guest_intro: guestIntro.trim(),
           is_public: isPublic,
@@ -2606,7 +2606,7 @@ export function AssistantGuestModal({ open, assistantName, onClose, onCreated, o
       setCreatedResult(res);
       onCreated?.(res);
     } catch (err) {
-      setErrMsg(err?.message || tr("创建接客室失败", "Failed to create guest room"));
+      setErrMsg(err?.message || tr("创建会客厅失败", "Failed to create guest lounge"));
     } finally {
       setBusy(false);
     }
@@ -2616,7 +2616,7 @@ export function AssistantGuestModal({ open, assistantName, onClose, onCreated, o
     <div className="modal-backdrop" {...backdrop}>
       <div className="modal" style={{ maxWidth: 500 }}>
         <div className="modal-head">
-          <h3><Icon name="users" size={14} /> {tr(`让${asst}出去接客`, `Host Guests with ${asst}`)}</h3>
+          <h3><Icon name="users" size={14} /> {tr(`开启${asst}会客厅`, `Open ${asst}'s Lounge`)}</h3>
           <button type="button" className="btn btn-sm btn-icon" onClick={onClose}>
             <Icon name="close" size={15} />
           </button>
@@ -2643,8 +2643,8 @@ export function AssistantGuestModal({ open, assistantName, onClose, onCreated, o
                 <div style={{ fontWeight: 600, marginBottom: 6 }}>
                   <Icon name="link" size={14} />{" "}
                   {createdResult.collab?.share_url
-                    ? tr("接客室已就绪，复制链接发给朋友即可开聊", "Guest room ready — copy the link to share")
-                    : tr("接客室已创建（本地协作模式）", "Guest room created (local collab mode)")}
+                    ? tr("会客厅已就绪，复制链接发给朋友即可开聊", "Guest lounge ready — copy the link to share")
+                    : tr("会客厅已创建（本地协作模式）", "Guest lounge created (local collab mode)")}
                 </div>
                 {createdResult.collab?.share_url ? (
                   <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -2658,7 +2658,7 @@ export function AssistantGuestModal({ open, assistantName, onClose, onCreated, o
                     <button
                       type="button"
                       className="btn btn-xs btn-primary"
-                      onClick={() => onCopyText?.(createdResult.collab.share_url, tr("接客室链接", "Guest room link"))}
+                      onClick={() => onCopyText?.(createdResult.collab.share_url, tr("会客厅链接", "Guest lounge link"))}
                     >
                       <Icon name="copy" size={14} /> {tr("复制", "Copy")}
                     </button>
@@ -2695,7 +2695,7 @@ export function AssistantGuestModal({ open, assistantName, onClose, onCreated, o
                   type="text"
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  placeholder={`${asst}的接客室`}
+                  placeholder={`${asst}的会客厅`}
                   maxLength={120}
                 />
               </div>
@@ -2712,7 +2712,7 @@ export function AssistantGuestModal({ open, assistantName, onClose, onCreated, o
               </div>
 
               <div>
-                <label className="field-label">{tr("给助理的接客嘱咐（可选）", "Hosting Note for Assistant (optional)")}</label>
+                <label className="field-label">{tr("给助理的会客嘱咐（可选）", "Hosting Note for Assistant (optional)")}</label>
                 <textarea
                   rows={2}
                   value={guestIntro}
@@ -2765,7 +2765,7 @@ export function AssistantGuestModal({ open, assistantName, onClose, onCreated, o
                   {tr("取消", "Cancel")}
                 </button>
                 <button type="submit" className="btn btn-primary" disabled={busy}>
-                  {busy ? tr("正在分叉镜像…", "Forking Mirror…") : <><Icon name="users" size={13} /> {tr("创建接客室", "Create Guest Room")}</>}
+                  {busy ? tr("正在分叉镜像…", "Forking Mirror…") : <><Icon name="users" size={13} /> {tr("创建会客厅", "Create Guest Lounge")}</>}
                 </button>
               </div>
             </form>

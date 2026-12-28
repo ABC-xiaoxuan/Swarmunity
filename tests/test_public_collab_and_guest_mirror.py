@@ -48,13 +48,13 @@ def test_public_collab_manager_and_post_fork_replay_boundary(tmp_path: Path) -> 
     rec = mgr.set_mode(
         wid,
         mode="collab",
-        title="钟灵的接客室",
+        title="钟灵的会客厅",
         host_name="swfly",
         allowed_nodes=[],
         is_public=True,
         guest_mirror=True,
         assistant_name="钟灵",
-        custom_collab_title="🍵 钟灵接客室（只读记忆镜像）",
+        custom_collab_title="🍵 钟灵会客厅（只读记忆镜像）",
         custom_collab_detail="只读记忆镜像规范",
         after_msg_id="tr-99",
         after_msg_count=20,
@@ -117,7 +117,7 @@ def test_relay_public_room_allows_anonymous_and_logged_in_while_isolating_privat
         json={
             "token": pub_tok,
             "work_id": "work-pub-1",
-            "title": "钟灵的接客室",
+            "title": "钟灵的会客厅",
             "allowed_nodes": [],
             "is_public": True,
             "guest_mirror": True,
@@ -162,7 +162,7 @@ def test_relay_public_room_allows_anonymous_and_logged_in_while_isolating_privat
             payload = {
                 "ok": True,
                 "work_id": "work-pub-1",
-                "title": "钟灵的接客室",
+                "title": "钟灵的会客厅",
                 "host_name": "swfly",
                 "mode": "collab",
                 "is_public": True,
@@ -204,7 +204,7 @@ def test_relay_public_room_allows_anonymous_and_logged_in_while_isolating_privat
     r_revoke = client.post(
         "/api/relay-collab/rooms",
         headers={"X-Zhongling-Node-Id": "host-pc", "X-Zhongling-Tunnel-Secret": "host-sec"},
-        json={"token": pub_tok, "work_id": "work-pub-1", "title": "钟灵的接客室", "allowed_nodes": ["host-pc"], "is_public": False},
+        json={"token": pub_tok, "work_id": "work-pub-1", "title": "钟灵的会客厅", "allowed_nodes": ["host-pc"], "is_public": False},
     )
     assert r_revoke.status_code == 200
     assert client.get(f"/room/{pub_tok}", follow_redirects=False).status_code == 302
@@ -260,7 +260,7 @@ def test_swarm_and_codex_guest_readonly_auto_reject_mutations(tmp_path: Path) ->
     rec = ManagedRecord(
         work_id="guest-agy-1",
         source_type="agy",
-        title="钟灵的接客室",
+        title="钟灵的会客厅",
         cwd=str(mem_dir),
         mode="plan",
         auto_approve=False,
@@ -306,7 +306,7 @@ def test_swarm_and_codex_guest_readonly_auto_reject_mutations(tmp_path: Path) ->
     rec_c = ManagedRecord(
         work_id="guest-codex-1",
         source_type="codex",
-        title="钟灵的接客室",
+        title="钟灵的会客厅",
         cwd=str(mem_dir),
         mode="read-only",
         auto_approve=False,
@@ -359,7 +359,7 @@ def test_ui_create_assistant_guest_room_and_permission_guard(tmp_path: Path, mon
         async def post(self, url: str, json: dict | None = None, **kwargs):
             posted.append((url, json or {}))
             if url.endswith("/api/managed/fork"):
-                return _Resp(200, {"work_id": "forked-guest-99", "title": "钟灵的接客室 (Fork)", "source_type": "agy"})
+                return _Resp(200, {"work_id": "forked-guest-99", "title": "钟灵的会客厅 (Fork)", "source_type": "agy"})
             return _Resp(200, {"ok": True})
 
         async def patch(self, url: str, json: dict | None = None, **kwargs):
@@ -378,7 +378,7 @@ def test_ui_create_assistant_guest_room_and_permission_guard(tmp_path: Path, mon
     monkeypatch.setattr(ui_server, "http_client", _FakeHTTP())
 
     req = ui_server.AssistantGuestRoomReq(
-        title="钟灵的接客室",
+        title="钟灵的会客厅",
         host_name="swfly",
         guest_intro="多聊聊渲染项目",
         is_public=True,

@@ -1677,7 +1677,7 @@ async def ui_create_assistant_guest_room(body: AssistantGuestRoomReq):
     engine = str(st.get("effective_engine") or "agy").strip().lower()
     asst_sid = str(st.get("session_id") or "").strip()
     if not asst_sid:
-        raise HTTPException(status_code=409, detail="助理主会话尚未初始化，请先和助理发一句消息后再开启接客室")
+        raise HTTPException(status_code=409, detail="助理主会话尚未初始化，请先和助理发一句消息后再开启会客厅")
     if engine not in ("agy", "codex", "opencode"):
         raise HTTPException(status_code=400, detail=f"当前助理引擎「{engine}」暂不支持分叉镜像")
 
@@ -1689,7 +1689,7 @@ async def ui_create_assistant_guest_room(body: AssistantGuestRoomReq):
             brand_name = ""
     assistant_name = brand_name if (brand_name and brand_name != "Swarmunity") else "助理"
     host_name = body.host_name.strip() or collab_mgr._default_host_name()
-    clean_title = body.title.strip() or f"{assistant_name}的接客室"
+    clean_title = body.title.strip() or f"{assistant_name}的会客厅"
 
     memory_dir = DATA_DIR / "memory"
     memory_dir.mkdir(parents=True, exist_ok=True)
@@ -1702,7 +1702,7 @@ async def ui_create_assistant_guest_room(body: AssistantGuestRoomReq):
             "engine": engine,
             "cwd": str(memory_dir),
             "title": clean_title,
-            "project": "助理接客",
+            "project": "助理会客",
             "mode": fork_mode,
             "auto_approve": False,
             "guest_readonly": True,
@@ -1726,7 +1726,7 @@ async def ui_create_assistant_guest_room(body: AssistantGuestRoomReq):
             f"{_get_daemon_url()}/api/managed/{new_work_id}",
             json={
                 "title": clean_title,
-                "project": "助理接客",
+                "project": "助理会客",
                 "mode": fork_mode,
                 "auto_approve": False,
             },
@@ -1772,7 +1772,7 @@ async def ui_create_assistant_guest_room(body: AssistantGuestRoomReq):
         is_public=body.is_public,
         guest_mirror=True,
         assistant_name=assistant_name,
-        custom_collab_title=f"🍵 {assistant_name}接客室（只读记忆镜像）",
+        custom_collab_title=f"🍵 {assistant_name}会客厅（只读记忆镜像）",
         custom_collab_detail=charter,
         after_msg_id=after_msg_id,
         after_msg_count=after_msg_count,

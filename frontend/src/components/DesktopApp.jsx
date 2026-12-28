@@ -2224,7 +2224,7 @@ export function DesktopApp({
                 onClick={() => onOpenAssistantGuest?.()}
                 title={tr("分叉只读助理镜像进协作房间，让朋友直接和它聊聊天", "Fork a read-only assistant mirror into a guest collab room")}
               >
-                <Icon name="users" size={14} /> {tr("接客", "Host")}
+                <Icon name="users" size={14} /> {tr("会客", "Lounge")}
               </button>
               <button
                 type="button"

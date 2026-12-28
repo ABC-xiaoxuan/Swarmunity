@@ -427,7 +427,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
             <div className="drawer-badges">
               <span className="tag-chip collab-chip">
                 <Icon name="users" size={13} />{" "}
-                {data?.guest_mirror ? tr("助理接客室", "Assistant Lounge") : tr("外部协作", "External Collab")}
+                {data?.guest_mirror ? tr("助理会客厅", "Assistant Lounge") : tr("外部协作", "External Collab")}
               </span>
               {data?.is_public && <span className="tag-chip">{tr("公开", "Public")}</span>}
               <span className="tag-chip">{data?.guest_mirror ? tr("只读记忆镜像", "Read-Only Mirror") : engineLabel}</span>
