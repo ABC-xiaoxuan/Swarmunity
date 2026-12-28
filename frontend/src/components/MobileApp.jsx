@@ -688,6 +688,8 @@ export function MobileApp({
   });
   const [recapOpen, setRecapOpen] = useState(false);
   const moreSheetBackdrop = useBackdropClose(() => setShowMoreSheet(false));
+  const [showAsstSheet, setShowAsstSheet] = useState(false);
+  const asstSheetBackdrop = useBackdropClose(() => setShowAsstSheet(false));
 
   // Session view sheet & scroll state (typing state isolated inside MobileSessionComposer)
   const [showMoreSheet, setShowMoreSheet] = useState(false);
@@ -1402,13 +1404,20 @@ export function MobileApp({
   // --- Full-Screen Mobile Zhongling Assistant View ---
   if (navTab === "assistant") {
     const effAsstEng = assistantEngineCfg?.effective_engine || "agy";
+    const asstEngText = effAsstEng === "codex" ? "Codex" : effAsstEng === "opencode" ? "OpenCode" : "agy";
     const asstEngLabel =
       effAsstEng === "codex" ? <><Icon name="bolt" size={12} /> Codex</> : effAsstEng === "opencode" ? <><Icon name="plug" size={12} /> OpenCode</> : <><Icon name="swarm" size={12} /> agy</>;
     const activeOcModel = assistantEngineCfg?.opencode_model || "";
+    const slimLabel =
+      (chatUsage?.used || 0) >= 10000
+        ? tr(`无损瘦身（${Math.round(chatUsage.used / 1000)}k）`, `Slim (${Math.round(chatUsage.used / 1000)}k)`)
+        : chatUsage?.slimPending
+        ? tr("无损瘦身（已就绪）", "Slim (Ready)")
+        : tr("无损瘦身", "Lossless Slim");
     return (
       <div className="m-screen">
         <header className="m-topbar">
-          <div className="m-brand">
+          <div className="m-brand" onClick={() => setShowAsstSheet(true)} style={{ cursor: "pointer" }}>
             <img src={brand.avatar} alt={brand.name} className="brand-avatar sm" />
             <div className="m-brand-text">
               <div className="m-brand-name">{brand.assistantName}</div>
@@ -1420,8 +1429,8 @@ export function MobileApp({
           </div>
           <div className="m-top-actions">
             {effAsstEng === "agy" && (
-              <button type="button" className="btn btn-xs btn-primary" onClick={() => onOpenVoiceCall?.()} title="车载/免提语音聊">
-                <Icon name="phone" size={14} /> 语音
+              <button type="button" className="btn btn-xs btn-primary" onClick={() => onOpenVoiceCall?.()} title={tr("车载/免提语音聊", "Voice call")}>
+                <Icon name="phone" size={14} /> {tr("语音", "Voice")}
               </button>
             )}
             {a2aConfigured && (
@@ -1429,143 +1438,21 @@ export function MobileApp({
                 type="button"
                 className={`btn btn-xs ${a2aUnreadCount > 0 ? "btn-accent" : "btn-ghost"}`}
                 onClick={onOpenA2A}
-                title="助理间通信 (SAP/1)"
+                title={tr("站内信", "Agent Mail")}
               >
                 <Icon name="mail" size={15} />{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
               </button>
             )}
+            <button
+              type="button"
+              className="m-icon-btn"
+              onClick={() => setShowAsstSheet(true)}
+              aria-label={tr("更多功能与设置", "More actions & settings")}
+            >
+              ⋯
+            </button>
           </div>
         </header>
-
-        <div className="m-quick-chips">
-          <select
-            className="m-chip-btn"
-            aria-label="切换助理引擎"
-            value={assistantEngineCfg?.engine || "auto"}
-            onChange={(e) => onChangeAssistantEngine?.({ engine: e.target.value })}
-          >
-            <option value="auto">自动 ({asstEngLabel})</option>
-            <option value="agy">agy</option>
-            <option value="codex">Codex</option>
-            <option value="opencode">OpenCode</option>
-          </select>
-          {effAsstEng === "codex" ? (
-            <>
-              <select
-                className="m-chip-btn"
-                aria-label={tr("切换 Codex 助理模型", "Switch Codex assistant model")}
-                value={assistantEngineCfg?.codex_model || ""}
-                onChange={(e) => onChangeAssistantEngine?.({ codex_model: e.target.value })}
-              >
-                <option value="">{tr("Codex 默认模型", "Codex Default")}</option>
-                {(snapshot?.codex_models || []).map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
-              <select
-                className="m-chip-btn"
-                aria-label={tr("切换 Codex 助理推理强度", "Switch Codex assistant effort")}
-                value={assistantEngineCfg?.codex_effort || ""}
-                onChange={(e) => onChangeAssistantEngine?.({ codex_effort: e.target.value })}
-              >
-                <option value="">{tr("思考：默认", "Effort: Default")}</option>
-                {getCodexEfforts(snapshot, assistantEngineCfg?.codex_model || "").map((ef) => (
-                  <option key={ef.id} value={ef.id}>
-                    {tr(`思考：${ef.name}`, `Effort: ${ef.name}`)}
-                  </option>
-                ))}
-              </select>
-            </>
-          ) : effAsstEng === "opencode" ? (
-            <select
-              className="m-chip-btn"
-              aria-label="切换 OpenCode 助理模型"
-              value={activeOcModel}
-              onChange={(e) => onChangeAssistantEngine?.({ opencode_model: e.target.value })}
-            >
-              <option value="">
-                {opencodeModelsLoading && opencodeModels.length === 0 ? "探测模型中…" : "OpenCode 默认模型"}
-              </option>
-              {activeOcModel && !opencodeModels.some((m) => m.id === activeOcModel) && (
-                <option value={activeOcModel}>{activeOcModel}</option>
-              )}
-              {opencodeModels.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <select
-              className="m-chip-btn"
-              aria-label={tr("切换助理模型", "Switch assistant model")}
-              value={agenticModel}
-              onChange={(e) => onChangeAgenticModel?.(e.target.value)}
-            >
-              <option value="">{tr("默认模型 (agy)", "Default (agy)")}</option>
-              {agenticModel && !(snapshot?.available_models || []).some((m) => m.id === agenticModel) && (
-                <option value={agenticModel}>{agenticModel}</option>
-              )}
-              {(snapshot?.available_models || []).map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name}
-                </option>
-              ))}
-            </select>
-          )}
-          <button
-            type="button"
-            className="m-chip-btn"
-            onClick={() => {
-              scrollChatToBottom(true);
-              onRunBriefing?.();
-            }}
-          >
-            <Icon name="sparkle" size={14} /> 巡检简报
-          </button>
-          <button
-            type="button"
-            className="m-chip-btn"
-            onClick={() => submitChatMessage("看看我还有哪些未托管的 agy / Codex / OpenCode session")}
-          >
-            <Icon name="folder-open" size={14} /> 查未托管
-          </button>
-          <button
-            type="button"
-            className="m-chip-btn"
-            onClick={() => submitChatMessage("现在哪些会话在等我回复？给我排个优先级")}
-          >
-            <Icon name="bell" size={14} /> 谁在等我
-          </button>
-          <button type="button" className="m-chip-btn" onClick={() => onOpenPersona?.()}>
-            <Icon name="mic" size={14} /> 语气
-          </button>
-          <button
-            type="button"
-            className="m-chip-btn"
-            onClick={() => onOpenAssistantGuest?.()}
-            title="分叉只读助理镜像进协作房间，让朋友来聊聊天"
-          >
-            <Icon name="users" size={14} /> 会客
-          </button>
-          <button type="button" className="m-chip-btn" onClick={onOpenStyleMirror}>
-            <Icon name="brain" size={14} /> 镜像
-          </button>
-          <button
-            type="button"
-            className="m-chip-btn"
-            disabled={chatBusy}
-            onClick={onSlimChat}
-            title="保留全部文字记忆，剔除历史视频帧与冗余日志"
-          >
-            <Icon name="feather" size={14} /> 瘦身{(chatUsage?.used || 0) >= 10000 ? ` ${Math.round(chatUsage.used / 1000)}k` : chatUsage?.slimPending ? <> <Icon name="check" size={12} /></> : ""}
-          </button>
-          <button type="button" className="m-chip-btn" onClick={onClearChat}>
-            <Icon name="broom" size={14} /> 清空
-          </button>
-        </div>
 
         <WatchersStrip watchers={watchers} onCancelWatcher={onCancelWatcher} compact={true} />
 
@@ -1613,6 +1500,7 @@ export function MobileApp({
           attnCount={visibleAttnCount}
           a2aUnreadCount={a2aUnreadCount}
           onSwitchTab={(t) => {
+            setShowAsstSheet(false);
             setNavTab(t);
             if (t === "assistant") onOpenChatTab();
           }}
@@ -1620,6 +1508,206 @@ export function MobileApp({
           onSettings={onOpenSettings}
           assistantTabLabel={brand.shortTab}
         />
+
+        {showAsstSheet && (
+          <div className="m-sheet-backdrop" {...asstSheetBackdrop}>
+            <div className="m-sheet">
+              <div className="m-sheet-handle" />
+              <div className="m-sheet-head">
+                <h3>{brand.assistantName}</h3>
+                <button type="button" className="btn btn-xs btn-ghost" onClick={() => setShowAsstSheet(false)}>
+                  {tr("关闭", "Close")}
+                </button>
+              </div>
+              <div className="m-sheet-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                <div>
+                  <label className="field-label">{tr("快捷指令", "Quick Commands")}</label>
+                  <div className="m-sheet-btn-grid">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => {
+                        setShowAsstSheet(false);
+                        scrollChatToBottom(true);
+                        onRunBriefing?.();
+                      }}
+                    >
+                      <Icon name="sparkle" size={14} /> {tr("巡检简报", "Briefing")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => {
+                        setShowAsstSheet(false);
+                        submitChatMessage("现在哪些会话在等我回复？给我排个优先级");
+                      }}
+                    >
+                      <Icon name="bell" size={14} /> {tr("谁在等我", "Waiting on Me")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => {
+                        setShowAsstSheet(false);
+                        submitChatMessage("看看我还有哪些未托管的 agy / Codex / OpenCode session");
+                      }}
+                    >
+                      <Icon name="folder-open" size={14} /> {tr("查未托管会话", "Scan Unmanaged")}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="field-label">{tr("功能与记忆", "Features & Memory")}</label>
+                  <div className="m-sheet-btn-grid">
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => {
+                        setShowAsstSheet(false);
+                        onOpenAssistantGuest?.();
+                      }}
+                    >
+                      <Icon name="users" size={14} /> {tr("开启会客厅", "Open Guest Lounge")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => {
+                        setShowAsstSheet(false);
+                        onOpenPersona?.();
+                      }}
+                    >
+                      <Icon name="mic" size={14} /> {tr("风格与语气", "Tone & Persona")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => {
+                        setShowAsstSheet(false);
+                        onOpenStyleMirror?.();
+                      }}
+                    >
+                      <Icon name="brain" size={14} /> {tr("记忆与镜像", "Memory & Mirror")}
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn ${(chatUsage?.used || 0) >= 300000 ? "btn-handoff-suggest" : "btn-ghost"}`}
+                      disabled={chatBusy}
+                      onClick={() => {
+                        setShowAsstSheet(false);
+                        onSlimChat?.();
+                      }}
+                    >
+                      <Icon name="feather" size={14} /> {slimLabel}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      style={{ color: "var(--coral)" }}
+                      onClick={() => {
+                        setShowAsstSheet(false);
+                        onClearChat?.();
+                      }}
+                    >
+                      <Icon name="broom" size={14} /> {tr("清空对话", "Clear Chat")}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="field-label">{tr("引擎与模型", "Engine & Model")}</label>
+                  <div className="m-sheet-grid">
+                    <div>
+                      <label className="field-label">{tr("助理引擎", "Engine")}</label>
+                      <select
+                        value={assistantEngineCfg?.engine || "auto"}
+                        onChange={(e) => onChangeAssistantEngine?.({ engine: e.target.value })}
+                      >
+                        <option value="auto">{tr(`自动（${asstEngText}）`, `Auto (${asstEngText})`)}</option>
+                        <option value="agy">agy</option>
+                        <option value="codex">Codex</option>
+                        <option value="opencode">OpenCode</option>
+                      </select>
+                    </div>
+                    {effAsstEng === "codex" ? (
+                      <>
+                        <div>
+                          <label className="field-label">{tr("Codex 模型", "Codex Model")}</label>
+                          <select
+                            value={assistantEngineCfg?.codex_model || ""}
+                            onChange={(e) => onChangeAssistantEngine?.({ codex_model: e.target.value })}
+                          >
+                            <option value="">{tr("默认模型", "Default")}</option>
+                            {(snapshot?.codex_models || []).map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="field-label">{tr("思考强度", "Reasoning Effort")}</label>
+                          <select
+                            value={assistantEngineCfg?.codex_effort || ""}
+                            onChange={(e) => onChangeAssistantEngine?.({ codex_effort: e.target.value })}
+                          >
+                            <option value="">{tr("默认", "Default")}</option>
+                            {getCodexEfforts(snapshot, assistantEngineCfg?.codex_model || "").map((ef) => (
+                              <option key={ef.id} value={ef.id}>
+                                {ef.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </>
+                    ) : effAsstEng === "opencode" ? (
+                      <div>
+                        <label className="field-label">{tr("OpenCode 模型", "OpenCode Model")}</label>
+                        <select
+                          value={activeOcModel}
+                          onChange={(e) => onChangeAssistantEngine?.({ opencode_model: e.target.value })}
+                        >
+                          <option value="">
+                            {opencodeModelsLoading && opencodeModels.length === 0
+                              ? tr("探测模型中…", "Probing…")
+                              : tr("默认模型", "Default")}
+                          </option>
+                          {activeOcModel && !opencodeModels.some((m) => m.id === activeOcModel) && (
+                            <option value={activeOcModel}>{activeOcModel}</option>
+                          )}
+                          {opencodeModels.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ) : (
+                      <div>
+                        <label className="field-label">{tr("agy 模型", "agy Model")}</label>
+                        <select
+                          value={agenticModel}
+                          onChange={(e) => onChangeAgenticModel?.(e.target.value)}
+                        >
+                          <option value="">{tr("默认模型", "Default")}</option>
+                          {agenticModel && !(snapshot?.available_models || []).some((m) => m.id === agenticModel) && (
+                            <option value={agenticModel}>{agenticModel}</option>
+                          )}
+                          {(snapshot?.available_models || []).map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
