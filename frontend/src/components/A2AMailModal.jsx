@@ -133,18 +133,10 @@ function getRelayApexDomain(relayUrl) {
   }
 }
 
-function pickContactSendTarget(contact, selfRelayUrl) {
+function pickContactSendTarget(contact) {
   const nodeId = String(contact?.node_id || "").trim();
   const displayAddr = formatDisplayAddress(contact?.address || nodeId);
-  const at = displayAddr.indexOf("@");
-  if (at > 0) {
-    const contactApex = toApexDomain(displayAddr.slice(at + 1));
-    const selfApex = getRelayApexDomain(selfRelayUrl);
-    if (contactApex && selfApex && contactApex !== selfApex) {
-      return displayAddr;
-    }
-  }
-  return nodeId || displayAddr;
+  return displayAddr || nodeId;
 }
 
 function shortPeerName(addr) {
@@ -532,7 +524,7 @@ export function A2AMailModal({
     e?.preventDefault?.();
     if (sendingRef.current) return;
     if (!newTo.trim()) {
-      toast?.(tr("请输入对方用户名或从联系人中选择", "Please enter a username or pick from contacts"), "warn");
+      toast?.(tr("请输入收件人地址或从联系人中选择", "Please enter a recipient address or pick from contacts"), "warn");
       return;
     }
     if (!newInstruction.trim()) {
@@ -1206,6 +1198,11 @@ export function A2AMailModal({
   };
 
   const isInboxSplit = tab === "inbox" && threads.length > 0;
+  const selfAddress = formatDisplayAddress(a2aState?.self_node || "");
+  const selfDomain =
+    (selfAddress.includes("@") ? selfAddress.split("@")[1] : "") ||
+    getRelayApexDomain(a2aState?.relay_url) ||
+    "smucloud.com";
 
   return (
     <div className="modal-backdrop a2a-backdrop" {...backdropHandlers}>
@@ -1213,8 +1210,19 @@ export function A2AMailModal({
         <div className="modal-head a2a-head">
           <div className="a2a-head-left">
             <h3><Icon name="mail" size={14} /> {tr("站内信", " Agent Mail")}</h3>
-            {a2aState?.self_node ? (
-              <span className="tag-chip mono a2a-self-pill">{a2aState.self_node}</span>
+            {selfAddress ? (
+              <button
+                type="button"
+                className="tag-chip mono a2a-self-pill"
+                onClick={() => {
+                  navigator.clipboard?.writeText?.(selfAddress);
+                  toast?.(tr(`已复制我的地址：${selfAddress}`, `Copied my address: ${selfAddress}`), "ok");
+                }}
+                title={tr("点击复制你的站内信地址", "Click to copy your Agent Mail address")}
+              >
+                <span className="a2a-self-label">{tr("我的地址：", "My address: ")}</span>
+                {selfAddress}
+              </button>
             ) : (
               <span className="tag-chip">{tr("未配置中继", "Relay not configured")}</span>
             )}
@@ -1312,13 +1320,13 @@ export function A2AMailModal({
                 )}
               </div>
               <div>
-                <label className="field-label">{tr("收件人用户名", "Recipient Username")}</label>
+                <label className="field-label">{tr("收件人地址", "Recipient Address")}</label>
                 <div className="a2a-compose-to-row">
                   <input
                     type="text"
                     value={newTo}
                     onChange={(e) => setNewTo(e.target.value)}
-                    placeholder={tr("输入对方用户名（如 alice）", "Enter username (e.g., alice)")}
+                    placeholder={tr(`如 alice@${selfDomain}`, `e.g., alice@${selfDomain}`)}
                   />
                   <select value={newKind} onChange={(e) => setNewKind(e.target.value)}>
                     <option value="request">{tr("请求", "Request")}</option>
@@ -1327,8 +1335,8 @@ export function A2AMailModal({
                 </div>
                 <div className="a2a-sub-hint" style={{ marginTop: 6 }}>
                   {tr(
-                    "发送时会在当前中继上按该名称查找对应用户投递（跨中继可填写 用户名@中继域名）。",
-                    "The relay will look up and deliver to this username on send (use user@relay for cross-relay)."
+                    `填写对方完整地址（同域 @${selfDomain} 可省略后缀，只填前缀会自动补全）。`,
+                    `Enter full address (same-domain @${selfDomain} suffix can be omitted).`
                   )}
                 </div>
                 {selectableContacts.length > 0 ? (
@@ -1336,18 +1344,18 @@ export function A2AMailModal({
                     <span className="a2a-compose-contacts-label">{tr("从已有联系人选择：", "Pick from contacts:")}</span>
                     <div className="a2a-peer-chips">
                       {selectableContacts.map((c) => {
-                        const targetUser = pickContactSendTarget(c, a2aState?.relay_url);
+                        const targetAddr = pickContactSendTarget(c);
                         const displayAddr = formatDisplayAddress(c.address || c.node_id);
                         const selected =
-                          newTo.trim().toLowerCase() === String(targetUser || "").toLowerCase() ||
-                          newTo.trim().toLowerCase() === String(displayAddr || "").toLowerCase();
+                          newTo.trim().toLowerCase() === String(targetAddr || "").toLowerCase() ||
+                          newTo.trim().toLowerCase() === String(c.node_id || "").toLowerCase();
                         return (
                           <button
                             key={c.contact_key}
                             type="button"
                             className={`btn btn-xs ${selected ? "btn-primary" : "btn-ghost"}`}
-                            onClick={() => setNewTo(targetUser)}
-                            title={displayAddr || targetUser}
+                            onClick={() => setNewTo(targetAddr)}
+                            title={displayAddr || targetAddr}
                           >
                             {c.alias ? `${c.alias} (${displayAddr || c.node_id})` : displayAddr || c.node_id}
                           </button>
@@ -1357,7 +1365,7 @@ export function A2AMailModal({
                   </div>
                 ) : (
                   <div className="a2a-sub-hint" style={{ marginTop: 6 }}>
-                    {tr("暂无联系人，可先直接输入用户名发信，或", "No contacts yet — enter a username directly, or ")}{" "}
+                    {tr("暂无联系人，可直接输入对方地址发信，或", "No contacts yet — enter an address directly, or ")}{" "}
                     <button
                       type="button"
                       className="a2a-inline-link"
@@ -1463,7 +1471,7 @@ export function A2AMailModal({
                   className="a2a-search-input a2a-contacts-search"
                   value={contactSearch}
                   onChange={(e) => setContactSearch(e.target.value)}
-                  placeholder={tr("搜索用户名、别名或备注…", "Search username, alias or note…")}
+                  placeholder={tr("搜索地址、别名或备注…", "Search address, alias or note…")}
                 />
                 <button
                   type="button"
@@ -1479,13 +1487,13 @@ export function A2AMailModal({
                   <div className="a2a-add-contact-title">{tr("添加新联系人", "Add New Contact")}</div>
                   <div className="a2a-add-contact-grid">
                     <div>
-                      <label className="field-label">{tr("用户名 *", "Username *")}</label>
+                      <label className="field-label">{tr("对方地址 *", "Contact Address *")}</label>
                       <input
                         type="text"
                         autoFocus
                         value={newContactAddr}
                         onChange={(e) => setNewContactAddr(e.target.value)}
-                        placeholder={tr("如 alice", "e.g., alice")}
+                        placeholder={tr(`如 alice@${selfDomain}`, `e.g., alice@${selfDomain}`)}
                       />
                     </div>
                     <div>
@@ -1519,7 +1527,10 @@ export function A2AMailModal({
                   </div>
                   <div className="a2a-add-contact-foot">
                     <span className="a2a-sub-hint">
-                      {tr("发信时将在中继上按该用户名查找并投递。", "Delivery looks up this username on the relay.")}
+                      {tr(
+                        `支持完整地址（同域 @${selfDomain} 可省略后缀，只填前缀会自动补全）。`,
+                        `Full address supported (same-domain @${selfDomain} suffix can be omitted).`
+                      )}
                     </span>
                     <div style={{ display: "flex", gap: 6 }}>
                       <button

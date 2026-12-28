@@ -2622,6 +2622,7 @@ export default function App() {
       setA2AOpen(true);
       refreshA2A(true, true);
     },
+    a2aConfigured: Boolean(a2aState?.configured),
     a2aUnreadCount,
     jumpAssistantSeq,
     onOpenPersona: handleOpenPersona,

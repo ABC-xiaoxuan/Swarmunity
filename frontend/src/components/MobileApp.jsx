@@ -590,6 +590,7 @@ export function MobileApp({
   onOpenSettings,
   onOpenStyleMirror,
   onOpenA2A,
+  a2aConfigured = false,
   a2aUnreadCount,
   jumpAssistantSeq,
   onOpenPersona,
@@ -1409,14 +1410,16 @@ export function MobileApp({
                 <Icon name="phone" size={14} /> 语音
               </button>
             )}
-            <button
-              type="button"
-              className={`btn btn-xs ${a2aUnreadCount > 0 ? "btn-accent" : "btn-ghost"}`}
-              onClick={onOpenA2A}
-              title="助理间通信 (SAP/1)"
-            >
-              <Icon name="mail" size={15} />{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
-            </button>
+            {a2aConfigured && (
+              <button
+                type="button"
+                className={`btn btn-xs ${a2aUnreadCount > 0 ? "btn-accent" : "btn-ghost"}`}
+                onClick={onOpenA2A}
+                title="助理间通信 (SAP/1)"
+              >
+                <Icon name="mail" size={15} />{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
+              </button>
+            )}
           </div>
         </header>
 
@@ -1625,14 +1628,16 @@ export function MobileApp({
           >
             {lang === "en" ? "中" : "EN"}
           </button>
-          <button
-            type="button"
-            className={`m-icon-btn ${a2aUnreadCount > 0 ? "has-badge" : ""}`}
-            onClick={onOpenA2A}
-            title={tr("站内信", "Mail")}
-          >
-            <Icon name="mail" size={15} />{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
-          </button>
+          {a2aConfigured && (
+            <button
+              type="button"
+              className={`m-icon-btn ${a2aUnreadCount > 0 ? "has-badge" : ""}`}
+              onClick={onOpenA2A}
+              title={tr("站内信", "Mail")}
+            >
+              <Icon name="mail" size={15} />{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
+            </button>
+          )}
           <button
             type="button"
             className={`usage-pill-btn compact ${usageData?.summary?.low_alert ? "is-low" : ""}`}

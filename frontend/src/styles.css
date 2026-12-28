@@ -7680,11 +7680,37 @@ textarea[rows="1"]::placeholder,
   width: auto;
   min-width: 92px;
 }
+.a2a-self-pill {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text);
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+}
+.a2a-self-pill:hover {
+  border-color: var(--amber);
+}
+.a2a-self-label {
+  font-family: inherit;
+  color: var(--text-muted);
+  font-weight: 500;
+}
 .a2a-peer-chips {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 6px;
+}
+.a2a-peer-chips .btn {
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
 }
 .a2a-compose-contacts-box {
   margin-top: 10px;

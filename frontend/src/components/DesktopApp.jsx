@@ -871,6 +871,7 @@ export function DesktopApp({
   onOpenSettings,
   onOpenStyleMirror,
   onOpenA2A,
+  a2aConfigured = false,
   a2aUnreadCount,
   onOpenPersona,
   usageData,
@@ -1258,9 +1259,11 @@ export function DesktopApp({
           <button type="button" className="topbar-flat-btn" onClick={onOpenChat} title={`${brand.assistantName} (Ctrl+K)`}>
             <Icon name="chat" size={14} /> {tr("助理", "Assistant")}
           </button>
-          <button type="button" className="topbar-flat-btn" onClick={onOpenA2A} title={tr("SAP/1 助理间通信信箱", "SAP/1 Assistant Mail")}>
-            <Icon name="mail" size={14} /> {tr("外联", "Mail")}{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
-          </button>
+          {a2aConfigured && (
+            <button type="button" className="topbar-flat-btn" onClick={onOpenA2A} title={tr("SAP/1 助理间通信信箱", "SAP/1 Assistant Mail")}>
+              <Icon name="mail" size={14} /> {tr("外联", "Mail")}{a2aUnreadCount > 0 ? <span className="a2a-nav-badge">{a2aUnreadCount > 99 ? "99+" : a2aUnreadCount}</span> : null}
+            </button>
+          )}
           <button type="button" className="topbar-flat-btn" onClick={onOpenStyleMirror} title={tr("思维镜像：个人办事风格与预测", "Style Mirror & Next-Move Predictor")}>
             <Icon name="brain" size={14} /> {tr("镜像", "Mirror")}{predictionsState?.profile_version ? <span className="topbar-ver">v{predictionsState.profile_version}</span> : null}
           </button>
