@@ -6975,7 +6975,8 @@ textarea[rows="1"]::placeholder,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 10px;
+  flex-wrap: wrap;
   padding: 10px 14px;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
@@ -6983,6 +6984,7 @@ textarea[rows="1"]::placeholder,
 .a2a-head-left {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
 }
@@ -6992,10 +6994,7 @@ textarea[rows="1"]::placeholder,
   white-space: nowrap;
 }
 .a2a-self-pill {
-  font-size: 11px;
-  max-width: 140px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  font-size: 11.5px;
   white-space: nowrap;
 }
 .a2a-head-right {
@@ -7981,7 +7980,9 @@ textarea[rows="1"]::placeholder,
     padding: 10px 12px;
   }
   .a2a-self-pill {
-    max-width: 96px;
+    max-width: 100%;
+    white-space: normal;
+    word-break: break-all;
   }
   .a2a-tab {
     padding: 6px 4px;
