@@ -1773,7 +1773,7 @@ async def ui_create_assistant_guest_room(body: AssistantGuestRoomReq):
         guest_mirror=True,
         assistant_name=assistant_name,
         custom_collab_title=f"🍵 {assistant_name}会客厅（只读记忆镜像）",
-        custom_collab_detail=charter,
+        custom_collab_llm_detail=charter,
         after_msg_id=after_msg_id,
         after_msg_count=after_msg_count,
     )

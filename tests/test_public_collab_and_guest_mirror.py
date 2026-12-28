@@ -55,7 +55,7 @@ def test_public_collab_manager_and_post_fork_replay_boundary(tmp_path: Path) -> 
         guest_mirror=True,
         assistant_name="钟灵",
         custom_collab_title="🍵 钟灵会客厅（只读记忆镜像）",
-        custom_collab_detail="只读记忆镜像规范",
+        custom_collab_llm_detail="只读记忆镜像规范",
         after_msg_id="tr-99",
         after_msg_count=20,
         sync_relay=False,
@@ -63,6 +63,15 @@ def test_public_collab_manager_and_post_fork_replay_boundary(tmp_path: Path) -> 
     assert rec["is_public"] is True
     assert rec["guest_mirror"] is True
     assert rec["assistant_name"] == "钟灵"
+
+    # UI divider card must stay short and never expose internal LLM charter text
+    spliced_preview = mgr.inject_transitions_into_messages(
+        wid,
+        [{"id": "tr-99", "role": "assistant", "text": "私密回复", "created_at": "2026-12-28T09:01:00Z"}],
+    )
+    divider = next(m for m in spliced_preview if m.get("role") == "mode_switch")
+    assert "只读记忆镜像规范" not in divider["detail"]
+    assert "禁止写入与操作 Swarmunity" in divider["detail"]
 
     room = mgr._sessions[wid]
     room["relay_synced"] = True

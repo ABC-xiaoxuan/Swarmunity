@@ -34,6 +34,9 @@ MODE_TO_COLLAB_DESC = (
     "当前会话已切换为多人协作模式，多位协作者可共同参与对话；后续每条用户发言将自动附带「发言人：」署名，请结合各位协作者的意见协同推进。"
 )
 MODE_TO_GUEST_MIRROR_TITLE = "🍵 助理会客镜像已开启（只读记忆模式）"
+MODE_TO_GUEST_MIRROR_DESC = (
+    "已从助理主会话分叉只读记忆镜像，仅允许只读查阅个人记忆，禁止写入与操作 Swarmunity；分叉前私聊对访客不可见。"
+)
 MODE_TO_SOLO_TITLE = "👤 已转换为普通 Session"
 MODE_TO_SOLO_DESC = (
     "已结束多人协作（原共享链接已立即失效），恢复为单人普通会话；后续发言不再附带协作署名。"
@@ -198,7 +201,7 @@ def _utc_now_iso() -> str:
 
 
 def _transition_preambles(transition: dict[str, Any]) -> tuple[str, str]:
-    detail = transition.get("detail") or ""
+    detail = transition.get("llm_detail") or transition.get("detail") or ""
     zh_mode = "协作 Session" if transition.get("to_mode") == "collab" else "普通 Session"
     en_mode = "Collaborative Session" if transition.get("to_mode") == "collab" else "Solo Session"
     zh = (
@@ -623,6 +626,7 @@ class CollabManager:
         assistant_name: str = "",
         custom_collab_title: str = "",
         custom_collab_detail: str = "",
+        custom_collab_llm_detail: str = "",
         after_msg_id: str = "",
         after_msg_count: int = 0,
         sync_relay: bool = True,
@@ -694,12 +698,15 @@ class CollabManager:
                         "to_mode": "collab",
                         "title": custom_collab_title.strip()
                         or (MODE_TO_GUEST_MIRROR_TITLE if effective_guest_mirror else MODE_TO_COLLAB_TITLE),
-                        "detail": custom_collab_detail.strip() or MODE_TO_COLLAB_DESC,
+                        "detail": custom_collab_detail.strip()
+                        or (MODE_TO_GUEST_MIRROR_DESC if effective_guest_mirror else MODE_TO_COLLAB_DESC),
                         "after_msg_id": str(after_msg_id or ""),
                         "after_msg_count": max(0, int(after_msg_count or 0)),
                         "ts": _utc_now_iso(),
                         "injected_into_llm": False,
                     }
+                    if custom_collab_llm_detail.strip():
+                        tr["llm_detail"] = custom_collab_llm_detail.strip()
                 else:
                     old_token_to_revoke = str(rec.get("room_token") or "")
                     rec["mode"] = "solo"
@@ -861,13 +868,19 @@ class CollabManager:
             aid = str(tr.get("after_msg_id") or "")
             to_mode = str(tr.get("to_mode") or "solo")
             tr_ts = str(tr.get("ts") or "")
+            raw_detail = str(tr.get("detail") or "")
+            display_detail = (
+                MODE_TO_GUEST_MIRROR_DESC
+                if "【硬性安全与权限红线" in raw_detail
+                else raw_detail
+            )
             card = {
                 "id": str(tr.get("id") or ""),
                 "role": "mode_switch",
                 "to_mode": to_mode,
                 "title": str(tr.get("title") or ""),
-                "detail": str(tr.get("detail") or ""),
-                "text": f"{tr.get('title') or ''} — {tr.get('detail') or ''}".strip(" —"),
+                "detail": display_detail,
+                "text": f"{tr.get('title') or ''} — {display_detail}".strip(" —"),
                 "ts": tr_ts,
             }
             if aid and aid in known_ids:
