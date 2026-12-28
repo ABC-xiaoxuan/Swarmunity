@@ -462,14 +462,15 @@ class CodexSwarmBackend:
                 self._workers[rec.work_id] = _CodexWorkerRuntime(rec.work_id, rec.cwd, rec)
 
     def is_alive(self) -> bool:
-        with self._lock:
-            return self._proc is not None and self._proc.poll() is None and self._initialized
+        # Lock-free read so `/daemon/health` never blocks behind busy Codex lock holders.
+        proc = self._proc
+        return proc is not None and proc.poll() is None and bool(self._initialized)
 
     def get_pid(self) -> int | None:
-        with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
-                return self._proc.pid
-            return None
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            return proc.pid
+        return None
 
     def get_catalog(self) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
         with self._lock:

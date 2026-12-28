@@ -1396,14 +1396,15 @@ class SwarmManager:
             self._watchdog_thread.start()
 
     def is_alive(self) -> bool:
-        with self._lock:
-            return self._proc is not None and self._proc.poll() is None and self._initialized
+        # Lock-free read so `/daemon/health` never blocks behind transcript disk reads holding `self._lock`.
+        proc = self._proc
+        return proc is not None and proc.poll() is None and bool(self._initialized)
 
     def get_acp_pid(self) -> int | None:
-        with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
-                return self._proc.pid
-            return None
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            return proc.pid
+        return None
 
     def get_owned_pids(self) -> set[int]:
         """Return PIDs of our own ACP front process and all its isolated worker children."""
