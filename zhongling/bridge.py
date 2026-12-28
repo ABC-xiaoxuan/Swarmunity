@@ -14,20 +14,30 @@ import argparse
 import asyncio
 import base64
 import gzip
+import hashlib
+import hmac
 import json
 import os
+import random
 import socket
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import websockets
 
 from . import __version__
+from .a2a_proto import to_apex_domain
 from .config import BASE_DIR, DEFAULT_HOST, DEFAULT_PORT
 from .http_compress import is_compressible_content_type
 from .tunnel_proto import STREAM_CHUNK_BYTES, TUNNEL_CAPABILITIES, pack_binary_frame
+
+
+BOOTSTRAP_TIMEOUT_SEC = 3.0
+BOOTSTRAP_JITTER_MIN_SEC = 0.5
+BOOTSTRAP_JITTER_MAX_SEC = 5.0
 
 
 def normalize_relay_ws_url(raw_url: str) -> str:
@@ -45,6 +55,152 @@ def normalize_relay_ws_url(raw_url: str) -> str:
     return u
 
 
+def _extract_safe_hostname(raw_url: str) -> tuple[str, str]:
+    """Return `(scheme, hostname)` lowercased, or `("", "")` if malformed or containing userinfo/whitespace."""
+    s = str(raw_url or "").strip()
+    if not s or any(ch.isspace() for ch in s):
+        return "", ""
+    try:
+        parsed = urlparse(s)
+    except Exception:
+        return "", ""
+    if parsed.username is not None or parsed.password is not None:
+        return "", ""
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower()
+    if not scheme or not host:
+        return "", ""
+    return scheme, host
+
+
+def _same_root_domain(host_a: str, host_b: str) -> bool:
+    """Verify two hostnames share the same registrable root domain (e.g. r1.example.com & www.example.com)."""
+    a = str(host_a or "").strip().lower()
+    b = str(host_b or "").strip().lower()
+    if not a or not b:
+        return False
+    apex_a = to_apex_domain(a)
+    apex_b = to_apex_domain(b)
+    return bool(apex_a and apex_b and apex_a == apex_b)
+
+
+def is_valid_bootstrap_url(candidate_url: str, current_relay_url: str) -> bool:
+    """Validate learned `bootstrap_url`: MUST be `https://` AND share root domain with `current_relay_url`."""
+    cand_scheme, cand_host = _extract_safe_hostname(candidate_url)
+    if cand_scheme != "https" or not cand_host:
+        return False
+    relay_norm = current_relay_url.strip()
+    if relay_norm and "://" not in relay_norm:
+        relay_norm = "wss://" + relay_norm
+    _, relay_host = _extract_safe_hostname(relay_norm)
+    if not relay_host:
+        return False
+    return _same_root_domain(cand_host, relay_host)
+
+
+def is_valid_discovered_relay_url(candidate_relay_url: str, bootstrap_url: str) -> bool:
+    """Validate `relay_url` returned by bootstrap: MUST be `wss://` AND share root domain with `bootstrap_url`."""
+    cand_scheme, cand_host = _extract_safe_hostname(candidate_relay_url)
+    if cand_scheme != "wss" or not cand_host:
+        return False
+    boot_scheme, boot_host = _extract_safe_hostname(bootstrap_url)
+    if boot_scheme != "https" or not boot_host:
+        return False
+    return _same_root_domain(cand_host, boot_host)
+
+
+def sign_bootstrap_request(node_id: str, secret: str, ts: int) -> str:
+    """Compute `hex(HMAC-SHA256(secret, f'{node_id}:{ts}'))` per frozen bootstrap contract."""
+    payload = f"{node_id}:{int(ts)}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+
+def safe_persist_bridge_config(config_file: Path | None, updates: dict[str, Any]) -> bool:
+    """Best-effort atomic update of `relay.json`; NEVER raises on `:ro` / read-only filesystems."""
+    if config_file is None or not updates:
+        return False
+    try:
+        if not config_file.is_file():
+            return False
+        raw = json.loads(config_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return False
+        changed = False
+        for k, v in updates.items():
+            if raw.get(k) != v:
+                raw[k] = v
+                changed = True
+        if not changed:
+            return False
+        tmp = config_file.with_suffix(".json.tmp")
+        try:
+            tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, config_file)
+            return True
+        except OSError:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            # Direct fallback if tmp file creation in parent dir is blocked but file itself is writable
+            config_file.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            return True
+    except OSError as exc:
+        print(f"  ℹ️ [Bridge] 本地配置 {config_file} 只读或不可写，已仅在内存生效（{exc}）", flush=True)
+        return False
+    except Exception:
+        return False
+
+
+async def discover_relay_url_via_bootstrap(
+    bootstrap_url: str,
+    node_id: str,
+    secret: str,
+    *,
+    timeout_sec: float = BOOTSTRAP_TIMEOUT_SEC,
+    client: httpx.AsyncClient | None = None,
+) -> str | None:
+    """Query `bootstrap_url` with HMAC-SHA256 signed POST (strict timeout, silent fallback on any failure)."""
+    if not bootstrap_url or not node_id or not secret:
+        return None
+    boot_scheme, boot_host = _extract_safe_hostname(bootstrap_url)
+    if boot_scheme != "https" or not boot_host:
+        return None
+
+    ts = int(time.time())
+    body = {
+        "node_id": node_id,
+        "ts": ts,
+        "sig": sign_bootstrap_request(node_id, secret, ts),
+    }
+
+    owns_client = client is None
+    cli = client or httpx.AsyncClient(
+        timeout=httpx.Timeout(timeout_sec),
+        follow_redirects=False,
+    )
+    try:
+        resp = await cli.post(bootstrap_url, json=body, timeout=timeout_sec)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        if not isinstance(data, dict):
+            return None
+        cand_relay = str(data.get("relay_url") or "").strip()
+        if not cand_relay or not is_valid_discovered_relay_url(cand_relay, bootstrap_url):
+            return None
+        return cand_relay
+    except Exception:
+        return None
+    finally:
+        if owns_client:
+            try:
+                await cli.aclose()
+            except Exception:
+                pass
+
+
 def load_bridge_config(config_path: Path | None = None) -> dict[str, Any]:
     cfg_file = config_path or Path(os.environ.get("ZHONGLING_RELAY_CONFIG", str(BASE_DIR / "relay.json")))
     data: dict[str, Any] = {}
@@ -55,6 +211,10 @@ def load_bridge_config(config_path: Path | None = None) -> dict[str, Any]:
             data = {}
 
     relay_url = os.environ.get("ZHONGLING_RELAY_URL", "").strip() or str(data.get("relay_url") or "").strip()
+    bootstrap_url = (
+        os.environ.get("ZHONGLING_BOOTSTRAP_URL", "").strip()
+        or str(data.get("bootstrap_url") or "").strip()
+    )
     node_id = os.environ.get("ZHONGLING_NODE_ID", "").strip() or str(data.get("node_id") or "").strip()
     secret = (
         os.environ.get("ZHONGLING_TUNNEL_SECRET", "").strip()
@@ -72,6 +232,7 @@ def load_bridge_config(config_path: Path | None = None) -> dict[str, Any]:
     return {
         "enabled": enabled,
         "relay_url": relay_url,
+        "bootstrap_url": bootstrap_url,
         "node_id": node_id,
         "secret": secret,
         "local_ui_url": local_ui_url,
@@ -88,14 +249,26 @@ async def run_bridge_forever(
     *,
     config_path: Path | None = None,
     reload_from_config: bool = False,
+    bootstrap_url: str = "",
 ) -> None:
     ws_url = normalize_relay_ws_url(relay_url)
     if not ws_url or not node_id or not secret:
         raise ValueError("缺少 relay_url / node_id / secret，请先配置 relay.json 或传入参数")
 
+    cfg_file = config_path or Path(os.environ.get("ZHONGLING_RELAY_CONFIG", str(BASE_DIR / "relay.json")))
+    active_bootstrap_url = str(bootstrap_url or "").strip()
+    if active_bootstrap_url and not is_valid_bootstrap_url(active_bootstrap_url, ws_url):
+        print(
+            f"  ⚠️ [Bridge] 忽略不安全或跨域的 bootstrap_url：{active_bootstrap_url}",
+            flush=True,
+        )
+        active_bootstrap_url = ""
+
     hostname = socket.gethostname()
     backoff = 1.0
     local_base = local_ui_url.rstrip("/")
+    last_disk_ws_url = ws_url
+    attempt = 0
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(175.0, connect=5.0), trust_env=False) as http_client:
         while stop_event is None or not stop_event.is_set():
@@ -104,11 +277,45 @@ async def run_bridge_forever(
                     fresh = load_bridge_config(config_path)
                     fresh_ws = normalize_relay_ws_url(fresh.get("relay_url") or "")
                     if fresh_ws and fresh.get("node_id") and fresh.get("secret"):
-                        ws_url = fresh_ws
+                        if fresh_ws != last_disk_ws_url:
+                            ws_url = fresh_ws
+                            last_disk_ws_url = fresh_ws
                         node_id = str(fresh["node_id"])
                         secret = str(fresh["secret"])
+                    fresh_boot = str(fresh.get("bootstrap_url") or "").strip()
+                    if fresh_boot and is_valid_bootstrap_url(fresh_boot, ws_url):
+                        active_bootstrap_url = fresh_boot
                 except Exception:
                     pass
+
+            # Pre-reconnect silent route discovery (only when bootstrap_url is configured/learned)
+            if attempt > 0 and active_bootstrap_url:
+                jitter = random.uniform(BOOTSTRAP_JITTER_MIN_SEC, BOOTSTRAP_JITTER_MAX_SEC)
+                if stop_event is not None:
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=jitter)
+                        break
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(jitter)
+                discovered_relay = await discover_relay_url_via_bootstrap(
+                    active_bootstrap_url,
+                    node_id,
+                    secret,
+                    timeout_sec=BOOTSTRAP_TIMEOUT_SEC,
+                )
+                if discovered_relay:
+                    new_ws = normalize_relay_ws_url(discovered_relay)
+                    if new_ws and new_ws != ws_url:
+                        print(
+                            f"  🧭 [Bridge] 通过路由发现切换中继：{ws_url} -> {new_ws}",
+                            flush=True,
+                        )
+                        ws_url = new_ws
+                        safe_persist_bridge_config(cfg_file, {"relay_url": discovered_relay})
+
+            attempt += 1
             sse_tasks: dict[str, asyncio.Task[None]] = {}
             stream_tasks: dict[str, asyncio.Task[None]] = {}
             req_tasks: set[asyncio.Task[None]] = set()
@@ -142,6 +349,7 @@ async def run_bridge_forever(
                             "hostname": hostname,
                             "version": __version__,
                             "capabilities": list(TUNNEL_CAPABILITIES),
+                            "supports_bootstrap": True,
                         }
                     )
                     raw_ack = await asyncio.wait_for(ws.recv(), timeout=10.0)
@@ -151,6 +359,19 @@ async def run_bridge_forever(
                         print(f"  ✗ [Bridge] 隧道认证被拒：{detail}（10 秒后重试）", flush=True)
                         await asyncio.sleep(10.0)
                         continue
+
+                    # Learn optional bootstrap_url from auth_ok (strict https:// + same root domain)
+                    learned_boot = str(ack.get("bootstrap_url") or "").strip()
+                    if learned_boot:
+                        if is_valid_bootstrap_url(learned_boot, ws_url):
+                            if learned_boot != active_bootstrap_url:
+                                active_bootstrap_url = learned_boot
+                                safe_persist_bridge_config(cfg_file, {"bootstrap_url": learned_boot})
+                        else:
+                            print(
+                                f"  ⚠️ [Bridge] 拒绝来自中继的非法或跨域 bootstrap_url：{learned_boot}",
+                                flush=True,
+                            )
 
                     relay_caps = ack.get("capabilities")
                     cap_set = set(relay_caps) if isinstance(relay_caps, list) else set()
@@ -467,6 +688,9 @@ async def run_bridge_forever(
             backoff = min(backoff * 2.0, 10.0)
 
 
+EXIT_ALREADY_RUNNING = 78
+
+
 def _acquire_single_instance_mutex(node_id: str, wait_sec: float = 3.0) -> Any:
     """Prevent two local bridge processes from fighting over the same node_id (4002 loop).
 
@@ -541,7 +765,7 @@ def main() -> None:
     mutex_handle = _acquire_single_instance_mutex(node_id)
     if mutex_handle is False:
         print(f"  ✓ [Bridge] 中继已在后台运行中（node_id={node_id}），无需重复打开本窗口。")
-        return
+        raise SystemExit(EXIT_ALREADY_RUNNING)
 
     cfg_path = Path(args.config) if args.config else None
     reload_cfg = not (args.relay_url or args.node_id or args.secret)
@@ -554,6 +778,7 @@ def main() -> None:
                 local_ui,
                 config_path=cfg_path,
                 reload_from_config=reload_cfg,
+                bootstrap_url=str(cfg.get("bootstrap_url") or ""),
             )
         )
     except KeyboardInterrupt:

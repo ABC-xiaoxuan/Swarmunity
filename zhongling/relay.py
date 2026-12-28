@@ -104,6 +104,16 @@ class RelayRoomSendReq(BaseModel):
     sender: str = Field(default="", max_length=48)
 
 
+class MgmtUpsertNodeReq(BaseModel):
+    access_password: str | None = Field(default=None, max_length=256)
+    tunnel_secret: str | None = Field(default=None, max_length=256)
+    disconnect_on_secret_change: bool = Field(default=True)
+
+
+class MgmtKickReq(BaseModel):
+    reason: str = Field(default="", max_length=200)
+
+
 _ROOM_TOKEN_RE = re.compile(r"^rm_[a-f0-9]{12,40}$")
 
 
@@ -129,6 +139,7 @@ class _NodeTunnel:
     ws: WebSocket
     hostname: str = ""
     capabilities: set[str] = field(default_factory=set)
+    supports_bootstrap: bool = False
     connected_at: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.time)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -176,6 +187,8 @@ class _RelayState:
         self.joined_collab_rooms: dict[str, list[dict[str, Any]]] = {}
         self.tunnels: dict[str, _NodeTunnel] = {}
         self.config_path: Path | None = None
+        self.mgmt_token: str = ""
+        self.bootstrap_url: str = ""
         self._config_lock = threading.Lock()
         self.cookie_secret: bytes = b""
         self.cookie_ttl_sec: int = 7 * 24 * 3600
@@ -253,6 +266,8 @@ class _RelayState:
         self.nodes.clear()
         self.admin_nodes.clear()
         self.registration_enabled_cfg = None
+        self.mgmt_token = ""
+        self.bootstrap_url = ""
         raw_secret = os.environ.get("ZHONGLING_COOKIE_SECRET", "").strip()
         cfg_path = os.environ.get("ZHONGLING_RELAY_SERVER_CONFIG", "").strip()
 
@@ -342,6 +357,16 @@ class _RelayState:
                     self.admin_nodes.add(s)
         if "registration_enabled" in cfg_data and cfg_data.get("registration_enabled") is not None:
             self.registration_enabled_cfg = bool(cfg_data.get("registration_enabled"))
+
+        # Optional thin management plane token & dynamic route bootstrap URL (disabled / empty by default)
+        self.mgmt_token = (
+            os.environ.get("RELAY_MGMT_TOKEN", "").strip()
+            or str(cfg_data.get("mgmt_token") or "").strip()
+        )
+        self.bootstrap_url = (
+            os.environ.get("RELAY_BOOTSTRAP_URL", "").strip()
+            or str(cfg_data.get("bootstrap_url") or "").strip()
+        )
 
         if raw_secret:
             self.cookie_secret = hashlib.sha256(raw_secret.encode("utf-8")).digest()
@@ -929,6 +954,206 @@ class _RelayState:
             cred.access_password = new_password
             cred.password_updated_at = now_ts
             return now_ts
+
+    # --- Thin Internal Management Plane (`/internal/mgmt/*`) ---
+
+    def mgmt_list_nodes(self) -> dict[str, Any]:
+        with self._config_lock:
+            creds = list(self.nodes.values())
+        nodes_out: list[dict[str, Any]] = []
+        online_count = 0
+        for cred in sorted(creds, key=lambda c: c.node_id):
+            t = self.tunnels.get(cred.node_id)
+            is_online = t is not None
+            if is_online:
+                online_count += 1
+            nodes_out.append(
+                {
+                    "node_id": cred.node_id,
+                    "online": is_online,
+                    "hostname": t.hostname if t is not None else "",
+                    "connected_at": int(t.connected_at) if t is not None else 0,
+                    "password_updated_at": int(cred.password_updated_at or 0),
+                    "supports_bootstrap": bool(t.supports_bootstrap) if t is not None else False,
+                }
+            )
+        return {
+            "ok": True,
+            "version": __version__,
+            "configured_nodes": len(nodes_out),
+            "online_nodes": online_count,
+            "nodes": nodes_out,
+        }
+
+    def mgmt_upsert_node(
+        self,
+        node_id: str,
+        *,
+        access_password: str | None = None,
+        tunnel_secret: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Create or update a node in memory + relay_server.json.
+
+        CRITICAL invariant: when `tunnel_secret` is provided, preserve it verbatim (never regenerate).
+        Only generate a random `tunnel_secret` when creating a brand-new node without one.
+        Returns `(response_payload, secret_changed)`.
+        """
+        nid = str(node_id or "").strip()
+        if not nid or len(nid) > 64 or any(ch.isspace() or ch in "/\\" for ch in nid):
+            raise ValueError("无效的 node_id")
+
+        with self._config_lock:
+            existing = self.nodes.get(nid)
+            req_pw = access_password.strip() if access_password is not None else None
+            req_sec = tunnel_secret.strip() if tunnel_secret is not None else None
+
+            if existing is None:
+                if not req_pw:
+                    raise ValueError("新建节点必须提供 access_password")
+                new_pw = req_pw
+                new_sec = req_sec if req_sec else secrets.token_urlsafe(24)
+                now_ts = int(time.time())
+                secret_changed = False
+            else:
+                new_pw = req_pw if req_pw else existing.access_password
+                # Preserve provided tunnel_secret verbatim; otherwise keep existing secret
+                new_sec = req_sec if req_sec else existing.tunnel_secret
+                secret_changed = new_sec != existing.tunnel_secret
+                pw_changed = new_pw != existing.access_password
+                now_ts = (
+                    max(int(time.time()), int(existing.password_updated_at) + 1)
+                    if pw_changed
+                    else int(existing.password_updated_at)
+                )
+
+            # Persist to relay_server.json when a writable config file is configured
+            if self.config_path is not None and self.config_path.is_file():
+                raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raise RuntimeError("relay_server.json 格式异常")
+                nodes_cfg = raw.get("nodes")
+                if isinstance(nodes_cfg, list):
+                    matched = False
+                    for entry in nodes_cfg:
+                        if isinstance(entry, dict) and str(entry.get("node_id") or "").strip() == nid:
+                            entry["access_password"] = new_pw
+                            entry["tunnel_secret"] = new_sec
+                            entry.pop("password", None)
+                            entry["password_updated_at"] = now_ts
+                            matched = True
+                            break
+                    if not matched:
+                        nodes_cfg.append(
+                            {
+                                "node_id": nid,
+                                "access_password": new_pw,
+                                "tunnel_secret": new_sec,
+                                "password_updated_at": now_ts,
+                            }
+                        )
+                elif isinstance(nodes_cfg, dict):
+                    nodes_cfg[nid] = {
+                        "access_password": new_pw,
+                        "tunnel_secret": new_sec,
+                        "password_updated_at": now_ts,
+                    }
+                elif str(raw.get("node_id") or "").strip() == nid:
+                    raw["access_password"] = new_pw
+                    raw["tunnel_secret"] = new_sec
+                    raw.pop("password", None)
+                    raw["password_updated_at"] = now_ts
+                else:
+                    nodes_list: list[dict[str, Any]] = []
+                    # Preserve any legacy top-level single node before converting to multi-node list
+                    top_nid = str(raw.pop("node_id", "") or "").strip()
+                    top_pw = str(raw.pop("access_password", raw.pop("password", "")) or "").strip()
+                    top_sec = str(raw.pop("tunnel_secret", "") or "").strip() or top_pw
+                    top_ts = int(raw.pop("password_updated_at", 0) or 0)
+                    if top_nid and top_pw:
+                        nodes_list.append(
+                            {
+                                "node_id": top_nid,
+                                "access_password": top_pw,
+                                "tunnel_secret": top_sec,
+                                "password_updated_at": top_ts,
+                            }
+                        )
+                    nodes_list.append(
+                        {
+                            "node_id": nid,
+                            "access_password": new_pw,
+                            "tunnel_secret": new_sec,
+                            "password_updated_at": now_ts,
+                        }
+                    )
+                    raw["nodes"] = nodes_list
+
+                tmp = self.config_path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+                tmp.replace(self.config_path)
+
+            self.nodes[nid] = NodeCredential(nid, new_pw, new_sec, now_ts)
+            self.mesh.notify_dirty()
+            return (
+                {
+                    "ok": True,
+                    "node_id": nid,
+                    "tunnel_secret": new_sec,
+                    "password_updated_at": now_ts,
+                },
+                secret_changed,
+            )
+
+    def mgmt_delete_node(self, node_id: str) -> bool:
+        """Delete a node from memory + relay_server.json. Returns True if existed, False otherwise."""
+        nid = str(node_id or "").strip()
+        if not nid:
+            return False
+        with self._config_lock:
+            existed = nid in self.nodes
+            self.nodes.pop(nid, None)
+            self.clear_node_dist_cache(nid)
+
+            if self.config_path is not None and self.config_path.is_file():
+                raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    changed = False
+                    nodes_cfg = raw.get("nodes")
+                    if isinstance(nodes_cfg, list):
+                        before = len(nodes_cfg)
+                        raw["nodes"] = [
+                            e
+                            for e in nodes_cfg
+                            if not (isinstance(e, dict) and str(e.get("node_id") or "").strip() == nid)
+                        ]
+                        changed = len(raw["nodes"]) != before
+                    elif isinstance(nodes_cfg, dict) and nid in nodes_cfg:
+                        nodes_cfg.pop(nid, None)
+                        changed = True
+                    elif str(raw.get("node_id") or "").strip() == nid:
+                        raw.pop("node_id", None)
+                        raw.pop("access_password", None)
+                        raw.pop("password", None)
+                        raw.pop("tunnel_secret", None)
+                        raw.pop("password_updated_at", None)
+                        changed = True
+                    if changed:
+                        existed = True
+                        tmp = self.config_path.with_suffix(".json.tmp")
+                        tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                        try:
+                            os.chmod(tmp, 0o600)
+                        except OSError:
+                            pass
+                        tmp.replace(self.config_path)
+
+            if existed:
+                self.mesh.notify_dirty()
+            return existed
 
     # --- Invite-code Self-Registration & Admin Approval ---
 
@@ -3342,18 +3567,26 @@ async def tunnel_websocket(ws: WebSocket):
 
         raw_caps = first.get("capabilities")
         bridge_caps = {str(x) for x in raw_caps if isinstance(x, str)} if isinstance(raw_caps, list) else set()
-        tunnel = _NodeTunnel(node_id=node_id, ws=ws, hostname=hostname, capabilities=bridge_caps)
+        supports_bootstrap = bool(first.get("supports_bootstrap"))
+        tunnel = _NodeTunnel(
+            node_id=node_id,
+            ws=ws,
+            hostname=hostname,
+            capabilities=bridge_caps,
+            supports_bootstrap=supports_bootstrap,
+        )
         relay_state.tunnels[node_id] = tunnel
         relay_state.clear_node_dist_cache(node_id)
         relay_state.mesh.notify_dirty()
-        await tunnel.send_json(
-            {
-                "type": "auth_ok",
-                "node_id": node_id,
-                "server_version": __version__,
-                "capabilities": list(TUNNEL_CAPABILITIES),
-            }
-        )
+        auth_ok_payload: dict[str, Any] = {
+            "type": "auth_ok",
+            "node_id": node_id,
+            "server_version": __version__,
+            "capabilities": list(TUNNEL_CAPABILITIES),
+        }
+        if relay_state.bootstrap_url:
+            auth_ok_payload["bootstrap_url"] = relay_state.bootstrap_url
+        await tunnel.send_json(auth_ok_payload)
 
         # Flush any queued offline A2A messages immediately upon bridge reconnect
         for pending_env in relay_state.get_a2a_inbox(node_id):
@@ -3819,6 +4052,89 @@ def _is_cacheable_media_request(method: str, path: str, query: str) -> bool:
     if "download=1" in q_low or "download=true" in q_low:
         return False
     return True
+
+
+# --- Thin Internal Management Plane (`/internal/mgmt/*`) ---
+
+
+def _require_mgmt_auth(request: Request) -> None:
+    """Gate `/internal/mgmt/*`: 404 when unconfigured, Bearer + constant-time compare when configured."""
+    expected = relay_state.mgmt_token
+    if not expected:
+        raise HTTPException(status_code=404, detail="Not Found")
+    auth_hdr = str(request.headers.get("authorization") or "").strip()
+    if not auth_hdr:
+        raise HTTPException(status_code=401, detail="Missing Authorization header")
+    parts = auth_hdr.split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        raise HTTPException(status_code=401, detail="Invalid Authorization scheme")
+    provided = parts[1].strip()
+    if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=403, detail="Invalid management token")
+
+
+async def _kick_node_tunnel(node_id: str, reason: str = "") -> bool:
+    """Disconnect an online node tunnel cleanly to trigger client reconnect (keeps config intact)."""
+    t = relay_state.tunnels.get(node_id)
+    if t is None:
+        return False
+    if relay_state.tunnels.get(node_id) is t:
+        relay_state.tunnels.pop(node_id, None)
+    t.fail_all_pending(reason or "管理端断开重连")
+    try:
+        close_reason = (reason or "Kicked by relay mgmt")[:120]
+        await t.ws.close(code=4003, reason=close_reason)
+    except Exception:
+        pass
+    relay_state.mesh.notify_dirty()
+    return True
+
+
+@app.get("/internal/mgmt/nodes")
+async def internal_mgmt_list_nodes(request: Request):
+    _require_mgmt_auth(request)
+    return relay_state.mgmt_list_nodes()
+
+
+@app.put("/internal/mgmt/nodes/{node_id}")
+async def internal_mgmt_upsert_node(node_id: str, body: MgmtUpsertNodeReq, request: Request):
+    _require_mgmt_auth(request)
+    try:
+        res, secret_changed = relay_state.mgmt_upsert_node(
+            node_id,
+            access_password=body.access_password,
+            tunnel_secret=body.tunnel_secret,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"更新节点失败：{exc}") from exc
+
+    if secret_changed and body.disconnect_on_secret_change:
+        await _kick_node_tunnel(res["node_id"], reason="tunnel_secret_changed")
+    return res
+
+
+@app.delete("/internal/mgmt/nodes/{node_id}")
+async def internal_mgmt_delete_node(node_id: str, request: Request, disconnect: bool = True):
+    _require_mgmt_auth(request)
+    nid = str(node_id or "").strip()
+    existed = relay_state.mgmt_delete_node(nid)
+    disconnected = False
+    if disconnect:
+        disconnected = await _kick_node_tunnel(nid, reason="node_deleted")
+    if not existed and not disconnected:
+        raise HTTPException(status_code=404, detail=f"节点不存在：{nid}")
+    return {"ok": True, "node_id": nid, "disconnected": disconnected}
+
+
+@app.post("/internal/mgmt/nodes/{node_id}/kick")
+async def internal_mgmt_kick_node(node_id: str, request: Request, body: MgmtKickReq | None = None):
+    _require_mgmt_auth(request)
+    nid = str(node_id or "").strip()
+    reason = str((body.reason if body else "") or "").strip()
+    was_online = await _kick_node_tunnel(nid, reason=reason)
+    return {"ok": True, "node_id": nid, "was_online": was_online, "reason": reason}
 
 
 @app.api_route("/api/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"])
