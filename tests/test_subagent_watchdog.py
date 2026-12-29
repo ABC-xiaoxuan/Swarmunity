@@ -204,3 +204,212 @@ def test_subagent_completion_re_enables_hung_rpc_reconcile_and_send_message_re_a
     )
     info3 = _inspect_agy_turn_transcript(parent_sid, brain_dir=tmp_path, now_ts=now_ts)
     assert info3["current_cycle_running_subagents"] == []
+
+
+def test_watchdog_protects_long_schedule_timer_after_sibling_command_finishes(tmp_path: Path):
+    """Exact RadClamp 0ca80b5a regression: parallel run_command + 45m schedule timer.
+    When the short command finishes 17s later and bumps last_wakeup_idx, the 45m timer
+    must remain in current_cycle_running_tasks (never classified as stale and cancelled at 600s)."""
+    sid = "sess-radclamp-timer"
+    # Created at 2026-12-29T02:55:43Z -> epoch 1798512943
+    created_iso = "2026-12-29T02:55:43Z"
+    created_epoch = 1798512943.0
+    now_20m_later = created_epoch + 1200.0  # 20 minutes into a 45-minute timer (> 600s stale cutoff!)
+
+    _write_transcript(
+        tmp_path,
+        sid,
+        [
+            {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": created_iso, "content": "如何"},
+            {
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": created_iso,
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": '"check"'}},
+                    {"name": "schedule", "args": {"DurationSeconds": "2700", "Prompt": '"Check benchmark"'}},
+                ],
+                "content": "",
+            },
+            {
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": created_iso,
+                "content": f"Tool is running as a background task with task id: {sid}/task-10\nTask Description: check",
+            },
+            {
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": created_iso,
+                "content": f"Tool is running as a background task with task id: {sid}/task-11\nTask Description: Timer: 45m, Prompt: Check benchmark",
+            },
+            {
+                "step_index": 5,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-29T02:56:00Z",
+                "content": f'[Message] sender={sid}/task-10 content=Task id "{sid}/task-10" finished with result: ok',
+            },
+            {
+                "step_index": 6,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-29T02:56:16Z",
+                "tool_calls": [],
+                "content": "短命令结果已拉回，45 分钟定时巡检进行中。",
+            },
+        ],
+        mtime=now_20m_later - 1100.0,
+    )
+
+    info = _inspect_agy_turn_transcript(sid, brain_dir=tmp_path, now_ts=now_20m_later)
+    assert info["current_cycle_running_tasks"] == [f"{sid}/task-11"]
+    assert info["stale_unfinished_tasks"] == []
+
+    # Verify watchdog does NOT cancel at 20 minutes
+    mgr = SwarmManager(store=_DummyStore(), engine="agy")  # type: ignore[arg-type]
+    try:
+        mgr._initialized = True
+        cancelled: list[str] = []
+        mgr.is_alive = lambda: True  # type: ignore[method-assign]
+        mgr._rpc_notify = lambda m, p: cancelled.append(p["sessionId"]) if m == "session/cancel" else None  # type: ignore[method-assign]
+        mgr._workers[sid] = _make_running_worker(sid, tmp_path, last_stream_mono=5000.0 - 1100.0)
+
+        assert mgr._reconcile_stale_running_workers_once(now_mono=5000.0, now_ts=now_20m_later, brain_dir=tmp_path) == []
+        assert cancelled == []
+        assert mgr._workers[sid].status == "running"
+    finally:
+        mgr.shutdown()
+
+    # If timer is genuinely 5+ minutes overdue (50m > 45m + 3m grace) without firing, it becomes stale
+    info_overdue = _inspect_agy_turn_transcript(sid, brain_dir=tmp_path, now_ts=created_epoch + 3000.0)
+    assert info_overdue["current_cycle_running_tasks"] == []
+    assert len(info_overdue["stale_unfinished_tasks"]) == 1
+
+
+def test_watchdog_protects_recurring_cron_across_multiple_ticks(tmp_path: Path):
+    """Recurring schedule(CronExpression=...) must NOT be marked completed on its first tick;
+    it only completes when cancelled via manage_task or MaxIterations is reached."""
+    sid = "sess-cron-patrol"
+    t0 = 1_800_000_000.0
+    steps = [
+        {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "每10分钟巡检一次"},
+        {
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "schedule", "args": {"CronExpression": '"*/10 * * * *"', "Prompt": '"巡检状态"', "MaxIterations": "3"}}],
+            "content": "",
+        },
+        {
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": f"Tool is running as a background task with task id: {sid}/task-3\nTask Description: Cron: */10 * * * *, Prompt: 巡检状态",
+        },
+        {"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "已启动每10分钟巡检。"},
+        # Tick #1 fires
+        {"step_index": 5, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "content": f"[Message] sender={sid}/task-3 content=巡检状态"},
+        {"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "第1次巡检正常。"},
+        # Tick #2 fires
+        {"step_index": 7, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "content": f"[Message] sender={sid}/task-3 content=巡检状态"},
+        {"step_index": 8, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "第2次巡检正常。"},
+    ]
+    _write_transcript(tmp_path, sid, steps, mtime=t0 - 120.0)
+    info = _inspect_agy_turn_transcript(sid, brain_dir=tmp_path, now_ts=t0)
+    assert info["current_cycle_running_tasks"] == [f"{sid}/task-3"]
+    assert info["stale_unfinished_tasks"] == []
+
+    # Tick #3 reaches MaxIterations=3 -> now completes cleanly
+    steps_done = steps + [
+        {"step_index": 9, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "content": f"[Message] sender={sid}/task-3 content=巡检状态"},
+        {"step_index": 10, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "第3次巡检完成，巡检结束。"},
+    ]
+    _write_transcript(tmp_path, sid, steps_done, mtime=t0 - 120.0)
+    info_done = _inspect_agy_turn_transcript(sid, brain_dir=tmp_path, now_ts=t0)
+    assert info_done["current_cycle_running_tasks"] == []
+    assert info_done["stale_unfinished_tasks"] == []
+
+    # Explicit cancel also clears recurring cron immediately
+    steps_cancelled = steps + [
+        {"step_index": 9, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": f'Task "{sid}/task-3" cancelled.'},
+        {"step_index": 10, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "已取消巡检。"},
+    ]
+    _write_transcript(tmp_path, sid, steps_cancelled, mtime=t0 - 120.0)
+    info_cancelled = _inspect_agy_turn_transcript(sid, brain_dir=tmp_path, now_ts=t0)
+    assert info_cancelled["current_cycle_running_tasks"] == []
+
+
+def test_watchdog_does_not_complete_task_on_still_running_heartbeat_or_live_log(tmp_path: Path):
+    """Exact PGG3D 5e7b9a05 + b0af0352 regression:
+    1) NotificationTimeoutSeconds ('Background command is still running after 600s') must NOT mark task completed.
+    2) manage_task(status) returning 'Status: RUNNING' keeps task active.
+    3) Sibling command whose task log was updated recently stays protected even after another task's wakeup."""
+    sid = "sess-long-build"
+    t0 = 1_800_000_000.0
+    task_log_b = tmp_path / sid / ".system_generated" / "tasks" / "task-20.log"
+    task_log_b.parent.mkdir(parents=True, exist_ok=True)
+    task_log_b.write_text("[58/99] Building...\n", encoding="utf-8")
+    os.utime(task_log_b, (t0 - 30.0, t0 - 30.0))
+
+    _write_transcript(
+        tmp_path,
+        sid,
+        [
+            {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "compile"},
+            {
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-29T02:30:00Z",
+                "content": f"Tool is running as a background task with task id: {sid}/task-10\nTask Description: codex exec",
+            },
+            {
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-29T02:30:05Z",
+                "content": f"Tool is running as a background task with task id: {sid}/task-20\nTask Description: cmake --build",
+            },
+            {
+                "step_index": 4,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": f"[Message] sender={sid}/task-10 content=Background command is still running after 600s: codex exec",
+            },
+            {
+                "step_index": 5,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": f"Task: {sid}/task-10\nStatus: RUNNING\nLog: file:///tmp/task-10.log",
+            },
+            {
+                "step_index": 6,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [],
+                "content": "两个长任务都在正常推进，继续等待。",
+            },
+        ],
+        mtime=t0 - 45.0,
+    )
+
+    info = _inspect_agy_turn_transcript(sid, brain_dir=tmp_path, now_ts=t0)
+    assert set(info["current_cycle_running_tasks"]) == {f"{sid}/task-10", f"{sid}/task-20"}
+    assert info["stale_unfinished_tasks"] == []
+

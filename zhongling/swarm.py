@@ -167,16 +167,49 @@ def _transcript_signature(session_id: str) -> tuple[int, int]:
 
 
 _TASK_ID_START_RE = re.compile(r"task id:\s*([A-Za-z0-9_-]+/task-\d+)", re.IGNORECASE)
-_TASK_ID_DONE_RE = re.compile(
-    r"(?:sender=([A-Za-z0-9_-]+/task-\d+)|Task id \"([A-Za-z0-9_-]+/task-\d+)\" finished)",
+_TASK_ID_FINISHED_RE = re.compile(
+    r'Task id "([A-Za-z0-9_-]+/task-\d+)" finished',
     re.IGNORECASE,
 )
+_TASK_ID_CANCELLED_RE = re.compile(
+    r'Task "([A-Za-z0-9_-]+/task-\d+)" cancelled',
+    re.IGNORECASE,
+)
+_TASK_STATUS_RE = re.compile(
+    r"Task:\s*([A-Za-z0-9_-]+/task-\d+)\s*\r?\n\s*Status:\s*([A-Za-z_]+)",
+    re.IGNORECASE,
+)
+_TIMER_DESC_RE = re.compile(r"Task Description:\s*Timer:\s*([0-9hms\s]+?)(?:,|\r?\n|$)", re.IGNORECASE)
+_CRON_DESC_RE = re.compile(r"Task Description:\s*(?:Cron|Recurring)\b", re.IGNORECASE)
+_STILL_RUNNING_RE = re.compile(r"is still running\b", re.IGNORECASE)
 _SUBAGENT_START_RE = re.compile(
     r"Created the following subagent:\s*\{.*?\"conversationId\"\s*:\s*\"([A-Za-z0-9_-]+)\"",
     re.DOTALL,
 )
 _SYSTEM_SENDER_RE = re.compile(r"\bsender=([A-Za-z0-9_/-]+)")
 _ALL_STOPPED_MARKER = "all your subagents and background tasks have been stopped"
+
+
+def _parse_timer_duration_sec(raw: str) -> float:
+    """Parse agy schedule timer description like '45m', '1h30m', '90s' into seconds."""
+    s = str(raw or "").strip().lower()
+    if not s:
+        return 0.0
+    total = 0.0
+    for val_s, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([hms])", s):
+        val = float(val_s)
+        if unit == "h":
+            total += val * 3600.0
+        elif unit == "m":
+            total += val * 60.0
+        elif unit == "s":
+            total += val
+    if total > 0.0:
+        return total
+    try:
+        return max(0.0, float(s))
+    except ValueError:
+        return 0.0
 
 
 def _parse_iso_epoch(ts_str: str) -> float:
@@ -257,10 +290,13 @@ def _inspect_agy_turn_transcript(
     )
 
     last_wakeup_idx = 0
-    started_tasks: dict[str, tuple[int, float]] = {}
+    # task_id -> metadata dict: {idx, created_ts, kind, duration_sec, max_iterations, fire_count, alive_idx, alive_ts}
+    started_tasks: dict[str, dict[str, Any]] = {}
     completed_tasks: dict[str, int] = {}
     started_subagents: dict[str, tuple[int, float]] = {}
     completed_subagents: dict[str, int] = {}
+    # Queue of pending `schedule` tool calls from the latest PLANNER_RESPONSE to enrich GENERIC task metadata
+    pending_schedules: list[dict[str, Any]] = []
 
     for idx, obj in enumerate(turn_steps):
         otype = str(obj.get("type") or "")
@@ -277,8 +313,9 @@ def _inspect_agy_turn_transcript(
                         completed_tasks[tid] = idx
                     for sub_id in list(started_subagents.keys()):
                         completed_subagents[sub_id] = idx
-                for m in _TASK_ID_DONE_RE.finditer(content):
-                    tid = m.group(1) or m.group(2)
+                is_still_running_msg = bool(_STILL_RUNNING_RE.search(content))
+                for m in _TASK_ID_FINISHED_RE.finditer(content):
+                    tid = m.group(1)
                     if tid:
                         completed_tasks[tid] = idx
                 for m in _SYSTEM_SENDER_RE.finditer(content):
@@ -286,14 +323,48 @@ def _inspect_agy_turn_transcript(
                     if sender in started_subagents:
                         completed_subagents[sender] = idx
                     elif sender in started_tasks:
-                        completed_tasks[sender] = idx
+                        tmeta = started_tasks[sender]
+                        if is_still_running_msg:
+                            # NotificationTimeoutSeconds heartbeat ("Background command is still running after Ns")
+                            tmeta["alive_idx"] = idx
+                            tmeta["alive_ts"] = created_ts or now
+                        elif tmeta.get("kind") == "cron":
+                            # Recurring cron job stays active across firings until MaxIterations or explicit cancel
+                            tmeta["fire_count"] = int(tmeta.get("fire_count") or 0) + 1
+                            tmeta["alive_idx"] = idx
+                            tmeta["alive_ts"] = created_ts or now
+                            max_it = int(tmeta.get("max_iterations") or 0)
+                            if max_it > 0 and tmeta["fire_count"] >= max_it:
+                                completed_tasks[sender] = idx
+                        else:
+                            completed_tasks[sender] = idx
         elif otype == "PLANNER_RESPONSE":
+            pending_schedules = []
             for tc in obj.get("tool_calls") or []:
                 if not isinstance(tc, dict):
                     continue
                 tname = str(tc.get("name") or "").strip()
                 targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
-                if tname == "send_message":
+                if tname == "schedule":
+                    cron_expr = str(_unquote_arg(targs.get("CronExpression") or "")).strip()
+                    dur_raw = str(_unquote_arg(targs.get("DurationSeconds") or "")).strip()
+                    max_it_raw = str(_unquote_arg(targs.get("MaxIterations") or "")).strip()
+                    try:
+                        dur_sec = max(0.0, float(dur_raw)) if dur_raw else 0.0
+                    except ValueError:
+                        dur_sec = 0.0
+                    try:
+                        max_it = max(0, int(float(max_it_raw))) if max_it_raw else 0
+                    except ValueError:
+                        max_it = 0
+                    pending_schedules.append(
+                        {
+                            "kind": "cron" if cron_expr else "timer",
+                            "duration_sec": dur_sec,
+                            "max_iterations": max_it,
+                        }
+                    )
+                elif tname == "send_message":
                     recip = str(_unquote_arg(targs.get("Recipient") or "")).strip()
                     if recip and "/" not in recip:
                         started_subagents[recip] = (idx, created_ts)
@@ -317,7 +388,58 @@ def _inspect_agy_turn_transcript(
                 m = _TASK_ID_START_RE.search(content)
                 if m:
                     tid = m.group(1)
-                    started_tasks[tid] = (idx, created_ts)
+                    kind = "command"
+                    dur_sec = 0.0
+                    max_it = 0
+                    tm = _TIMER_DESC_RE.search(content)
+                    if _CRON_DESC_RE.search(content):
+                        kind = "cron"
+                        for p_i, ps in enumerate(pending_schedules):
+                            if ps.get("kind") == "cron":
+                                max_it = int(ps.get("max_iterations") or 0)
+                                pending_schedules.pop(p_i)
+                                break
+                    elif tm:
+                        kind = "timer"
+                        dur_sec = _parse_timer_duration_sec(tm.group(1))
+                        for p_i, ps in enumerate(pending_schedules):
+                            if ps.get("kind") == "timer":
+                                if float(ps.get("duration_sec") or 0.0) > 0:
+                                    dur_sec = float(ps["duration_sec"])
+                                pending_schedules.pop(p_i)
+                                break
+                    started_tasks[tid] = {
+                        "idx": idx,
+                        "created_ts": created_ts,
+                        "kind": kind,
+                        "duration_sec": dur_sec,
+                        "max_iterations": max_it,
+                        "fire_count": 0,
+                        "alive_idx": idx,
+                        "alive_ts": created_ts,
+                    }
+            else:
+                for cm in _TASK_ID_CANCELLED_RE.finditer(content):
+                    completed_tasks[cm.group(1)] = idx
+                for sm_st in _TASK_STATUS_RE.finditer(content):
+                    tid_st, st_val = sm_st.group(1), sm_st.group(2).upper()
+                    if st_val == "RUNNING":
+                        if tid_st in started_tasks:
+                            started_tasks[tid_st]["alive_idx"] = idx
+                            started_tasks[tid_st]["alive_ts"] = created_ts or now
+                        else:
+                            started_tasks[tid_st] = {
+                                "idx": idx,
+                                "created_ts": created_ts,
+                                "kind": "command",
+                                "duration_sec": 0.0,
+                                "max_iterations": 0,
+                                "fire_count": 0,
+                                "alive_idx": idx,
+                                "alive_ts": created_ts or now,
+                            }
+                    elif st_val in ("DONE", "COMPLETED", "FAILED", "CANCELLED", "CANCELED", "ERROR"):
+                        completed_tasks[tid_st] = idx
             # Async subagent launch returns GENERIC with status=DONE and JSON conversationId
             for sm in _SUBAGENT_START_RE.finditer(content):
                 sub_id = sm.group(1)
@@ -326,14 +448,44 @@ def _inspect_agy_turn_transcript(
 
     current_cycle: list[str] = []
     stale_tasks: list[tuple[str, float]] = []
-    for tid, (s_idx, created_ts) in started_tasks.items():
+    for tid, tmeta in started_tasks.items():
+        s_idx = int(tmeta["idx"])
+        created_ts = float(tmeta.get("created_ts") or 0.0)
+        kind = str(tmeta.get("kind") or "command")
         if completed_tasks.get(tid, -1) >= s_idx:
             continue
-        if s_idx > last_wakeup_idx:
+        if kind == "cron":
+            # Active recurring cron schedules are never stale
+            current_cycle.append(tid)
+            continue
+        age_sec = max(0.0, now - created_ts) if created_ts > 0 else idle_sec
+        if kind == "timer":
+            dur_sec = float(tmeta.get("duration_sec") or 0.0)
+            if s_idx > last_wakeup_idx or (dur_sec > 0.0 and age_sec < dur_sec + 180.0):
+                current_cycle.append(tid)
+            else:
+                stale_tasks.append((tid, age_sec))
+            continue
+
+        # Background command task: check current cycle, recent manage_task/heartbeat proof, or live task log mtime
+        alive_idx = int(tmeta.get("alive_idx") or s_idx)
+        alive_ts = float(tmeta.get("alive_ts") or created_ts)
+        task_short = tid.split("/")[-1]
+        task_log = base_dir / session_id / ".system_generated" / "tasks" / f"{task_short}.log"
+        log_idle_sec: float | None = None
+        try:
+            log_idle_sec = max(0.0, now - float(task_log.stat().st_mtime))
+        except OSError:
+            log_idle_sec = None
+
+        alive_recently = alive_idx > last_wakeup_idx or (
+            alive_idx >= last_wakeup_idx and (alive_ts <= 0.0 or (now - alive_ts) < 600.0)
+        )
+        if s_idx > last_wakeup_idx or alive_recently or (log_idle_sec is not None and log_idle_sec < 300.0):
             current_cycle.append(tid)
         else:
-            age_sec = max(0.0, now - created_ts) if created_ts > 0 else idle_sec
-            stale_tasks.append((tid, age_sec))
+            effective_age = max(age_sec, log_idle_sec) if log_idle_sec is not None else age_sec
+            stale_tasks.append((tid, effective_age))
 
     current_subagents: list[str] = []
     for sub_id, (s_idx, created_ts) in started_subagents.items():
