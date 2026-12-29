@@ -12,9 +12,12 @@ from typing import Any
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 
 from zhongling import relay as relay_mod
+from zhongling.ota_signing import canonical_ota_payload, sign_ota_manifest, verify_ota_signature
 
 
 def _load_publish_module():
@@ -74,6 +77,107 @@ def _manifest_for(tar_bytes: bytes, *, version: str = "2026.12.29-1000", notes: 
         "published_at": "2026-12-29T02:00:00Z",
         "notes": notes,
     }
+
+
+def test_relay_requires_and_verifies_ed25519_release_signatures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from base64 import b64encode
+
+    key = Ed25519PrivateKey.generate()
+    public_bytes = key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    monkeypatch.setenv(
+        "SWARMUNITY_OTA_TRUSTED_PUBLIC_KEYS_JSON",
+        json.dumps({"release-test": b64encode(public_bytes).decode("ascii")}),
+    )
+    monkeypatch.setenv("SWARMUNITY_OTA_REQUIRE_SIGNATURE", "1")
+    _setup_relay(
+        tmp_path,
+        monkeypatch,
+        {
+            "mgmt_token": "ota-mgmt-secret",
+            "nodes": [{"node_id": "alice", "access_password": "pw", "tunnel_secret": "sec"}],
+        },
+    )
+    client = TestClient(relay_mod.app)
+    headers = {"Authorization": "Bearer ota-mgmt-secret"}
+    tar_bytes = _make_tar_gz([("run.py", b"print('signed')\n", None)])
+    manifest = _manifest_for(tar_bytes, version="2026.12.29-signed")
+    manifest["signature"] = sign_ota_manifest(manifest, "release-test", key)
+
+    accepted = client.put(
+        "/internal/mgmt/release",
+        headers=headers,
+        files={"file": ("latest.tar.gz", tar_bytes, "application/gzip")},
+        data={"manifest": json.dumps(manifest)},
+    )
+    assert accepted.status_code == 200, accepted.text
+    latest = client.get(
+        "/relay/release/latest",
+        headers={"X-Zhongling-Node-Id": "alice", "X-Zhongling-Tunnel-Secret": "sec"},
+    )
+    assert latest.status_code == 200
+    assert latest.json()["signature"]["key_id"] == "release-test"
+
+    tampered = dict(manifest, notes="changed after signing")
+    rejected = client.put(
+        "/internal/mgmt/release",
+        headers=headers,
+        files={"file": ("latest.tar.gz", tar_bytes, "application/gzip")},
+        data={"manifest": json.dumps(tampered)},
+    )
+    assert rejected.status_code == 400
+    assert client.get("/internal/mgmt/release", headers=headers).json()["version"] == "2026.12.29-signed"
+
+
+def test_publisher_signing_helper_uses_only_operator_supplied_private_key(tmp_path: Path) -> None:
+    publisher = _load_publish_module()
+    key = Ed25519PrivateKey.generate()
+    key_path = tmp_path / "test-only-key.pem"
+    key_path.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+    manifest = {
+        "version": "2026.12.29-signed",
+        "sha256": "a" * 64,
+        "size": 1024,
+        "file_count": 5,
+        "published_at": "2026-12-29T12:00:00Z",
+        "notes": "test only",
+    }
+    signed = publisher._sign_release_manifest(manifest, str(key_path), "test-key")
+    public_bytes = key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    assert verify_ota_signature(
+        signed,
+        public_keys={"test-key": public_bytes},
+        require_signature=True,
+    ) == signed["signature"]
+
+
+def test_portal_relay_canonical_signature_payload_interop_vector() -> None:
+    manifest = {
+        "version": "2026.12.29",
+        "sha256": "a" * 64,
+        "size": 1234,
+        "file_count": 3,
+        "published_at": "2026-12-29T10:00:00Z",
+        "notes": "interop",
+    }
+    expected = (
+        '{"file_count":3,"notes":"interop","published_at":"2026-12-29T10:00:00Z",'
+        f'"sha256":"{"a" * 64}","size":1234,"version":"2026.12.29"}}'
+    )
+    assert canonical_ota_payload(manifest) == expected.encode("utf-8")
 
 
 def test_mgmt_release_auth_404_401_403(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

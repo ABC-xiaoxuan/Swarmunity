@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from zhongling.updater import (
+    NodeUpdater,
     extract_and_validate_bundle,
     read_local_release_info,
     swap_extracted_bundle,
@@ -35,6 +36,30 @@ def test_rejects_sha256_mismatch(tmp_path: Path):
     })
     with pytest.raises(ValueError, match="SHA-256"):
         extract_and_validate_bundle(raw, "0" * 64, tmp_path / "stage")
+
+
+def test_updater_refuses_unsigned_release_when_signature_policy_is_strict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SWARMUNITY_OTA_REQUIRE_SIGNATURE", "1")
+    updater = NodeUpdater(base_dir=tmp_path / "node", data_dir=tmp_path / "data")
+    monkeypatch.setattr(updater, "_get_relay_auth", lambda: ("https://relay.example", "alice", "secret", False, 300))
+    monkeypatch.setattr(
+        updater,
+        "check_update",
+        lambda: {
+            "remote": {"available": True, "version": "2026.12.29-test", "sha256": "a" * 64},
+            "update_available": True,
+            "current": {"version": "old"},
+        },
+    )
+    monkeypatch.setattr(
+        "zhongling.updater.httpx.Client",
+        lambda **_kwargs: pytest.fail("unsigned release must be rejected before download"),
+    )
+    result = updater.apply_update(force=True)
+    assert result["ok"] is False
+    assert "signature is required" in result["detail"]
 
 
 def test_rejects_forbidden_data_and_traversal(tmp_path: Path):
