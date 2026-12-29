@@ -24,6 +24,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.error
+import urllib.request
+import uuid
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -116,6 +119,183 @@ def _pack_bundle(version: str, notes: str) -> tuple[bytes, dict]:
         "notes": notes,
     }
     return tar_bytes, manifest
+
+
+def _encode_multipart_form(
+    fields: dict[str, str],
+    files: dict[str, tuple[str, bytes, str]],
+) -> tuple[str, bytes]:
+    """Encode multipart/form-data payload using stdlib only (no extra dependencies)."""
+    boundary = f"----SwarmunityOTA{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for k, v in fields.items():
+        chunks.append(f"--{boundary}\r\n".encode("ascii"))
+        chunks.append(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode("utf-8"))
+        chunks.append(str(v).encode("utf-8"))
+        chunks.append(b"\r\n")
+    for k, (fname, data, mime) in files.items():
+        chunks.append(f"--{boundary}\r\n".encode("ascii"))
+        chunks.append(
+            f'Content-Disposition: form-data; name="{k}"; filename="{fname}"\r\n'
+            f"Content-Type: {mime}\r\n\r\n".encode("utf-8")
+        )
+        chunks.append(data)
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode("ascii"))
+    return f"multipart/form-data; boundary={boundary}", b"".join(chunks)
+
+
+def _publish_to_portal(
+    tar_bytes: bytes,
+    manifest: dict,
+    *,
+    portal_url: str,
+    portal_token: str,
+    sync_relays: bool = True,
+    timeout: float = 120.0,
+) -> dict:
+    """Publish OTA bundle to Control Portal SSOT (`POST /api/admin/ota/publish`)."""
+    base = str(portal_url or "").strip().rstrip("/")
+    token = str(portal_token or "").strip()
+    if not base:
+        raise RuntimeError("缺少 portal_url")
+    if not token:
+        raise RuntimeError("使用门户发布模式必须提供 portal_token（publish.local.json / SWARMUNITY_OTA_TOKEN / --portal-token）")
+
+    endpoint = f"{base}/api/admin/ota/publish"
+    ctype, body = _encode_multipart_form(
+        fields={
+            "manifest": json.dumps(manifest, ensure_ascii=False),
+            "sync_relays": "1" if sync_relays else "0",
+        },
+        files={
+            "file": ("latest.tar.gz", tar_bytes, "application/gzip"),
+        },
+    )
+    print(f"  🚀 正在推送 OTA 代码包 ({len(tar_bytes) / 1024:.1f} KB, sha256={manifest['sha256'][:12]}) 到门户 {endpoint}...")
+
+    # Bypass system proxy via empty ProxyHandler when httpx is not used, or use httpx(trust_env=False) if available
+    try:
+        import httpx  # type: ignore
+
+        with httpx.Client(trust_env=False, timeout=timeout) as client:
+            resp = client.post(
+                endpoint,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": ctype,
+                },
+                content=body,
+            )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"门户发布失败 (HTTP {resp.status_code}): {resp.text[:300]}")
+        data = resp.json()
+    except ImportError:
+        req = urllib.request.Request(
+            endpoint,
+            data=body,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": ctype,
+            },
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_txt = exc.read().decode("utf-8", errors="replace")[:300]
+            raise RuntimeError(f"门户发布失败 (HTTP {exc.code}): {err_txt}") from exc
+
+    if not isinstance(data, dict):
+        raise RuntimeError(f"门户返回非 JSON 对象：{data!r}")
+
+    rel = data.get("release") or {}
+    print(
+        f"  📦 门户 SSOT 已落盘：version={rel.get('version') or manifest['version']} "
+        f"sha256={str(rel.get('sha256') or manifest['sha256'])[:12]} "
+        f"size={int(rel.get('size') or len(tar_bytes)) / 1024:.1f} KB"
+    )
+    relay_rows = data.get("relays") or data.get("results") or data.get("sync_results") or []
+    if isinstance(relay_rows, list) and relay_rows:
+        print("  📡 中继分发结果：")
+        print(f"     {'relay_id':<22} {'ok':<6} {'version':<20} {'elapsed_ms':<10} error")
+        for row in relay_rows:
+            if not isinstance(row, dict):
+                continue
+            rid = str(row.get("relay_id") or row.get("name") or row.get("id") or "-")
+            ok_str = "OK" if row.get("ok") else "FAIL"
+            rver = str(row.get("version") or "-")
+            ms = str(row.get("elapsed_ms") if row.get("elapsed_ms") is not None else "-")
+            err = str(row.get("error") or "")
+            print(f"     {rid:<22} {ok_str:<6} {rver:<20} {ms:<10} {err}")
+    elif not sync_relays:
+        print("  ℹ️ 已按 --no-sync-relays 跳过立即分发（中继将在门户后台对账时自动同步）。")
+    return data
+
+
+def _sync_relay_files_only(
+    *,
+    host: str,
+    user: str,
+    port: int,
+    releases_dir: str,
+    ssh_key: str,
+    known_hosts: str,
+    name: str = "",
+    proxy_jump: str = "",
+    proxy_key: str = "",
+    strict_host_key: str = "accept-new",
+) -> None:
+    """SSH-sync relay server code files and ensure releases_dir is writable by the zhongling service user."""
+    if not host or not user:
+        raise RuntimeError("同步中继代码需要配置 host/user")
+    label = f"{name} ({host})" if name else host
+    ssh_opts = _build_ssh_opts(
+        ssh_key=ssh_key,
+        known_hosts=known_hosts,
+        proxy_jump=proxy_jump,
+        proxy_key=proxy_key,
+        strict_host_key=strict_host_key,
+    )
+    relay_files = (
+        "zhongling/chatgroup_common.py",
+        "zhongling/chatgroup_media.py",
+        "zhongling/chatgroup_policy.py",
+        "zhongling/chatgroup_patrol.py",
+        "zhongling/chatgroup_projects.py",
+        "zhongling/chatgroup.py",
+        "web/login.html",
+        "web/collab_room.html",
+        "web/relay_admin.html",
+        "zhongling/relay.py",
+    )
+    print(f"  🔧 正在同步中继服务文件到 {label}...")
+    r2 = subprocess.run(
+        ["scp", *ssh_opts, "-P", str(port), *(str(ROOT / p) for p in relay_files), f"{user}@{host}:/tmp/"],
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if r2.returncode != 0:
+        raise RuntimeError(f"[{label}] scp 中继文件失败：{r2.stderr or r2.stdout}")
+    cmd_lines = ["set -e", f"sudo mkdir -p {releases_dir}", f"sudo chmod 755 {releases_dir}"]
+    for rel in relay_files:
+        fname = Path(rel).name
+        cmd_lines.append(f"sudo install -m 644 /tmp/{fname} /opt/zhongling/{rel}")
+        cmd_lines.append(f"if id zhongling >/dev/null 2>&1; then sudo chown zhongling:zhongling /opt/zhongling/{rel}; fi")
+        cmd_lines.append(f"rm -f /tmp/{fname}")
+    cmd_lines.append(f"if id zhongling >/dev/null 2>&1; then sudo chown -R zhongling:zhongling {releases_dir}; fi")
+    cmd_lines.append("sudo systemctl restart zhongling-relay")
+    r3 = subprocess.run(
+        ["ssh", *ssh_opts, "-p", str(port), f"{user}@{host}", "tr -d '\\r' | bash -s"],
+        input="\n".join(cmd_lines) + "\n",
+        text=True,
+        capture_output=True,
+    )
+    if r3.returncode != 0:
+        raise RuntimeError(f"[{label}] 远端同步中继失败：{r3.stderr or r3.stdout}")
 
 
 def _build_ssh_opts(
@@ -229,7 +409,7 @@ sudo mkdir -p {releases_dir}
 sudo chmod 755 {releases_dir}
 sudo mv /tmp/latest.tar.gz {releases_dir}/latest.tar.gz.new
 sudo mv /tmp/manifest.json {releases_dir}/manifest.json.new
-sudo chown root:root {releases_dir}/latest.tar.gz.new {releases_dir}/manifest.json.new
+if id zhongling >/dev/null 2>&1; then sudo chown -R zhongling:zhongling {releases_dir}; else sudo chown root:root {releases_dir}/latest.tar.gz.new {releases_dir}/manifest.json.new; fi
 sudo chmod 644 {releases_dir}/latest.tar.gz.new {releases_dir}/manifest.json.new
 sudo mv {releases_dir}/latest.tar.gz.new {releases_dir}/latest.tar.gz
 sudo mv {releases_dir}/manifest.json.new {releases_dir}/manifest.json
@@ -309,11 +489,15 @@ def _resolve_targets(cfg: dict, args: argparse.Namespace) -> list[dict]:
 
 def main() -> None:
     cfg = _load_publish_config()
-    parser = argparse.ArgumentParser(description="打包并发布 Swarmunity 公网 OTA 代码包到 VPS 中继（支持多中继同步）")
+    parser = argparse.ArgumentParser(description="打包并发布 Swarmunity 公网 OTA 代码包（支持门户统一分发或 SSH 直传）")
     parser.add_argument("--version", default="", help="版本号（默认 YYYY.MM.DD-HHMM）")
     parser.add_argument("--notes", default="", help="本次更新简述")
     parser.add_argument("--build", action="store_true", help="发布前先执行 npm run build")
-    parser.add_argument("--sync-relay", action="store_true", help="顺带同步中继、群聊模块和登录页并重启中继")
+    parser.add_argument("--sync-relay", action="store_true", help="顺带通过 SSH 同步中继服务文件并重启中继")
+    parser.add_argument("--portal-url", default=os.environ.get("SWARMUNITY_PORTAL_URL") or str(cfg.get("portal_url") or ""), help="门户统一发布地址（如 https://portal.example.com）")
+    parser.add_argument("--portal-token", default=os.environ.get("SWARMUNITY_OTA_TOKEN") or str(cfg.get("portal_token") or ""), help="门户 OTA 发布令牌（支持 SWARMUNITY_OTA_TOKEN 环境变量）")
+    parser.add_argument("--direct-ssh", action="store_true", help="跳过门户，强制使用 SSH 直传到中继")
+    parser.add_argument("--no-sync-relays", action="store_true", help="推送到门户时仅落盘 SSOT，不等待立即同步各中继")
     parser.add_argument("--target", action="append", default=[], help="仅发布到 publish.local.json 中指定名称的目标（可重复）")
     parser.add_argument("--host", default="", help="显式指定单台目标主机（覆盖 targets）")
     parser.add_argument("--user", default=os.environ.get("SWARMUNITY_VPS_USER") or cfg.get("vps_user", "root"))
@@ -325,7 +509,8 @@ def main() -> None:
     parser.add_argument("--releases-dir", default=os.environ.get("SWARMUNITY_RELEASES_DIR") or cfg.get("releases_dir", "/opt/zhongling/releases"))
     args = parser.parse_args()
 
-    targets = _resolve_targets(cfg, args)
+    use_portal = bool(args.portal_url.strip()) and not args.direct_ssh and not args.host
+    targets = _resolve_targets(cfg, args) if (not use_portal or args.sync_relay) else []
 
     if args.build:
         _build_frontend()
@@ -335,22 +520,48 @@ def main() -> None:
 
     ver = args.version.strip() or _default_version()
     tar_bytes, manifest = _pack_bundle(ver, args.notes.strip())
-    for t in targets:
-        _upload_to_vps(
+
+    if use_portal:
+        _publish_to_portal(
             tar_bytes,
             manifest,
-            host=t["host"],
-            user=t["user"],
-            port=t["port"],
-            releases_dir=t["releases_dir"],
-            ssh_key=t["ssh_key"],
-            known_hosts=t["known_hosts"],
-            also_sync_relay=args.sync_relay,
-            name=t["name"],
-            proxy_jump=t["proxy_jump"],
-            proxy_key=t["proxy_key"],
-            strict_host_key=t["strict_host_key"],
+            portal_url=args.portal_url.strip(),
+            portal_token=args.portal_token.strip(),
+            sync_relays=not args.no_sync_relays,
         )
+        if args.sync_relay:
+            for t in targets:
+                _sync_relay_files_only(
+                    host=t["host"],
+                    user=t["user"],
+                    port=t["port"],
+                    releases_dir=t["releases_dir"],
+                    ssh_key=t["ssh_key"],
+                    known_hosts=t["known_hosts"],
+                    name=t["name"],
+                    proxy_jump=t["proxy_jump"],
+                    proxy_key=t["proxy_key"],
+                    strict_host_key=t["strict_host_key"],
+                )
+        dest_desc = f"portal:{args.portal_url.strip().rstrip('/')}"
+    else:
+        for t in targets:
+            _upload_to_vps(
+                tar_bytes,
+                manifest,
+                host=t["host"],
+                user=t["user"],
+                port=t["port"],
+                releases_dir=t["releases_dir"],
+                ssh_key=t["ssh_key"],
+                known_hosts=t["known_hosts"],
+                also_sync_relay=args.sync_relay,
+                name=t["name"],
+                proxy_jump=t["proxy_jump"],
+                proxy_key=t["proxy_key"],
+                strict_host_key=t["strict_host_key"],
+            )
+        dest_desc = ", ".join(t["name"] for t in targets)
 
     # Record local release_info.json so this node knows it matches the published build
     local_info = {
@@ -364,8 +575,7 @@ def main() -> None:
         json.dumps(local_info, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    target_names = ", ".join(t["name"] for t in targets)
-    print(f"  ✅ 发布完成（{target_names}）！版本 {manifest['version']} ({manifest['file_count']} 个文件, {manifest['size'] / 1024:.1f} KB)")
+    print(f"  ✅ 发布完成（{dest_desc}）！版本 {manifest['version']} ({manifest['file_count']} 个文件, {manifest['size'] / 1024:.1f} KB)")
     print("  📡 开启 auto_update 的远端节点将在空闲时自动拉取更新，也可在设置里一键更新。")
 
 

@@ -18,6 +18,7 @@ from collections import OrderedDict
 import gzip
 import hashlib
 import hmac
+import io
 import json
 import mimetypes
 import os
@@ -25,11 +26,14 @@ import os
 mimetypes.add_type("font/woff2", ".woff2")
 import re
 import secrets
+import tarfile
 import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from email.parser import BytesParser
+from email.policy import default as email_default_policy
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
@@ -1915,6 +1919,115 @@ def _url_prefix(request: Request) -> str:
 
 
 RELEASES_DIR = Path(os.environ.get("ZHONGLING_RELEASES_DIR", str(BASE_DIR / "releases")))
+MAX_OTA_BUNDLE_BYTES = 64 * 1024 * 1024
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _read_release_status(releases_dir: Path | None = None) -> dict[str, Any]:
+    """Read current OTA release state from `releases_dir` without raising on missing files."""
+    rdir = releases_dir or RELEASES_DIR
+    manifest_file = rdir / "manifest.json"
+    bundle_file = rdir / "latest.tar.gz"
+    empty = {
+        "available": False,
+        "version": "",
+        "sha256": "",
+        "size": 0,
+        "published_at": "",
+        "notes": "",
+    }
+    if not manifest_file.is_file() or not bundle_file.is_file():
+        return empty
+    try:
+        data = json.loads(manifest_file.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return empty
+        return {
+            "available": True,
+            "version": str(data.get("version") or ""),
+            "sha256": str(data.get("sha256") or ""),
+            "size": int(data.get("size") or bundle_file.stat().st_size),
+            "published_at": str(data.get("published_at") or ""),
+            "notes": str(data.get("notes") or ""),
+        }
+    except Exception:
+        return empty
+
+
+def _parse_multipart_form_bytes(content_type: str, raw_body: bytes) -> dict[str, bytes]:
+    """Parse `multipart/form-data` with byte-exact payload slicing (zero `python-multipart` dependency)."""
+    ctype = str(content_type or "").strip()
+    if "multipart/form-data" not in ctype.lower():
+        raise ValueError("Content-Type 必须为 multipart/form-data")
+    hdr_msg = BytesParser(policy=email_default_policy).parsebytes(
+        f"Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1", errors="ignore")
+    )
+    boundary = hdr_msg.get_param("boundary", header="content-type")
+    if not boundary or not isinstance(boundary, str):
+        raise ValueError("multipart/form-data 缺少 boundary 参数")
+
+    delim = b"--" + boundary.encode("latin-1")
+    chunks = raw_body.split(delim)
+    if len(chunks) < 2:
+        raise ValueError("无效的 multipart/form-data 请求体")
+
+    fields: dict[str, bytes] = {}
+    for chunk in chunks[1:]:
+        if chunk.startswith(b"--"):
+            break
+        if chunk.startswith(b"\r\n"):
+            chunk = chunk[2:]
+        elif chunk.startswith(b"\n"):
+            chunk = chunk[1:]
+        else:
+            continue
+
+        if chunk.endswith(b"\r\n"):
+            chunk = chunk[:-2]
+        elif chunk.endswith(b"\n"):
+            chunk = chunk[:-1]
+
+        sep_idx = chunk.find(b"\r\n\r\n")
+        sep_len = 4
+        if sep_idx < 0:
+            sep_idx = chunk.find(b"\n\n")
+            sep_len = 2
+        if sep_idx < 0:
+            continue
+
+        part_headers_raw = chunk[:sep_idx]
+        part_body = chunk[sep_idx + sep_len :]
+        part_hdr_msg = BytesParser(policy=email_default_policy).parsebytes(part_headers_raw + b"\r\n\r\n")
+        name = part_hdr_msg.get_param("name", header="content-disposition")
+        if name:
+            fields[str(name)] = part_body
+    return fields
+
+
+def _validate_ota_tar_gz(file_bytes: bytes) -> int:
+    """Validate gzip/tar archive integrity and reject absolute paths, path traversal, or unsafe link types."""
+    count = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(file_bytes), mode="r:gz") as tf:
+            for member in tf.getmembers():
+                raw_name = str(member.name or "")
+                if not raw_name or raw_name.startswith(("/", "\\")):
+                    raise ValueError(f"压缩包包含非法绝对路径：{raw_name}")
+                if re.match(r"^[a-zA-Z]:", raw_name):
+                    raise ValueError(f"压缩包包含非法盘符路径：{raw_name}")
+                parts = re.split(r"[/\\]+", raw_name)
+                if any(part == ".." for part in parts):
+                    raise ValueError(f"压缩包包含路径穿越成员：{raw_name}")
+                if member.issym() or member.islnk() or member.isdev():
+                    raise ValueError(f"压缩包包含不允许的链接或设备文件：{raw_name}")
+                count += 1
+    except ValueError:
+        raise
+    except (tarfile.TarError, gzip.BadGzipFile, EOFError, OSError) as exc:
+        raise ValueError(f"无效的 .tar.gz 压缩包：{exc}") from exc
+    if count == 0:
+        raise ValueError("OTA 压缩包为空")
+    return count
 
 
 def _require_release_auth(request: Request) -> str:
@@ -4207,7 +4320,122 @@ async def _kick_node_tunnel(node_id: str, reason: str = "") -> bool:
 @app.get("/internal/mgmt/nodes")
 async def internal_mgmt_list_nodes(request: Request):
     _require_mgmt_auth(request)
-    return relay_state.mgmt_list_nodes()
+    res = relay_state.mgmt_list_nodes()
+    res["release"] = _read_release_status()
+    return res
+
+
+@app.get("/internal/mgmt/release")
+async def internal_mgmt_get_release(request: Request):
+    _require_mgmt_auth(request)
+    return _read_release_status()
+
+
+@app.put("/internal/mgmt/release")
+async def internal_mgmt_put_release(request: Request):
+    _require_mgmt_auth(request)
+    max_total_bytes = MAX_OTA_BUNDLE_BYTES + 512 * 1024
+    cl_hdr = request.headers.get("content-length")
+    if cl_hdr:
+        try:
+            if int(cl_hdr) > max_total_bytes:
+                raise HTTPException(status_code=413, detail="OTA 代码包超过 64MB 上限")
+        except ValueError:
+            pass
+
+    raw_body = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        raw_body.extend(chunk)
+        if len(raw_body) > max_total_bytes:
+            raise HTTPException(status_code=413, detail="OTA 代码包超过 64MB 上限")
+
+    try:
+        fields = _parse_multipart_form_bytes(request.headers.get("content-type", ""), bytes(raw_body))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    file_bytes = fields.get("file")
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="缺少非空 OTA 文件字段 file")
+    if len(file_bytes) > MAX_OTA_BUNDLE_BYTES:
+        raise HTTPException(status_code=413, detail="OTA 代码包超过 64MB 上限")
+
+    raw_manifest = fields.get("manifest")
+    if not raw_manifest:
+        raise HTTPException(status_code=400, detail="缺少 manifest 字段")
+    try:
+        manifest_obj = json.loads(raw_manifest.decode("utf-8"))
+        if not isinstance(manifest_obj, dict):
+            raise ValueError("manifest 必须是 JSON 对象")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"manifest JSON 格式非法：{exc}") from exc
+
+    version = str(manifest_obj.get("version") or "").strip()
+    claimed_sha = str(manifest_obj.get("sha256") or "").strip()
+    published_at = str(manifest_obj.get("published_at") or "").strip()
+    if not version:
+        raise HTTPException(status_code=400, detail="manifest.version 不能为空")
+    if not _SHA256_HEX_RE.match(claimed_sha):
+        raise HTTPException(status_code=400, detail="manifest.sha256 必须为 64 位小写 hex")
+    if not published_at:
+        raise HTTPException(status_code=400, detail="manifest.published_at 不能为空")
+
+    actual_sha = hashlib.sha256(file_bytes).hexdigest()
+    if not hmac.compare_digest(actual_sha.encode("ascii"), claimed_sha.encode("ascii")):
+        raise HTTPException(
+            status_code=400,
+            detail=f"sha256 校验不匹配（声明 {claimed_sha[:12]}，实际 {actual_sha[:12]}）",
+        )
+
+    try:
+        member_count = _validate_ota_tar_gz(file_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    raw_fc = manifest_obj.get("file_count")
+    try:
+        file_count = int(raw_fc) if raw_fc is not None and str(raw_fc).strip() != "" else member_count
+    except (TypeError, ValueError):
+        file_count = member_count
+
+    manifest_out: dict[str, Any] = {
+        "version": version,
+        "sha256": actual_sha,
+        "size": len(file_bytes),
+        "file_count": file_count,
+        "published_at": published_at,
+        "notes": str(manifest_obj.get("notes") or ""),
+    }
+
+    rand = secrets.token_hex(6)
+    tar_tmp = RELEASES_DIR / f"latest.tar.gz.tmp.{rand}"
+    man_tmp = RELEASES_DIR / f"manifest.json.tmp.{rand}"
+    try:
+        RELEASES_DIR.mkdir(parents=True, exist_ok=True)
+        tar_tmp.write_bytes(file_bytes)
+        man_tmp.write_text(json.dumps(manifest_out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        try:
+            os.chmod(tar_tmp, 0o644)
+            os.chmod(man_tmp, 0o644)
+        except OSError:
+            pass
+        os.replace(tar_tmp, RELEASES_DIR / "latest.tar.gz")
+        os.replace(man_tmp, RELEASES_DIR / "manifest.json")
+    except OSError as exc:
+        for tmp_f in (tar_tmp, man_tmp):
+            try:
+                if tmp_f.exists():
+                    tmp_f.unlink()
+            except OSError:
+                pass
+        raise HTTPException(
+            status_code=500,
+            detail=f"写入发布目录失败（请检查 RELEASES_DIR={RELEASES_DIR} 目录属主与写权限）：{exc}",
+        ) from exc
+
+    return {"ok": True, "release": _read_release_status()}
 
 
 @app.put("/internal/mgmt/nodes/{node_id}")

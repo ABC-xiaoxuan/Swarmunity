@@ -1,4 +1,6 @@
 {
+  "portal_url": "",
+  "portal_token": "",
   "vps_host": "your-vps.example.com",
   "vps_user": "deploy",
   "vps_port": 22,
