@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 
 from zhongling import relay as relay_mod
+from zhongling import updater as updater_mod
 from zhongling.ota_signing import (
     PRODUCTION_KEY_ID,
     PRODUCTION_PUBLIC_KEY_B64,
@@ -226,6 +227,56 @@ def test_ota_builtin_production_public_key_anchor_and_rotation_config(monkeypatc
     )
     with pytest.raises(ValueError, match="conflicts with a built-in trust anchor"):
         trusted_public_keys()
+
+
+def test_ota_production_interoperability_fixture_and_rejection_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
+    canonical = (
+        b'{"file_count":0,"notes":"interop fixture only","published_at":"2026-12-29T00:00:00Z",'
+        b'"sha256":"0000000000000000000000000000000000000000000000000000000000000000",'
+        b'"size":0,"version":"ota-prod-2026-12-interop-fixture"}'
+    )
+    manifest = {
+        "version": "ota-prod-2026-12-interop-fixture",
+        "sha256": "0" * 64,
+        "size": 0,
+        "file_count": 0,
+        "published_at": "2026-12-29T00:00:00Z",
+        "notes": "interop fixture only",
+        "signature": {
+            "algorithm": "Ed25519",
+            "key_id": "ota-prod-2026-12",
+            "value": "UfbJMaRA5WV7MsWUnLuXZ70gwvgr4nOlcDYnucItie/wR5wxKiyId5SlgFiPrRm9mb00vjgHq/ZgYEpjUycADg==",
+        },
+    }
+    assert canonical_ota_payload(manifest) == canonical
+    assert hashlib.sha256(canonical).hexdigest() == "d459aca3cf88da3b41aabcfed2b9812e9db0e8cb117e33c9380a3944d9af851f"
+    monkeypatch.delenv("SWARMUNITY_OTA_TRUSTED_PUBLIC_KEYS_JSON", raising=False)
+    assert relay_mod.verify_ota_signature(manifest, require_signature=True) == manifest["signature"]
+    assert updater_mod.verify_ota_signature(manifest, require_signature=True) == manifest["signature"]
+
+    tampered = {**manifest, "notes": "tampered"}
+    with pytest.raises(ValueError, match="signature verification failed"):
+        relay_mod.verify_ota_signature(tampered, require_signature=True)
+    unknown_key = {**manifest, "signature": {**manifest["signature"], "key_id": "unknown-prod-key"}}
+    with pytest.raises(ValueError, match="not trusted"):
+        verify_ota_signature(unknown_key, require_signature=True)
+    bad_algorithm = {**manifest, "signature": {**manifest["signature"], "algorithm": "RSA"}}
+    with pytest.raises(ValueError, match="metadata is invalid"):
+        verify_ota_signature(bad_algorithm, require_signature=True)
+    bad_signature = {**manifest, "signature": {**manifest["signature"], "value": "not-base64"}}
+    with pytest.raises(ValueError, match="encoding is invalid|verification failed"):
+        verify_ota_signature(bad_signature, require_signature=True)
+
+    monkeypatch.setenv("SWARMUNITY_OTA_TRUSTED_PUBLIC_KEYS_JSON", '{"bad-key":"not-base64"}')
+    with pytest.raises(ValueError, match="Invalid Base64 OTA public key"):
+        verify_ota_signature(manifest, require_signature=True)
+    monkeypatch.delenv("SWARMUNITY_OTA_TRUSTED_PUBLIC_KEYS_JSON", raising=False)
+    unsigned = {key: value for key, value in manifest.items() if key != "signature"}
+    monkeypatch.setenv("SWARMUNITY_OTA_REQUIRE_SIGNATURE", "0")
+    assert verify_ota_signature(unsigned) is None
+    monkeypatch.setenv("SWARMUNITY_OTA_REQUIRE_SIGNATURE", "1")
+    with pytest.raises(ValueError, match="signature is required"):
+        verify_ota_signature(unsigned)
 
 
 def test_mgmt_release_auth_404_401_403(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
