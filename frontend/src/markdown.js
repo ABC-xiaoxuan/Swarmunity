@@ -443,9 +443,16 @@ function replaceMarkdownLinks(str, pushLink) {
   return out;
 }
 
+function sanitizeControlChars(str) {
+  return String(str ?? "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\u2028\u2029]/g, "\n")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
+}
+
 export function renderInlineMd(raw) {
   const codeTokens = [];
-  let s = String(raw || "").replace(/`([^`\n]+)`/g, (_, code) => {
+  let s = sanitizeControlChars(raw).replace(/`([^`\n]+)`/g, (_, code) => {
     const idx = codeTokens.length;
     codeTokens.push(`<code>${esc(code)}</code>`);
     return `\u0000CODE${idx}\u0000`;
@@ -553,7 +560,7 @@ function extractCodeFences(src, pushBlock) {
 }
 
 export function renderMarkdown(mdText) {
-  const src = String(mdText || "").replace(/\r\n/g, "\n").trim();
+  const src = sanitizeControlChars(mdText).trim();
   if (!src) return "";
 
   const blocks = [];
@@ -569,46 +576,44 @@ export function renderMarkdown(mdText) {
   const html = [];
   let i = 0;
 
+  const getIndent = (s) => {
+    let n = 0;
+    for (let k = 0; k < s.length; k++) {
+      if (s[k] === " ") n += 1;
+      else if (s[k] === "\t") n += 2;
+      else break;
+    }
+    return n;
+  };
+
   while (i < lines.length) {
     const prevI = i;
     const line = lines[i];
     const trimmed = line.trim();
+    const fenceMatch = trimmed ? trimmed.match(/^\u0000FENCE(\d+)\u0000$/) : null;
+    const hMatch = trimmed ? trimmed.match(/^(#{1,4})\s+([\s\S]+)$/) : null;
+    const olStartMatch = trimmed ? trimmed.match(/^(\d+)\.\s+/) : null;
+
     if (!trimmed) {
       i++;
-      continue;
-    }
-
-    const fenceMatch = trimmed.match(/^\u0000FENCE(\d+)\u0000$/);
-    if (fenceMatch) {
+    } else if (fenceMatch) {
       html.push(blocks[Number(fenceMatch[1])]);
       i++;
-      continue;
-    }
-    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+    } else if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
       html.push("<hr />");
       i++;
-      continue;
-    }
-
-    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
-    if (hMatch) {
+    } else if (hMatch) {
       const level = hMatch[1].length;
       html.push(`<h${level}>${renderInlineMd(hMatch[2].trim())}</h${level}>`);
       i++;
-      continue;
-    }
-
-    if (trimmed.startsWith(">")) {
+    } else if (trimmed.startsWith(">")) {
       const qLines = [];
       while (i < lines.length && lines[i].trim().startsWith(">")) {
         qLines.push(lines[i].trim().replace(/^>\s?/, ""));
         i++;
       }
       html.push(`<blockquote>${qLines.map(renderInlineMd).join("<br />")}</blockquote>`);
-      continue;
-    }
-
-    if (
+    } else if (
       trimmed.includes("|") &&
       i + 1 < lines.length &&
       /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(lines[i + 1])
@@ -648,20 +653,7 @@ export function renderMarkdown(mdText) {
       html.push(
         `<div class="md-table-wrap"><table><thead><tr>${headers.map((h) => `<th>${renderInlineMd(h)}</th>`).join("")}</tr></thead><tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${renderInlineMd(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`
       );
-      continue;
-    }
-
-    const getIndent = (s) => {
-      let n = 0;
-      for (let k = 0; k < s.length; k++) {
-        if (s[k] === " ") n += 1;
-        else if (s[k] === "\t") n += 2;
-        else break;
-      }
-      return n;
-    };
-
-    if (/^[-*+]\s+/.test(trimmed)) {
+    } else if (/^[-*+]\s+/.test(trimmed)) {
       const baseIndent = getIndent(line);
       const items = [];
       while (i < lines.length) {
@@ -698,12 +690,10 @@ export function renderMarkdown(mdText) {
           break;
         }
       }
-      html.push(`<ul>${items.join("")}</ul>`);
-      continue;
-    }
-
-    const olStartMatch = trimmed.match(/^(\d+)\.\s+/);
-    if (olStartMatch) {
+      if (items.length) {
+        html.push(`<ul>${items.join("")}</ul>`);
+      }
+    } else if (olStartMatch) {
       const baseIndent = getIndent(line);
       const startNum = parseInt(olStartMatch[1], 10);
       const items = [];
@@ -719,7 +709,7 @@ export function renderMarkdown(mdText) {
           }
           break;
         }
-        const m = curTrim.match(/^(\d+)\.\s+(.*)$/);
+        const m = curTrim.match(/^(\d+)\.\s+([\s\S]*)$/);
         if (m && curIndent <= baseIndent) {
           const num = parseInt(m[1], 10);
           const valAttr = num !== expectedNum ? ` value="${num}"` : "";
@@ -755,27 +745,32 @@ export function renderMarkdown(mdText) {
           break;
         }
       }
-      const startAttr = startNum !== 1 ? ` start="${startNum}"` : "";
-      html.push(`<ol${startAttr}>${items.join("")}</ol>`);
-      continue;
+      if (items.length) {
+        const startAttr = startNum !== 1 ? ` start="${startNum}"` : "";
+        html.push(`<ol${startAttr}>${items.join("")}</ol>`);
+      }
+    } else {
+      const paraLines = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !/^\u0000FENCE\d+\u0000$/.test(lines[i].trim()) &&
+        !/^(#{1,4}\s+\S|[-*+]\s+|\d+\.\s+|>\s?|(-{3,}|\*{3,}|_{3,})$)/.test(lines[i].trim())
+      ) {
+        paraLines.push(renderInlineMd(lines[i]));
+        i++;
+      }
+      if (paraLines.length === 0 && i < lines.length) {
+        paraLines.push(renderInlineMd(lines[i]));
+        i++;
+      }
+      html.push(`<p>${paraLines.join("<br />")}</p>`);
     }
 
-    const paraLines = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() &&
-      !/^\u0000FENCE\d+\u0000$/.test(lines[i].trim()) &&
-      !/^(#{1,4}\s+\S|[-*+]\s+|\d+\.\s+|>\s?|(-{3,}|\*{3,}|_{3,})$)/.test(lines[i].trim())
-    ) {
-      paraLines.push(renderInlineMd(lines[i]));
-      i++;
+    if (i <= prevI) {
+      html.push(`<p>${renderInlineMd(lines[prevI])}</p>`);
+      i = prevI + 1;
     }
-    if (paraLines.length === 0 && i < lines.length) {
-      paraLines.push(renderInlineMd(lines[i]));
-      i++;
-    }
-    html.push(`<p>${paraLines.join("<br />")}</p>`);
-    if (i <= prevI) i = prevI + 1;
   }
 
   return html.join("\n");
