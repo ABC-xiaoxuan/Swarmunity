@@ -1831,6 +1831,29 @@ app = FastAPI(title="Swarmunity 公网中转服务 (Swarmunity Relay)", version=
 app.add_middleware(SafeGZipMiddleware, min_size=1024, compresslevel=5)
 
 
+async def _read_bounded_request_body(request: Request, max_bytes: int) -> bytes:
+    """Read a request body without buffering more than its endpoint's configured limit."""
+    content_length = str(request.headers.get("content-length") or "").strip()
+    if content_length:
+        try:
+            declared_length = int(content_length)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="无效的 Content-Length") from exc
+        if declared_length < 0:
+            raise HTTPException(status_code=400, detail="无效的 Content-Length")
+        if declared_length > max_bytes:
+            raise HTTPException(status_code=413, detail="请求体超过大小上限")
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail="请求体超过大小上限")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _get_client_ip(headers: Any, client: Any) -> str:
     """Extract unspoofable real client IP behind Nginx (prefer X-Real-IP, then rightmost XFF, never leftmost XFF)."""
     real_ip = str(headers.get("x-real-ip") or "").strip()
@@ -2416,14 +2439,9 @@ async def relay_a2a_attachment_upload(request: Request):
     if not relay_state.check_a2a_upload_rate_limit(sender_node):
         raise HTTPException(status_code=429, detail="附件上传过于频繁，请稍后再试")
 
-    raw_bytes = await request.body()
+    raw_bytes = await _read_bounded_request_body(request, MAX_ATTACHMENT_BYTES)
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="附件内容为空")
-    if len(raw_bytes) > MAX_ATTACHMENT_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail=f"单个附件不能超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB",
-        )
     filename = str(request.query_params.get("name") or "attachment.bin")
     mime = str(request.query_params.get("mime") or request.headers.get("content-type") or "application/octet-stream")
 
@@ -2692,7 +2710,7 @@ async def s2s_a2a_deliver(request: Request):
 
 @app.post("/s2s/a2a/attachments/upload")
 async def s2s_a2a_attachment_upload(request: Request):
-    raw_bytes = await request.body()
+    raw_bytes = await _read_bounded_request_body(request, MAX_ATTACHMENT_BYTES)
     sender_relay_id, trust_scope = await _require_s2s_peer(request, raw_bytes)
     from_node = str(request.query_params.get("from") or "").strip()
     to_node = str(request.query_params.get("to") or "").strip()
@@ -2709,8 +2727,6 @@ async def s2s_a2a_attachment_upload(request: Request):
         raise HTTPException(status_code=403, detail=f"目标中继策略不允许「{canonical_from}」向「{to_node}」上传附件")
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="附件内容为空")
-    if len(raw_bytes) > MAX_ATTACHMENT_BYTES:
-        raise HTTPException(status_code=413, detail=f"单个附件不能超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB")
     filename = str(request.query_params.get("name") or "attachment.bin")
     mime = str(request.query_params.get("mime") or request.headers.get("content-type") or "application/octet-stream")
     desc = relay_state.store_a2a_attachment(

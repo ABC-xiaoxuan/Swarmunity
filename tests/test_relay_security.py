@@ -2,11 +2,64 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from zhongling import relay
+
+
+def _body_request(chunks: list[bytes], headers: list[tuple[bytes, bytes]] | None = None):
+    received = 0
+
+    async def receive():
+        nonlocal received
+        if received >= len(chunks):
+            return {"type": "http.request", "body": b"", "more_body": False}
+        body = chunks[received]
+        received += 1
+        return {"type": "http.request", "body": body, "more_body": received < len(chunks)}
+
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/upload",
+        "raw_path": b"/upload",
+        "query_string": b"",
+        "headers": headers or [],
+        "server": ("test", 80),
+        "client": ("127.0.0.1", 12345),
+    }
+    return Request(scope, receive), lambda: received
+
+
+def test_bounded_request_body_caps_stream_before_buffering_excess():
+    async def scenario():
+        request, received = _body_request([b"1234", b"5678", b"never-read"])
+        with pytest.raises(HTTPException) as exc:
+            await relay._read_bounded_request_body(request, 6)
+        assert exc.value.status_code == 413
+        assert received() == 2
+
+        request, received = _body_request(
+            [b"never-read"],
+            [(b"content-length", b"999")],
+        )
+        with pytest.raises(HTTPException) as exc:
+            await relay._read_bounded_request_body(request, 6)
+        assert exc.value.status_code == 413
+        assert received() == 0
+
+        request, _ = _body_request([b"12", b"34"])
+        assert await relay._read_bounded_request_body(request, 4) == b"1234"
+
+    asyncio.run(scenario())
 
 
 def test_get_client_ip_ignores_spoofed_leftmost_xff():
