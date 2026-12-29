@@ -388,25 +388,13 @@ const AssistantStreamingBubble = React.memo(function AssistantStreamingBubble({
   const { tr } = useI18n();
   const [nowMs, setNowMs] = useState(() => Date.now());
   const localStartRef = useRef(Date.now());
-  const localActivityRef = useRef(Date.now());
-  const lastSigRef = useRef("");
 
   const streamContent = String(streamingMessage?.content || "");
   const streamThinking = String(streamingMessage?.thinking || "");
   const tools = Array.isArray(streamingMessage?.tools) ? streamingMessage.tools : [];
-  const eventSeq = Number(streamingMessage?.event_seq || 0);
-  const sig = `${streamingMessage?.id || ""}:${eventSeq}:${streamContent.length}:${streamThinking.length}:${tools.length}:${statusDetail || ""}`;
-
-  useEffect(() => {
-    if (sig !== lastSigRef.current) {
-      lastSigRef.current = sig;
-      localActivityRef.current = Date.now();
-    }
-  }, [sig]);
 
   useEffect(() => {
     localStartRef.current = Date.now();
-    localActivityRef.current = Date.now();
   }, [streamingMessage?.id]);
 
   useEffect(() => {
@@ -424,10 +412,6 @@ const AssistantStreamingBubble = React.memo(function AssistantStreamingBubble({
   const startMs = !Number.isNaN(createdMs) ? Math.min(createdMs, localStartRef.current) : localStartRef.current;
   const elapsedSec = Math.max(0, Math.floor((nowMs - startMs) / 1000));
 
-  const updatedMs = streamingMessage?.updated_at ? Date.parse(streamingMessage.updated_at) : NaN;
-  const lastActMs = !Number.isNaN(updatedMs) ? Math.max(updatedMs, localActivityRef.current) : localActivityRef.current;
-  const idleSec = Math.max(0, Math.floor((nowMs - lastActMs) / 1000));
-
   const runningTool = [...tools].reverse().find((t) => t.status === "in_progress");
   const doneCount = tools.filter((t) => t.status === "completed").length;
   const failedCount = tools.filter((t) => t.status === "failed").length;
@@ -440,46 +424,29 @@ const AssistantStreamingBubble = React.memo(function AssistantStreamingBubble({
   }, [statusDetail, undercover, brand.name, tr]);
 
   const phaseLabel = isTimerSleeping
-    ? tr("后台定时等待中", "Waiting on timer")
+    ? tr("定时等待中", "Timer waiting")
     : runningTool
-    ? tr(`执行工具中 (${doneCount}/${tools.length})`, `Running tool (${doneCount}/${tools.length})`)
+    ? tr(`执行工具 (${doneCount}/${tools.length})`, `Running tool (${doneCount}/${tools.length})`)
     : streamContent
-    ? tr("实时输出中", "Streaming")
+    ? tr("输出中", "Streaming")
     : streamThinking
-    ? tr("深度思考中", "Thinking")
+    ? tr("思考中", "Thinking")
     : tr("处理中", "Working");
-
-  const freshnessHint = isTimerSleeping
-    ? tr("可随时发消息打断", "Send a message to interrupt")
-    : idleSec <= 6
-    ? tr("输出活跃", "Active")
-    : runningTool
-    ? tr("等待工具返回", "Waiting on tool")
-    : tr("等待模型响应", "Waiting on model");
 
   const thinkingTail = useMemo(() => {
     if (!streamThinking) return "";
     const lines = streamThinking.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    return shortStreamLabel(lines[lines.length - 1] || streamThinking, 64);
+    return shortStreamLabel(lines[lines.length - 1] || streamThinking, 56);
   }, [streamThinking]);
-
-  const charCount = streamContent.trim().length;
 
   return (
     <div className="chat-bubble assistant is-streaming">
       <div className="chat-stream-head">
         <span className="chat-stream-head-left">
           <span className={`chat-live-dot ${isTimerSleeping ? "is-idle" : ""}`} aria-hidden="true" />
-          <span className="chat-stream-phase">
-            {undercover ? tr("系统", "System") : brand.name} · {phaseLabel}
-          </span>
+          <span className="chat-stream-phase">{phaseLabel}</span>
         </span>
-        <span className="chat-stream-head-right">
-          <span className={`chat-freshness-tag ${idleSec <= 6 && !isTimerSleeping ? "is-fresh" : ""}`}>
-            {freshnessHint}
-          </span>
-          <span className="chat-stream-timer">{fmtElapsedSec(elapsedSec)}</span>
-        </span>
+        {elapsedSec >= 2 && <span className="chat-stream-timer">{fmtElapsedSec(elapsedSec)}</span>}
       </div>
 
       {streamThinking ? (
@@ -525,29 +492,10 @@ const AssistantStreamingBubble = React.memo(function AssistantStreamingBubble({
       ) : null}
 
       {streamingHtml ? (
-        <>
-          <div className="md-body chat-stream-md" dangerouslySetInnerHTML={{ __html: streamingHtml }} />
-          <div className="chat-stream-footer">
-            <span className="chat-wave-dots" aria-hidden="true">
-              <span /><span /><span />
-            </span>
-            <span className="chat-stream-footer-text">
-              {runningTool
-                ? shortStreamLabel(cleanStatus || runningTool.title, 60)
-                : isTimerSleeping
-                ? cleanStatus
-                : tr(`正在持续输出 · 已生成 ${charCount} 字`, `Streaming · ${charCount} chars`)}
-            </span>
-          </div>
-        </>
+        <div className="md-body chat-stream-md" dangerouslySetInnerHTML={{ __html: streamingHtml }} />
       ) : (
-        <div className="streaming-dots chat-stream-wait">
-          <span className="chat-wave-dots" aria-hidden="true">
-            <span /><span /><span />
-          </span>
-          <span>
-            {cleanStatus || tr(`${brand.name}正在思考并组织回复…`, `${brand.name} is thinking…`)}
-          </span>
+        <div className="chat-stream-wait">
+          {cleanStatus || tr(`${brand.name}正在思考…`, `${brand.name} is thinking…`)}
         </div>
       )}
     </div>

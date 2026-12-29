@@ -1519,10 +1519,10 @@ export function MobileApp({
                   <span className="m-asst-live-sub">
                     <span className="chat-live-dot" aria-hidden="true" />
                     {chatStreaming?.content
-                      ? tr("实时输出中…", "Streaming…")
+                      ? tr("输出中…", "Streaming…")
                       : (chatStreaming?.tools || []).some((t) => t.status === "in_progress")
-                      ? tr("执行工具中…", "Running tool…")
-                      : tr("正在思考…", "Thinking…")}
+                      ? tr("执行中…", "Running…")
+                      : tr("思考中…", "Thinking…")}
                   </span>
                 ) : (
                   <>

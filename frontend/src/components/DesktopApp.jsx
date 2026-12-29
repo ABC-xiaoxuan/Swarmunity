@@ -2327,12 +2327,12 @@ export function DesktopApp({
                 <div className="chat-title-head-line">
                   <h3>{brand.assistantName}</h3>
                   {chatBusy && (
-                    <span className="chat-live-pill" title={chatStatusDetail || tr("正在处理中", "Processing")}>
+                    <span className="chat-live-subtle" title={chatStatusDetail || tr("正在处理中", "Processing")}>
                       <span className="chat-live-dot" aria-hidden="true" />
                       {chatStreaming?.content
-                        ? tr("实时输出中", "Streaming")
+                        ? tr("输出中", "Streaming")
                         : (chatStreaming?.tools || []).some((t) => t.status === "in_progress")
-                        ? tr("执行工具中", "Running tool")
+                        ? tr("执行中", "Running")
                         : tr("思考中", "Thinking")}
                     </span>
                   )}
