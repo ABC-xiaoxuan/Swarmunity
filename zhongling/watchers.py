@@ -241,7 +241,7 @@ class WatcherManager:
                     else:
                         rr = c.post(
                             f"/api/managed/{tgt_id}/send",
-                            json={"prompt": prompt, "auto_approve": True},
+                            json={"prompt": prompt, "auto_approve": True, "origin": "watcher"},
                         )
                         if rr.status_code >= 400:
                             raise RuntimeError(f"HTTP {rr.status_code}: {rr.text[:160]}")

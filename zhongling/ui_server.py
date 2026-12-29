@@ -657,6 +657,8 @@ class _DaemonStoreProxy:
         return self._req("POST", f"/api/managed/{work_id}/cancel")
 
     def send_prompt(self, work_id: str, prompt: str) -> dict[str, Any]:
+        if style_mgr is not None and str(prompt or "").strip():
+            style_mgr.record_injected_turn(work_id, prompt, origin="assistant")
         return self._req("POST", f"/api/managed/{work_id}/send", {"prompt": prompt})
 
     def remove_managed(self, work_id: str) -> dict[str, Any]:
@@ -1550,9 +1552,9 @@ async def ui_get_managed_messages(request: Request, work_id: str, limit: int = 0
     return _etag_json_response(request, data)
 
 
-@app.post("/api/managed/{work_id}/send")
-async def ui_send_managed_message(work_id: str, request: Request):
-    """Intercept host message sends to apply collab speaker prefixes & pending mode-switch notices."""
+@app.post("/api/managed/new")
+async def ui_create_managed_session(request: Request):
+    """Forward new managed session creation while tracking non-user initial prompts for Style Memory."""
     assert http_client is not None
     try:
         body = await request.json()
@@ -1560,6 +1562,45 @@ async def ui_send_managed_message(work_id: str, request: Request):
         body = {}
     if not isinstance(body, dict):
         body = {}
+    origin = str(body.pop("origin", "") or "").strip().lower()
+    init_prompt = str(body.get("prompt") or "").strip()
+
+    r = await http_client.post(f"{_get_daemon_url()}/api/managed/new", json=body, timeout=60.0)
+    if r.status_code >= 400:
+        try:
+            detail = r.json().get("detail") or r.text
+        except Exception:
+            detail = r.text
+        raise HTTPException(status_code=r.status_code, detail=detail)
+    try:
+        data = r.json()
+    except Exception:
+        data = {"ok": True}
+    if (
+        style_mgr is not None
+        and origin
+        and origin != "user"
+        and init_prompt
+        and isinstance(data, dict)
+        and data.get("work_id")
+    ):
+        style_mgr.record_injected_turn(str(data["work_id"]), init_prompt, origin=origin)
+    return data
+
+
+@app.post("/api/managed/{work_id}/send")
+async def ui_send_managed_message(work_id: str, request: Request):
+    """Intercept host message sends to apply collab speaker prefixes, track injected origin & pending mode-switch notices."""
+    assert http_client is not None
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    origin = str(body.pop("origin", "") or "").strip().lower()
+    raw_prompt = str(body.get("prompt") or "")
 
     pending_ids: list[str] = []
     if collab_mgr is not None and isinstance(body.get("prompt"), str):
@@ -1581,6 +1622,12 @@ async def ui_send_managed_message(work_id: str, request: Request):
         except Exception:
             detail = r.text
         raise HTTPException(status_code=r.status_code, detail=detail)
+    if style_mgr is not None and origin and origin != "user":
+        if raw_prompt.strip():
+            style_mgr.record_injected_turn(work_id, raw_prompt, origin=origin)
+        sent_prompt = str(body.get("prompt") or "")
+        if sent_prompt.strip() and sent_prompt != raw_prompt:
+            style_mgr.record_injected_turn(work_id, sent_prompt, origin=origin)
     if collab_mgr is not None and pending_ids:
         collab_mgr.mark_transitions_injected(work_id, pending_ids)
     try:
@@ -1985,6 +2032,11 @@ async def ui_collab_room_send(work_id: str, body: CollabRoomSendReq):
         raise HTTPException(status_code=r.status_code, detail=detail)
     if pending_ids:
         collab_mgr.mark_transitions_injected(work_id, pending_ids)
+    if style_mgr is not None:
+        if str(body.prompt or "").strip():
+            style_mgr.record_injected_turn(work_id, body.prompt, origin="collab_guest")
+        if str(formatted or "").strip() and formatted != body.prompt:
+            style_mgr.record_injected_turn(work_id, formatted, origin="collab_guest")
     return {"ok": True, "speaker": speaker}
 
 

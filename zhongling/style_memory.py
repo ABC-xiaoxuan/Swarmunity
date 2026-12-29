@@ -38,10 +38,13 @@ FEEDBACK_FILE = STYLE_DIR / "feedback.jsonl"
 REVIEWS_FILE = STYLE_DIR / "reviews.jsonl"
 SESSION_DIGESTS_FILE = STYLE_DIR / "session_digests.json"
 PREDICTIONS_FILE = STYLE_DIR / "predictions.json"
+INJECTED_TURNS_FILE = STYLE_DIR / "injected_turns.json"
 SNAPSHOTS_DIR = STYLE_DIR / "snapshots"
 
 MAX_ACTIVE_RULES = 60
 MAX_ACTIVE_EXEMPLARS = 30
+MAX_INJECTED_REGISTRY = 2000
+MAX_FEEDBACK_ALIGNMENTS = 1500
 AUTO_MILESTONE_EVERY_REVIEWS = 12
 AUTO_LEARN_MIN_FEEDBACK = 25
 AUTO_LEARN_MIN_SURPRISE_BITS = 22.0
@@ -166,7 +169,7 @@ LEARN_SCHEMA: dict[str, Any] = {
         },
         "new_exemplars": {
             "type": "array",
-            "description": "最多 4 条最能体现用户真实语感、决策魄力的黄金原话范例",
+            "description": "最多 4 条最能体现用户真实语感、决策魄力的黄金原话范例（严禁摘录标注为助理代发/系统注入的内容）",
             "items": {
                 "type": "object",
                 "properties": {
@@ -175,6 +178,22 @@ LEARN_SCHEMA: dict[str, Any] = {
                     "takeaway": {"type": "string", "description": "反映出的风格要点（<=40字）"},
                 },
                 "required": ["context", "user_quote", "takeaway"],
+            },
+        },
+        "manual_alignments": {
+            "type": "array",
+            "description": "可选：对本批 [✍️用户手打] / [◐手打部分认同] 反馈做语义对齐标注，区分「懒得点填但意思一致」与「真正偏离」",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "fb_id": {"type": "string", "description": "反馈记录 ID（如 fb-xxxxxxxx）"},
+                    "alignment": {
+                        "type": "string",
+                        "enum": ["aligned", "partial", "diverged"],
+                        "description": "aligned=语义与某条预测大面积一致；partial=认同主方向但补充/调整了局部；diverged=真正否决或另选方向",
+                    },
+                },
+                "required": ["fb_id", "alignment"],
             },
         },
     },
@@ -415,10 +434,239 @@ def _prior_match_against_profile(
     return round(min(1.0, best_score), 3), best_rule_id
 
 
+_COLLAB_SPEAKER_PREFIX_RE = re.compile(r"^(?:发言人|Speaker)\s*[:：]\s*([^\n]{1,40})\n+", re.I)
+_CJK_FILLER_CHARS = set("的了呢吧吗啊呀着过就也都很在把被让给和跟与对从向个一这那")
+_ASCII_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.-]*")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_SHORT_CHOICE_RE = re.compile(r"^(?:选|方案|选项)?\s*([A-Da-d]|[1-6])(?:\s*(?:吧|号|即可|就行))?$")
+_SHORT_ACTION_STEMS = (
+    ("好", ("好", "行", "可以", "直接", "按这个", "按你说", "开工", "继续")),
+    ("行", ("好", "行", "可以", "直接", "按这个", "继续")),
+    ("可以", ("好", "行", "可以", "直接", "按这个", "继续")),
+    ("修", ("修", "补", "改", "治", "解决")),
+    ("改", ("改", "修", "调", "换", "更新")),
+    ("推", ("推", "提交", "push", "发版", "ota")),
+    ("发", ("发", "推", "回信", "回复", "ota")),
+    ("合", ("合", "合入", "merge", "并入")),
+    ("开工", ("开工", "直接做", "开始", "开干", "先做")),
+    ("继续", ("继续", "接着", "下一步", "跑")),
+    ("做", ("做", "开工", "改", "修", "实现")),
+)
+_NEGATION_FLIP_TOKENS = ("不是", "不要", "别", "先别", "砍掉", "删掉", "不行", "暂停", "不用", "放弃", "否决", "不改", "别推", "别发")
+
+_ASSISTANT_INJECT_STRONG_MARKERS = (
+    "### 严格边界",
+    "### 现场快速线索",
+    "### 备用：站内信回信能力说明",
+    "python -m zhongling.ctl a2a-send",
+    "### 建议你先核查并和主人讨论的重点",
+    "### 请重点分析并给主人讲清楚",
+    "### 具体开发与验收要求",
+)
+_HANDOFF_MARKERS = (
+    "[Swarmunity 标准会话交接（Handoff）]",
+    "[Swarmunity Standard Session Handoff]",
+    "交接过来的新会话",
+    "This is a new session handed off from",
+)
+_WATCHER_PREFIXES = ("[后台联动]", "[自动盯盘]", "【后台联动】", "【自动盯盘】", "[Watcher]")
+_SYSTEM_PREFIXES = ("[ZHONGLING_", "[系统提醒]", "[定时例程]", "【定时", "[Routine]", "[System]")
+
+
+def _normalize_turn_fingerprint(text: str) -> str:
+    s = _COLLAB_SPEAKER_PREFIX_RE.sub("", str(text or "").strip())
+    norm = re.sub(r"\s+", "", s).lower()[:240]
+    if not norm:
+        return ""
+    return hashlib.sha1(norm.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
+def detect_non_user_turn_origin(text: str) -> str | None:
+    """Detect assistant/handoff/watcher/system-injected prompts from message text."""
+    s = str(text or "").strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low in ("/compact", "/clear", "/reset"):
+        return "system"
+    for pref in _SYSTEM_PREFIXES:
+        if s.startswith(pref):
+            return "system"
+    for pref in _WATCHER_PREFIXES:
+        if s.startswith(pref):
+            return "watcher"
+    if any(m in s for m in _HANDOFF_MARKERS):
+        return "handoff"
+    if any(m in s for m in _ASSISTANT_INJECT_STRONG_MARKERS):
+        return "assistant"
+    if (
+        s.startswith(("主人刚才在助理对话框里", "主人交代：", "【转交"))
+        or ("主人交代：" in s and ("来信" in s or "补丁" in s or "附件路径" in s))
+    ):
+        return "assistant"
+    return None
+
+
+def classify_turn_origin(
+    work_id: str,
+    msg: dict[str, Any],
+    item: dict[str, Any] | None,
+    injected_map: dict[str, str] | None = None,
+) -> str:
+    """Classify who actually authored a `role='user'` turn in a managed session."""
+    mem = (item or {}).get("memory") or {}
+    if mem.get("guest_mirror"):
+        return "collab_guest"
+    explicit = str(msg.get("origin") or "").strip().lower()
+    if explicit and explicit != "user":
+        return explicit
+    text = str(msg.get("text") or "").strip()
+    if not text:
+        return "system"
+    speaker = str(msg.get("speaker") or "").strip()
+    if speaker:
+        host_name = str(mem.get("collab_host_name") or "").strip()
+        if speaker == "访客" or (host_name and speaker != host_name):
+            return "collab_guest"
+    if injected_map:
+        fp = _normalize_turn_fingerprint(text)
+        if fp:
+            rec_origin = injected_map.get(f"{work_id}:{fp}")
+            if rec_origin and rec_origin != "user":
+                return rec_origin
+    detected = detect_non_user_turn_origin(text)
+    if detected:
+        return detected
+    return "user"
+
+
+def _extract_alignment_tokens(text: str) -> set[str]:
+    """Extract whole ASCII/numeric tokens + CJK bigrams (with unigram fallback for short phrases)."""
+    raw = str(text or "").lower().strip()
+    if not raw:
+        return set()
+    tokens: set[str] = set()
+    for m in _ASCII_TOKEN_RE.findall(raw):
+        tokens.add(f"w:{m}")
+    cjk_all = "".join(_CJK_RUN_RE.findall(raw))
+    for run in _CJK_RUN_RE.findall(raw):
+        if len(run) >= 2:
+            for i in range(len(run) - 1):
+                tokens.add(f"c2:{run[i : i + 2]}")
+    # Include non-filler CJK unigrams for short utterances so concise replies match longer predictions
+    if len(cjk_all) <= 12:
+        for ch in cjk_all:
+            if ch not in _CJK_FILLER_CHARS:
+                tokens.add(f"c1:{ch}")
+    return tokens
+
+
+def _analyze_manual_alignment(actual: str, pred_opts: list[str]) -> tuple[float, str, str]:
+    """Estimate whether a manual-typed reply actually agrees with or partially matches predictions.
+
+    Returns `(score, tier, matched_option)` where `tier` is `"aligned" | "partial" | "diverged"`.
+    Guards against single-digit substring false positives (`"3"` vs `"3090"`) and negation flips.
+    """
+    clean = re.sub(r"[\s，。！？!?,、；;：:…~～\"'“”‘’()（）\[\]【】]+", "", str(actual or "").strip())
+    opts = [str(o or "").strip() for o in (pred_opts or []) if str(o or "").strip()]
+    if not clean or not opts:
+        return 0.0, "diverged", ""
+
+    # 1. Explicit short option choice ("B", "方案B", "选2") matched strictly as whole option token
+    m_choice = _SHORT_CHOICE_RE.fullmatch(clean)
+    if m_choice:
+        tok = m_choice.group(1).upper()
+        if tok.isalpha():
+            pat = re.compile(rf"(?:方案|选项|选)?\s*{re.escape(tok)}(?![A-Za-z0-9])", re.I)
+            for opt in opts:
+                if pat.search(opt):
+                    return 0.85, "aligned", opt
+        else:
+            pat = re.compile(rf"(?:方案|选项|选|第)\s*{re.escape(tok)}(?![0-9])")
+            for opt in opts:
+                if pat.search(opt):
+                    return 0.85, "aligned", opt
+        return 0.0, "diverged", ""
+
+    # 2. Short affirmative action ("好", "修吧", "推吧", "开工", "好，直接做")
+    low_clean = clean.lower()
+    if len(clean) <= 6:
+        for stem, cues in _SHORT_ACTION_STEMS:
+            if low_clean == stem or low_clean in (f"{stem}吧", f"{stem}的", f"直接{stem}", f"先{stem}"):
+                for opt in opts:
+                    opt_low = opt.lower()
+                    if any(cue in opt_low for cue in cues):
+                        return 0.80, "aligned", opt
+
+    # 3. Asymmetric directional coverage + symmetric Dice on whole tokens & CJK bigrams
+    a_toks = _extract_alignment_tokens(actual)
+    if not a_toks:
+        return 0.0, "diverged", ""
+    actual_negs = {n for n in _NEGATION_FLIP_TOKENS if n in actual}
+
+    best_score = 0.0
+    best_inter = 0
+    best_opt = ""
+    for opt in opts:
+        b_toks = _extract_alignment_tokens(opt)
+        if not b_toks:
+            continue
+        inter = len(a_toks & b_toks)
+        if inter == 0:
+            continue
+        dice = (2.0 * inter) / max(1, len(a_toks) + len(b_toks))
+        contain_a = inter / max(1, len(a_toks))
+        # Favor directional coverage when user typed a concise version of a longer prediction
+        score = (0.58 * contain_a + 0.42 * dice) if len(a_toks) >= 2 else dice
+        # Negation flip guard: user added a negative/pivot word that wasn't in the prediction
+        new_negs = {n for n in actual_negs if n not in opt}
+        if new_negs:
+            score = min(score * 0.55, 0.34)
+        if score > best_score:
+            best_score = score
+            best_inter = inter
+            best_opt = opt
+
+    score_r = round(min(1.0, best_score), 3)
+    if score_r >= 0.62:
+        return score_r, "aligned", best_opt
+    if score_r >= 0.30 or (best_inter >= 4 and score_r >= 0.22):
+        return score_r, "partial", best_opt
+    return score_r, "diverged", best_opt
+
+
+def _effective_manual_alignment(
+    fb: dict[str, Any],
+    calibrated_map: dict[str, str] | None = None,
+) -> tuple[str, float]:
+    """Resolve effective alignment (`aligned` | `partial` | `diverged`) for an `ignored_overridden` record."""
+    if str(fb.get("outcome") or "") != "ignored_overridden":
+        return "", float(fb.get("similarity") or 0.0)
+    fb_id = str(fb.get("id") or "")
+    if calibrated_map and fb_id in calibrated_map:
+        cal = str(calibrated_map[fb_id] or "").strip().lower()
+        if cal in ("aligned", "partial", "diverged"):
+            sim = float(fb.get("similarity") or 0.0)
+            if cal == "aligned":
+                sim = max(sim, 0.78)
+            elif cal == "partial":
+                sim = max(sim, 0.45)
+            return cal, sim
+    stored = str(fb.get("manual_alignment") or "").strip().lower()
+    if stored in ("aligned", "partial", "diverged"):
+        return stored, float(fb.get("similarity") or 0.0)
+    score, tier, _ = _analyze_manual_alignment(
+        str(fb.get("actual_user_text") or ""),
+        list(fb.get("predicted_options") or []),
+    )
+    return tier, score
+
+
 def _feedback_surprise_bits(
     fb: dict[str, Any],
     rules: list[dict[str, Any]],
     exemplars: list[dict[str, Any]],
+    calibrated_map: dict[str, str] | None = None,
 ) -> tuple[float, float, str]:
     """Compute Bayesian self-information I = -log2(P(event | prior)) in bits for a feedback event."""
     outc = str(fb.get("outcome") or "")
@@ -436,10 +684,19 @@ def _feedback_surprise_bits(
         # Explicit negative signal against prediction -> consistently high information
         p = 0.25
     else:
-        # ignored_overridden: largest surprise when user diverges from both prediction and existing rules
-        p = max(0.06, min(0.75, 0.48 * sim + 0.24 * prior_match))
-        if any(tok in actual for tok in _PIVOT_SIGNAL_TOKENS):
-            p = max(0.05, p * 0.72)
+        # ignored_overridden: distinguish manual-typed agreement / partial agreement from true divergence!
+        align_tier, align_score = _effective_manual_alignment(fb, calibrated_map)
+        eff_sim = max(sim, align_score)
+        if align_tier == "aligned":
+            # User typed it manually out of habit/speed, but intent matched the prediction -> soft hit!
+            p = min(0.88, 0.70 + 0.18 * prior_match)
+        elif align_tier == "partial":
+            # User partially agreed with prediction and typed extra/adjusted constraints -> like accepted_edited
+            p = max(0.20, min(0.72, 0.28 + 0.38 * eff_sim + 0.14 * prior_match))
+        else:
+            p = max(0.06, min(0.70, 0.45 * eff_sim + 0.22 * prior_match))
+            if any(tok in actual for tok in _PIVOT_SIGNAL_TOKENS):
+                p = max(0.05, p * 0.72)
 
     bits = round(-math.log2(max(0.04, min(0.98, p))), 2)
     return bits, round(p, 3), matched_rid
@@ -544,6 +801,7 @@ class StyleMemoryManager:
         self._profile: dict[str, Any] = self._load_profile()
         self._session_digests: dict[str, dict[str, Any]] = self._load_session_digests()
         self._predictions: dict[str, dict[str, Any]] = self._load_predictions()
+        self._injected_turns: dict[str, str] = self._load_injected_turns()
         self._learning: bool = False
         self._learn_status: str = ""
         self._predicting_ids: set[str] = set()
@@ -567,6 +825,7 @@ class StyleMemoryManager:
             "milestone_reviews": [],
             "project_patterns": [],
             "watermarks": {},
+            "feedback_alignments": {},
             "learned_feedback_cursor": 0,
             "last_milestone_review_count": 0,
             "config": dict(DEFAULT_STYLE_CONFIG),
@@ -662,6 +921,43 @@ class StyleMemoryManager:
         tmp.write_text(json.dumps(self._predictions, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(PREDICTIONS_FILE)
 
+    def _load_injected_turns(self) -> dict[str, str]:
+        if not INJECTED_TURNS_FILE.is_file():
+            return {}
+        try:
+            raw = json.loads(INJECTED_TURNS_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): str(v) for k, v in raw.items() if k and v}
+        except Exception:
+            pass
+        return {}
+
+    def _save_injected_turns(self) -> None:
+        try:
+            tmp = INJECTED_TURNS_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._injected_turns, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(INJECTED_TURNS_FILE)
+        except Exception:
+            pass
+
+    def record_injected_turn(self, work_id: str, prompt_text: str, *, origin: str = "assistant") -> None:
+        """Record a non-user prompt injected into a managed session so training separates it from user speech."""
+        wid = str(work_id or "").strip()
+        orig = str(origin or "").strip().lower()
+        if not wid or not orig or orig == "user":
+            return
+        fp = _normalize_turn_fingerprint(prompt_text)
+        if not fp:
+            return
+        key = f"{wid}:{fp}"
+        with self._lock:
+            self._injected_turns[key] = orig
+            if len(self._injected_turns) > MAX_INJECTED_REGISTRY:
+                excess = len(self._injected_turns) - MAX_INJECTED_REGISTRY
+                for old_k in list(self._injected_turns.keys())[:excess]:
+                    self._injected_turns.pop(old_k, None)
+            self._save_injected_turns()
+
     def _read_jsonl(self, path: Path) -> list[dict[str, Any]]:
         if not path.is_file():
             return []
@@ -746,13 +1042,22 @@ class StyleMemoryManager:
         offset: int = 0,
     ) -> dict[str, Any]:
         """Full non-truncated paginated feedback history."""
-        fb = list(reversed(self._read_feedback_lines()))
+        with self._lock:
+            fb = list(reversed(self._read_feedback_lines()))
+            cal_map = dict(self._profile.get("feedback_alignments") or {})
         out_f = (outcome or "").strip()
         proj_f = (project or "").strip().lower()
         q = (query or "").strip().lower()
         filtered: list[dict[str, Any]] = []
         for x in fb:
-            if out_f and x.get("outcome") != out_f:
+            align_tier, align_score = _effective_manual_alignment(x, cal_map)
+            if out_f == "manual_aligned":
+                if x.get("outcome") != "ignored_overridden" or align_tier != "aligned":
+                    continue
+            elif out_f == "manual_partial":
+                if x.get("outcome") != "ignored_overridden" or align_tier != "partial":
+                    continue
+            elif out_f and x.get("outcome") != out_f:
                 continue
             if proj_f and str(x.get("project") or "").lower() != proj_f:
                 continue
@@ -767,7 +1072,11 @@ class StyleMemoryManager:
                 ).lower()
                 if q not in hay:
                     continue
-            filtered.append(x)
+            item_out = dict(x)
+            if align_tier:
+                item_out["effective_alignment"] = align_tier
+                item_out["alignment_score"] = round(align_score, 3)
+            filtered.append(item_out)
         lim = max(1, min(200, int(limit or 40)))
         off = max(0, int(offset or 0))
         return {
@@ -793,24 +1102,45 @@ class StyleMemoryManager:
         with self._lock:
             fb = self._read_feedback_lines()
             revs = self._read_review_lines()
+            cal_map = dict(self._profile.get("feedback_alignments") or {})
             direct = sum(1 for x in fb if x.get("outcome") == "accepted_direct")
             edited = sum(1 for x in fb if x.get("outcome") == "accepted_edited")
             dismissed = sum(1 for x in fb if x.get("outcome") == "dismissed")
             overridden = sum(1 for x in fb if x.get("outcome") == "ignored_overridden")
+            manual_aligned = 0
+            manual_partial = 0
+            for x in fb:
+                if x.get("outcome") == "ignored_overridden":
+                    tier, _ = _effective_manual_alignment(x, cal_map)
+                    if tier == "aligned":
+                        manual_aligned += 1
+                    elif tier == "partial":
+                        manual_partial += 1
             total_fb = len(fb)
             adopted = direct + edited
+            intent_hits = adopted + manual_aligned
             adoption_rate = round((adopted / total_fb) * 100, 1) if total_fb > 0 else 0.0
-            # Recent 20-turn adoption rate to track real improvement trend!
+            intent_hit_rate = round((intent_hits / total_fb) * 100, 1) if total_fb > 0 else 0.0
+            # Recent 20-turn adoption & intent-hit rates to track real improvement trend!
             tail20 = fb[-20:]
             recent_adopted = sum(1 for x in tail20 if x.get("outcome") in ("accepted_direct", "accepted_edited"))
+            recent_manual_aligned = sum(
+                1
+                for x in tail20
+                if x.get("outcome") == "ignored_overridden"
+                and _effective_manual_alignment(x, cal_map)[0] == "aligned"
+            )
             recent_adoption_rate = round((recent_adopted / len(tail20)) * 100, 1) if tail20 else 0.0
+            recent_intent_hit_rate = (
+                round(((recent_adopted + recent_manual_aligned) / len(tail20)) * 100, 1) if tail20 else 0.0
+            )
             fb_cursor = int(self._profile.get("learned_feedback_cursor") or 0)
             unlearned_fb_items = fb[fb_cursor:]
             unlearned_fb = len(unlearned_fb_items)
             rules_ref = list(self._profile.get("rules") or [])
             exs_ref = list(self._profile.get("exemplars") or [])
             unlearned_surprise_bits = round(
-                sum(_feedback_surprise_bits(x, rules_ref, exs_ref)[0] for x in unlearned_fb_items),
+                sum(_feedback_surprise_bits(x, rules_ref, exs_ref, cal_map)[0] for x in unlearned_fb_items),
                 1,
             )
 
@@ -853,8 +1183,12 @@ class StyleMemoryManager:
                     "accepted_edited": edited,
                     "dismissed": dismissed,
                     "ignored_overridden": overridden,
+                    "manual_aligned": manual_aligned,
+                    "manual_partial": manual_partial,
                     "adoption_rate": adoption_rate,
                     "recent_adoption_rate": recent_adoption_rate,
+                    "intent_hit_rate": intent_hit_rate,
+                    "recent_intent_hit_rate": recent_intent_hit_rate,
                     "total_reviews": len(revs),
                     "session_digests_count": len(digests_list),
                 },
@@ -1222,9 +1556,15 @@ class StyleMemoryManager:
         chosen_text: str = "",
         title: str = "",
         project: str = "",
+        origin: str = "user",
     ) -> dict[str, Any]:
         if outcome not in ("accepted_direct", "accepted_edited", "dismissed", "ignored_overridden"):
             raise ValueError(f"不支持的反馈类型: {outcome}")
+        clean_origin = str(origin or "user").strip().lower()
+        if clean_origin != "user":
+            return {"ok": True, "skipped": True, "reason": f"non_user_origin:{clean_origin}"}
+        if actual_user_text and detect_non_user_turn_origin(actual_user_text):
+            return {"ok": True, "skipped": True, "reason": "detected_injected_prompt"}
         with self._lock:
             pred = self._predictions.get(work_id)
             pred_opts = [str(s.get("text") or "") for s in (pred.get("suggestions") or [])] if pred else []
@@ -1234,13 +1574,18 @@ class StyleMemoryManager:
                 pred["status"] = "dismissed" if outcome == "dismissed" else "used"
                 self._save_predictions()
 
-            sim = (
-                max((_char_similarity(actual_user_text, opt) for opt in pred_opts), default=0.0)
-                if actual_user_text
-                else (1.0 if outcome == "accepted_direct" else 0.0)
-            )
+            manual_alignment = ""
+            matched_pred = ""
+            if outcome == "ignored_overridden" and actual_user_text and pred_opts:
+                sim, manual_alignment, matched_pred = _analyze_manual_alignment(actual_user_text, pred_opts)
+            else:
+                sim = (
+                    max((_char_similarity(actual_user_text, opt) for opt in pred_opts), default=0.0)
+                    if actual_user_text
+                    else (1.0 if outcome == "accepted_direct" else 0.0)
+                )
 
-            entry = {
+            entry: dict[str, Any] = {
                 "id": f"fb-{uuid.uuid4().hex[:8]}",
                 "at": _utc_now_iso(),
                 "local": _local_now_str(),
@@ -1254,6 +1599,10 @@ class StyleMemoryManager:
                 "actual_user_text": actual_user_text[:400],
                 "similarity": sim,
             }
+            if manual_alignment:
+                entry["manual_alignment"] = manual_alignment
+            if matched_pred:
+                entry["matched_prediction"] = matched_pred[:200]
             if pred_opts or actual_user_text:
                 self._append_feedback(entry)
             return entry
@@ -1313,11 +1662,25 @@ class StyleMemoryManager:
                 notes_parts.append("- 用户未发草稿便签：\n" + "\n".join(f"  * {d[:180]}" for d in drafts[:5]))
             has_notes = _has_user_notes(mem)
 
+            with self._lock:
+                injected_snap = dict(self._injected_turns)
+            _PRED_ORIGIN_LABELS = {
+                "assistant": "助理代发",
+                "watcher": "后台联动",
+                "routine": "定时例程",
+                "handoff": "交接说明",
+                "collab_guest": "协作者",
+                "system": "系统",
+            }
             recent_lines: list[str] = []
             tail_msgs = messages[-8:]
             last_idx = len(tail_msgs) - 1
             for idx, m in enumerate(tail_msgs):
-                role = "用户" if m.get("role") == "user" else ("报错" if m.get("role") == "error" else "Agent")
+                if m.get("role") == "user":
+                    orig = classify_turn_origin(work_id, m, item, injected_snap)
+                    role = "用户" if orig == "user" else _PRED_ORIGIN_LABELS.get(orig, "系统注入")
+                else:
+                    role = "报错" if m.get("role") == "error" else "Agent"
                 txt = str(m.get("text") or "").strip()
                 if not txt:
                     continue
@@ -1551,11 +1914,12 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
         return self.get_snapshot()
 
     def _collect_delta_batches(self, force_full: bool) -> tuple[list[dict[str, Any]], dict[str, int], int]:
-        """Collect ALL new user turns from ALL sessions without dropping sessions or turns."""
+        """Collect new user turns from sessions, tagging and separating assistant/system/guest injections."""
         base = self._daemon_url_fn()
         collected: list[dict[str, Any]] = []
         with self._lock:
             watermarks = {} if force_full else dict(self._profile.get("watermarks") or {})
+            injected_snapshot = dict(self._injected_turns)
         new_watermarks = dict(watermarks)
         total_turns = 0
 
@@ -1568,6 +1932,8 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
             for it in items:
                 wid = str(it.get("work_id") or "")
                 if not wid or it.get("source_type") not in ("agy", "codex"):
+                    continue
+                if (it.get("memory") or {}).get("guest_mirror"):
                     continue
                 msg_cnt = int(it.get("message_count") or 0)
                 prev_cnt = int(watermarks.get(wid) or 0)
@@ -1583,17 +1949,19 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                 if not msgs:
                     continue
                 delta_msgs = msgs[prev_cnt:] if (not force_full and prev_cnt < len(msgs)) else msgs
-                pairs: list[str] = []
+                pairs: list[dict[str, str]] = []
                 for idx, m in enumerate(delta_msgs):
                     if m.get("role") == "user" and str(m.get("text") or "").strip():
+                        origin = classify_turn_origin(wid, m, it, injected_snapshot)
                         prev_agent = ""
                         if idx > 0 and delta_msgs[idx - 1].get("role") == "assistant":
                             prev_agent = str(delta_msgs[idx - 1].get("text") or "").strip()[:160].replace("\n", " ")
                         u_txt = str(m.get("text") or "").strip()[:240].replace("\n", " ")
-                        pairs.append(f"  - Agent：「{prev_agent}」 → 用户：「{u_txt}」" if prev_agent else f"  - 用户：「{u_txt}」")
+                        pairs.append({"origin": origin, "prev_agent": prev_agent, "text": u_txt})
                 new_watermarks[wid] = len(msgs)
-                if pairs:
-                    total_turns += len(pairs)
+                user_turn_cnt = sum(1 for p in pairs if p["origin"] == "user")
+                if user_turn_cnt > 0:
+                    total_turns += user_turn_cnt
                     mem = it.get("memory") or {}
                     note_snip = str(mem.get("current_status_note") or mem.get("recap_one_line") or "").strip()[:100]
                     collected.append(
@@ -1693,6 +2061,7 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                 fb_cursor = 0 if force_full else int(self._profile.get("learned_feedback_cursor") or 0)
                 rules_snapshot = list(self._profile.get("rules") or [])
                 exs_snapshot = list(self._profile.get("exemplars") or [])
+                cal_snapshot = dict(self._profile.get("feedback_alignments") or {})
             new_fb = all_fb[fb_cursor:]
 
             if not sessions and not new_fb:
@@ -1702,42 +2071,79 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                 return
 
             # --- Bayesian Surprise / Information-Gain Filtering ---
-            # High-probability routine hits (low self-information I = -log2 P) directly update
-            # Beta(alpha, beta) posteriors in Python without burning LLM tokens or bloating rules;
-            # LLM learning capacity concentrates on low-probability, high-surprise events!
+            # High-probability routine hits (including manual-typed replies that clearly agree with
+            # predictions) directly update Beta(alpha, beta) posteriors in Python without burning LLM tokens;
+            # LLM learning capacity concentrates on genuine novelty, partial tweaks, and true divergence!
             high_info_fb: list[dict[str, Any]] = []
             routine_fb_by_title: dict[str, int] = {}
             routine_rule_hits: dict[str, float] = {}
             routine_fb_count = 0
+            routine_manual_aligned_count = 0
             fb_actual_texts: list[str] = []
 
             for f in new_fb:
-                bits, prior_p, matched_rid = _feedback_surprise_bits(f, rules_snapshot, exs_snapshot)
+                bits, prior_p, matched_rid = _feedback_surprise_bits(f, rules_snapshot, exs_snapshot, cal_snapshot)
+                align_tier, align_score = _effective_manual_alignment(f, cal_snapshot)
                 act_txt = str(f.get("actual_user_text") or f.get("chosen_text") or "").strip()
                 if act_txt:
                     fb_actual_texts.append(act_txt)
-                is_routine_hit = (not force_full) and f.get("outcome") == "accepted_direct" and bits < 0.8
-                if is_routine_hit:
+                is_routine_direct = (not force_full) and f.get("outcome") == "accepted_direct" and bits < 0.8
+                is_routine_manual_aligned = (
+                    (not force_full)
+                    and f.get("outcome") == "ignored_overridden"
+                    and align_tier == "aligned"
+                    and bits < 0.85
+                )
+                if is_routine_direct or is_routine_manual_aligned:
                     routine_fb_count += 1
+                    if is_routine_manual_aligned:
+                        routine_manual_aligned_count += 1
                     tname = str(f.get("title") or "未命名")[:20]
                     routine_fb_by_title[tname] = routine_fb_by_title.get(tname, 0) + 1
                     if matched_rid:
-                        routine_rule_hits[matched_rid] = routine_rule_hits.get(matched_rid, 0.0) + 0.5
+                        w_inc = 0.4 if is_routine_manual_aligned else 0.5
+                        routine_rule_hits[matched_rid] = routine_rule_hits.get(matched_rid, 0.0) + w_inc
                 else:
                     enriched = dict(f)
                     enriched["_surprise_bits"] = bits
                     enriched["_prior_p"] = prior_p
+                    enriched["_matched_rid"] = matched_rid
+                    if align_tier:
+                        enriched["_align_tier"] = align_tier
+                        enriched["_align_score"] = align_score
                     high_info_fb.append(enriched)
 
             high_info_fb.sort(key=lambda x: float(x.get("_surprise_bits") or 0.0), reverse=True)
 
+            _ORIGIN_CTX_LABELS = {
+                "assistant": "助理代发·非用户原话",
+                "watcher": "后台联动·非用户原话",
+                "routine": "定时例程·非用户原话",
+                "handoff": "交接注入·非用户原话",
+                "collab_guest": "协作者发言·非用户原话",
+                "system": "系统指令·非用户原话",
+            }
             filtered_sessions: list[dict[str, Any]] = []
             routine_turn_count = 0
+            injected_turn_skipped = 0
             for s in sessions:
-                kept_pairs: list[tuple[float, str]] = []
-                for pair_str in s.get("pairs") or []:
-                    u_part = pair_str.rsplit("用户：「", 1)[-1].rstrip("」") if "用户：「" in pair_str else pair_str
-                    # Deduplicate user turns already represented in feedback samples
+                raw_pairs = s.get("pairs") or []
+                kept_entries: list[tuple[int, float, str]] = []
+                for p_idx, p_item in enumerate(raw_pairs):
+                    if isinstance(p_item, dict):
+                        origin = str(p_item.get("origin") or "user")
+                        u_part = str(p_item.get("text") or "").strip()
+                        prev_agent = str(p_item.get("prev_agent") or "").strip()
+                    else:
+                        origin = "user"
+                        pair_str = str(p_item)
+                        u_part = pair_str.rsplit("用户：「", 1)[-1].rstrip("」") if "用户：「" in pair_str else pair_str
+                        prev_agent = ""
+
+                    if origin != "user":
+                        injected_turn_skipped += 1
+                        continue
+                    # Deduplicate genuine user turns already represented in feedback samples
                     if any(_char_similarity(u_part, ft) > 0.82 for ft in fb_actual_texts):
                         continue
                     t_bits, t_rid = _turn_surprise_bits(u_part, rules_snapshot, exs_snapshot)
@@ -1749,10 +2155,28 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                     if t_bits <= 0.2:
                         routine_turn_count += 1
                         continue
-                    kept_pairs.append((t_bits, f"  - [信息量 {t_bits:.1f}bit] {pair_str.lstrip(' -')}"))
-                if kept_pairs:
-                    kept_pairs.sort(key=lambda kv: kv[0], reverse=True)
-                    filtered_sessions.append({**s, "pairs": [p for _, p in kept_pairs]})
+
+                    # Preserve immediate preceding assistant/watcher context (explicitly labeled non-user!)
+                    ctx_prefix = ""
+                    if p_idx > 0 and isinstance(raw_pairs[p_idx - 1], dict):
+                        prev_p = raw_pairs[p_idx - 1]
+                        prev_orig = str(prev_p.get("origin") or "user")
+                        if prev_orig in ("assistant", "watcher", "routine", "handoff"):
+                            lbl = _ORIGIN_CTX_LABELS.get(prev_orig, "系统注入·非用户原话")
+                            ctx_snip = str(prev_p.get("text") or "")[:120]
+                            if ctx_snip:
+                                ctx_prefix = f"[{lbl}，仅作背景：「{ctx_snip}」] → "
+
+                    line = (
+                        f"  - [信息量 {t_bits:.1f}bit] {ctx_prefix}Agent：「{prev_agent}」 → 用户亲口说：「{u_part}」"
+                        if prev_agent
+                        else f"  - [信息量 {t_bits:.1f}bit] {ctx_prefix}用户亲口说：「{u_part}」"
+                    )
+                    kept_entries.append((p_idx, t_bits, line))
+                if kept_entries:
+                    kept_entries.sort(key=lambda kv: kv[1], reverse=True)
+                    kept_entries = sorted(kept_entries[:24], key=lambda kv: kv[0])
+                    filtered_sessions.append({**s, "pairs": [ln for _, _, ln in kept_entries]})
 
             # Apply zero-token Beta posterior updates for routine high-probability confirmations!
             if routine_rule_hits:
@@ -1786,9 +2210,12 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
             routine_summary_parts: list[str] = []
             if routine_fb_count > 0:
                 top_proj = "、".join(f"{k}({v})" for k, v in sorted(routine_fb_by_title.items(), key=lambda kv: -kv[1])[:5])
-                routine_summary_parts.append(f"常规高概率直接命中 {routine_fb_count} 次（{top_proj}，已直接计入 Beta 后验）")
+                extra_ma = f"，含手打意同 {routine_manual_aligned_count} 次" if routine_manual_aligned_count else ""
+                routine_summary_parts.append(f"常规高概率命中 {routine_fb_count} 次（{top_proj}{extra_ma}，已直接计入 Beta 后验）")
             if routine_turn_count > 0:
                 routine_summary_parts.append(f"常规低信息量对话 {routine_turn_count} 轮（已压缩省略）")
+            if injected_turn_skipped > 0:
+                routine_summary_parts.append(f"已自动隔离助理代发/系统注入/协作者发言 {injected_turn_skipped} 轮")
             routine_summary_line = "；".join(routine_summary_parts)
 
             batches = self._chunk_learn_payloads(filtered_sessions, high_info_fb)
@@ -1816,40 +2243,52 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                 fb_lines: list[str] = []
                 for f in batch_fb:
                     outc = f.get("outcome")
-                    bits_tag = f"信息量 {float(f.get('_surprise_bits') or 1.0):.1f}bit · "
-                    preds = [str(x)[:110] for x in (f.get("predicted_options") or [])[:2] if str(x).strip()]
+                    fid = str(f.get("id") or "")
+                    bits_tag = f"id={fid} · 信息量 {float(f.get('_surprise_bits') or 1.0):.1f}bit · "
+                    preds = [str(x)[:110] for x in (f.get("predicted_options") or [])[:3] if str(x).strip()]
                     pred_str = " / ".join(preds) if preds else ""
-                    act = str(f.get("actual_user_text") or "")[:160]
+                    act = str(f.get("actual_user_text") or "")[:180]
                     if outc == "accepted_direct":
-                        fb_lines.append(f"- [{bits_tag}✓新模式命中] 会话「{f.get('title')}」猜中：「{f.get('chosen_text') or pred_str}」")
+                        fb_lines.append(f"- [{bits_tag}✓直接采纳] 会话「{f.get('title')}」猜中：「{f.get('chosen_text') or pred_str}」")
                     elif outc == "accepted_edited":
                         fb_lines.append(f"- [{bits_tag}✏️微调采纳] 会话「{f.get('title')}」猜：「{f.get('chosen_text') or pred_str}」→ 用户改成：「{act}」")
                     elif outc == "ignored_overridden":
-                        fb_lines.append(f"- [{bits_tag}✗高意外覆盖] 会话「{f.get('title')}」猜：「{pred_str}」→ 用户实际说：「{act}」")
+                        atier = str(f.get("_align_tier") or "diverged")
+                        if atier == "aligned":
+                            fb_lines.append(f"- [{bits_tag}≈手打意同·懒得点填] 会话「{f.get('title')}」猜：「{pred_str}」→ 用户手打（意思一致）：「{act}」")
+                        elif atier == "partial":
+                            fb_lines.append(f"- [{bits_tag}◐手打部分认同] 会话「{f.get('title')}」猜：「{pred_str}」→ 用户手打（部分认同+自写）：「{act}」")
+                        else:
+                            fb_lines.append(f"- [{bits_tag}✍️用户手打·待比对语义] 会话「{f.get('title')}」猜：「{pred_str}」→ 用户手打：「{act}」")
                     elif outc == "dismissed":
                         fb_lines.append(f"- [{bits_tag}×用户否决] 会话「{f.get('title')}」不采纳：「{pred_str}」")
 
-                prompt = f"""你是 Swarmunity 的贝叶斯长效风格记忆与复盘提炼引擎。你的任务是从本批筛选出的**低概率、高信息量（High Surprise）**新增对话与预测偏差中，做结构化贝叶斯后验更新、会话决策沉淀与规则归并。
+                prompt = f"""你是 Swarmunity 的贝叶斯长效风格记忆与复盘提炼引擎。你的任务是从本批筛选出的**低概率、高信息量（High Surprise）**新增对话与预测样本中，做结构化贝叶斯后验更新、会话决策记录与规则归并。
 不要调用任何工具，直接按 JSON Schema 输出。
 
-【核心原则 — 贝叶斯信息增益 & 反保守进化】
-1. **只学「意外 / 新边界」，不重复记录高频已知习惯**：
-   - 高概率常规重复命中已由系统在本地直接计入 Beta 后验计数（见下方汇总），**严禁为已经学过的高频常规行为重复新建规则或塞范例**！
-   - 把注意力集中在标注了高 `bit` 信息量的 `[✗高意外覆盖]`、`[×用户否决]`、`[✏️微调采纳]` 与高新奇度对话上：提炼「为什么先验没猜到？这里藏着哪条新的触发条件或决策边界？」。
-2. **绝不把「猜错」惩罚成「变保守」**：
-   - 用户追求「有效」而非「安全」；猜错时优先反思是不是先验预测太保守、太顺着 Agent 菜单或停留在局部诊断，而用户直接跳到了更高杠杆方案！
-   - 若现有非铁律规则把用户描绘成畏手畏脚的保守派，将其 ID 放入 `weaken_rule_ids` 或用 `merge_rules` 升级重写。
-3. **沉淀每个会话的长期决策卡 (`session_updates`)**：仅沉淀本批涉及 `work_id` 里的关键拍板、否决、换路与避坑教训。
-4. **归并而非碎片化 (`merge_rules`)**：遇到 2 条以上高度重叠的细碎非铁律规则，归并成 1 条高杠杆元规则（绝不碰 `[铁律]`）。
-5. **绝不覆写顶层总体风格 (`identity_summary`)**：若已有总体风格，直接输出空字符串 `""`（仅在阶段总复盘时跨全周期提炼）。
+【核心原则 — 贝叶斯信息增益、作者区分与手打语义校准】
+1. **严格区分「用户亲口说」与「助理代发/系统注入」**：
+   - 凡标注 `[助理代发·非用户原话]`、`[后台联动·非用户原话]`、`[交接注入·非用户原话]` 的内容，**都是助理或系统代写的派单/简报，绝对不是用户自己的口癖和表达方式**！
+   - 严禁把这类代发内容摘录进 `new_exemplars`，也严禁据此总结用户的说话风格、篇幅偏好或句式；它仅用来帮助你理解后面「用户亲口说」的前因后果。
+2. **正确对待「用户懒得点填、选择手打」的预测样本（极重要！）**：
+   - 用户经常认同或部分认同某条预测，但觉得直接手打更快，或者用自己的大白话重说了一遍、顺手补了一点小条件。
+   - 看到 `[✍️用户手打·待比对语义]` 和 `[◐手打部分认同]` 时，**绝不能一概当成「猜错」**！务必先比对语义并在 `manual_alignments` 里给对应 `fb_id` 打标：
+     - **语义与某条预测大面积一致 (`aligned`)**：本质上猜中了用户的想法，属于正反馈——**不要当猜错反思，更不要因此削弱已有规则**；
+     - **部分认同主方向、仅补充或改了局部 (`partial`)**：肯定猜对的那一半方向，**只把用户额外补充/改口的那一小块差异**提炼成增量边界；
+     - **真正推翻、否决或另走完全不同路线 (`diverged`)**：才当作有效偏差去纠偏或放入 `weaken_rule_ids`。
+3. **只学「意外 / 新边界」，不重复记录高频已知习惯**：
+   - 高概率常规命中已由系统在本地直接计入 Beta 后验计数（见下方汇总），不要为已经学过的常规习惯重复新建规则或塞范例。
+4. **绝不把「猜错」惩罚成「变保守」**：
+   - 用户追求「有效」而非「安全」；真正偏离时优先反思是不是先验预测太保守、太顺着 Agent 菜单或停留在局部修补，而用户直接跳到了更高杠杆方案。
+5. **记录每个会话的长期决策卡 (`session_updates`)** & **归并重叠规则 (`merge_rules`)** & **绝不覆写已有 `identity_summary`**（已有时输出空字符串 `""`）。
 
 【当前已有风格档案（先验 Prior）】
 {current_digest}
 
-{f'【高概率常规样本贝叶斯汇总（无需重复建规则）】{chr(10)}{routine_summary_line}{chr(10)}' if routine_summary_line and b_idx == 1 else ''}【本批低概率高信息量反馈样本（按信息量降序，共 {len(batch_fb)} 条）】
-{chr(10).join(fb_lines) if fb_lines else '（本批无高意外反馈）'}
+{f'【高概率常规样本与已隔离注入汇总（无需重复建规则）】{chr(10)}{routine_summary_line}{chr(10)}' if routine_summary_line and b_idx == 1 else ''}【本批预测反馈样本（按信息量降序，共 {len(batch_fb)} 条）】
+{chr(10).join(fb_lines) if fb_lines else '（本批无待复盘反馈）'}
 
-【本批高新奇度会话对话上下文（已过滤常规确认，共 {len(batch_sessions)} 段）】
+【本批高新奇度真实用户对话（已过滤助理/系统注入与常规确认，共 {len(batch_sessions)} 段）】
 {chr(10).join(sess_blocks) if sess_blocks else '（本批无高新奇度对话）'}
 """
                 prefer_codex, agy_model, codex_model = self._resolve_engine_and_models()
@@ -1925,6 +2364,26 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                             _bayesian_update_rule(r, neg_weight=2.0)
                             r["updated_at"] = now
 
+                    # 4b. Persist LLM semantic alignment calibration for manual-typed replies
+                    cal_map = dict(self._profile.get("feedback_alignments") or {})
+                    fb_by_id = {str(f.get("id") or ""): f for f in batch_fb if f.get("id")}
+                    for ma in res.get("manual_alignments") or []:
+                        if not isinstance(ma, dict):
+                            continue
+                        fid = str(ma.get("fb_id") or "").strip()
+                        al = str(ma.get("alignment") or "").strip().lower()
+                        if fid and al in ("aligned", "partial", "diverged") and fid in fb_by_id:
+                            cal_map[fid] = al
+                            if al == "aligned":
+                                m_rid = str(fb_by_id[fid].get("_matched_rid") or "")
+                                if m_rid and m_rid in rules_by_id:
+                                    _bayesian_update_rule(rules_by_id[m_rid], pos_weight=0.5)
+                    if len(cal_map) > MAX_FEEDBACK_ALIGNMENTS:
+                        excess = len(cal_map) - MAX_FEEDBACK_ALIGNMENTS
+                        for old_k in list(cal_map.keys())[:excess]:
+                            cal_map.pop(old_k, None)
+                    self._profile["feedback_alignments"] = cal_map
+
                     # 5. Upsert rules via Beta conjugate posterior (diminishing returns on repeated hits)
                     added_cnt = 0
                     reinf_cnt = 0
@@ -1995,13 +2454,15 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                     ):
                         self._profile["identity_summary"] = str(res["identity_summary"]).strip()
 
-                    # 6. Merge exemplars (archive overflow instead of hard slicing!)
+                    # 6. Merge exemplars (archive overflow instead of hard slicing, and reject non-user quotes!)
                     exs = list(self._profile.get("exemplars") or [])
                     for ex in res.get("new_exemplars") or []:
                         if not isinstance(ex, dict):
                             continue
                         uq = str(ex.get("user_quote") or "").strip()[:110]
-                        if not uq or any(_char_similarity(e.get("user_quote", ""), uq) > 0.75 for e in exs):
+                        if not uq or detect_non_user_turn_origin(uq):
+                            continue
+                        if any(_char_similarity(e.get("user_quote", ""), uq) > 0.75 for e in exs):
                             continue
                         exs.insert(
                             0,
@@ -2022,7 +2483,15 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
 
                     # 7. Append structured permanent review record to reviews.jsonl!
                     self._profile["version"] = int(self._profile.get("version") or 0) + 1
-                    b_adopted = sum(1 for x in batch_fb if x.get("outcome") in ("accepted_direct", "accepted_edited"))
+                    b_adopted = sum(
+                        1
+                        for x in batch_fb
+                        if x.get("outcome") in ("accepted_direct", "accepted_edited")
+                        or (
+                            x.get("outcome") == "ignored_overridden"
+                            and _effective_manual_alignment(x, cal_map)[0] == "aligned"
+                        )
+                    )
                     b_rate = round((b_adopted / len(batch_fb)) * 100, 1) if batch_fb else None
                     last_summary = str(res.get("learn_summary") or "已完成增量复盘进化").strip()
                     rev_entry = {
@@ -2351,7 +2820,8 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                     with self._lock:
                         r_snap = list(self._profile.get("rules") or [])
                         e_snap = list(self._profile.get("exemplars") or [])
-                    surprise_bits = sum(_feedback_surprise_bits(x, r_snap, e_snap)[0] for x in unlearned_items)
+                        c_snap = dict(self._profile.get("feedback_alignments") or {})
+                    surprise_bits = sum(_feedback_surprise_bits(x, r_snap, e_snap, c_snap)[0] for x in unlearned_items)
                     if (
                         prof_ver == 0
                         or surprise_bits >= AUTO_LEARN_MIN_SURPRISE_BITS

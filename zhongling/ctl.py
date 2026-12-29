@@ -170,7 +170,7 @@ def _cmd_preview(args: argparse.Namespace) -> None:
 def _cmd_send(args: argparse.Namespace) -> None:
     snap = _req("GET", "/api/snapshot")
     wid = _resolve_work_id(args.work_id, snap.get("items") or [])
-    payload: dict[str, Any] = {"prompt": args.prompt}
+    payload: dict[str, Any] = {"prompt": args.prompt, "origin": "assistant"}
     if getattr(args, "model", ""):
         payload["model"] = args.model
     if getattr(args, "effort", ""):
@@ -199,6 +199,7 @@ def _cmd_create(args: argparse.Namespace) -> None:
         "prompt": (args.prompt or "").strip() or None,
         "auto_approve": True,
         "mode": "auto",
+        "origin": "assistant",
     }
     if getattr(args, "model", ""):
         payload["model"] = args.model

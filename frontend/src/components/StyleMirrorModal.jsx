@@ -27,7 +27,9 @@ function categoryLabel(c, tr) {
 const OUTCOME_BADGE = {
   accepted_direct: { icon: "check", zh: "直接采纳", en: "Accepted As-Is", cls: "ok" },
   accepted_edited: { icon: "edit", zh: "微调采纳", en: "Edited & Accepted", cls: "mid" },
-  ignored_overridden: { icon: "close", zh: "猜歪改写", en: "Overridden", cls: "miss" },
+  manual_aligned: { icon: "check", zh: "手打意同", en: "Manual (Aligned)", cls: "ok" },
+  manual_partial: { icon: "edit", zh: "手打部分认同", en: "Manual (Partial)", cls: "mid" },
+  ignored_overridden: { icon: "chat", zh: "自主手打", en: "Manual Override", cls: "miss" },
   dismissed: { zh: "× 忽略", en: "× Dismissed", cls: "mute" },
 };
 
@@ -261,11 +263,14 @@ export function StyleMirrorModal({
             <span>{tr("历史复盘", "Past Reviews")}</span>
           </div>
           <div className="sm-stat hi">
-            <strong>{metrics.total_feedback ? `${metrics.adoption_rate}%` : "—"}</strong>
+            <strong>{metrics.total_feedback ? `${metrics.intent_hit_rate ?? metrics.adoption_rate}%` : "—"}</strong>
             <span>
-              {tr("全量命中", "Overall Hit Rate")}
+              {tr("意图命中", "Intent Hit")}
               {metrics.total_feedback >= 10
-                ? tr(` (近20次 ${metrics.recent_adoption_rate}%)`, ` (Last 20: ${metrics.recent_adoption_rate}%)`)
+                ? tr(
+                    ` (近20次 ${metrics.recent_intent_hit_rate ?? metrics.recent_adoption_rate}% · 点选 ${metrics.adoption_rate}%)`,
+                    ` (Last 20: ${metrics.recent_intent_hit_rate ?? metrics.recent_adoption_rate}% · Click ${metrics.adoption_rate}%)`
+                  )
                 : ""}
             </span>
           </div>
@@ -699,8 +704,17 @@ export function StyleMirrorModal({
                   <strong>{metrics.accepted_direct || 0}</strong>
                   {tr(" · 微调采纳 ", " · Edited ")}
                   <strong>{metrics.accepted_edited || 0}</strong>
-                  {tr(" · 猜歪改写 ", " · Overridden ")}
-                  <strong>{metrics.ignored_overridden || 0}</strong>
+                  {tr(" · 手打意同 ", " · Manual Aligned ")}
+                  <strong>{metrics.manual_aligned || 0}</strong>
+                  {tr(" · 部分认同 ", " · Partial ")}
+                  <strong>{metrics.manual_partial || 0}</strong>
+                  {tr(" · 其余手打 ", " · Other Manual ")}
+                  <strong>
+                    {Math.max(
+                      0,
+                      (metrics.ignored_overridden || 0) - (metrics.manual_aligned || 0) - (metrics.manual_partial || 0)
+                    )}
+                  </strong>
                   {tr(" · 手动忽略 ", " · Dismissed ")}
                   <strong>{metrics.dismissed || 0}</strong>
                   {tr(" · 待消化 ", " · Pending learn ")}
@@ -712,9 +726,11 @@ export function StyleMirrorModal({
               <div className="style-filter-bar">
                 <select value={fbOutcome} onChange={(e) => setFbOutcome(e.target.value)}>
                   <option value="">{tr(`全部结果 (${metrics.total_feedback || 0})`, `All Outcomes (${metrics.total_feedback || 0})`)}</option>
- <option value="accepted_direct">{tr("直接采纳", "Accepted As-Is")}</option>
- <option value="accepted_edited">{tr("微调采纳", "Edited & Accepted")}</option>
- <option value="ignored_overridden">{tr("猜歪改写", "Overridden")}</option>
+                  <option value="accepted_direct">{tr("直接采纳", "Accepted As-Is")}</option>
+                  <option value="accepted_edited">{tr("微调采纳", "Edited & Accepted")}</option>
+                  <option value="manual_aligned">{tr("手打意同", "Manual (Aligned)")}</option>
+                  <option value="manual_partial">{tr("手打部分认同", "Manual (Partial)")}</option>
+                  <option value="ignored_overridden">{tr("全部自主手打", "All Manual")}</option>
                   <option value="dismissed">{tr("× 手动忽略", "× Dismissed")}</option>
                 </select>
                 <input
@@ -734,7 +750,13 @@ export function StyleMirrorModal({
               ) : (
                 <>
                   {fbItems.map((fb) => {
-                    const meta = OUTCOME_BADGE[fb.outcome];
+                    const badgeKey =
+                      fb.outcome === "ignored_overridden" && fb.effective_alignment === "aligned"
+                        ? "manual_aligned"
+                        : fb.outcome === "ignored_overridden" && fb.effective_alignment === "partial"
+                        ? "manual_partial"
+                        : fb.outcome;
+                    const meta = OUTCOME_BADGE[badgeKey] || OUTCOME_BADGE[fb.outcome];
                     const b = meta
                       ? { icon: meta.icon, label: tr(meta.zh, meta.en), cls: meta.cls }
                       : { icon: "", label: fb.outcome, cls: "mute" };

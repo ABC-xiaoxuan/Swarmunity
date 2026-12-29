@@ -1586,7 +1586,7 @@ class HandoffManager:
                     try:
                         sr = client.post(
                             f"{self._base_url()}/api/managed/{wid}/send",
-                            json={"prompt": doc_prompt, "images": []},
+                            json={"prompt": doc_prompt, "images": [], "origin": "handoff"},
                             timeout=30.0,
                         )
                         if sr.status_code < 400:
@@ -1730,6 +1730,7 @@ class HandoffManager:
                     "mode": mode,
                     "prompt": starter_prompt,
                     "auto_approve": auto_approve,
+                    "origin": "handoff",
                 }
                 if resolved_effort:
                     new_payload["reasoning_effort"] = resolved_effort
@@ -2231,7 +2232,7 @@ class HandoffManager:
                         base_msg_count = int((before_item or {}).get("message_count") or 0)
                         sr = client.post(
                             f"{self._base_url()}/api/managed/{wid}/send",
-                            json={"prompt": "/compact", "images": []},
+                            json={"prompt": "/compact", "images": [], "origin": "system"},
                             timeout=30.0,
                         )
                         if sr.status_code >= 400:
