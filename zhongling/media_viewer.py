@@ -17,6 +17,7 @@ import io
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -822,7 +823,7 @@ def register_site_root(html_file: Path) -> str:
             if d == base_dir:
                 _SITE_TOKENS.move_to_end(tok)
                 return f"/api/media/site/{tok}/{encoded_name}"
-        tok = uuid.uuid4().hex[:12]
+        tok = secrets.token_hex(32)
         _SITE_TOKENS[tok] = base_dir
         while len(_SITE_TOKENS) > _SITE_MAX:
             _SITE_TOKENS.popitem(last=False)
