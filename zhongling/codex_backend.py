@@ -440,7 +440,10 @@ class _CodexWorkerRuntime:
             context_size=self.context_size,
             pending_permission=self.pending_permission,
             streaming_message=self.streaming_message.model_copy(deep=True) if self.streaming_message else None,
-            available_models=models,
+            # Full capabilities appear once in DashboardSnapshot.codex_models.
+            available_models=[
+                {'id': m['id'], 'name': m['name']} for m in models
+            ],
             available_modes=modes,
         )
 
@@ -460,6 +463,8 @@ class CodexSwarmBackend:
         self._lock = threading.RLock()
         self._start_lock = threading.Lock()
         self._stopping = False
+        self._catalog_lock = threading.Lock()
+        self._catalog_time = 0.0
         self._write_lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._next_rpc_id = 1
@@ -556,36 +561,82 @@ class CodexSwarmBackend:
             with self._lock:
                 self._initialized = True
 
-            # Fetch real Codex model catalog once (including supportedReasoningEfforts)
+            # Use the same catalog schema on startup and periodic refresh.
+            self._catalog_time = 0.0
             try:
-                mres = self._rpc_call("model/list", {"limit": 50}, timeout=10.0)
-                raw_models = mres.get("data") or []
-                parsed: list[dict[str, Any]] = []
-                for m in raw_models:
-                    if not (isinstance(m, dict) and m.get("id") and not m.get("hidden")):
-                        continue
-                    efforts = [
-                        str(e.get("reasoningEffort") or "").strip()
-                        for e in (m.get("supportedReasoningEfforts") or [])
-                        if isinstance(e, dict) and str(e.get("reasoningEffort") or "").strip()
-                    ]
-                    entry: dict[str, Any] = {
-                        "id": str(m.get("id") or ""),
-                        "name": str(m.get("displayName") or m.get("id") or ""),
-                    }
-                    if efforts:
-                        entry["efforts"] = efforts
-                    def_eff = str(m.get("defaultReasoningEffort") or "").strip()
-                    if def_eff:
-                        entry["default_effort"] = def_eff
-                    if m.get("isDefault"):
-                        entry["is_default"] = True
-                    parsed.append(entry)
-                if parsed:
-                    with self._lock:
-                        self._available_models = parsed
+                self.refresh_models()
             except Exception:
                 pass
+
+        self._notify(force=True)
+
+    def refresh_models(self) -> None:
+        """
+        Publish a complete Codex catalog, preserving the last good one on error.
+
+        :return: None
+        """
+        # Coalesce simultaneous requests from multiple dashboards.
+        with self._catalog_lock:
+            if time.monotonic() - self._catalog_time < 3:
+                return
+
+            # Read every page before replacing the shared snapshot.
+            params: dict[str, Any] = {'limit': 50}
+            models: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            seen_cursors: set[str] = set()
+            for _ in range(20):
+                page = self._rpc_call('model/list', params, timeout=10.0)
+                if not isinstance(page, dict):
+                    break
+                for item in page.get('data') or []:
+                    if not isinstance(item, dict) or not item.get('id') or item.get('hidden'):
+                        continue
+                    mid = str(item['id'])
+                    if mid in seen_ids:
+                        continue
+                    seen_ids.add(mid)
+
+                    # Keep the upstream dashboard's ordered list of effort IDs.
+                    levels = item.get('supportedReasoningEfforts') or []
+                    efforts = [
+                        str(e.get('reasoningEffort') or '').strip()
+                        for e in levels
+                        if isinstance(e, dict) and str(e.get('reasoningEffort') or '').strip()
+                    ]
+                    raw_tiers = item.get('serviceTiers') or []
+                    tiers = [
+                        {
+                            'id': str(t.get('id') or '').strip(),
+                            'name': str(t.get('name') or t.get('id') or '').strip(),
+                            'description': str(t.get('description') or '').strip(),
+                        }
+                        for t in raw_tiers
+                        if isinstance(t, dict) and str(t.get('id') or '').strip()
+                    ]
+                    default = str(item.get('defaultReasoningEffort') or '').strip() or None
+                    models.append({
+                        'id': str(item['id']),
+                        'name': str(item.get('displayName') or item['id']),
+                        'is_default': bool(item.get('isDefault', False)),
+                        'efforts': efforts,
+                        'default_effort': default,
+                        'tiers': tiers,
+                    })
+
+                cursor = str(page.get('nextCursor') or '').strip()
+                if not cursor or cursor in seen_cursors:
+                    break
+                seen_cursors.add(cursor)
+                params['cursor'] = cursor
+
+            # Only broadcast changes, outside the worker lock.
+            self._catalog_time = time.monotonic()
+            with self._lock:
+                if not models or models == self._available_models:
+                    return
+                self._available_models = models
 
         self._notify(force=True)
 
@@ -1321,6 +1372,7 @@ class CodexSwarmBackend:
         model: str = "",
         auto_approve: bool = True,
         reasoning_effort: str | None = None,
+        service_tier: str = '',
     ) -> ManagedRecord:
         run_cwd = cwd.strip() if cwd.strip() else str(Path.home())
         if not Path(run_cwd).is_dir():
@@ -1352,6 +1404,7 @@ class CodexSwarmBackend:
             reasoning_effort=clean_effort,
             auto_approve=auto_approve,
             source_type="codex",
+            service_tier=service_tier,
         )
         w = _CodexWorkerRuntime(tid, run_cwd, rec)
         w.connected = True
@@ -1630,8 +1683,12 @@ class CodexSwarmBackend:
                 w.auto_approve = auto_approve
             if mode:
                 w.mode = mode
-            if model is not None and model.strip():
+            # A direct send may also switch models without a memory PATCH.
+            if model and model.strip() and model.strip() != w.model:
                 w.model = model.strip()
+                w.reasoning_effort = None
+
+            tier = rec.service_tier if rec.model == w.model else ''
             if reasoning_effort is not None:
                 w.reasoning_effort = reasoning_effort.strip() or None
             eff_effort = w.reasoning_effort
@@ -1675,7 +1732,10 @@ class CodexSwarmBackend:
 
         threading.Thread(
             target=self._run_turn_start,
-            args=(session_id, input_blocks, w.mode, w.model, w.auto_approve, group_turn, eff_effort),
+            args=(
+                session_id, input_blocks, st.mode, st.model, st.auto_approve,
+                group_turn, eff_effort, tier,
+            ),
             daemon=True,
         ).start()
         return st
@@ -1689,6 +1749,7 @@ class CodexSwarmBackend:
         auto_approve: bool,
         group_turn: GroupTurn | None = None,
         reasoning_effort: str | None = None,
+        service_tier: str = '',
     ) -> None:
         try:
             with self._lock:
@@ -1715,8 +1776,24 @@ class CodexSwarmBackend:
             }
             if model and model.strip():
                 params["model"] = model.strip()
-            if not group_turn and reasoning_effort and reasoning_effort.strip():
-                params["effort"] = reasoning_effort.strip()
+
+            # Validate overrides after wake, using the latest Codex catalog.
+            if not group_turn:
+                models, _ = self.get_catalog()
+                target = model or w.model
+                spec = next((m for m in models if isinstance(m, dict) and m.get('id') == target), {})
+                effort = (reasoning_effort or '').strip()
+                spec_efforts = spec.get('efforts') if isinstance(spec.get('efforts'), list) else []
+                if spec_efforts and effort not in spec_efforts:
+                    effort = spec.get('default_effort')
+                if effort:
+                    params['effort'] = effort
+
+                # Per-turn speed avoids retaining Fast after the user clears it.
+                tiers = spec.get('tiers') if isinstance(spec.get('tiers'), list) else []
+                if service_tier and any(isinstance(t, dict) and t.get('id') == service_tier for t in tiers):
+                    params['serviceTierForTurn'] = service_tier
+
             if w.cwd and Path(w.cwd).is_dir():
                 params["cwd"] = w.cwd
 

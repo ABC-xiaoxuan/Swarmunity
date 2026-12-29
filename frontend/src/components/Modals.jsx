@@ -1,3 +1,4 @@
+import CodexOptions from './CodexOptions';
 import React, { useEffect, useRef, useState } from "react";
 import { Icon } from "./Icons";
 import { api, appUrl, engineDisplayName, fmtRelative, getBrandAssets, getCodexEfforts, getEngineEfforts, getEngineModels, getEngineModes, hasKiroSupport } from "../api";
@@ -35,6 +36,7 @@ export function NewSessionModal({
   const [cwd, setCwd] = useState("");
   const [title, setTitle] = useState("");
   const [project, setProject] = useState("");
+  const [options, setOptions] = useState({});
   const [model, setModel] = useState("");
   const [mode, setMode] = useState("auto");
   const [effort, setEffort] = useState("");
@@ -83,6 +85,7 @@ export function NewSessionModal({
     setProbedOcModels([]);
     setLoadingOcModels(false);
     ocProbedOnceRef.current = false;
+    setOptions({});
     setGroupTitle("");
     setGroupAllowed("");
     setGroupJoinLink("");
@@ -197,8 +200,9 @@ export function NewSessionModal({
           title: autoTitle,
           project: project.trim(),
           model: model || null,
+          ...(engine === 'codex' ? options : {}),
           mode,
-          reasoning_effort: newEfforts.length > 0 && effort ? effort : null,
+          reasoning_effort: newEfforts.some((ef) => ef.id === effort) ? effort : null,
           prompt: cleanPrompt || null,
           auto_approve: true,
         }),
@@ -565,6 +569,7 @@ export function NewSessionModal({
                     onClick={() => {
                       setEngine("agy");
                       setModel("");
+                      setOptions({});
                       setMode(resolveEngineDefaultMode("agy", defaultModes));
                       setEffort("");
                     }}
@@ -577,6 +582,7 @@ export function NewSessionModal({
                     onClick={() => {
                       setEngine("codex");
                       setModel("");
+                      setOptions({});
                       setMode(resolveEngineDefaultMode("codex", defaultModes));
                       setEffort("");
                     }}
@@ -589,6 +595,7 @@ export function NewSessionModal({
                     onClick={() => {
                       setEngine("opencode");
                       setModel("");
+                      setOptions({});
                       setMode(resolveEngineDefaultMode("opencode", defaultModes));
                       setEffort("");
                     }}
@@ -602,6 +609,7 @@ export function NewSessionModal({
                       onClick={() => {
                         setEngine("kiro");
                         setModel("");
+                        setOptions({});
                         setMode(resolveEngineDefaultMode("kiro", defaultModes));
                         setEffort("");
                       }}
@@ -628,7 +636,11 @@ export function NewSessionModal({
                         </button>
                       )}
                     </div>
-                    <select value={model} onChange={(e) => setModel(e.target.value)} style={{ marginTop: 4 }}>
+                    <select value={model} onChange={(e) => {
+                      setModel(e.target.value);
+                      setEffort("");
+                      setOptions({});
+                    }} style={{ marginTop: 4 }}>
                       <option value="">
                         {engine === "opencode" && loadingOcModels && models.length === 0
                           ? tr("正在探测 OpenCode 模型…", "Probing OpenCode models…")
@@ -640,6 +652,16 @@ export function NewSessionModal({
                         </option>
                       ))}
                     </select>
+                    {engine === 'codex' && (
+                      <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
+                        <CodexOptions
+                          models={models}
+                          model={model}
+                          settings={options}
+                          patch={(change) => setOptions((old) => ({ ...old, ...change }))}
+                        />
+                      </div>
+                    )}
                   </div>
                   <div>
                     <label className="field-label">{tr("执行权限", "Execution Mode")}</label>

@@ -1,3 +1,4 @@
+import CodexOptions from './CodexOptions';
 import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Icon, fileTypeIconName } from "./Icons";
 import {
@@ -544,6 +545,15 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
                 ))}
               </select>
             </div>
+          )}
+          {eng === 'codex' && (
+            <CodexOptions
+              mobile
+              models={models}
+              model={selectedItem.model}
+              settings={selectedItem.memory}
+              patch={(change) => onPatchMemory(selectedItem.work_id, change)}
+            />
           )}
           <div className="m-opt-checks">
             <label className="inline-check">
@@ -1316,6 +1326,15 @@ export function MobileApp({
                                 ))}
                               </select>
                             </div>
+                          )}
+                          {eng === 'codex' && (
+                            <CodexOptions
+                              mobile
+                              models={models}
+                              model={selectedItem.model}
+                              settings={selectedItem.memory}
+                              patch={(change) => onPatchMemory(selectedItem.work_id, change)}
+                            />
                           )}
                         </div>
                       </>

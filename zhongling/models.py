@@ -55,6 +55,7 @@ class ManagedRecord(BaseModel):
     model: str | None = None
     mode: str = "auto"
     reasoning_effort: str | None = None
+    service_tier: str = ''
     user_stage: UserStage = "active"
     priority: Literal["high", "normal", "low"] = "normal"
     auto_approve: bool = True

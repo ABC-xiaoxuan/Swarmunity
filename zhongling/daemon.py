@@ -71,6 +71,7 @@ def _parse_iso_ts(ts_str: str | None) -> float:
 
 class NewManagedReq(BaseModel):
     cwd: str = ""
+    service_tier: str = ''
     engine: str = "agy"
     title: str = ""
     project: str = ""
@@ -131,6 +132,7 @@ class SendPromptReq(BaseModel):
 
 
 class MemoryPatchReq(BaseModel):
+    service_tier: str | None = None
     title: str | None = None
     project: str | None = None
     cwd: str | None = None
@@ -776,6 +778,31 @@ async def list_dirs(path: str = ""):
     return await asyncio.to_thread(_list_dirs_payload, path, recent)
 
 
+@app.get('/api/codex/models')
+async def get_codex_models():
+    """
+    Refresh the Codex catalog and publish changes to dashboard subscribers.
+
+    Gracefully returns the last cached catalog with an `error` field if Codex
+    is not installed or temporarily unavailable.
+
+    :return: dict, current model catalog
+    """
+    # Keep app-server startup and RPC off the event loop.
+    backend = daemon_runtime.codex
+    err = ""
+    try:
+        await asyncio.to_thread(backend.ensure_started)
+        await asyncio.to_thread(backend.refresh_models)
+    except Exception as exc:
+        err = str(exc)
+    models, _ = backend.get_catalog()
+    res: dict[str, Any] = {'models': models}
+    if err:
+        res['error'] = err
+    return res
+
+
 @app.get("/api/opencode/models")
 async def get_opencode_models(refresh: bool = False):
     models, modes = daemon_runtime.opencode.get_catalog()
@@ -835,6 +862,7 @@ async def create_managed_new(body: NewManagedReq):
                 body.model or "",
                 body.auto_approve,
                 body.reasoning_effort,
+                service_tier=body.service_tier,
             )
         elif body.engine == "opencode":
             rec = await asyncio.to_thread(
@@ -1331,6 +1359,11 @@ async def patch_memory(work_id: str, body: MemoryPatchReq):
                     w.auto_queue_ideas = body.auto_queue_ideas
                 if body.model is not None:
                     w.model = body.model
+
+                    # Keep the live Codex worker aligned with the stored reset.
+                    if live_backend is daemon_runtime.codex:
+                        w.reasoning_effort = rec.reasoning_effort
+
                 if body.mode is not None:
                     w.mode = body.mode
                 if body.reasoning_effort is not None and hasattr(w, "reasoning_effort"):

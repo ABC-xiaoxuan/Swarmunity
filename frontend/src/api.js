@@ -288,7 +288,7 @@ export function getCodexEfforts(snap, modelId = "") {
     models[0] ||
     null;
   const raw =
-    Array.isArray(matched?.efforts) && matched.efforts.length > 0
+    Array.isArray(matched?.efforts)
       ? matched.efforts
       : ["low", "medium", "high", "xhigh"];
   return raw.map(formatEffortEntry).filter(Boolean);

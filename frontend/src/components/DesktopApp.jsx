@@ -1,3 +1,4 @@
+import CodexOptions from './CodexOptions';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, IconText, fileTypeIconName } from "./Icons";
 import {
@@ -841,6 +842,14 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
               </select>
             );
           })()}
+          {eng === 'codex' && (
+            <CodexOptions
+              models={drawerModels}
+              model={selectedItem.model}
+              settings={selectedItem.memory}
+              patch={(change) => onPatchMemory(selectedItem.work_id, change)}
+            />
+          )}
           <label className="inline-check">
             <input
               type="checkbox"

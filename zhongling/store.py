@@ -205,6 +205,7 @@ class ManagedStore:
         auto_approve: bool = True,
         guest_readonly: bool = False,
         source_type: str = "agy",
+        service_tier: str = '',
     ) -> ManagedRecord:
         with self._lock:
             now = _utc_now_iso()
@@ -235,6 +236,7 @@ class ManagedStore:
                 project=project.strip() or _project_from_cwd(cwd),
                 cwd=cwd.strip(),
                 model=model,
+                service_tier=service_tier,
                 mode=mode or "auto",
                 reasoning_effort=(reasoning_effort.strip() or None) if isinstance(reasoning_effort, str) else None,
                 auto_approve=False if guest_readonly else auto_approve,
@@ -263,12 +265,19 @@ class ManagedStore:
             existing = self._records.get(work_id)
             if existing is None:
                 return None
+
+            # Never carry a model-specific override to another model.
             data = existing.model_dump()
+            model = patch.get('model', existing.model) or None
+            if existing.source_type == 'codex' and model != existing.model:
+                data.update(reasoning_effort=None, service_tier='')
+
             allowed = {
                 "title",
                 "project",
                 "cwd",
                 "model",
+                'service_tier',
                 "mode",
                 "reasoning_effort",
                 "user_stage",
