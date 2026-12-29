@@ -37,7 +37,7 @@ from urllib.parse import quote, unquote, urljoin, urlparse
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -810,12 +810,35 @@ def _get_local_ui_url() -> str:
     return f"http://127.0.0.1:{port}"
 
 
+_dashboard_sse_lock = threading.Lock()
+_dashboard_sse_clients = 0
+
+
+def _get_dashboard_client_count() -> int:
+    with _dashboard_sse_lock:
+        return _dashboard_sse_clients
+
+
+def _adjust_dashboard_clients(delta: int) -> int:
+    global _dashboard_sse_clients
+    with _dashboard_sse_lock:
+        _dashboard_sse_clients = max(0, _dashboard_sse_clients + int(delta))
+        cur = _dashboard_sse_clients
+    if plugin_mgr is not None:
+        plugin_mgr.notify_dashboard_clients_changed(cur)
+    return cur
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global http_client, style_mgr, memory_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, routine_mgr, brand_mgr, a2a_mgr, handoff_mgr, plugin_mgr, collab_mgr, node_updater
     http_client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0), trust_env=False)
     handoff_mgr = HandoffManager(_get_daemon_url)
-    plugin_mgr = PluginManager(daemon_url_getter=_get_daemon_url, ui_url_getter=_get_local_ui_url)
+    plugin_mgr = PluginManager(
+        daemon_url_getter=_get_daemon_url,
+        ui_url_getter=_get_local_ui_url,
+        dashboard_client_count_getter=_get_dashboard_client_count,
+    )
     collab_mgr = CollabManager()
     persona_mgr = PersonaManager()
     brand_mgr = BrandManager()
@@ -1028,7 +1051,11 @@ async def api_custom_web_file(rel_path: str):
 def _get_plugin_mgr() -> PluginManager:
     global plugin_mgr
     if plugin_mgr is None:
-        plugin_mgr = PluginManager(daemon_url_getter=_get_daemon_url, ui_url_getter=_get_local_ui_url)
+        plugin_mgr = PluginManager(
+            daemon_url_getter=_get_daemon_url,
+            ui_url_getter=_get_local_ui_url,
+            dashboard_client_count_getter=_get_dashboard_client_count,
+        )
     return plugin_mgr
 
 
@@ -3668,9 +3695,9 @@ async def sse_set_watch(body: SSEWatchReq):
 async def sse_multiplex(request: Request, delta: bool = True, client_id: str = ""):
     stop_evt = asyncio.Event()
     wake_evt = asyncio.Event()
-    _sse_watch_wakers.add(wake_evt)
     passthrough_q: asyncio.Queue[str] = asyncio.Queue(maxsize=16)
     latest_raw_holder: dict[str, Any] = {"snap": None, "seq": 0}
+    is_dashboard = bool(str(client_id or "").strip())
 
     async def pump_daemon_sse() -> None:
         base = _get_daemon_url()
@@ -3726,9 +3753,11 @@ async def sse_multiplex(request: Request, delta: bool = True, client_id: str = "
                 wake_evt.set()
                 await asyncio.sleep(2.0)
 
-    t_daemon = asyncio.create_task(pump_daemon_sse())
-
     async def gen():
+        _sse_watch_wakers.add(wake_evt)
+        t_daemon = asyncio.create_task(pump_daemon_sse())
+        if is_dashboard:
+            _adjust_dashboard_clients(1)
         last_keepalive = time.monotonic()
         last_sent_slim: dict[str, Any] | None = None
         last_push_mono = 0.0
@@ -3803,6 +3832,8 @@ async def sse_multiplex(request: Request, delta: bool = True, client_id: str = "
             if client_id:
                 with _sse_watch_lock:
                     _sse_watch_registry.pop(client_id.strip(), None)
+            if is_dashboard:
+                _adjust_dashboard_clients(-1)
             t_daemon.cancel()
 
     return StreamingResponse(
@@ -4408,6 +4439,66 @@ async def ui_get_snapshot(request: Request, slim: bool = False):
     return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)
 
 
+@app.post("/api/managed/{work_id}/wake")
+async def wake_managed_proxy(work_id: str):
+    """Proxy explicit wake to 3722, invoking optional plugin wake-conflict hooks on HTTP 409."""
+    assert http_client is not None
+    url = f"{_get_daemon_url()}/api/managed/{work_id}/wake"
+
+    async def _post_wake() -> httpx.Response:
+        try:
+            return await http_client.post(url)
+        except httpx.ConnectError:
+            raise HTTPException(
+                status_code=503,
+                detail=f"底层 Swarm Daemon ({_get_daemon_url()}) 未启动或正在重连",
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"代理到守护进程失败：{exc}") from exc
+
+    upstream = await _post_wake()
+    mgr = plugin_mgr
+    if upstream.status_code == 409 and mgr is not None and mgr.has_wake_conflict_handlers():
+        detail_txt = ""
+        try:
+            payload = upstream.json()
+            if isinstance(payload, dict):
+                detail_txt = str(payload.get("detail") or "")
+        except Exception:
+            detail_txt = upstream.text[:300]
+        engine_hint = "codex" if "codex" in detail_txt.lower() else ""
+        action = await asyncio.to_thread(
+            mgr.run_wake_conflict_handlers,
+            work_id,
+            engine=engine_hint,
+            detail=detail_txt,
+        )
+        if isinstance(action, dict):
+            act = str(action.get("action") or "").strip().lower()
+            if act == "reject":
+                code = int(action.get("status_code") or 409)
+                msg = str(action.get("detail") or detail_txt or "会话正忙，暂无法唤醒")
+                return JSONResponse({"detail": msg}, status_code=code)
+            if act == "retry" or action.get("released"):
+                max_wait = max(0.2, min(float(action.get("max_wait_sec") or 3.0), 5.0))
+                deadline = time.monotonic() + max_wait
+                delay = 0.05
+                while True:
+                    upstream = await _post_wake()
+                    if upstream.status_code != 409 or time.monotonic() >= deadline:
+                        break
+                    await asyncio.sleep(min(delay, max(0.02, deadline - time.monotonic())))
+                    delay = min(delay * 2.0, 0.4)
+
+    resp_headers: dict[str, str] = {}
+    if "no-store" in str(upstream.headers.get("cache-control") or "").lower():
+        resp_headers["Cache-Control"] = "no-store"
+    ct = upstream.headers.get("content-type")
+    if ct:
+        resp_headers["content-type"] = ct
+    return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)
+
+
 # --- Transparent Proxy for all remaining /api/* and /daemon/* routes ---
 
 
@@ -4439,6 +4530,8 @@ async def proxy_to_daemon(request: Request, path: str):
         raise HTTPException(status_code=502, detail=f"代理到守护进程失败：{exc}") from exc
 
     resp_headers = {}
+    if "no-store" in str(upstream.headers.get("cache-control") or "").lower():
+        resp_headers["Cache-Control"] = "no-store"
     ct = upstream.headers.get("content-type")
     if ct:
         resp_headers["content-type"] = ct

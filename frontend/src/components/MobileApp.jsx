@@ -29,6 +29,7 @@ import { useBackdropClose } from "../hooks/useBackdropClose";
 import { AskQuestionCard, extractPendingAskQuestions } from "./AskQuestionCard";
 import { AssistantChatComposer, AssistantChatTimeline, WatchersStrip } from "./AssistantChatBody";
 import { MessageList } from "./MessageList";
+import { ActivityText } from "./ActivityText";
 import { PredictionBar } from "./PredictionBar";
 import { SessionMemoryPanel } from "./SessionMemoryPanel";
 import { formatUsagePillText, formatUsagePillTitle } from "./UsageModal";
@@ -1002,6 +1003,28 @@ export function MobileApp({
           </div>
         )}
 
+        {/* Expandable live tool status strip on mobile */}
+        {selectedItem.source_type !== "manual" && w?.status === "running" && (() => {
+          const status = w.status_detail || "";
+          const toolStatus = status.match(/^(调用工具|执行工具)[:：]\s*([\s\S]+)/);
+          if (!toolStatus) return null;
+          const [, label, preview] = toolStatus;
+          const legacy = eng === "codex" && !("status_tool_id" in w);
+          const tools = legacy ? w.streaming_message?.tools || [] : [];
+          const match = [...tools].reverse().find((t) => t.title?.startsWith(preview));
+          return (
+            <ActivityText
+              key={w.status_tool_id || status}
+              className="m-live-tool-strip"
+              label={label}
+              text={match?.title || preview}
+              workId={selectedItem.work_id}
+              toolId={w.status_tool_id}
+              partial={legacy && preview.length >= 60}
+            />
+          );
+        })()}
+
         {/* Slim 1-line collapsible memo strip (only shown when a memo is saved) */}
         {sessionDetail && sessionDetail.recap_source === "memory" && sessionDetail.recap_one_line && (
           <div className={`m-recap-strip ${recapOpen ? "open" : ""}`} onClick={() => setRecapOpen((v) => !v)}>
@@ -1083,6 +1106,7 @@ export function MobileApp({
           </div>
         ) : (
           <MessageList
+            workId={selectedItem.work_id}
             messages={sessionDetail?.messages || EMPTY_MESSAGES}
             hasMoreOlder={Boolean(sessionDetail?.has_more)}
             totalMessages={Number(sessionDetail?.total_messages || 0)}

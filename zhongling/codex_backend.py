@@ -15,6 +15,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -239,12 +240,12 @@ def _item_to_tool_title(item: dict[str, Any]) -> str:
     itype = str(item.get("type") or "")
     if itype == "commandExecution":
         cmd = str(item.get("command") or "").strip()
-        return f"执行命令: {cmd[:80]}" if cmd else "执行命令"
+        return f"执行命令: {cmd}" if cmd else "执行命令"
     if itype == "fileChange":
         changes = item.get("changes") or []
         if isinstance(changes, list) and changes:
             paths = [str(c.get("path") or "") for c in changes if isinstance(c, dict)]
-            names = [Path(p).name for p in paths if p][:3]
+            names = [Path(p).name for p in paths if p]
             if names:
                 return f"修改文件: {', '.join(names)}"
         return "修改文件"
@@ -254,10 +255,23 @@ def _item_to_tool_title(item: dict[str, Any]) -> str:
         return f"MCP: {srv}.{tool}" if srv else (tool or "MCP 工具")
     if itype == "webSearch":
         q = str(item.get("query") or "").strip()
-        return f"搜索: {q[:60]}" if q else "网页搜索"
+        return f"搜索: {q}" if q else "网页搜索"
     if itype == "collabAgentToolCall":
         return f"子 Agent: {item.get('tool') or '协作'}"
     return itype or "工具调用"
+
+
+def _tool_preview(message: ChatMessage, item: dict[str, Any], tool_id: str, status: str) -> dict[str, Any]:
+    """Store full tool text privately on the owning message and return a compact public preview."""
+    title = _item_to_tool_title(item)
+    preview: dict[str, Any] = {"id": tool_id, "title": title, "status": status}
+    if len(title) > 60:
+        message.tool_details[tool_id] = title
+        preview["has_detail"] = True
+        preview["title"] = title[:60] + "…"
+    else:
+        message.tool_details.pop(tool_id, None)
+    return preview
 
 
 def _turns_to_messages(turns: list[dict[str, Any]], limit: int = 80) -> list[ChatMessage]:
@@ -358,13 +372,8 @@ def _turns_to_messages(turns: list[dict[str, Any]], limit: int = 80) -> list[Cha
                     )
                 raw_st = str(it.get("status") or "completed").lower()
                 st = "completed" if raw_st in ("completed", "succeeded", "ok") else ("failed" if raw_st in ("failed", "declined", "error") else "in_progress")
-                cur_assistant.tools.append(
-                    {
-                        "id": str(it.get("id") or uuid.uuid4().hex[:6]),
-                        "title": _item_to_tool_title(it),
-                        "status": st,
-                    }
-                )
+                tool_id = str(it.get("id") or uuid.uuid4().hex[:6])
+                cur_assistant.tools.append(_tool_preview(cur_assistant, it, tool_id, st))
 
         _flush()
         err = turn.get("error")
@@ -388,6 +397,7 @@ class _CodexWorkerRuntime:
         self.connected = False
         self.status: str = "hibernated"
         self.status_detail: str = "已休眠（发消息或点「⚡ 唤醒」自动热连接）"
+        self.status_tool_id: str | None = None
         self.mode: str = rec.mode or "auto"
         self.model: str = rec.model or ""
         self.reasoning_effort: str | None = (rec.reasoning_effort or "").strip() or None
@@ -413,6 +423,11 @@ class _CodexWorkerRuntime:
             connected=self.connected,
             status=self.status,  # type: ignore[arg-type]
             status_detail=self.status_detail,
+            status_tool_id=(
+                self.status_tool_id
+                if self.streaming_message and self.status_detail.startswith("调用工具：")
+                else None
+            ),
             mode=self.mode,
             model=self.model,
             reasoning_effort=self.reasoning_effort,
@@ -444,6 +459,7 @@ class CodexSwarmBackend:
         self._on_alert = on_alert
         self._lock = threading.RLock()
         self._start_lock = threading.Lock()
+        self._stopping = False
         self._write_lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._next_rpc_id = 1
@@ -525,6 +541,8 @@ class CodexSwarmBackend:
     def ensure_started(self) -> None:
         with self._start_lock:
             with self._lock:
+                if self._stopping:
+                    raise RuntimeError("Codex 服务正在停止")
                 if self._proc is not None and self._proc.poll() is None and self._initialized:
                     return
                 self._start_process_locked()
@@ -574,10 +592,12 @@ class CodexSwarmBackend:
     def _start_process_locked(self) -> None:
         self._cleanup_process_locked()
         codex, extra_args, extra_env = resolve_codex_runtime()
-        cmd = [codex, *extra_args, "app-server", "--stdio"]
+        raw_env_args = os.environ.get("SWARMUNITY_CODEX_EXTRA_ARGS", "").strip()
+        env_cli_args = shlex.split(raw_env_args) if raw_env_args else []
+        cmd = [codex, *extra_args, *env_cli_args, "app-server", "--stdio"]
         env = os.environ.copy()
         env.update(extra_env)
-        self._proc = subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -590,8 +610,8 @@ class CodexSwarmBackend:
             bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
+        self._proc = proc
         self._initialized = False
-        proc = self._proc  # The reader may clear self._proc on an immediate exit.
         threading.Thread(target=self._stdout_reader_loop, args=(proc,), daemon=True).start()
         threading.Thread(target=self._stderr_reader_loop, args=(proc,), daemon=True).start()
 
@@ -627,10 +647,24 @@ class CodexSwarmBackend:
                     pass
 
     def shutdown(self) -> None:
+        """Close stdin cleanly so native Codex exits and releases writer locks before forced termination."""
         with self._lock:
+            self._stopping = True
             for wid in list(self._development):
                 self._stop_development_locked(wid)
-            self._cleanup_process_locked()
+            proc = self._proc
+
+        if proc is not None and proc.stdin is not None:
+            try:
+                with self._write_lock:
+                    proc.stdin.close()
+                proc.wait(timeout=3.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+        with self._lock:
+            if self._proc is proc:
+                self._cleanup_process_locked()
 
     def _send_json(self, obj: dict[str, Any]) -> None:
         with self._lock:
@@ -988,16 +1022,22 @@ class CodexSwarmBackend:
                         w.streaming_message.progress_logs.append(w.streaming_message.text.strip())
                         w.streaming_message.text = ""
                     tc_id = str(it.get("id") or uuid.uuid4().hex[:6])
-                    title = _item_to_tool_title(it)
                     raw_st = str(it.get("status") or ("in_progress" if method == "item/started" else "completed")).lower()
                     st = "completed" if raw_st in ("completed", "succeeded", "ok") else ("failed" if raw_st in ("failed", "declined", "error") else "in_progress")
-                    existing = next((t for t in w.streaming_message.tools if t["id"] == tc_id), None)
-                    if existing:
-                        existing["title"] = title
+                    stream = w.streaming_message
+                    existing = next((t for t in stream.tools if t["id"] == tc_id), None)
+                    if existing and itype == "commandExecution" and not it.get("command"):
                         existing["status"] = st
+                        preview = existing
                     else:
-                        w.streaming_message.tools.append({"id": tc_id, "title": title, "status": st})
-                    w.status_detail = f"调用工具：{title[:60]}"
+                        preview = _tool_preview(stream, it, tc_id, st)
+                        if existing:
+                            existing.clear()
+                            existing.update(preview)
+                        else:
+                            stream.tools.append(preview)
+                    w.status_tool_id = tc_id if preview.get("has_detail") else None
+                    w.status_detail = f"调用工具：{preview['title']}"
                     should_force = True
 
             elif method == "error":
@@ -1144,6 +1184,19 @@ class CodexSwarmBackend:
             if len(out) >= int(limit):
                 break
         return out
+
+    def get_tool_detail(self, session_id: str, tool_id: str) -> str | None:
+        """Look up full tool text for a managed Codex session without waking or loading it."""
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is None:
+                return None
+            if w.streaming_message and tool_id in w.streaming_message.tool_details:
+                return w.streaming_message.tool_details[tool_id]
+            for msg in reversed(w.messages):
+                if tool_id in msg.tool_details:
+                    return msg.tool_details[tool_id]
+        return None
 
     def get_messages(self, session_id: str) -> list[ChatMessage]:
         with self._lock:
@@ -1431,7 +1484,7 @@ class CodexSwarmBackend:
         self._notify(force=True)
         return self._store.get(new_tid) or rec
 
-    def _ensure_worker_connected(self, session_id: str) -> _CodexWorkerRuntime:
+    def _ensure_worker_connected(self, session_id: str, *, force_reload: bool = False) -> _CodexWorkerRuntime:
         rec = self._store.get(session_id)
         if rec is None:
             raise ValueError("该 Codex 会话尚未加入 Swarmunity 管理列表")
@@ -1451,22 +1504,31 @@ class CodexSwarmBackend:
         }
         if w.cwd and Path(w.cwd).is_dir():
             params["cwd"] = w.cwd
-        res = self._rpc_call("thread/resume", params, timeout=30.0)
+        try:
+            res = self._rpc_call("thread/resume", params, timeout=30.0)
+        except RuntimeError as exc:
+            if f"thread {session_id} already has an active writer" in str(exc):
+                raise WorkerBusy(f"该 Codex 会话已被其他进程占用（{exc}）") from exc
+            raise
         th = res.get("thread") or {}
         turns = th.get("turns") or []
         with self._lock:
+            if self._stopping:
+                raise RuntimeError("Codex 服务正在停止")
+            self._hibernated_msgs_cache.pop(session_id, None)
             w.connected = True
             if w.status != "running":
                 w.status = "idle"
-            if turns and not w.history_loaded:
+            if turns and (force_reload or not w.history_loaded):
                 loaded_msgs = _turns_to_messages(turns)
-                # Preserve locally queued user messages appended by send_prompt before wake completed
-                pending_local = [m for m in w.messages if m.role == "user" and str(m.id or "").startswith("u-")]
-                if pending_local:
-                    tail_user_texts = {m.text.strip() for m in loaded_msgs[-3:] if m.role == "user"}
-                    for lm in pending_local:
-                        if lm.text.strip() not in tail_user_texts or lm.images or lm.files:
-                            loaded_msgs.append(lm)
+                if not force_reload:
+                    # Preserve locally queued user messages appended by send_prompt before wake completed
+                    pending_local = [m for m in w.messages if m.role == "user" and str(m.id or "").startswith("u-")]
+                    if pending_local:
+                        tail_user_texts = {m.text.strip() for m in loaded_msgs[-3:] if m.role == "user"}
+                        for lm in pending_local:
+                            if lm.text.strip() not in tail_user_texts or lm.images or lm.files:
+                                loaded_msgs.append(lm)
                 w.messages = loaded_msgs
                 w.history_loaded = True
             if res.get("model") and not w.model:
@@ -1478,14 +1540,14 @@ class CodexSwarmBackend:
             if session_id in self._development:
                 raise WorkerBusy("群聊开发任务执行中")
             w = self._workers.get(session_id)
-            if w is not None and w.status == "running":
+            if w is not None and w.status in ("running", "waiting_permission"):
                 return w.to_state(list(self._available_models), list(self._available_modes))
             if w is not None and not (w.connected and self.is_alive()):
                 w.status_detail = "正在唤醒休眠 Codex Worker…"
                 w.last_error = None
         self._notify(force=True)
         try:
-            w = self._ensure_worker_connected(session_id)
+            w = self._ensure_worker_connected(session_id, force_reload=True)
         except Exception as exc:
             with self._lock:
                 cur = self._workers.get(session_id)

@@ -6,11 +6,21 @@ import { useI18n } from "../i18n";
 import { PluginErrorBoundary } from "../plugins";
 import { SingleMessage } from "./MessageList";
 
+function resolveEngineDefaultMode(eng, defaultModes) {
+  const key = String(eng || "agy").trim().toLowerCase();
+  const configured = defaultModes && typeof defaultModes === "object" ? String(defaultModes[key] || "").trim() : "";
+  if (configured) return configured;
+  if (key === "opencode") return "build";
+  if (key === "kiro") return "vibe";
+  return "auto";
+}
+
 export function NewSessionModal({
   open,
   initialTab = "fresh",
   prefill = null,
   snapshot,
+  defaultModes = null,
   chatgroupLocalOnly = false,
   onClose,
   onCreated,
@@ -89,7 +99,8 @@ export function NewSessionModal({
       const nextEng = prefill.engine || "agy";
       setEngine(nextEng);
       setModel(prefill.model || "");
-      setMode(prefill.mode || (nextEng === "opencode" ? "build" : nextEng === "kiro" ? "vibe" : "auto"));
+      // Preserve source session mode inheritance when prefill.mode is set; otherwise fall back to system default.
+      setMode(prefill.mode || resolveEngineDefaultMode(nextEng, defaultModes));
       setEffort(prefill.reasoning_effort || "");
       setShowAdvanced(Boolean(prefill.engine && prefill.engine !== "agy"));
     } else {
@@ -97,11 +108,11 @@ export function NewSessionModal({
       setProject("");
       setPrompt("");
       setModel("");
-      setMode("auto");
+      setMode(resolveEngineDefaultMode(engine, defaultModes));
       setEffort("");
       setShowAdvanced(false);
     }
-  }, [open, initialTab, prefill]);
+  }, [open, initialTab, prefill, defaultModes]);
 
   useEffect(() => {
     if (open && tab === "adopt") {
@@ -554,7 +565,7 @@ export function NewSessionModal({
                     onClick={() => {
                       setEngine("agy");
                       setModel("");
-                      setMode("auto");
+                      setMode(resolveEngineDefaultMode("agy", defaultModes));
                       setEffort("");
                     }}
                   >
@@ -566,7 +577,7 @@ export function NewSessionModal({
                     onClick={() => {
                       setEngine("codex");
                       setModel("");
-                      setMode("auto");
+                      setMode(resolveEngineDefaultMode("codex", defaultModes));
                       setEffort("");
                     }}
                   >
@@ -578,7 +589,7 @@ export function NewSessionModal({
                     onClick={() => {
                       setEngine("opencode");
                       setModel("");
-                      setMode("build");
+                      setMode(resolveEngineDefaultMode("opencode", defaultModes));
                       setEffort("");
                     }}
                   >
@@ -591,7 +602,7 @@ export function NewSessionModal({
                       onClick={() => {
                         setEngine("kiro");
                         setModel("");
-                        setMode("vibe");
+                        setMode(resolveEngineDefaultMode("kiro", defaultModes));
                         setEffort("");
                       }}
                     >
@@ -1055,6 +1066,8 @@ export function SettingsModal({
   snapshot,
   agenticModel,
   onChangeAgenticModel,
+  defaultModes = null,
+  onChangeDefaultMode,
   assistantEngineCfg,
   onChangeAssistantEngine,
   opencodeModels = [],
@@ -1576,6 +1589,41 @@ export function SettingsModal({
               `Tip: To customize your assistant's name, portrait, avatar, or personality, drop an image, tell ${brand.name} in chat, or import/export a Character Pack below.`
             )}
           </p>
+
+          <div className="card-block subtle" style={{ marginTop: 8 }}>
+            <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>
+              <Icon name="key" size={14} /> {tr("新建会话默认权限", "Default Permission Modes")}
+            </div>
+            <div style={{ fontSize: 11.5, color: "var(--muted)", marginBottom: 8 }}>
+              {tr(
+                "仅作用于全新创建的会话；「在此目录新建」仍优先继承原会话权限。",
+                "Applies to newly created sessions; 'New in this directory' still inherits the source session's mode."
+              )}
+            </div>
+            <div className="two-col" style={{ gap: 8 }}>
+              {["agy", "codex", "opencode", ...(hasKiroSupport(snapshot) ? ["kiro"] : [])].map((engKey) => {
+                const engModes = getEngineModes(snapshot, engKey);
+                const curVal = resolveEngineDefaultMode(engKey, defaultModes);
+                return (
+                  <div key={engKey}>
+                    <label className="field-label" style={{ marginBottom: 3 }}>
+                      {engineDisplayName(engKey)}
+                    </label>
+                    <select
+                      value={curVal}
+                      onChange={(e) => onChangeDefaultMode?.(engKey, e.target.value)}
+                    >
+                      {engModes.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
 
           <div className="card-block subtle" style={{ marginTop: 8 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>

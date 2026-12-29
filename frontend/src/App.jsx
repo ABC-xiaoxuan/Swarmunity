@@ -211,6 +211,7 @@ export default function App() {
   });
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [agenticModel, setAgenticModel] = useState("");
+  const [defaultModes, setDefaultModes] = useState({});
   const [reloadingUi, setReloadingUi] = useState(false);
 
   const [selectedWorkId, setSelectedWorkId] = useState(null);
@@ -807,6 +808,9 @@ export default function App() {
             try { localStorage.setItem("zl_theme", prefs.theme); } catch (_) {}
           }
           if (typeof prefs.agentic_model === "string") setAgenticModel(prefs.agentic_model);
+          if (prefs.default_modes && typeof prefs.default_modes === "object") {
+            setDefaultModes(prefs.default_modes);
+          }
         })
         .catch(() => {});
 
@@ -2268,6 +2272,29 @@ export default function App() {
     }
   };
 
+  const handleChangeDefaultMode = async (eng, modeVal) => {
+    const cleanEng = String(eng || "").trim().toLowerCase();
+    if (!cleanEng) return;
+    setDefaultModes((prev) => {
+      const next = { ...(prev || {}) };
+      if (modeVal) next[cleanEng] = modeVal;
+      else delete next[cleanEng];
+      return next;
+    });
+    try {
+      const res = await api("/api/preferences", {
+        method: "PATCH",
+        body: JSON.stringify({ default_modes: { [cleanEng]: modeVal } }),
+      });
+      if (res?.default_modes && typeof res.default_modes === "object") {
+        setDefaultModes(res.default_modes);
+      }
+      toast(tr("新建会话默认权限已保存", "Default permission mode saved"));
+    } catch (err) {
+      toast(`保存失败: ${err.message}`, "warn");
+    }
+  };
+
   const handleReloadUi = async () => {
     setReloadingUi(true);
     try {
@@ -3021,6 +3048,7 @@ export default function App() {
         initialTab={newModal.tab}
         prefill={newModal.prefill}
         snapshot={snapshot}
+        defaultModes={defaultModes}
         chatgroupLocalOnly={chatgroupLocalOnly}
         onClose={() => setNewModal({ open: false, tab: "fresh", prefill: null })}
         onCreated={async (wid) => {
@@ -3084,6 +3112,8 @@ export default function App() {
         snapshot={snapshot}
         agenticModel={agenticModel}
         onChangeAgenticModel={handleChangeAgenticModel}
+        defaultModes={defaultModes}
+        onChangeDefaultMode={handleChangeDefaultMode}
         assistantEngineCfg={assistantEngineCfg}
         onChangeAssistantEngine={handleChangeAssistantEngine}
         opencodeModels={mergedOpenCodeModels}

@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .codex_backend import CodexSwarmBackend
-from .group_turns import GroupTurnRequest, GroupTurns, local_turn_transport
+from .group_turns import GroupTurnRequest, GroupTurns, WorkerBusy, local_turn_transport
 from .config import DAEMON_HOST, DAEMON_PORT, DATA_DIR, ensure_data_dirs, image_ext_for_mime, sniff_image_mime
 from .media_viewer import RangeNotSatisfiableError, read_raw_media_range
 from .models import DashboardSnapshot, ManagedWorkSnapshot, WorkState
@@ -192,6 +192,7 @@ class PrefsPatchReq(BaseModel):
     notifications_enabled: bool | None = None
     theme: str | None = None
     agentic_model: str | None = None
+    default_modes: dict[str, str] | None = None
 
 
 class DaemonRuntime:
@@ -580,7 +581,18 @@ class DaemonRuntime:
         self.opencode.refresh_models_async()
         auto_wake = os.environ.get("SWARMUNITY_AUTO_WAKE", "1").strip().lower() not in ("0", "false", "no", "off")
         if auto_wake:
-            targets = self.load_awake_snapshot()
+            exclude_raw = os.environ.get("SWARMUNITY_AUTO_WAKE_EXCLUDE", "")
+            exclude_engines = {x.strip().lower() for x in exclude_raw.split(",") if x.strip()}
+            saved = self.load_awake_snapshot()
+            if exclude_engines:
+                targets = []
+                for wid in saved:
+                    rec = self.store.get(wid)
+                    eng = (rec.source_type if rec is not None else "agy").strip().lower()
+                    if eng not in exclude_engines:
+                        targets.append(wid)
+            else:
+                targets = saved
             if targets:
                 self._restoring_awake = True
                 self._restore_pending = list(targets)
@@ -1067,6 +1079,17 @@ async def delete_session_permanently(session_id: str, engine: str = ""):
     return res
 
 
+@app.get("/api/managed/{work_id}/tool-detail")
+async def get_managed_tool_detail(work_id: str, tool_id: str):
+    """Return full tool text on demand for a managed Codex session (never broadcast in snapshots)."""
+    detail = None
+    if daemon_runtime.is_codex(work_id):
+        detail = daemon_runtime.codex.get_tool_detail(work_id, tool_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="工具详情已不可用")
+    return JSONResponse({"text": detail}, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/managed/{work_id}/messages")
 async def get_managed_messages(work_id: str, limit: int = 0):
     rec = daemon_runtime.store.get(work_id)
@@ -1233,6 +1256,8 @@ async def wake_managed(work_id: str):
     try:
         backend = daemon_runtime.backend_for(work_id)
         st = await asyncio.to_thread(backend.wake_worker, work_id)
+    except WorkerBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:

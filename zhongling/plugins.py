@@ -141,12 +141,14 @@ class PluginManager:
         *,
         daemon_url_getter: Callable[[], str] | None = None,
         ui_url_getter: Callable[[], str] | None = None,
+        dashboard_client_count_getter: Callable[[], int] | None = None,
         data_dir: Path | None = None,
     ) -> None:
         self._plugins_dir = (plugins_dir or (DATA_DIR / "plugins")).resolve()
         self._data_dir = (data_dir or DATA_DIR).resolve()
         self._daemon_url_getter = daemon_url_getter or (lambda: "http://127.0.0.1:3722")
         self._ui_url_getter = ui_url_getter or (lambda: "http://127.0.0.1:3721")
+        self._dashboard_client_count_getter = dashboard_client_count_getter or (lambda: 0)
         self._state_path = self._plugins_dir / "_state.json"
         self._lock = threading.RLock()
         self._enabled_map: dict[str, bool] = {}
@@ -154,6 +156,8 @@ class PluginManager:
         self._backend_apps: dict[str, FastAPI] = {}
         self._backend_errors: dict[str, str] = {}
         self._unload_hooks: dict[str, list[Callable[[], Any]]] = {}
+        self._wake_conflict_handlers: dict[str, list[Callable[..., Any]]] = {}
+        self._dashboard_client_listeners: dict[str, list[Callable[[int], Any]]] = {}
         self._load_state()
         self.reload()
 
@@ -196,6 +200,8 @@ class PluginManager:
             return None
 
     def _run_unload_hooks_locked(self, pid: str) -> None:
+        self._wake_conflict_handlers.pop(pid, None)
+        self._dashboard_client_listeners.pop(pid, None)
         hooks = self._unload_hooks.pop(pid, None)
         if not hooks:
             return
@@ -206,8 +212,52 @@ class PluginManager:
                 pass
 
     def _run_all_unload_hooks_locked(self) -> None:
-        for pid in list(self._unload_hooks.keys()):
+        for pid in list(
+            set(self._unload_hooks.keys())
+            | set(self._wake_conflict_handlers.keys())
+            | set(self._dashboard_client_listeners.keys())
+        ):
             self._run_unload_hooks_locked(pid)
+
+    def has_wake_conflict_handlers(self) -> bool:
+        with self._lock:
+            return any(bool(v) for v in self._wake_conflict_handlers.values())
+
+    def run_wake_conflict_handlers(
+        self,
+        work_id: str,
+        *,
+        engine: str = "",
+        detail: str = "",
+    ) -> dict[str, Any] | None:
+        """Invoke plugin-registered wake-conflict handlers sequentially until one returns an action dict."""
+        with self._lock:
+            handlers = [fn for fns in self._wake_conflict_handlers.values() for fn in fns]
+        for fn in handlers:
+            try:
+                res = fn(work_id, engine, detail)
+                if isinstance(res, dict) and res:
+                    return res
+            except Exception:
+                continue
+        return None
+
+    def notify_dashboard_clients_changed(self, count: int) -> None:
+        """Notify plugin listeners whenever active frontend dashboard SSE stream count changes."""
+        with self._lock:
+            listeners = [fn for fns in self._dashboard_client_listeners.values() for fn in fns]
+        if not listeners:
+            return
+        safe_count = max(0, int(count))
+
+        def _dispatch() -> None:
+            for fn in listeners:
+                try:
+                    fn(safe_count)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_dispatch, name="zl-plugin-dash-ev", daemon=True).start()
 
     def _build_plugin_context(
         self,
@@ -222,6 +272,22 @@ class PluginManager:
         def _noop_unload(_fn: Callable[[], Any]) -> None:
             return None
 
+        def _register_wake_conflict(fn: Callable[..., Any]) -> None:
+            if callable(fn):
+                with self._lock:
+                    self._wake_conflict_handlers.setdefault(pid, []).append(fn)
+
+        def _register_dashboard_listener(fn: Callable[[int], Any]) -> None:
+            if callable(fn):
+                with self._lock:
+                    self._dashboard_client_listeners.setdefault(pid, []).append(fn)
+
+        def _get_dashboard_count() -> int:
+            try:
+                return max(0, int(self._dashboard_client_count_getter()))
+            except Exception:
+                return 0
+
         return {
             "plugin_id": pid,
             "plugin_dir": plugin_dir,
@@ -230,6 +296,9 @@ class PluginManager:
             "daemon_url": self._daemon_url_getter,
             "ui_url": self._ui_url_getter,
             "on_unload": on_unload or _noop_unload,
+            "register_wake_conflict_handler": _register_wake_conflict,
+            "get_dashboard_client_count": _get_dashboard_count,
+            "on_dashboard_clients_change": _register_dashboard_listener,
         }
 
     def _load_backend_locked(self, pid: str, plugin_dir: Path, backend_rel: str) -> None:

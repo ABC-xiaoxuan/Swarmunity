@@ -50,6 +50,7 @@ class ManagedStore:
                 "notifications_enabled": True,
                 "theme": "dark",
                 "agentic_model": "",
+                "default_modes": {},
             },
         }
         self._load_all()
@@ -127,7 +128,23 @@ class ManagedStore:
     def update_preferences(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             prefs = dict(self._state.get("preferences") or {})
-            prefs.update({k: v for k, v in patch.items() if v is not None})
+            for k, v in patch.items():
+                if v is None:
+                    continue
+                if k == "default_modes" and isinstance(v, dict):
+                    merged = dict(prefs.get("default_modes") or {})
+                    for eng, mode_val in v.items():
+                        eng_k = str(eng or "").strip().lower()
+                        if not eng_k:
+                            continue
+                        mode_s = str(mode_val or "").strip()
+                        if mode_s:
+                            merged[eng_k] = mode_s
+                        else:
+                            merged.pop(eng_k, None)
+                    prefs["default_modes"] = merged
+                else:
+                    prefs[k] = v
             self._state["preferences"] = prefs
             self._save_state()
             return prefs
