@@ -18,6 +18,7 @@ from collections import OrderedDict
 import gzip
 import hashlib
 import hmac
+import ipaddress
 import io
 import json
 import mimetypes
@@ -1832,16 +1833,74 @@ app.add_middleware(SafeGZipMiddleware, min_size=1024, compresslevel=5)
 
 
 def _get_client_ip(headers: Any, client: Any) -> str:
-    """Extract unspoofable real client IP behind Nginx (prefer X-Real-IP, then rightmost XFF, never leftmost XFF)."""
-    real_ip = str(headers.get("x-real-ip") or "").strip()
-    if real_ip:
-        return real_ip
+    """Use forwarding headers only when the TCP peer is a configured local proxy."""
+    peer = str(getattr(client, "host", "") or "unknown").strip()
+    trusted = {
+        item.strip()
+        for item in os.environ.get("ZHONGLING_TRUSTED_PROXY_IPS", "127.0.0.1,::1").split(",")
+        if item.strip()
+    }
+    trusted_ips = {
+        ipaddress.ip_address(item.split("%", 1)[0])
+        for item in trusted
+        if _is_ip_address(item)
+    }
+    if _is_ip_address(peer):
+        peer_ip = ipaddress.ip_address(peer.split("%", 1)[0])
+        if peer_ip.version == 6 and peer_ip.ipv4_mapped is not None:
+            peer_ip = peer_ip.ipv4_mapped
+        if peer not in trusted and peer_ip not in trusted_ips:
+            return str(peer_ip)
+    elif peer not in trusted:
+        return peer
+
+    candidates = [str(headers.get("x-real-ip") or "").strip()]
     xff = str(headers.get("x-forwarded-for") or "").strip()
     if xff:
-        parts = [p.strip() for p in xff.split(",") if p.strip()]
-        if parts:
-            return parts[-1]
-    return str(getattr(client, "host", "") or "unknown")
+        candidates.extend(reversed([item.strip() for item in xff.split(",") if item.strip()]))
+    for candidate in candidates:
+        if _is_ip_address(candidate):
+            return str(ipaddress.ip_address(candidate.split("%", 1)[0]))
+    return peer
+
+
+def _is_ip_address(value: str) -> bool:
+    try:
+        ipaddress.ip_address(str(value).split("%", 1)[0])
+        return True
+    except ValueError:
+        return False
+
+
+def _check_tunnel_ws_origin(headers: Any) -> str | None:
+    """Reject browser WebSocket handshakes from another Origin; native bridges may omit Origin."""
+    raw = str(headers.get("origin") or "").strip()
+    if not raw:
+        return None
+    try:
+        origin = urlparse(raw)
+        request_host = urlparse("//" + str(headers.get("host") or "").strip())
+        if (
+            origin.scheme not in ("http", "https")
+            or not origin.hostname
+            or origin.username
+            or origin.password
+            or origin.path not in ("", "/")
+            or origin.query
+            or origin.fragment
+            or not request_host.hostname
+            or origin.hostname.lower() != request_host.hostname.lower()
+        ):
+            return "WebSocket Origin is not allowed"
+        origin_port = origin.port or (443 if origin.scheme == "https" else 80)
+        host_port = request_host.port
+        if host_port is not None and origin_port != host_port:
+            return "WebSocket Origin port is not allowed"
+        if host_port is None and origin_port not in (80, 443):
+            return "WebSocket Origin port is not allowed"
+    except ValueError:
+        return "WebSocket Origin is invalid"
+    return None
 
 
 def _check_same_origin_csrf(request: Request) -> str | None:
@@ -3752,6 +3811,10 @@ async def serve_static(subpath: str, request: Request):
 
 @app.websocket("/tunnel/ws")
 async def tunnel_websocket(ws: WebSocket):
+    origin_error = _check_tunnel_ws_origin(ws.headers)
+    if origin_error:
+        await ws.close(code=4403, reason=origin_error)
+        return
     client_ip = _get_client_ip(ws.headers, ws.client)
     if not relay_state.check_tunnel_ip_flood(client_ip) or relay_state.pending_ws_handshakes >= 16:
         await ws.close(code=4029, reason="Too many failed attempts or handshakes")

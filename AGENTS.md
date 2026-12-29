@@ -63,6 +63,7 @@
    - `data/`、`relay.json`、`relay_server.json`、`publish.local.json`、`AGENTS.local.md`、`dist_packages/`、`*.swarmpack.zip` 均已在 `.gitignore` 中忽略；**严禁将密码、密钥、个人服务器 IP 或私有立绘写入代码库**。
 6. **大媒体与长会话上传流量隔离（`.tempmediaStorage` 盲区）**
    - `agy` 长期会话直接批量读取大 PDF / 视频 / 多张图片会让 `brain/<id>/.tempmediaStorage/` 迅速膨胀（即使 `.db` 仅十几 MB），导致每步工具调用反复重传活跃媒体并易撞 `EOF`。批量阅览大 PDF / 视频 / 渲染图时优先派临时 `invoke_subagent` 隔离提取文字结论；可用 `python -m zhongling.ctl bloated` 体检，`.tempmediaStorage ≥ 30 MB` 或 `.db ≥ 50 MB` 时走标准 Handoff 交接开新。
+7. **中继可信代理边界**：中继只对 `ZHONGLING_TRUSTED_PROXY_IPS` 中配置的直接代理接受 `X-Real-IP` / `X-Forwarded-For`，默认仅回环地址。公网直连必须以 TCP peer 限流；`/tunnel/ws` 对带 Origin 的浏览器握手校验同 Host，原生 bridge 可以不带 Origin。
 
 ---
 

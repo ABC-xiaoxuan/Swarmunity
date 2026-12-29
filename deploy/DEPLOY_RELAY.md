@@ -53,6 +53,7 @@
        }
    }
    ```
+   Relay 默认只信任来自本机回环代理的 `X-Real-IP` / `X-Forwarded-For`。如果反向代理部署在另一台受控主机，须给 relay 设置 `ZHONGLING_TRUSTED_PROXY_IPS` 为代理的精确 IP 列表；不要设通配符。`/tunnel/ws` 会拒绝与 Host 不一致的浏览器 Origin，原生 bridge 不发送 Origin 时照常连接。
    如果用 **Nginx**：
    ```nginx
    location / {
