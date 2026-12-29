@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib.util
 import io
@@ -17,7 +18,16 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 
 from zhongling import relay as relay_mod
-from zhongling.ota_signing import canonical_ota_payload, sign_ota_manifest, verify_ota_signature
+from zhongling.ota_signing import (
+    PRODUCTION_KEY_ID,
+    PRODUCTION_PUBLIC_KEY_B64,
+    PRODUCTION_PUBLIC_KEY_SHA256,
+    canonical_ota_payload,
+    signature_required,
+    sign_ota_manifest,
+    trusted_public_keys,
+    verify_ota_signature,
+)
 
 
 def _load_publish_module():
@@ -178,6 +188,44 @@ def test_portal_relay_canonical_signature_payload_interop_vector() -> None:
         f'"sha256":"{"a" * 64}","size":1234,"version":"2026.12.29"}}'
     )
     assert canonical_ota_payload(manifest) == expected.encode("utf-8")
+
+
+def test_ota_builtin_production_public_key_anchor_and_rotation_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SWARMUNITY_OTA_TRUSTED_PUBLIC_KEYS_JSON", raising=False)
+    monkeypatch.delenv("SWARMUNITY_OTA_REQUIRE_SIGNATURE", raising=False)
+    assert signature_required() is False
+    expected_pem = (
+        "-----BEGIN PUBLIC KEY-----\n"
+        "MCowBQYDK2VwAyEAZeIIU2jymBN5y6PVcYuLWEkq17tE0aFDwOjwaT8COnU=\n"
+        "-----END PUBLIC KEY-----\n"
+    )
+    pem_key = serialization.load_pem_public_key(expected_pem.encode("ascii"))
+    raw_key = pem_key.public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    assert len(raw_key) == 32
+    assert hashlib.sha256(raw_key).hexdigest() == PRODUCTION_PUBLIC_KEY_SHA256
+    assert raw_key == base64.b64decode(PRODUCTION_PUBLIC_KEY_B64, validate=True)
+    assert trusted_public_keys()[PRODUCTION_KEY_ID] == raw_key
+
+    # Rotation adds a distinct key id while retaining this built-in anchor.
+    rotated_raw = bytes(range(32))
+    monkeypatch.setenv(
+        "SWARMUNITY_OTA_TRUSTED_PUBLIC_KEYS_JSON",
+        json.dumps({"ota-next-test": base64.b64encode(rotated_raw).decode("ascii")}),
+    )
+    keys = trusted_public_keys()
+    assert keys[PRODUCTION_KEY_ID] == raw_key
+    assert keys["ota-next-test"] == rotated_raw
+
+    # Configuration cannot silently replace a compiled trust anchor under the same id.
+    monkeypatch.setenv(
+        "SWARMUNITY_OTA_TRUSTED_PUBLIC_KEYS_JSON",
+        json.dumps({PRODUCTION_KEY_ID: base64.b64encode(b"\0" * 32).decode("ascii")}),
+    )
+    with pytest.raises(ValueError, match="conflicts with a built-in trust anchor"):
+        trusted_public_keys()
 
 
 def test_mgmt_release_auth_404_401_403(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

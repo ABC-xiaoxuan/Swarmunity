@@ -31,7 +31,7 @@ import uuid
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from zhongling.ota_signing import sign_ota_manifest
+from zhongling.ota_signing import PRODUCTION_KEY_ID, sign_ota_manifest
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -524,7 +524,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--signing-key-id",
-        default=os.environ.get("SWARMUNITY_OTA_SIGNING_KEY_ID", ""),
+        default=os.environ.get("SWARMUNITY_OTA_SIGNING_KEY_ID") or PRODUCTION_KEY_ID,
         help="与中继/客户端信任配置匹配的 OTA 公钥 ID",
     )
     parser.add_argument("--build", action="store_true", help="发布前先执行 npm run build")
