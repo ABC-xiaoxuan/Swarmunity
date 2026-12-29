@@ -666,31 +666,175 @@ export function fileKindIcon(name, mimeType = "") {
   return "📄";
 }
 
-export async function uploadSessionFile(file) {
+export const CHUNK_UPLOAD_THRESHOLD_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_CHUNK_SIZE_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_MAX_LARGE_UPLOAD_BYTES = 500 * 1024 * 1024;
+
+async function _readErrorDetail(res) {
+  let msg = `HTTP ${res.status}`;
+  try {
+    const j = await res.json();
+    if (j && j.detail) msg = String(j.detail);
+  } catch (_) {}
+  return msg;
+}
+
+export async function uploadChunkedFile(file, { onProgress, signal, maxBytes } = {}) {
   if (!file) return null;
   if (file.size <= 0) {
     throw new Error("不能上传空文件");
   }
-  if (file.size > 24 * 1024 * 1024) {
-    throw new Error("单文件超过 24MB 上限（本地大文件可直接发送路径读取）");
+  const effectiveMax = Number(maxBytes) > 0 ? Number(maxBytes) : DEFAULT_MAX_LARGE_UPLOAD_BYTES;
+  if (file.size > effectiveMax) {
+    const maxMb = Math.round(effectiveMax / (1024 * 1024));
+    throw new Error(`单文件超过 ${maxMb}MB 上限（本地超大文件可直接发送路径读取）`);
+  }
+
+  let uploadId = "";
+  const abortRemote = () => {
+    if (!uploadId) return;
+    const uid = uploadId;
+    uploadId = "";
+    fetch(appUrl(`/api/chat/upload/abort?upload_id=${encodeURIComponent(uid)}`), {
+      method: "POST",
+    }).catch(() => {});
+  };
+
+  try {
+    const startRes = await fetch(appUrl("/api/chat/upload/start"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        filename: file.name || "upload.bin",
+        size: file.size,
+        mime_type: file.type || "application/octet-stream",
+      }),
+      signal,
+    });
+    if (startRes.status === 401) {
+      window.location.href = appUrl("login");
+      return null;
+    }
+    if (!startRes.ok) {
+      throw new Error(await _readErrorDetail(startRes));
+    }
+    const startData = await startRes.json();
+    uploadId = String(startData.upload_id || "");
+    if (!uploadId) {
+      throw new Error("服务器未返回有效的分片上传会话");
+    }
+    const chunkSize = Math.max(
+      256 * 1024,
+      Math.min(4 * 1024 * 1024, Number(startData.chunk_size) || DEFAULT_CHUNK_SIZE_BYTES)
+    );
+
+    let offset = 0;
+    let index = 0;
+    onProgress?.({ name: file.name || "upload.bin", loaded: 0, total: file.size, percent: 0 });
+
+    while (offset < file.size) {
+      if (signal?.aborted) {
+        abortRemote();
+        const err = new Error("已取消上传");
+        err.name = "AbortError";
+        throw err;
+      }
+      const end = Math.min(offset + chunkSize, file.size);
+      const slice = file.slice(offset, end);
+      const qs = new URLSearchParams({
+        upload_id: uploadId,
+        index: String(index),
+        offset: String(offset),
+      });
+      const chunkRes = await fetch(appUrl(`/api/chat/upload/chunk?${qs.toString()}`), {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: slice,
+        signal,
+      });
+      if (chunkRes.status === 401) {
+        abortRemote();
+        window.location.href = appUrl("login");
+        return null;
+      }
+      if (!chunkRes.ok) {
+        throw new Error(await _readErrorDetail(chunkRes));
+      }
+      offset = end;
+      index += 1;
+      const pct = Math.min(99, Math.round((offset / file.size) * 100));
+      onProgress?.({ name: file.name || "upload.bin", loaded: offset, total: file.size, percent: pct });
+    }
+
+    const finRes = await fetch(appUrl(`/api/chat/upload/finish?upload_id=${encodeURIComponent(uploadId)}`), {
+      method: "POST",
+      signal,
+    });
+    if (finRes.status === 401) {
+      abortRemote();
+      window.location.href = appUrl("login");
+      return null;
+    }
+    if (!finRes.ok) {
+      throw new Error(await _readErrorDetail(finRes));
+    }
+    const finData = await finRes.json();
+    uploadId = "";
+    onProgress?.({ name: file.name || "upload.bin", loaded: file.size, total: file.size, percent: 100 });
+    return finData.attachment || finData.file || null;
+  } catch (err) {
+    abortRemote();
+    throw err;
+  }
+}
+
+export async function uploadChatFile(file, opts = {}) {
+  if (!file) return null;
+  if (file.size <= 0) {
+    throw new Error("不能上传空文件");
+  }
+  if (file.size > CHUNK_UPLOAD_THRESHOLD_BYTES) {
+    return await uploadChunkedFile(file, opts);
   }
   const qs = new URLSearchParams({ filename: file.name || "upload.bin" });
-  const res = await fetch(appUrl(`/api/uploads/file?${qs.toString()}`), {
+  const res = await fetch(appUrl(`/api/chat/upload?${qs.toString()}`), {
     method: "POST",
     headers: { "Content-Type": file.type || "application/octet-stream" },
     body: file,
+    signal: opts?.signal,
   });
   if (res.status === 401) {
     window.location.href = appUrl("login");
     return null;
   }
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const j = await res.json();
-      if (j.detail) msg = j.detail;
-    } catch (_) {}
-    throw new Error(msg);
+    throw new Error(await _readErrorDetail(res));
+  }
+  const data = await res.json();
+  return data.attachment || null;
+}
+
+export async function uploadSessionFile(file, opts = {}) {
+  if (!file) return null;
+  if (file.size <= 0) {
+    throw new Error("不能上传空文件");
+  }
+  if (file.size > CHUNK_UPLOAD_THRESHOLD_BYTES) {
+    return await uploadChunkedFile(file, opts);
+  }
+  const qs = new URLSearchParams({ filename: file.name || "upload.bin" });
+  const res = await fetch(appUrl(`/api/uploads/file?${qs.toString()}`), {
+    method: "POST",
+    headers: { "Content-Type": file.type || "application/octet-stream" },
+    body: file,
+    signal: opts?.signal,
+  });
+  if (res.status === 401) {
+    window.location.href = appUrl("login");
+    return null;
+  }
+  if (!res.ok) {
+    throw new Error(await _readErrorDetail(res));
   }
   const data = await res.json();
   return data.file || null;

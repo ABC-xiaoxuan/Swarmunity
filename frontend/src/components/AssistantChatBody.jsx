@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Icon, fileTypeIconName } from "./Icons";
 import { appUrl, fileKindIcon, formatFileSize, getBrandAssets } from "../api";
 import { tr, useI18n } from "../i18n";
@@ -364,6 +364,196 @@ export const WatchersStrip = React.memo(function WatchersStrip({
   );
 });
 
+function shortStreamLabel(raw, maxLen = 68) {
+  const s = String(raw || "").replace(/\s+/g, " ").trim();
+  if (s.length <= maxLen) return s;
+  return s.slice(0, maxLen - 1) + "…";
+}
+
+function fmtElapsedSec(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}m${r < 10 ? "0" : ""}${r}s`;
+}
+
+const AssistantStreamingBubble = React.memo(function AssistantStreamingBubble({
+  streamingMessage,
+  running,
+  statusDetail,
+  brand,
+  undercover,
+}) {
+  const { tr } = useI18n();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const localStartRef = useRef(Date.now());
+  const localActivityRef = useRef(Date.now());
+  const lastSigRef = useRef("");
+
+  const streamContent = String(streamingMessage?.content || "");
+  const streamThinking = String(streamingMessage?.thinking || "");
+  const tools = Array.isArray(streamingMessage?.tools) ? streamingMessage.tools : [];
+  const eventSeq = Number(streamingMessage?.event_seq || 0);
+  const sig = `${streamingMessage?.id || ""}:${eventSeq}:${streamContent.length}:${streamThinking.length}:${tools.length}:${statusDetail || ""}`;
+
+  useEffect(() => {
+    if (sig !== lastSigRef.current) {
+      lastSigRef.current = sig;
+      localActivityRef.current = Date.now();
+    }
+  }, [sig]);
+
+  useEffect(() => {
+    localStartRef.current = Date.now();
+    localActivityRef.current = Date.now();
+  }, [streamingMessage?.id]);
+
+  useEffect(() => {
+    if (!running && !streamingMessage) return;
+    const t = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [running, streamingMessage]);
+
+  const streamingHtml = useMemo(
+    () => (streamContent ? renderMarkdown(streamContent) : ""),
+    [streamContent]
+  );
+
+  const createdMs = streamingMessage?.created_at ? Date.parse(streamingMessage.created_at) : NaN;
+  const startMs = !Number.isNaN(createdMs) ? Math.min(createdMs, localStartRef.current) : localStartRef.current;
+  const elapsedSec = Math.max(0, Math.floor((nowMs - startMs) / 1000));
+
+  const updatedMs = streamingMessage?.updated_at ? Date.parse(streamingMessage.updated_at) : NaN;
+  const lastActMs = !Number.isNaN(updatedMs) ? Math.max(updatedMs, localActivityRef.current) : localActivityRef.current;
+  const idleSec = Math.max(0, Math.floor((nowMs - lastActMs) / 1000));
+
+  const runningTool = [...tools].reverse().find((t) => t.status === "in_progress");
+  const doneCount = tools.filter((t) => t.status === "completed").length;
+  const failedCount = tools.filter((t) => t.status === "failed").length;
+  const isTimerSleeping = String(statusDetail || "").includes("定时等待");
+
+  const cleanStatus = useMemo(() => {
+    const raw = String(statusDetail || "").trim();
+    if (!raw) return "";
+    return undercover ? raw.replaceAll(brand.name, tr("系统", "System")) : raw;
+  }, [statusDetail, undercover, brand.name, tr]);
+
+  const phaseLabel = isTimerSleeping
+    ? tr("后台定时等待中", "Waiting on timer")
+    : runningTool
+    ? tr(`执行工具中 (${doneCount}/${tools.length})`, `Running tool (${doneCount}/${tools.length})`)
+    : streamContent
+    ? tr("实时输出中", "Streaming")
+    : streamThinking
+    ? tr("深度思考中", "Thinking")
+    : tr("处理中", "Working");
+
+  const freshnessHint = isTimerSleeping
+    ? tr("可随时发消息打断", "Send a message to interrupt")
+    : idleSec <= 6
+    ? tr("输出活跃", "Active")
+    : runningTool
+    ? tr("等待工具返回", "Waiting on tool")
+    : tr("等待模型响应", "Waiting on model");
+
+  const thinkingTail = useMemo(() => {
+    if (!streamThinking) return "";
+    const lines = streamThinking.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    return shortStreamLabel(lines[lines.length - 1] || streamThinking, 64);
+  }, [streamThinking]);
+
+  const charCount = streamContent.trim().length;
+
+  return (
+    <div className="chat-bubble assistant is-streaming">
+      <div className="chat-stream-head">
+        <span className="chat-stream-head-left">
+          <span className={`chat-live-dot ${isTimerSleeping ? "is-idle" : ""}`} aria-hidden="true" />
+          <span className="chat-stream-phase">
+            {undercover ? tr("系统", "System") : brand.name} · {phaseLabel}
+          </span>
+        </span>
+        <span className="chat-stream-head-right">
+          <span className={`chat-freshness-tag ${idleSec <= 6 && !isTimerSleeping ? "is-fresh" : ""}`}>
+            {freshnessHint}
+          </span>
+          <span className="chat-stream-timer">{fmtElapsedSec(elapsedSec)}</span>
+        </span>
+      </div>
+
+      {streamThinking ? (
+        <details className="msg-thinking chat-stream-thinking">
+          <summary>
+            <Icon name="chat" size={13} /> {tr("思考过程", "Thinking")}
+            {thinkingTail ? <span className="chat-thinking-preview"> · {thinkingTail}</span> : null}
+          </summary>
+          <div className="msg-thinking-body">{streamThinking}</div>
+        </details>
+      ) : null}
+
+      {tools.length > 0 ? (
+        <details className={`msg-tools-box chat-stream-tools ${runningTool ? "is-running" : ""}`}>
+          <summary className="msg-tools-summary">
+            {runningTool ? (
+              <>
+                <span>
+                  <Icon name="bolt" size={13} /> {tr(`执行中（${doneCount}/${tools.length}）：`, `Running (${doneCount}/${tools.length}): `)}
+                </span>
+                <span className="msg-tools-preview">{shortStreamLabel(runningTool.title, 58)}</span>
+              </>
+            ) : (
+              <span>
+                <Icon name="wrench" size={13} /> {tr(`已执行 ${tools.length} 步工具调用`, `Ran ${tools.length} tool call${tools.length > 1 ? "s" : ""}`)}
+                {failedCount ? tr(`（${failedCount} 步失败）`, ` (${failedCount} failed)`) : ""}
+              </span>
+            )}
+          </summary>
+          <div className="msg-tools-list">
+            {tools.map((t, idx) => {
+              const icoName = t.status === "completed" ? "check" : t.status === "failed" ? "close" : "bolt";
+              const stCls = t.status === "in_progress" ? "running" : t.status === "failed" ? "failed" : "";
+              return (
+                <div key={t.id || idx} className={`tool-row ${stCls}`}>
+                  <span className="tool-row-ico"><Icon name={icoName} size={13} /></span>
+                  <span className="tool-row-text">{shortStreamLabel(t.title || "tool", 120)}</span>
+                </div>
+              );
+            })}
+          </div>
+        </details>
+      ) : null}
+
+      {streamingHtml ? (
+        <>
+          <div className="md-body chat-stream-md" dangerouslySetInnerHTML={{ __html: streamingHtml }} />
+          <div className="chat-stream-footer">
+            <span className="chat-wave-dots" aria-hidden="true">
+              <span /><span /><span />
+            </span>
+            <span className="chat-stream-footer-text">
+              {runningTool
+                ? shortStreamLabel(cleanStatus || runningTool.title, 60)
+                : isTimerSleeping
+                ? cleanStatus
+                : tr(`正在持续输出 · 已生成 ${charCount} 字`, `Streaming · ${charCount} chars`)}
+            </span>
+          </div>
+        </>
+      ) : (
+        <div className="streaming-dots chat-stream-wait">
+          <span className="chat-wave-dots" aria-hidden="true">
+            <span /><span /><span />
+          </span>
+          <span>
+            {cleanStatus || tr(`${brand.name}正在思考并组织回复…`, `${brand.name} is thinking…`)}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+});
+
 export const AssistantChatTimeline = React.memo(function AssistantChatTimeline({
   messages,
   streamingMessage,
@@ -394,11 +584,6 @@ export const AssistantChatTimeline = React.memo(function AssistantChatTimeline({
     return { beforeStream: before, afterStream: after };
   }, [messages, running, streamingMessage?.created_at]);
 
-  const streamingHtml = useMemo(
-    () => (streamingMessage?.content ? renderMarkdown(streamingMessage.content) : ""),
-    [streamingMessage?.content]
-  );
-
   const hasAny = (messages && messages.length > 0) || Boolean(streamingMessage) || running;
   if (!hasAny) {
     return (
@@ -423,26 +608,13 @@ export const AssistantChatTimeline = React.memo(function AssistantChatTimeline({
         <AssistantMessageBubble key={m.id || idx} msg={m} />
       ))}
       {(running || streamingMessage) && (
-        <div className="chat-bubble assistant is-streaming">
-          {streamingHtml ? (
-            <>
-              {streamingMessage?.tools?.length > 0 && (
-                <div className="chat-streaming-status">
-                  {undercover
-                    ? String(statusDetail || summarizeTools(streamingMessage.tools, tr)).replaceAll(brand.name, tr("系统", "System"))
-                    : statusDetail || summarizeTools(streamingMessage.tools, tr)}
-                </div>
-              )}
-              <div className="md-body" dangerouslySetInnerHTML={{ __html: streamingHtml }} />
-            </>
-          ) : (
-            <div className="chat-streaming-status">
-              {undercover
-                ? String(statusDetail || tr("系统正在处理…", "System processing…")).replaceAll(brand.name, tr("系统", "System"))
-                : statusDetail || tr(`${brand.name}正在思考…`, `${brand.name} is thinking…`)}
-            </div>
-          )}
-        </div>
+        <AssistantStreamingBubble
+          streamingMessage={streamingMessage}
+          running={running}
+          statusDetail={statusDetail}
+          brand={brand}
+          undercover={undercover}
+        />
       )}
       {afterStream.map((m, idx) => (
         <AssistantMessageBubble key={m.id || `after-${idx}`} msg={m} />
@@ -468,6 +640,8 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
   const [chatInput, setChatInput] = useState(() => draftRef?.current?.text || "");
   const [chatAtts, setChatAtts] = useState(() => draftRef?.current?.atts || []);
   const [chatUploading, setChatUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(null);
+  const uploadAbortRef = useRef(null);
   const chatFileInputRef = useRef(null);
 
   const updateChatInput = (val) => {
@@ -494,15 +668,52 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
           toast?.("单条最多附带 4 个文件", "warn");
           break;
         }
-        const saved = await onUploadChatFile(f);
+        const ctrl = new AbortController();
+        uploadAbortRef.current = ctrl;
+        const saved = await onUploadChatFile(f, {
+          signal: ctrl.signal,
+          onProgress: (p) => setUploadProgress(p),
+        });
+        setUploadProgress(null);
+        uploadAbortRef.current = null;
+        if (ctrl.signal.aborted) break;
         if (saved) {
           currentCount += 1;
           updateChatAtts((prev) => (prev.length >= 4 ? prev : [...prev, saved]));
         }
       }
     } finally {
+      setUploadProgress(null);
+      uploadAbortRef.current = null;
       setChatUploading(false);
     }
+  };
+
+  const renderUploadProgress = () => {
+    if (!uploadProgress) return null;
+    const pct = Math.max(0, Math.min(100, Number(uploadProgress.percent) || 0));
+    return (
+      <div className="upload-progress-bar-wrap">
+        <div className="upload-progress-row">
+          <span className="upload-progress-name" title={uploadProgress.name}>
+            <Icon name="hourglass" size={12} /> {uploadProgress.name}
+          </span>
+          <span className="upload-progress-meta">
+            {fmtSize(uploadProgress.loaded)} / {fmtSize(uploadProgress.total)} ({pct}%)
+          </span>
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost"
+            onClick={() => uploadAbortRef.current?.abort()}
+          >
+            {tr("取消", "Cancel")}
+          </button>
+        </div>
+        <div className="upload-progress-track">
+          <div className="upload-progress-fill" style={{ width: `${pct}%` }} />
+        </div>
+      </div>
+    );
   };
 
   const submitCurrent = () => {
@@ -560,6 +771,7 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
             ))}
           </div>
         )}
+        {renderUploadProgress()}
         <AssistantAttachmentsPreview
           attachments={chatAtts}
           onRemove={(id) => updateChatAtts((prev) => prev.filter((a) => (a.id || a.url) !== id))}
@@ -671,6 +883,7 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
           ))}
         </div>
       )}
+      {renderUploadProgress()}
       <AssistantAttachmentsPreview
         attachments={chatAtts}
         onRemove={(id) => updateChatAtts((prev) => prev.filter((a) => (a.id || a.url) !== id))}

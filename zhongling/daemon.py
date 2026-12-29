@@ -43,6 +43,7 @@ from .swarm import KiroSwarmBackend, OpenCodeSwarmBackend, SwarmManager, discove
 from .uploads import (
     MAX_UPLOAD_BYTES,
     InvalidUploadError,
+    normalize_file_mime,
     resolve_session_files,
     resolve_upload_filename,
     save_general_upload,
@@ -1178,6 +1179,19 @@ async def get_uploaded_file(request: Request, filename: str):
     try:
         range_hdr = request.headers.get("range")
         head_only = request.method == "HEAD"
+        if not range_hdr and not head_only and target.is_file() and target.stat().st_size > 16 * 1024 * 1024:
+            mime = normalize_file_mime(target.name)
+            return FileResponse(
+                str(target),
+                media_type=mime,
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Cache-Control": "private, max-age=300",
+                    "Content-Disposition": "attachment",
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": "sandbox; default-src 'none'",
+                },
+            )
         status_code, data, mime, headers = await asyncio.to_thread(
             read_raw_media_range,
             str(target),

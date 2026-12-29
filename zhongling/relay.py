@@ -65,6 +65,7 @@ from .a2a_proto import (
 from .config import BASE_DIR, WEB_DIR
 from .chatgroup import ChatgroupStore, TOKEN as GROUP_TOKEN
 from .relay_mesh import PeerRecord, RelayMesh, sanitize_relay_id
+from .transfer_guard import RelayTransferGuard, TransferLimitExceeded
 
 
 class LoginReq(BaseModel):
@@ -219,6 +220,8 @@ class _RelayState:
             max_entry_bytes=8 * 1024 * 1024,
             ttl_sec=_media_ttl,
         )
+        # Per-node bulk transfer rate limiter, concurrency cap, and hourly/daily quota guard
+        self.transfer_guard: RelayTransferGuard = RelayTransferGuard()
         # SAP/1 A2A post-office state (routing policy + persistent offline mailbox)
         self.a2a_policy: str = "open"
         self.a2a_allowlist: set[tuple[str, str]] = set()
@@ -384,6 +387,11 @@ class _RelayState:
             self.cookie_secret = hashlib.sha256(f"zl-relay-cookie::{material}".encode("utf-8")).digest()
         else:
             self.cookie_secret = secrets.token_bytes(32)
+
+        # Load per-node bulk transfer rate / concurrency / traffic quota limits
+        if not hasattr(self, "transfer_guard") or self.transfer_guard is None:
+            self.transfer_guard = RelayTransferGuard()
+        self.transfer_guard.configure(cfg_data.get("transfer_limits"))
 
         # Load A2A post-office policy & persistent mailbox
         a2a_cfg = cfg_data.get("a2a") if isinstance(cfg_data.get("a2a"), dict) else {}
@@ -4021,6 +4029,7 @@ async def _forward_http_stream_via_tunnel(
     *,
     request: Request | None = None,
     cache_key: tuple[str, str, str, str] | None = None,
+    on_start_check: Any = None,
     start_timeout: float = 45.0,
     chunk_timeout: float = 60.0,
 ) -> tuple[int, dict[str, str], Any]:
@@ -4070,6 +4079,16 @@ async def _forward_http_stream_via_tunnel(
     ttfb_ms = (time.perf_counter() - t0) * 1000.0
     status = int(start_msg.get("status") or 502)
     resp_headers = dict(start_msg.get("headers") or {})
+    if on_start_check is not None:
+        try:
+            on_start_check(status, resp_headers)
+        except Exception:
+            tunnel.pending_streams.pop(req_id, None)
+            try:
+                await tunnel.send_json({"type": "http_stream_cancel", "id": req_id})
+            except Exception:
+                pass
+            raise
     timing_metrics: list[tuple[str, float | None, str]] = []
     if start_msg.get("local_ms") is not None:
         try:
@@ -4479,6 +4498,33 @@ async def internal_mgmt_kick_node(node_id: str, request: Request, body: MgmtKick
     return {"ok": True, "node_id": nid, "was_online": was_online, "reason": reason}
 
 
+def _raise_transfer_limit_http(exc: TransferLimitExceeded) -> None:
+    raise HTTPException(
+        status_code=429,
+        detail=exc.detail,
+        headers={"Retry-After": str(exc.retry_after)},
+    ) from exc
+
+
+def _extract_upload_start_size(request: Request, body: bytes) -> int:
+    q_size = request.query_params.get("size") or request.query_params.get("total_size")
+    if q_size:
+        try:
+            return max(0, int(q_size))
+        except (TypeError, ValueError):
+            pass
+    if body and len(body) <= 64 * 1024:
+        try:
+            data = json.loads(body.decode("utf-8"))
+            if isinstance(data, dict):
+                raw_sz = data.get("size") if data.get("size") is not None else data.get("total_size")
+                if raw_sz is not None:
+                    return max(0, int(raw_sz))
+        except Exception:
+            pass
+    return 0
+
+
 @app.api_route("/api/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"])
 async def relay_api_proxy(request: Request, path: str):
     nid = _require_authed_node(request)
@@ -4491,8 +4537,18 @@ async def relay_api_proxy(request: Request, path: str):
 
     req_path = request.url.path
     req_query = request.url.query
+    norm_path = path.lstrip("/")
     range_hdr = fwd_headers.get("range", "")
     cacheable = _is_cacheable_media_request(request.method, path, req_query)
+    bulk_threshold = relay_state.transfer_guard.large_threshold_bytes
+
+    # Pre-check hourly/daily bulk traffic quota before starting a chunked upload
+    if request.method == "POST" and norm_path == "chat/upload/start":
+        declared_size = _extract_upload_start_size(request, body)
+        try:
+            relay_state.transfer_guard.check_quota(nid, incoming_bytes=declared_size)
+        except TransferLimitExceeded as exc:
+            _raise_transfer_limit_http(exc)
 
     # 1) Strictly per-node private short-term LRU cache for read-only media previews & Range slices
     if cacheable:
@@ -4531,18 +4587,42 @@ async def relay_api_proxy(request: Request, path: str):
     if (
         bridge_supports_stream
         and request.method == "GET"
-        and path.startswith(("media/raw", "media/render", "media/diff", "media/site/", "uploads/"))
+        and norm_path.startswith(("media/raw", "media/render", "media/diff", "media/site/", "uploads/"))
     ):
         ckey = (nid, req_path, req_query, range_hdr) if cacheable else None
-        s_status, s_headers, s_iter = await _forward_http_stream_via_tunnel(
-            node_id=nid,
-            method="GET",
-            path=req_path,
-            query=req_query,
-            headers=fwd_headers,
-            request=request,
-            cache_key=ckey,
-        )
+        dl_slot_acquired = False
+        is_bulk_download = False
+
+        def _check_stream_download_guard(st_code: int, st_headers: dict[str, str]) -> None:
+            nonlocal dl_slot_acquired, is_bulk_download
+            if st_code not in (200, 206):
+                return
+            try:
+                decl_len = int(st_headers.get("content-length") or 0)
+            except (TypeError, ValueError):
+                decl_len = 0
+            if norm_path.startswith("uploads/file-") or (bulk_threshold > 0 and decl_len >= bulk_threshold):
+                is_bulk_download = True
+                relay_state.transfer_guard.check_quota(nid, incoming_bytes=decl_len if decl_len > 0 else 0)
+                relay_state.transfer_guard.acquire_slot(nid)
+                dl_slot_acquired = True
+
+        try:
+            s_status, s_headers, s_iter = await _forward_http_stream_via_tunnel(
+                node_id=nid,
+                method="GET",
+                path=req_path,
+                query=req_query,
+                headers=fwd_headers,
+                request=request,
+                cache_key=ckey,
+                on_start_check=_check_stream_download_guard,
+            )
+        except TransferLimitExceeded as exc:
+            if dl_slot_acquired:
+                relay_state.transfer_guard.release_slot(nid)
+            _raise_transfer_limit_http(exc)
+
         out_headers: dict[str, str] = {"X-Accel-Buffering": "no"}
         for hname in _RELAY_PASSTHROUGH_HEADERS:
             if hname in s_headers:
@@ -4552,6 +4632,30 @@ async def relay_api_proxy(request: Request, path: str):
         if cacheable and "x-swarmunity-media-cache" not in out_headers:
             out_headers["x-swarmunity-media-cache"] = "miss"
         media_type = out_headers.pop("content-type", None) or "application/octet-stream"
+
+        if is_bulk_download:
+            async def _guarded_stream_iter():
+                try:
+                    async for chunk in s_iter:
+                        if chunk:
+                            relay_state.transfer_guard.record_bytes(nid, len(chunk))
+                            await relay_state.transfer_guard.pace(nid, len(chunk))
+                            yield chunk
+                finally:
+                    try:
+                        await s_iter.aclose()
+                    except Exception:
+                        pass
+                    if dl_slot_acquired:
+                        relay_state.transfer_guard.release_slot(nid)
+
+            return StreamingResponse(
+                _guarded_stream_iter(),
+                status_code=s_status,
+                media_type=media_type,
+                headers=out_headers,
+            )
+
         return StreamingResponse(
             s_iter,
             status_code=s_status,
@@ -4563,7 +4667,7 @@ async def relay_api_proxy(request: Request, path: str):
     if (
         request.method == "GET"
         and "range" not in fwd_headers
-        and path.startswith(("media/raw", "media/site/", "uploads/"))
+        and norm_path.startswith(("media/raw", "media/site/", "uploads/"))
     ):
         try:
             h_status, h_headers, _ = await _forward_http_via_tunnel(
@@ -4581,6 +4685,12 @@ async def relay_api_proxy(request: Request, path: str):
             h_status, h_headers, total_size, accept_ranges = 0, {}, 0, ""
 
         if h_status == 200 and accept_ranges == "bytes" and total_size > RELAY_STREAM_THRESHOLD_BYTES:
+            try:
+                relay_state.transfer_guard.check_quota(nid, incoming_bytes=total_size)
+                relay_state.transfer_guard.acquire_slot(nid)
+            except TransferLimitExceeded as exc:
+                _raise_transfer_limit_http(exc)
+
             media_type = h_headers.get("content-type") or "application/octet-stream"
             stream_headers: dict[str, str] = {
                 "Content-Length": str(total_size),
@@ -4592,24 +4702,29 @@ async def relay_api_proxy(request: Request, path: str):
                 stream_headers["Content-Disposition"] = h_headers["content-disposition"]
 
             async def _range_chunk_stream():
-                offset = 0
-                while offset < total_size:
-                    if await request.is_disconnected():
-                        break
-                    end = min(offset + RELAY_STREAM_CHUNK_BYTES - 1, total_size - 1)
-                    c_status, _, c_body = await _forward_http_via_tunnel(
-                        node_id=nid,
-                        method="GET",
-                        path=req_path,
-                        query=req_query,
-                        headers={"range": f"bytes={offset}-{end}"},
-                        body=b"",
-                        timeout=60.0,
-                    )
-                    if c_status not in (200, 206) or not c_body:
-                        break
-                    yield c_body
-                    offset += len(c_body)
+                try:
+                    offset = 0
+                    while offset < total_size:
+                        if await request.is_disconnected():
+                            break
+                        end = min(offset + RELAY_STREAM_CHUNK_BYTES - 1, total_size - 1)
+                        c_status, _, c_body = await _forward_http_via_tunnel(
+                            node_id=nid,
+                            method="GET",
+                            path=req_path,
+                            query=req_query,
+                            headers={"range": f"bytes={offset}-{end}"},
+                            body=b"",
+                            timeout=60.0,
+                        )
+                        if c_status not in (200, 206) or not c_body:
+                            break
+                        relay_state.transfer_guard.record_bytes(nid, len(c_body))
+                        await relay_state.transfer_guard.pace(nid, len(c_body))
+                        yield c_body
+                        offset += len(c_body)
+                finally:
+                    relay_state.transfer_guard.release_slot(nid)
 
             return StreamingResponse(
                 _range_chunk_stream(),
@@ -4618,15 +4733,48 @@ async def relay_api_proxy(request: Request, path: str):
                 headers=stream_headers,
             )
 
-    status, resp_headers, resp_body = await _forward_http_via_tunnel(
-        node_id=nid,
-        method=request.method,
-        path=req_path,
-        query=req_query,
-        headers=fwd_headers,
-        body=body,
-        timeout=180.0,
+    # Guard bulk uploads (chunked upload parts + large single-shot file uploads >= 1 MiB)
+    is_bulk_upload = request.method in ("POST", "PUT") and (
+        norm_path == "chat/upload/chunk"
+        or (norm_path in ("chat/upload", "uploads/file") and bulk_threshold > 0 and len(body) >= bulk_threshold)
     )
+    upload_slot_acquired = False
+    if is_bulk_upload:
+        try:
+            relay_state.transfer_guard.check_quota(nid, incoming_bytes=len(body))
+            relay_state.transfer_guard.acquire_slot(nid)
+            upload_slot_acquired = True
+        except TransferLimitExceeded as exc:
+            _raise_transfer_limit_http(exc)
+
+    try:
+        if is_bulk_upload:
+            await relay_state.transfer_guard.pace(nid, len(body))
+            relay_state.transfer_guard.record_bytes(nid, len(body))
+
+        status, resp_headers, resp_body = await _forward_http_via_tunnel(
+            node_id=nid,
+            method=request.method,
+            path=req_path,
+            query=req_query,
+            headers=fwd_headers,
+            body=body,
+            timeout=180.0,
+        )
+    finally:
+        if upload_slot_acquired:
+            relay_state.transfer_guard.release_slot(nid)
+
+    if (
+        request.method == "GET"
+        and norm_path.startswith(("uploads/", "media/raw"))
+        and status in (200, 206)
+        and bulk_threshold > 0
+        and len(resp_body) >= bulk_threshold
+    ):
+        relay_state.transfer_guard.record_bytes(nid, len(resp_body))
+        await relay_state.transfer_guard.pace(nid, len(resp_body))
+
     if cacheable and request.method == "GET" and status in (200, 206) and resp_body:
         relay_state.media_cache.put(nid, req_path, req_query, range_hdr, status, resp_headers, resp_body)
 

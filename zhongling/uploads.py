@@ -2,17 +2,40 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import mimetypes
+import os
 import re
+import threading
 import time
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .config import DATA_DIR, ensure_data_dirs
 
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
+DEFAULT_MAX_LARGE_UPLOAD_MB = 500
+CHUNK_SIZE_BYTES = 2 * 1024 * 1024
+MAX_CHUNK_BYTES = 4 * 1024 * 1024
+CHUNK_UPLOAD_TTL_SEC = 3600
+MAX_ACTIVE_CHUNK_UPLOADS = 16
 MAX_SESSION_FILES = 8
+
+
+def get_max_large_upload_bytes() -> int:
+    """Return configured max size for chunked general file uploads (default 500 MiB, clamped 24..2048 MiB)."""
+    raw = str(os.environ.get("SWARMUNITY_MAX_UPLOAD_MB", "") or "").strip()
+    mb = DEFAULT_MAX_LARGE_UPLOAD_MB
+    if raw:
+        try:
+            mb = int(float(raw))
+        except (TypeError, ValueError):
+            mb = DEFAULT_MAX_LARGE_UPLOAD_MB
+    mb = max(24, min(2048, mb))
+    return mb * 1024 * 1024
 
 # Common document, spreadsheet, data, code, and archive MIME mappings.
 # Used both for accurate Content-Type serving and assistant upload allowlisting.
@@ -83,8 +106,21 @@ FILE_EXT_MIME: dict[str, str] = {
     ".tar": "application/x-tar",
     ".gz": "application/gzip",
     ".tgz": "application/gzip",
+    ".xz": "application/x-xz",
+    ".bz2": "application/x-bzip2",
+    ".zst": "application/zstd",
     ".7z": "application/x-7z-compressed",
     ".rar": "application/vnd.rar",
+    # Video / 3D / binary datasets
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".parquet": "application/octet-stream",
+    ".glb": "model/gltf-binary",
+    ".obj": "text/plain; charset=utf-8",
+    ".ply": "application/octet-stream",
+    ".usd": "application/octet-stream",
+    ".usdz": "model/vnd.usdz+zip",
     # Vector / HDR / misc
     ".svg": "image/svg+xml",
     ".exr": "image/x-exr",
@@ -284,3 +320,259 @@ def format_files_prompt_block(resolved_files: list[tuple[dict[str, Any], Path]])
         size_label = format_file_size(meta.get("size") or 0)
         lines.append(f"- {meta['name']} ({size_label}): {fpath.resolve()}")
     return "\n".join(lines)
+
+
+_SAFE_UPLOAD_ID_RE = re.compile(r"^[0-9a-f]{16,64}$")
+
+
+@dataclass
+class _ChunkUploadSession:
+    upload_id: str
+    clean_name: str
+    ext: str
+    mime_type: str
+    total_size: int
+    uploads_dir: Path
+    part_path: Path
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+    received_bytes: int = 0
+    next_index: int = 0
+    hasher: Any = field(default_factory=hashlib.sha256)
+
+
+class ChunkedUploadManager:
+    """Thread-safe sequential chunked uploader for large general files.
+
+    Appends chunks directly into `<uploads_dir>/.chunk_tmp/<upload_id>.part`
+    (zero double disk space) and atomically `os.replace`s into `data/uploads/file-*`
+    on `finish()`, with automatic TTL sweeping of abandoned partial files.
+    """
+
+    def __init__(
+        self,
+        uploads_dir: Path | Callable[[], Path] | None = None,
+        *,
+        ttl_sec: int = CHUNK_UPLOAD_TTL_SEC,
+        max_active: int = MAX_ACTIVE_CHUNK_UPLOADS,
+        max_bytes_fn: Callable[[], int] | None = None,
+    ) -> None:
+        self._uploads_dir = uploads_dir
+        self._ttl_sec = max(60, int(ttl_sec))
+        self._max_active = max(1, int(max_active))
+        self._max_bytes_fn = max_bytes_fn or get_max_large_upload_bytes
+        self._lock = threading.RLock()
+        self._sessions: dict[str, _ChunkUploadSession] = {}
+
+    def _resolve_uploads_dir(self) -> Path:
+        if callable(self._uploads_dir):
+            d = Path(self._uploads_dir())
+        elif self._uploads_dir is not None:
+            d = Path(self._uploads_dir)
+        else:
+            ensure_data_dirs()
+            d = default_uploads_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _tmp_dir(self, uploads_dir: Path) -> Path:
+        td = uploads_dir / ".chunk_tmp"
+        td.mkdir(parents=True, exist_ok=True)
+        return td
+
+    def cleanup_expired(self, *, now: float | None = None) -> int:
+        ts = time.time() if now is None else float(now)
+        removed = 0
+        with self._lock:
+            expired_ids = [
+                uid for uid, s in self._sessions.items() if (ts - s.updated_at) > self._ttl_sec
+            ]
+            for uid in expired_ids:
+                sess = self._sessions.pop(uid, None)
+                if sess is not None:
+                    try:
+                        sess.part_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    removed += 1
+            active_parts = {s.part_path.name for s in self._sessions.values()}
+            try:
+                uploads_dir = self._resolve_uploads_dir()
+                tmp_dir = uploads_dir / ".chunk_tmp"
+                if tmp_dir.is_dir():
+                    for p in tmp_dir.iterdir():
+                        if not p.is_file() or p.name in active_parts:
+                            continue
+                        try:
+                            if (ts - p.stat().st_mtime) > self._ttl_sec:
+                                p.unlink(missing_ok=True)
+                                removed += 1
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        return removed
+
+    def start(self, filename: str, total_size: int, mime_type: str = "") -> dict[str, Any]:
+        self.cleanup_expired()
+        try:
+            size_int = int(total_size)
+        except (TypeError, ValueError) as exc:
+            raise InvalidUploadError("文件大小参数无效") from exc
+        if size_int <= 0:
+            raise InvalidUploadError("不能上传空文件")
+        max_bytes = int(self._max_bytes_fn())
+        if size_int > max_bytes:
+            raise InvalidUploadError(
+                f"文件过大（{format_file_size(size_int)}），单文件上限 {format_file_size(max_bytes)}"
+            )
+
+        clean_name = sanitize_display_filename(filename, fallback="upload.bin")
+        ext = extract_safe_extension(clean_name)
+        norm_mime = normalize_file_mime(clean_name, mime_type)
+        if not ext:
+            guessed_ext = mimetypes.guess_extension(norm_mime.split(";", 1)[0].strip()) or ".bin"
+            ext = guessed_ext.lower() if _SAFE_EXT_RE.fullmatch(guessed_ext.lower()) else ".bin"
+
+        with self._lock:
+            if len(self._sessions) >= self._max_active:
+                raise InvalidUploadError("同时进行中的分片上传过多，请稍后再试")
+            uploads_dir = self._resolve_uploads_dir()
+            tmp_dir = self._tmp_dir(uploads_dir)
+            upload_id = uuid.uuid4().hex
+            part_path = tmp_dir / f"{upload_id}.part"
+            part_path.write_bytes(b"")
+            sess = _ChunkUploadSession(
+                upload_id=upload_id,
+                clean_name=clean_name,
+                ext=ext,
+                mime_type=norm_mime,
+                total_size=size_int,
+                uploads_dir=uploads_dir,
+                part_path=part_path,
+            )
+            self._sessions[upload_id] = sess
+
+        return {
+            "upload_id": upload_id,
+            "filename": clean_name,
+            "mime_type": norm_mime,
+            "total_size": size_int,
+            "chunk_size": CHUNK_SIZE_BYTES,
+            "max_bytes": max_bytes,
+        }
+
+    def append_chunk(
+        self,
+        upload_id: str,
+        data: bytes,
+        *,
+        index: int | None = None,
+        offset: int | None = None,
+    ) -> dict[str, Any]:
+        uid = str(upload_id or "").strip().lower()
+        if not _SAFE_UPLOAD_ID_RE.fullmatch(uid):
+            raise InvalidUploadError("无效的上传会话 ID")
+        if not data:
+            raise InvalidUploadError("分片内容为空")
+        if len(data) > MAX_CHUNK_BYTES:
+            raise InvalidUploadError(f"单个分片超过上限（{MAX_CHUNK_BYTES // (1024 * 1024)}MB）")
+
+        with self._lock:
+            sess = self._sessions.get(uid)
+            if sess is None:
+                raise InvalidUploadError("上传会话不存在或已过期，请重新上传")
+            if index is not None and int(index) != sess.next_index:
+                raise InvalidUploadError(f"分片序号不匹配（期望 {sess.next_index}，收到 {index}）")
+            if offset is not None and int(offset) != sess.received_bytes:
+                raise InvalidUploadError(f"分片偏移不匹配（期望 {sess.received_bytes}，收到 {offset}）")
+            if sess.received_bytes + len(data) > sess.total_size:
+                raise InvalidUploadError("分片累计大小超出声明总大小")
+            if not sess.part_path.is_file():
+                self._sessions.pop(uid, None)
+                raise InvalidUploadError("临时分片文件已失效，请重新上传")
+            with sess.part_path.open("ab") as fh:
+                fh.write(data)
+            sess.received_bytes += len(data)
+            sess.next_index += 1
+            sess.hasher.update(data)
+            sess.updated_at = time.time()
+            return {
+                "upload_id": uid,
+                "received_bytes": sess.received_bytes,
+                "total_size": sess.total_size,
+                "next_index": sess.next_index,
+                "complete": sess.received_bytes == sess.total_size,
+            }
+
+    def finish(self, upload_id: str, *, expected_sha256: str = "") -> dict[str, Any]:
+        uid = str(upload_id or "").strip().lower()
+        if not _SAFE_UPLOAD_ID_RE.fullmatch(uid):
+            raise InvalidUploadError("无效的上传会话 ID")
+
+        with self._lock:
+            sess = self._sessions.get(uid)
+            if sess is None:
+                raise InvalidUploadError("上传会话不存在或已过期")
+            if sess.received_bytes != sess.total_size:
+                raise InvalidUploadError(
+                    f"上传尚未完成（已收到 {sess.received_bytes} / {sess.total_size} 字节）"
+                )
+            if not sess.part_path.is_file() or sess.part_path.stat().st_size != sess.total_size:
+                self._sessions.pop(uid, None)
+                try:
+                    sess.part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise InvalidUploadError("临时文件校验失败，请重新上传")
+
+            digest = sess.hasher.hexdigest()
+            exp = str(expected_sha256 or "").strip().lower()
+            if exp and not hmac.compare_digest(digest.lower(), exp):
+                self._sessions.pop(uid, None)
+                try:
+                    sess.part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise InvalidUploadError("文件 SHA-256 校验失败")
+
+            fname = f"file-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}{sess.ext}"
+            fpath = sess.uploads_dir / fname
+            if fpath.resolve().parent != sess.uploads_dir.resolve():
+                raise InvalidUploadError("非法文件路径")
+            os.replace(str(sess.part_path), str(fpath))
+            self._sessions.pop(uid, None)
+
+        return {
+            "id": uuid.uuid4().hex[:8],
+            "kind": "file",
+            "name": sess.clean_name,
+            "url": f"/api/uploads/{fname}",
+            "mime_type": sess.mime_type,
+            "size": sess.received_bytes,
+            "sha256": digest,
+            "processing_status": "stored",
+        }
+
+    def abort(self, upload_id: str) -> bool:
+        uid = str(upload_id or "").strip().lower()
+        if not _SAFE_UPLOAD_ID_RE.fullmatch(uid):
+            return False
+        existed = False
+        with self._lock:
+            sess = self._sessions.pop(uid, None)
+            if sess is not None:
+                existed = True
+                try:
+                    sess.part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            else:
+                try:
+                    part = self._resolve_uploads_dir() / ".chunk_tmp" / f"{uid}.part"
+                    if part.is_file():
+                        part.unlink(missing_ok=True)
+                        existed = True
+                except OSError:
+                    pass
+        return existed

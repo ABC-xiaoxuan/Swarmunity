@@ -84,7 +84,19 @@ from .lang import get_language_config, update_language_config
 from .plugins import PluginBackendASGI, PluginManager
 from .style_memory import StyleMemoryManager
 from .swarm import AGY_BRAIN_DIR, _transcript_signature, load_messages_from_transcript, load_opencode_models_cache, probe_opencode_models_cli
-from .uploads import FILE_EXT_MIME, MAX_UPLOAD_BYTES, InvalidUploadError, resolve_upload_filename, save_general_upload
+from .uploads import (
+    CHUNK_SIZE_BYTES,
+    FILE_EXT_MIME,
+    MAX_CHUNK_BYTES,
+    MAX_UPLOAD_BYTES,
+    ChunkedUploadManager,
+    InvalidUploadError,
+    get_max_large_upload_bytes,
+    normalize_file_mime,
+    resolve_upload_filename,
+    sanitize_display_filename,
+    save_general_upload,
+)
 try:
     from .updater import NodeUpdater, OTA_FULL_RESTART_CODE
 except ImportError:  # Standalone node deployment kits omit OTA updater cleanly
@@ -2637,6 +2649,34 @@ async def api_run_routine_now(routine_id: str):
     return res
 
 
+class ChatAskAnswerReq(BaseModel):
+    message_id: str = ""
+    text: str = Field(default="", max_length=24000)
+    answers: dict[str, Any] = Field(default_factory=dict)
+    model: str | None = None
+    cancel: bool = False
+
+
+@app.post("/api/chat/ask-answer")
+async def ui_answer_chat_question(body: ChatAskAnswerReq):
+    assert assistant_mgr is not None
+    model = None if body.cancel else await _resolve_agentic_model(body.model)
+    try:
+        st = await asyncio.to_thread(
+            assistant_mgr.answer_pending_question,
+            text=body.text,
+            answers=body.answers,
+            message_id=body.message_id,
+            model=model,
+            cancel=body.cancel,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {**st, "model_used": model or "(跟随 agy 默认)"}
+
+
 @app.post("/api/chat/cancel")
 async def ui_cancel_chat():
     assert assistant_mgr is not None
@@ -2670,11 +2710,128 @@ async def ui_get_chat_capabilities():
     return {
         "ok": True,
         "max_file_bytes": files.MAX_UPLOAD_BYTES,
+        "max_large_file_bytes": get_max_large_upload_bytes(),
+        "chunked_upload": True,
+        "chunk_size_bytes": CHUNK_SIZE_BYTES,
         "max_attachments": files.MAX_ATTACHMENTS,
         "accepted_extensions": list(files.MIME),
         "document_extractors": await asyncio.to_thread(files.capabilities),
         "engines": assistant_mgr.get_engine_config()["available_engines"],
     }
+
+
+_chunk_upload_mgr = ChunkedUploadManager(uploads_dir=lambda: UPLOADS_DIR)
+
+
+@app.post("/api/chat/upload/start")
+async def ui_upload_chunk_start(
+    request: Request,
+    filename: str = "",
+    size: int = 0,
+    mime_type: str = "",
+):
+    fname = filename
+    total_size = size
+    mime = mime_type or request.headers.get("content-type") or ""
+    raw_body = await request.body()
+    if raw_body:
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except Exception:
+            payload = None
+        if isinstance(payload, dict):
+            fname = str(payload.get("filename") or payload.get("name") or fname)
+            if payload.get("size") is not None:
+                total_size = payload.get("size")
+            elif payload.get("total_size") is not None:
+                total_size = payload.get("total_size")
+            if payload.get("mime_type"):
+                mime = str(payload.get("mime_type"))
+    if not fname:
+        fname = "upload.bin"
+    try:
+        info = await asyncio.to_thread(_chunk_upload_mgr.start, fname, total_size, mime)
+        return {"ok": True, **info}
+    except InvalidUploadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"初始化分片上传失败：{exc}") from exc
+
+
+@app.post("/api/chat/upload/chunk")
+async def ui_upload_chunk_part(
+    request: Request,
+    upload_id: str = "",
+    index: int | None = None,
+    offset: int | None = None,
+):
+    raw = bytearray()
+    async for piece in request.stream():
+        if not piece:
+            continue
+        if len(raw) + len(piece) > MAX_CHUNK_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"单个分片超过上限（{MAX_CHUNK_BYTES // (1024 * 1024)}MB）",
+            )
+        raw.extend(piece)
+    try:
+        res = await asyncio.to_thread(
+            _chunk_upload_mgr.append_chunk,
+            upload_id,
+            bytes(raw),
+            index=index,
+            offset=offset,
+        )
+        return {"ok": True, **res}
+    except InvalidUploadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"写入分片失败：{exc}") from exc
+
+
+@app.post("/api/chat/upload/finish")
+async def ui_upload_chunk_finish(
+    request: Request,
+    upload_id: str = "",
+    sha256: str = "",
+):
+    uid = upload_id
+    exp_sha = sha256
+    raw_body = await request.body()
+    if raw_body:
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except Exception:
+            payload = None
+        if isinstance(payload, dict):
+            uid = str(payload.get("upload_id") or uid)
+            exp_sha = str(payload.get("sha256") or exp_sha)
+    try:
+        meta = await asyncio.to_thread(_chunk_upload_mgr.finish, uid, expected_sha256=exp_sha)
+        return {"ok": True, "attachment": meta, "file": meta}
+    except InvalidUploadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"完成分片上传失败：{exc}") from exc
+
+
+@app.post("/api/chat/upload/abort")
+async def ui_upload_chunk_abort(
+    request: Request,
+    upload_id: str = "",
+):
+    uid = upload_id
+    raw_body = await request.body()
+    if raw_body:
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except Exception:
+            payload = None
+        if isinstance(payload, dict):
+            uid = str(payload.get("upload_id") or uid)
+    aborted = await asyncio.to_thread(_chunk_upload_mgr.abort, uid)
+    return {"ok": True, "aborted": bool(aborted)}
 
 
 def _is_clean_general_chat_filename(filename: str) -> bool:
@@ -2730,7 +2887,7 @@ async def ui_upload_general_file(request: Request, filename: str = "upload.bin")
 @app.api_route("/api/uploads/{filename}", methods=["GET", "HEAD"])
 async def ui_serve_upload(request: Request, filename: str, name: str = ""):
     if filename.startswith("file-"):
-        return await _serve_task_upload(request, filename)
+        return await _serve_task_upload(request, filename, name=name)
     try:
         status_code, data, kind, ext, headers = await asyncio.to_thread(
             files.download, UPLOADS_DIR, filename, request.headers.get("range"), request.method == "HEAD"
@@ -2750,7 +2907,7 @@ async def ui_serve_upload(request: Request, filename: str, name: str = ""):
         raise HTTPException(status_code=404, detail="附件不可用") from exc
 
 
-async def _serve_task_upload(request: Request, filename: str):
+async def _serve_task_upload(request: Request, filename: str, name: str = ""):
     try:
         target = resolve_upload_filename(filename, uploads_dir=UPLOADS_DIR)
     except InvalidUploadError as exc:
@@ -2760,6 +2917,27 @@ async def _serve_task_upload(request: Request, filename: str):
     try:
         range_hdr = request.headers.get("range")
         head_only = request.method == "HEAD"
+        disp = "attachment"
+        if name:
+            safe_disp = sanitize_display_filename(name, fallback=target.name)
+            ext = target.suffix.lower() or ".bin"
+            disp = f"attachment; filename=\"download{ext}\"; filename*=UTF-8''{quote(safe_disp, safe='')}"
+        common_sec_headers = {
+            "Content-Disposition": disp,
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+        }
+        if not range_hdr and not head_only and target.is_file() and target.stat().st_size > 16 * 1024 * 1024:
+            mime = normalize_file_mime(target.name)
+            return FileResponse(
+                str(target),
+                media_type=mime,
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Cache-Control": "private, max-age=300",
+                    **common_sec_headers,
+                },
+            )
         status_code, data, mime, headers = await asyncio.to_thread(
             read_raw_media_range,
             str(target),
@@ -2767,13 +2945,7 @@ async def _serve_task_upload(request: Request, filename: str):
             head_only,
             max_raw_bytes=MAX_UPLOAD_BYTES,
         )
-        headers.update(
-            {
-                "Content-Disposition": "attachment",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "sandbox; default-src 'none'",
-            }
-        )
+        headers.update(common_sec_headers)
         return Response(content=data, status_code=status_code, media_type=mime, headers=headers)
     except RangeNotSatisfiableError as exc:
         return Response(

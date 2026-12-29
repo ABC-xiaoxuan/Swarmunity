@@ -17,6 +17,7 @@ import {
   saveCachedBrand,
   saveCachedSnapshot,
   setActiveBrandConfig,
+  uploadChatFile,
   uploadSessionFile,
 } from "./api";
 import { DesktopApp } from "./components/DesktopApp";
@@ -226,6 +227,7 @@ export default function App() {
   const [chatUsage, setChatUsage] = useState({ used: 0, size: 0, slimPending: false });
   const [chatStreaming, setChatStreaming] = useState(null);
   const [chatStatusDetail, setChatStatusDetail] = useState("");
+  const [chatPendingQuestion, setChatPendingQuestion] = useState(undefined);
   const prevChatBusyRef = useRef(false);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -1143,7 +1145,7 @@ export default function App() {
     if (Array.isArray(data.messages)) {
       lastChatMsgCountRef.current = data.messages.length;
       const last = data.messages[data.messages.length - 1];
-      const sig = `${data.messages.length}:${last?.id || ""}:${String(last?.content || "").length}`;
+      const sig = `${data.messages.length}:${last?.id || ""}:${String(last?.content || "").length}:${last?.ask_questions?.length || 0}`;
       if (sig !== lastChatMsgsSigRef.current) {
         lastChatMsgsSigRef.current = sig;
         setChatMessages(data.messages);
@@ -1151,6 +1153,11 @@ export default function App() {
     }
     const running = Boolean(data.running);
     setChatBusy(running);
+    if (running) {
+      setChatPendingQuestion(null);
+    } else if (Object.prototype.hasOwnProperty.call(data, "pending_question")) {
+      setChatPendingQuestion(data.pending_question || null);
+    }
     if (Array.isArray(data.queued_messages)) {
       setChatQueue(data.queued_messages);
     }
@@ -1165,7 +1172,7 @@ export default function App() {
     const smTools = Array.isArray(sm?.tools) ? sm.tools : [];
     const lastTool = smTools[smTools.length - 1];
     const smSig = sm
-      ? `${sm.id || ""}:${String(sm.content || "").length}:${smTools.length}:${lastTool?.id || ""}:${lastTool?.status || ""}:${sm.created_at || ""}`
+      ? `${sm.id || ""}:${String(sm.content || "").length}:${String(sm.thinking || "").length}:${sm.event_seq || 0}:${smTools.length}:${lastTool?.id || ""}:${lastTool?.status || ""}:${sm.created_at || ""}`
       : "";
     if (smSig !== lastChatStreamSigRef.current) {
       lastChatStreamSigRef.current = smSig;
@@ -1367,7 +1374,7 @@ export default function App() {
     let alive = true;
     let pollingInFlight = false;
     chatStreamEtagRef.current = "";
-    const intervalMs = voiceCallOpen ? 300 : !isChatTimerSleeping && (chatOpen || isMobile) ? 650 : 2500;
+    const intervalMs = voiceCallOpen ? 300 : !isChatTimerSleeping && (chatOpen || isMobile) ? 400 : 2500;
     const poll = async () => {
       if (pollingInFlight || chatSendingRef.current || (document.hidden && !voiceCallOpen)) return;
       pollingInFlight = true;
@@ -1547,49 +1554,29 @@ export default function App() {
     } catch (_) {}
   };
 
-  const handleUploadSessionFile = async (file) => {
+  const handleUploadSessionFile = async (file, opts = {}) => {
     if (!file) return null;
     try {
-      return await uploadSessionFile(file);
+      return await uploadSessionFile(file, opts);
     } catch (err) {
+      if (err?.name === "AbortError") {
+        toast("已取消文件上传", "info");
+        return null;
+      }
       toast(`文件上传失败: ${err.message}`, "warn");
       return null;
     }
   };
 
-  const handleUploadChatFile = async (file) => {
+  const handleUploadChatFile = async (file, opts = {}) => {
     if (!file) return null;
-    if (file.size > 24 * 1024 * 1024) {
-      toast(
-        undercoverRef.current
-          ? "单文件超过 24MB 上限（本地大文件可直接发送路径读取）"
-          : `单文件超过 24MB 上限（本地大文件可以直接发路径让${getBrandAssets(false).name}读取）`,
-        "warn"
-      );
-      return null;
-    }
     try {
-      const qs = new URLSearchParams({ filename: file.name || "upload.bin" });
-      const res = await fetch(appUrl(`/api/chat/upload?${qs.toString()}`), {
-        method: "POST",
-        headers: { "Content-Type": file.type || "application/octet-stream" },
-        body: file,
-      });
-      if (res.status === 401) {
-        window.location.href = appUrl("login");
+      return await uploadChatFile(file, opts);
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        toast("已取消文件上传", "info");
         return null;
       }
-      if (!res.ok) {
-        let msg = `HTTP ${res.status}`;
-        try {
-          const j = await res.json();
-          if (j.detail) msg = j.detail;
-        } catch (_) {}
-        throw new Error(msg);
-      }
-      const data = await res.json();
-      return data.attachment || null;
-    } catch (err) {
       toast(`上传失败: ${err.message}`, "warn");
       return null;
     }
@@ -1682,6 +1669,68 @@ export default function App() {
       applyChatState(res);
     } catch (err) {
       toast(`停止失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleAnswerChatQuestion = async ({ messageId = "", text = "", answers = {}, cancel = false } = {}) => {
+    if (cancel) {
+      setChatPendingQuestion(null);
+      try {
+        const res = await api("/api/chat/ask-answer", {
+          method: "POST",
+          body: JSON.stringify({ message_id: messageId, cancel: true }),
+        });
+        lastChatMsgsSigRef.current = "";
+        applyChatState(res);
+      } catch (err) {
+        toast(`关闭选项卡片失败: ${err.message}`, "warn");
+      }
+      return;
+    }
+
+    const clean = String(text || "").trim();
+    if (!clean && (!answers || Object.keys(answers).length === 0)) return;
+    const optId = `opt-chat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setChatPendingQuestion(null);
+    if (!chatBusy) {
+      const optMsg = {
+        id: optId,
+        role: "user",
+        content: clean,
+        attachments: [],
+        created_at: new Date().toISOString(),
+        _optimistic: true,
+      };
+      lastChatMsgsSigRef.current = "";
+      setChatMessages((prev) => [...(Array.isArray(prev) ? prev : []), optMsg]);
+      setChatBusy(true);
+      prevChatBusyRef.current = true;
+      setChatStatusDetail(
+        undercoverRef.current ? "系统正在思考…" : `${getBrandAssets(false).name}正在思考…`
+      );
+    }
+    chatSendingRef.current = true;
+    try {
+      const res = await api("/api/chat/ask-answer", {
+        method: "POST",
+        body: JSON.stringify({
+          message_id: messageId,
+          text: clean,
+          answers: answers || {},
+          cancel: false,
+        }),
+      });
+      lastChatMsgsSigRef.current = "";
+      applyChatState(res);
+    } catch (err) {
+      lastChatMsgsSigRef.current = "";
+      setChatMessages((prev) => (Array.isArray(prev) ? prev.filter((m) => m.id !== optId) : prev));
+      setChatBusy(false);
+      prevChatBusyRef.current = false;
+      setChatStatusDetail("");
+      toast(`提交选择失败: ${err.message}`, "warn");
+    } finally {
+      chatSendingRef.current = false;
     }
   };
 
@@ -2797,6 +2846,7 @@ export default function App() {
     chatUsage,
     chatStreaming,
     chatStatusDetail,
+    chatPendingQuestion,
     onOpenChat: openChat,
     onOpenChatTab: loadChatHistory,
     onCloseChat: () => setChatOpen(false),
@@ -2810,6 +2860,7 @@ export default function App() {
       setVoiceCallOpen(true);
     },
     onSendChat: handleSendChat,
+    onAnswerChatQuestion: handleAnswerChatQuestion,
     onRemoveChatQueue: handleRemoveChatQueue,
     onCancelChat: handleCancelChat,
     onUploadChatFile: handleUploadChatFile,

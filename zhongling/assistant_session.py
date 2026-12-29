@@ -35,7 +35,7 @@ import psutil
 from .assistant_codex import AssistantCodexClient
 from .assistant_opencode import AssistantOpenCodeClient
 from .codex_backend import resolve_codex_runtime
-from .swarm import _find_opencode_exe
+from .swarm import AGY_BRAIN_DIR, _find_opencode_exe
 from .lang import get_effective_lang, is_english
 from .config import (
     BASE_DIR,
@@ -320,6 +320,8 @@ def _resolve_upload_path(att: dict[str, Any]) -> Path | None:
 def _friendly_tool_status(title: str) -> str:
     low = (title or "").lower()
     en = is_english()
+    if "ask_question" in low:
+        return "❓ Waiting for your choice…" if en else "❓ 正在等待你做选择…"
     if "schedule" in low:
         return "⏱ Waiting on timer (send a message to interrupt)" if en else "⏱ 后台定时等待中（发新消息可直接打断）"
     if any(ext in low for ext in (".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus")) or "aud-" in low:
@@ -339,6 +341,165 @@ def _friendly_tool_status(title: str) -> str:
     if "read_file" in low:
         return "📖 Reading file…" if en else "📖 正在读取文件…"
     return "⚡ Working…" if en else "⚡ 正在处理中…"
+
+
+_ASK_OPTION_LINE_RE = re.compile(r"^\s*[-*]\s*\[(\d+)\]\s+(.+)$")
+
+
+def normalize_ask_questions(raw_questions: Any) -> list[dict[str, Any]]:
+    """Normalize structured `ask_question` arguments into canonical UI schema."""
+    raw = raw_questions
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return []
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, q in enumerate(raw):
+        if not isinstance(q, dict):
+            continue
+        q_text = str(q.get("question") or "").strip()
+        raw_opts = q.get("options") or []
+        opts: list[dict[str, str]] = []
+        for o in raw_opts:
+            if isinstance(o, dict):
+                lbl = str(o.get("label") or o.get("text") or "").strip()
+                desc = str(o.get("description") or "").strip()
+                if lbl:
+                    opts.append({"label": lbl, "description": desc})
+            else:
+                lbl = str(o or "").strip()
+                if lbl:
+                    opts.append({"label": lbl, "description": ""})
+        if q_text and opts:
+            out.append(
+                {
+                    "id": str(q.get("id") or f"q{idx + 1}"),
+                    "header": str(q.get("header") or "").strip(),
+                    "question": q_text,
+                    "is_multi_select": bool(q.get("is_multi_select")),
+                    "is_other": bool(q.get("is_other", True)),
+                    "options": opts,
+                }
+            )
+    return out
+
+
+def extract_pending_ask_questions_from_transcript(
+    session_id: str,
+    *,
+    brain_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Read structured `ask_question` tool arguments from the tail of agy's transcript.jsonl."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return []
+    base = brain_dir or AGY_BRAIN_DIR
+    tf = base / sid / ".system_generated" / "logs" / "transcript.jsonl"
+    try:
+        raw = tf.read_bytes()
+    except OSError:
+        return []
+    if len(raw) > 128 * 1024:
+        raw = raw[-128 * 1024 :]
+        nl = raw.find(b"\n")
+        if nl >= 0:
+            raw = raw[nl + 1 :]
+    steps: list[dict[str, Any]] = []
+    for ln in raw.decode("utf-8", errors="replace").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            obj = json.loads(ln)
+            if isinstance(obj, dict):
+                steps.append(obj)
+        except Exception:
+            continue
+    if not steps:
+        return []
+    for obj in reversed(steps[-4:]):
+        if obj.get("type") == "USER_INPUT" or obj.get("source") == "USER":
+            return []
+        if obj.get("type") == "GENERIC" and str(obj.get("status") or "").upper() == "DONE":
+            return []
+        tcalls = obj.get("tool_calls") or []
+        for tc in tcalls:
+            if not isinstance(tc, dict) or tc.get("name") != "ask_question":
+                continue
+            args = tc.get("args") or {}
+            if isinstance(args, dict):
+                qs = normalize_ask_questions(args.get("questions"))
+                if qs:
+                    return qs
+    return []
+
+
+def parse_ask_questions_from_markdown(raw_text: str) -> list[dict[str, Any]]:
+    """Fallback parser for agy ACP's `- [1] Option` formatted `ask_question` text."""
+    lines = str(raw_text or "").replace("\r\n", "\n").split("\n")
+    questions: list[dict[str, Any]] = []
+    pending_heading: list[str] = []
+    cur_q: dict[str, Any] | None = None
+
+    def _flush() -> None:
+        nonlocal cur_q
+        if cur_q and cur_q["options"]:
+            questions.append(cur_q)
+        cur_q = None
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        m = _ASK_OPTION_LINE_RE.match(raw_line)
+        if m:
+            if cur_q is None:
+                kept = [s for s in pending_heading if s and not re.fullmatch(r"[-=]{3,}", s)]
+                heading = " ".join(kept[-2:])
+                heading = re.sub(r"^#+\s*", "", heading)
+                heading = re.sub(r"^(?:Q\d+[:：.\s]+|\d+[.)、]\s*)", "", heading, flags=re.I).strip()
+                pending_heading = []
+                cur_q = {
+                    "id": f"q{len(questions) + 1}",
+                    "header": "",
+                    "question": heading or f"问题 {len(questions) + 1}",
+                    "is_multi_select": bool(re.search(r"多选|select all|multi[- ]?select", heading, re.I)),
+                    "is_other": True,
+                    "options": [],
+                }
+            cur_q["options"].append({"label": m.group(2).strip(), "description": ""})
+            continue
+        if not line:
+            if cur_q is not None:
+                _flush()
+            continue
+        if cur_q is not None:
+            _flush()
+        pending_heading.append(line)
+    _flush()
+    return [q for q in questions if q.get("question") and len(q.get("options") or []) >= 2]
+
+
+def _format_ask_answers_text(answers: dict[str, Any], questions: list[dict[str, Any]] | None = None) -> str:
+    """Format structured `{qid: [labels...]}` answers into a clean reply string if caller omitted text."""
+    if not isinstance(answers, dict) or not answers:
+        return ""
+    q_by_id = {str(q.get("id") or ""): q for q in (questions or []) if isinstance(q, dict)}
+    lines: list[str] = []
+    multi = len(answers) > 1
+    for idx, (qid, raw_val) in enumerate(answers.items()):
+        vals = raw_val if isinstance(raw_val, list) else [raw_val]
+        clean_vals = [str(v).strip() for v in vals if str(v or "").strip()]
+        if not clean_vals:
+            continue
+        joined = "；".join(clean_vals)
+        q_obj = q_by_id.get(str(qid))
+        if multi and q_obj and q_obj.get("question"):
+            lines.append(f"Q{idx + 1} ({q_obj['question']}): {joined}")
+        else:
+            lines.append(joined)
+    return "\n".join(lines).strip()
 
 
 def _detect_available_engines() -> dict[str, bool]:
@@ -466,6 +627,7 @@ class AssistantSessionManager:
         self._messages: list[dict[str, Any]] = []
         self._queued_messages: list[dict[str, Any]] = []
         self._streaming_message: dict[str, Any] | None = None
+        self._dismissed_ask_msg_id: str = ""
         self._known_internal_ids: set[str] = set()
 
         self._load_disk()
@@ -1060,16 +1222,22 @@ class AssistantSessionManager:
                 content = upd.get("content") or {}
                 txt = content.get("text") if isinstance(content, dict) else str(content)
                 if txt:
+                    now_iso = _utc_now_iso()
                     if self._streaming_message is None:
                         self._streaming_message = {
                             "id": f"asst-{uuid.uuid4().hex[:8]}",
                             "role": "assistant",
                             "content": "",
+                            "thinking": "",
                             "tools": [],
                             "streaming": True,
-                            "created_at": _utc_now_iso(),
+                            "created_at": now_iso,
+                            "updated_at": now_iso,
+                            "event_seq": 0,
                         }
                     self._streaming_message["content"] += txt
+                    self._streaming_message["updated_at"] = now_iso
+                    self._streaming_message["event_seq"] = int(self._streaming_message.get("event_seq") or 0) + 1
                     tools = self._streaming_message.get("tools") or []
                     has_sched = any(
                         t.get("status") == "in_progress" and "schedule" in str(t.get("title") or "").lower()
@@ -1078,21 +1246,53 @@ class AssistantSessionManager:
                     bname = self._get_brand_name()
                     self._status_detail = "⏱ 后台定时等待中（发新消息可直接打断）" if has_sched else f"💬 {bname}正在回复…"
             elif utype == "agent_thought_chunk":
-                if not self._status_detail or self._status_detail.endswith("正在思考…"):
-                    self._status_detail = "💭 正在思考…"
-            elif utype in ("tool_call", "tool_call_update"):
+                content = upd.get("content") or {}
+                txt = content.get("text") if isinstance(content, dict) else (str(content) if content else "")
+                now_iso = _utc_now_iso()
                 if self._streaming_message is None:
                     self._streaming_message = {
                         "id": f"asst-{uuid.uuid4().hex[:8]}",
                         "role": "assistant",
                         "content": "",
+                        "thinking": "",
                         "tools": [],
                         "streaming": True,
-                        "created_at": _utc_now_iso(),
+                        "created_at": now_iso,
+                        "updated_at": now_iso,
+                        "event_seq": 0,
+                    }
+                if txt:
+                    cur_th = str(self._streaming_message.get("thinking") or "") + txt
+                    if len(cur_th) > 6000:
+                        cur_th = cur_th[-6000:]
+                    self._streaming_message["thinking"] = cur_th
+                self._streaming_message["updated_at"] = now_iso
+                self._streaming_message["event_seq"] = int(self._streaming_message.get("event_seq") or 0) + 1
+                if not self._status_detail or self._status_detail.endswith("正在思考…"):
+                    self._status_detail = "💭 正在思考…"
+            elif utype in ("tool_call", "tool_call_update"):
+                now_iso = _utc_now_iso()
+                if self._streaming_message is None:
+                    self._streaming_message = {
+                        "id": f"asst-{uuid.uuid4().hex[:8]}",
+                        "role": "assistant",
+                        "content": "",
+                        "thinking": "",
+                        "tools": [],
+                        "streaming": True,
+                        "created_at": now_iso,
+                        "updated_at": now_iso,
+                        "event_seq": 0,
                     }
                 tc_id = str(upd.get("toolCallId") or upd.get("id") or uuid.uuid4().hex[:6])
                 title = str(upd.get("title") or upd.get("name") or "")
                 status = str(upd.get("status") or ("in_progress" if utype == "tool_call" else ""))
+                raw_in = upd.get("rawInput") or upd.get("args") or {}
+                ask_qs_in = (
+                    normalize_ask_questions(raw_in.get("questions"))
+                    if isinstance(raw_in, dict) and "ask_question" in title.lower()
+                    else []
+                )
                 tools = self._streaming_message.setdefault("tools", [])
                 existing = next((t for t in tools if t["id"] == tc_id), None)
                 if existing:
@@ -1100,8 +1300,15 @@ class AssistantSessionManager:
                         existing["title"] = title
                     if status:
                         existing["status"] = status
+                    if ask_qs_in:
+                        existing["ask_questions"] = ask_qs_in
                 else:
-                    tools.append({"id": tc_id, "title": title or "tool", "status": status or "in_progress"})
+                    entry: dict[str, Any] = {"id": tc_id, "title": title or "tool", "status": status or "in_progress"}
+                    if ask_qs_in:
+                        entry["ask_questions"] = ask_qs_in
+                    tools.append(entry)
+                self._streaming_message["updated_at"] = now_iso
+                self._streaming_message["event_seq"] = int(self._streaming_message.get("event_seq") or 0) + 1
                 self._status_detail = _friendly_tool_status(title)
 
     def _ensure_session_ready(self, force_reconnect: bool = False) -> str:
@@ -2339,14 +2546,61 @@ Default response language: natural, concise English (unless the user writes in a
             self._queue_context_event_locked(final_content)
             self._save_disk_locked()
 
+    def _resolve_pending_question_locked(self, effective_engine: str) -> dict[str, Any] | None:
+        """Detect an unanswered trailing `ask_question` on the assistant timeline and extract structured choices."""
+        if self._running or self._queued_messages or not self._messages:
+            return None
+        last = self._messages[-1]
+        if not isinstance(last, dict) or last.get("role") != "assistant":
+            return None
+        msg_id = str(last.get("id") or "")
+        if msg_id and msg_id == self._dismissed_ask_msg_id:
+            return None
+
+        tools = last.get("tools") or []
+        pending_ask_tools = [
+            t
+            for t in tools
+            if isinstance(t, dict)
+            and "ask_question" in str(t.get("title") or "").lower()
+            and str(t.get("status") or "").lower() != "completed"
+        ]
+        cached_qs = normalize_ask_questions(last.get("ask_questions"))
+        if not pending_ask_tools and not cached_qs:
+            return None
+
+        questions: list[dict[str, Any]] = cached_qs
+        if not questions:
+            for t in reversed(pending_ask_tools):
+                t_qs = normalize_ask_questions(t.get("ask_questions"))
+                if t_qs:
+                    questions = t_qs
+                    break
+        if not questions and effective_engine == "agy" and self._session_id:
+            questions = extract_pending_ask_questions_from_transcript(self._session_id)
+        if not questions:
+            questions = parse_ask_questions_from_markdown(str(last.get("content") or ""))
+        if not questions:
+            return None
+
+        last["ask_questions"] = questions
+        return {"message_id": msg_id or "ask", "questions": questions}
+
     def get_state(self, include_messages: bool = True) -> dict[str, Any]:
         eng_cfg = self.get_engine_config()
         eff = eng_cfg["effective_engine"]
         with self._lock:
+            pending_question = self._resolve_pending_question_locked(eff)
             msg_count = len(self._messages)
             last_msg_id = str(self._messages[-1].get("id") or "") if self._messages else ""
             msgs = [dict(m) for m in self._messages[-_UI_VISIBLE_MESSAGES:]] if include_messages else None
-            stream_msg = dict(self._streaming_message) if self._streaming_message is not None else None
+            if msgs is not None and pending_question and msgs and msgs[-1].get("id") == pending_question["message_id"]:
+                msgs[-1]["ask_questions"] = pending_question["questions"]
+            if self._streaming_message is not None:
+                stream_msg = dict(self._streaming_message)
+                stream_msg["tools"] = [dict(t) for t in (self._streaming_message.get("tools") or ())]
+            else:
+                stream_msg = None
             is_conn = (
                 bool(self._codex_client and self._codex_client.is_alive())
                 if eff == "codex"
@@ -2378,6 +2632,7 @@ Default response language: natural, concise English (unless the user writes in a
                 "status_detail": self._status_detail,
                 "last_error": self._last_error,
                 "streaming_message": stream_msg,
+                "pending_question": pending_question,
                 "queued_messages": queued_public,
                 "queue_count": len(queued_public),
                 "session_id": cur_sid,
@@ -2433,6 +2688,7 @@ Default response language: natural, concise English (unless the user writes in a
         self._messages.append(user_entry)
         self._running = True
         self._last_error = ""
+        self._dismissed_ask_msg_id = ""
         has_audio = any(a.get("kind") == "audio" for a in clean_atts)
         has_file = any(a.get("kind") in ("file", "document") for a in clean_atts)
         self._status_detail = (
@@ -2450,10 +2706,13 @@ Default response language: natural, concise English (unless the user writes in a
             "id": f"asst-{uuid.uuid4().hex[:8]}",
             "role": "assistant",
             "content": "",
+            "thinking": "",
             "tools": [],
             "streaming": True,
             "voice": bool(voice_mode),
             "created_at": now,
+            "updated_at": now,
+            "event_seq": 0,
         }
         self._save_disk_locked()
 
@@ -2790,6 +3049,8 @@ Default response language: natural, concise English (unless the user writes in a
             with self._lock:
                 if self._streaming_message is not None:
                     self._streaming_message["content"] += delta
+                    self._streaming_message["updated_at"] = _utc_now_iso()
+                    self._streaming_message["event_seq"] = int(self._streaming_message.get("event_seq") or 0) + 1
                     self._status_detail = f"💬 {self._get_brand_name()}正在回复…"
 
         def _on_tool(tc_id: str, title: str, st: str) -> None:
@@ -2802,6 +3063,8 @@ Default response language: natural, concise English (unless the user writes in a
                         ex["status"] = st
                     else:
                         tools.append({"id": tc_id, "title": title, "status": st})
+                    self._streaming_message["updated_at"] = _utc_now_iso()
+                    self._streaming_message["event_seq"] = int(self._streaming_message.get("event_seq") or 0) + 1
                     self._status_detail = _friendly_tool_status(title)
 
         full_text, stop_reason = cc.run_turn(
@@ -2974,10 +3237,15 @@ Default response language: natural, concise English (unless the user writes in a
             with self._lock:
                 if self._streaming_message is not None:
                     self._streaming_message["content"] += delta
+                    self._streaming_message["updated_at"] = _utc_now_iso()
+                    self._streaming_message["event_seq"] = int(self._streaming_message.get("event_seq") or 0) + 1
                     self._status_detail = f"💬 {self._get_brand_name()}正在回复…"
 
         def _on_thought() -> None:
             with self._lock:
+                if self._streaming_message is not None:
+                    self._streaming_message["updated_at"] = _utc_now_iso()
+                    self._streaming_message["event_seq"] = int(self._streaming_message.get("event_seq") or 0) + 1
                 if not self._status_detail or self._status_detail.endswith("正在思考…"):
                     self._status_detail = "💭 正在思考…"
 
@@ -2993,6 +3261,8 @@ Default response language: natural, concise English (unless the user writes in a
                             ex["status"] = st
                     else:
                         tools.append({"id": tc_id, "title": title or "tool", "status": st or "in_progress"})
+                    self._streaming_message["updated_at"] = _utc_now_iso()
+                    self._streaming_message["event_seq"] = int(self._streaming_message.get("event_seq") or 0) + 1
                     self._status_detail = _friendly_tool_status(title)
 
         def _on_usage(used: int | None, size: int | None) -> None:
@@ -3230,6 +3500,37 @@ Default response language: natural, concise English (unless the user writes in a
         finally:
             self._maybe_start_next_queued()
 
+    def answer_pending_question(
+        self,
+        *,
+        text: str = "",
+        answers: dict[str, Any] | None = None,
+        message_id: str = "",
+        model: str | None = None,
+        cancel: bool = False,
+    ) -> dict[str, Any]:
+        """Submit a user choice (or dismiss) for the assistant's pending `ask_question` card."""
+        eff = self.get_effective_engine()
+        with self._lock:
+            pending = self._resolve_pending_question_locked(eff)
+            last_id = str(self._messages[-1].get("id") or "") if self._messages else ""
+            if cancel:
+                target_id = str(message_id or (pending or {}).get("message_id") or last_id)
+                if target_id:
+                    self._dismissed_ask_msg_id = target_id
+                return self.get_state()
+            questions = (pending or {}).get("questions") or []
+
+        clean_text = str(text or "").strip()
+        if not clean_text and answers:
+            clean_text = _format_ask_answers_text(answers, questions)
+        if not clean_text:
+            raise ValueError("请先选择一个选项或输入回答")
+
+        with self._lock:
+            self._dismissed_ask_msg_id = ""
+        return self.send_message(clean_text, attachments=[], model=model, voice_mode=False, interrupt_if_running=False)
+
     def cancel(self) -> dict[str, Any]:
         with self._lock:
             eng = self._active_turn_engine or self.get_effective_engine()
@@ -3244,6 +3545,10 @@ Default response language: natural, concise English (unless the user writes in a
             running = self._running
             if running:
                 self._status_detail = "正在停止…"
+                if self._streaming_message and self._streaming_message.get("id"):
+                    self._dismissed_ask_msg_id = str(self._streaming_message["id"])
+            elif self._messages and self._messages[-1].get("role") == "assistant":
+                self._dismissed_ask_msg_id = str(self._messages[-1].get("id") or "")
         if running and sid:
             if eng == "codex":
                 if self._codex_client:
@@ -3340,6 +3645,7 @@ Default response language: natural, concise English (unless the user writes in a
             self._last_anchor_tokens = 0
             self._prev_turn_tokens = 0
             self._slim_replay_transcript = ""
+            self._dismissed_ask_msg_id = ""
             self._pending_context_events = []
             self._queued_messages = []
             self._messages = []

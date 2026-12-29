@@ -66,6 +66,8 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
   const [pendingImages, setPendingImages] = useState([]);
   const [pendingFiles, setPendingFiles] = useState([]);
   const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(null);
+  const uploadAbortRef = useRef(null);
   const [sending, setSending] = useState(false);
   const [showOptSheet, setShowOptSheet] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
@@ -116,13 +118,23 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
             toast("最多附带 6 个文件", "warn");
             break;
           }
-          const saved = await onUploadSessionFile(f);
+          const ctrl = new AbortController();
+          uploadAbortRef.current = ctrl;
+          const saved = await onUploadSessionFile(f, {
+            signal: ctrl.signal,
+            onProgress: (p) => setUploadProgress(p),
+          });
+          setUploadProgress(null);
+          uploadAbortRef.current = null;
+          if (ctrl.signal.aborted) break;
           if (saved) {
             fileCount += 1;
             setPendingFiles((prev) => (prev.length >= 6 ? prev : [...prev, saved]));
           }
         }
       } finally {
+        setUploadProgress(null);
+        uploadAbortRef.current = null;
         setUploadingFiles(false);
       }
     }
@@ -324,9 +336,32 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
               </button>
             </div>
           ))}
-          {uploadingFiles && (
+          {uploadingFiles && !uploadProgress && (
             <span className="file-chip is-uploading"><Icon name="hourglass" size={13} /> {tr("上传中…", "Uploading…")}</span>
           )}
+        </div>
+      )}
+
+      {uploadProgress && (
+        <div className="upload-progress-bar-wrap compact">
+          <div className="upload-progress-row">
+            <span className="upload-progress-name" title={uploadProgress.name}>
+              <Icon name="hourglass" size={12} /> {uploadProgress.name}
+            </span>
+            <span className="upload-progress-meta">
+              {formatFileSize(uploadProgress.loaded)} / {formatFileSize(uploadProgress.total)} ({uploadProgress.percent}%)
+            </span>
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              onClick={() => uploadAbortRef.current?.abort()}
+            >
+              {tr("取消", "Cancel")}
+            </button>
+          </div>
+          <div className="upload-progress-track">
+            <div className="upload-progress-fill" style={{ width: `${Math.max(0, Math.min(100, Number(uploadProgress.percent) || 0))}%` }} />
+          </div>
         </div>
       )}
 
@@ -656,9 +691,11 @@ export function MobileApp({
   chatUsage = { used: 0, size: 0, slimPending: false },
   chatStreaming,
   chatStatusDetail,
+  chatPendingQuestion,
   onOpenChatTab,
   onOpenVoiceCall,
   onSendChat,
+  onAnswerChatQuestion,
   onRemoveChatQueue,
   onCancelChat,
   onUploadChatFile,
@@ -762,6 +799,16 @@ export function MobileApp({
     [scrollChatToBottom, onSendChat]
   );
 
+  const pendingChatAsk = useMemo(() => {
+    if (chatBusy) return null;
+    if (chatPendingQuestion !== undefined) {
+      return chatPendingQuestion?.questions?.length > 0
+        ? { messageId: chatPendingQuestion.message_id || "ask", questions: chatPendingQuestion.questions }
+        : null;
+    }
+    return extractPendingAskQuestions(chatMessages, chatBusy);
+  }, [chatBusy, chatPendingQuestion, chatMessages]);
+
   useEffect(() => {
     const justEntered = navTab === "assistant" && prevNavTabRef.current !== "assistant";
     prevNavTabRef.current = navTab;
@@ -788,6 +835,7 @@ export function MobileApp({
     chatStreaming?.tools?.length,
     chatBusy,
     chatStatusDetail,
+    pendingChatAsk?.messageId,
     chatQueue.length,
     scrollChatToBottom,
   ]);
@@ -1448,8 +1496,21 @@ export function MobileApp({
             <div className="m-brand-text">
               <div className="m-brand-name">{brand.assistantName}</div>
               <div className="m-brand-sub">
-                {asstEngLabel}
-                {effAsstEng === "opencode" && activeOcModel ? ` · ${activeOcModel}` : ""}
+                {chatBusy ? (
+                  <span className="m-asst-live-sub">
+                    <span className="chat-live-dot" aria-hidden="true" />
+                    {chatStreaming?.content
+                      ? tr("实时输出中…", "Streaming…")
+                      : (chatStreaming?.tools || []).some((t) => t.status === "in_progress")
+                      ? tr("执行工具中…", "Running tool…")
+                      : tr("正在思考…", "Thinking…")}
+                  </span>
+                ) : (
+                  <>
+                    {asstEngLabel}
+                    {effAsstEng === "opencode" && activeOcModel ? ` · ${activeOcModel}` : ""}
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -1513,6 +1574,33 @@ export function MobileApp({
             undercover={undercover}
           />
         </div>
+
+        {pendingChatAsk && (
+          <div className="askq-wrap chat-askq-wrap is-mobile">
+            <AskQuestionCard
+              keyId={`assistant:${pendingChatAsk.messageId}`}
+              questions={pendingChatAsk.questions}
+              compact={true}
+              disabled={chatBusy}
+              onSubmit={({ text, answers }) => {
+                if (!text && (!answers || Object.keys(answers).length === 0)) return;
+                scrollChatToBottom(true);
+                return onAnswerChatQuestion?.({
+                  messageId: pendingChatAsk.messageId,
+                  text,
+                  answers,
+                  cancel: false,
+                });
+              }}
+              onDismiss={() =>
+                onAnswerChatQuestion?.({
+                  messageId: pendingChatAsk.messageId,
+                  cancel: true,
+                })
+              }
+            />
+          </div>
+        )}
 
         <AssistantChatComposer
           mobile={true}

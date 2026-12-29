@@ -86,7 +86,7 @@ export function extractPendingAskQuestions(messages, isRunning) {
   );
   if (!hasPendingAskTool) return null;
 
-  const parsed = parseAskQuestionsText(last.text || "");
+  const parsed = parseAskQuestionsText(last.text || last.content || "");
   if (parsed.length === 0) return null;
   return { messageId: last.id || "ask", questions: parsed };
 }
@@ -130,6 +130,7 @@ export function AskQuestionCard({
   compact = false,
   disabled = false,
   onSubmit,
+  onDismiss,
 }) {
   const { tr } = useI18n();
   const safeQuestions = useMemo(() => (Array.isArray(questions) ? questions : []), [questions]);
@@ -314,9 +315,21 @@ export function AskQuestionCard({
             ? tr("请先点选至少一个选项或填写回答", "Select an option or type a reply")
             : tr("Ctrl+Enter 可快捷提交", "Press Ctrl+Enter to submit")}
         </span>
-        <button type="submit" className="btn btn-sm btn-primary" disabled={!canSubmit}>
-          {submitting ? tr("发送中…", "Sending…") : <><Icon name="sparkle" size={14} /> {tr("提交选择", "Submit Choice")}</>}
-        </button>
+        <div className="askq-foot-actions">
+          {onDismiss && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              disabled={disabled || submitting}
+              onClick={() => onDismiss()}
+            >
+              {tr("暂不选", "Dismiss")}
+            </button>
+          )}
+          <button type="submit" className="btn btn-sm btn-primary" disabled={!canSubmit}>
+            {submitting ? tr("发送中…", "Sending…") : <><Icon name="sparkle" size={14} /> {tr("提交选择", "Submit Choice")}</>}
+          </button>
+        </div>
       </div>
     </form>
   );

@@ -251,6 +251,8 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
   const [pendingImages, setPendingImages] = useState(() => initDraft?.images || []);
   const [pendingFiles, setPendingFiles] = useState(() => initDraft?.files || []);
   const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(null);
+  const uploadAbortRef = useRef(null);
   const [sending, setSending] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const pickedPredRef = useRef(initDraft?.pickedPred || "");
@@ -329,13 +331,23 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
             toast("单条消息最多附带 6 个文件", "warn");
             break;
           }
-          const saved = await onUploadSessionFile(f);
+          const ctrl = new AbortController();
+          uploadAbortRef.current = ctrl;
+          const saved = await onUploadSessionFile(f, {
+            signal: ctrl.signal,
+            onProgress: (p) => setUploadProgress(p),
+          });
+          setUploadProgress(null);
+          uploadAbortRef.current = null;
+          if (ctrl.signal.aborted) break;
           if (saved) {
             fileCount += 1;
             updatePendingFiles((prev) => (prev.length >= 6 ? prev : [...prev, saved]));
           }
         }
       } finally {
+        setUploadProgress(null);
+        uploadAbortRef.current = null;
         setUploadingFiles(false);
       }
     }
@@ -732,9 +744,32 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
               </button>
             </div>
           ))}
-          {uploadingFiles && (
+          {uploadingFiles && !uploadProgress && (
             <span className="file-chip is-uploading"><Icon name="hourglass" size={13} /> {tr("正在上传文件…", "Uploading…")}</span>
           )}
+        </div>
+      )}
+
+      {uploadProgress && (
+        <div className="upload-progress-bar-wrap">
+          <div className="upload-progress-row">
+            <span className="upload-progress-name" title={uploadProgress.name}>
+              <Icon name="hourglass" size={12} /> {uploadProgress.name}
+            </span>
+            <span className="upload-progress-meta">
+              {formatFileSize(uploadProgress.loaded)} / {formatFileSize(uploadProgress.total)} ({uploadProgress.percent}%)
+            </span>
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              onClick={() => uploadAbortRef.current?.abort()}
+            >
+              {tr("取消", "Cancel")}
+            </button>
+          </div>
+          <div className="upload-progress-track">
+            <div className="upload-progress-fill" style={{ width: `${Math.max(0, Math.min(100, Number(uploadProgress.percent) || 0))}%` }} />
+          </div>
         </div>
       )}
 
@@ -957,10 +992,12 @@ export function DesktopApp({
   chatUsage = { used: 0, size: 0, slimPending: false },
   chatStreaming,
   chatStatusDetail,
+  chatPendingQuestion,
   onOpenChat,
   onCloseChat,
   onOpenVoiceCall,
   onSendChat,
+  onAnswerChatQuestion,
   onRemoveChatQueue,
   onCancelChat,
   onUploadChatFile,
@@ -1110,6 +1147,16 @@ export function DesktopApp({
     }
   }, [chatOpen]);
 
+  const pendingChatAsk = useMemo(() => {
+    if (chatBusy) return null;
+    if (chatPendingQuestion !== undefined) {
+      return chatPendingQuestion?.questions?.length > 0
+        ? { messageId: chatPendingQuestion.message_id || "ask", questions: chatPendingQuestion.questions }
+        : null;
+    }
+    return extractPendingAskQuestions(chatMessages, chatBusy);
+  }, [chatBusy, chatPendingQuestion, chatMessages]);
+
   useEffect(() => {
     const list = Array.isArray(chatMessages) ? chatMessages : [];
     const last = list[list.length - 1];
@@ -1131,6 +1178,7 @@ export function DesktopApp({
     chatStreaming?.tools?.length,
     chatBusy,
     chatStatusDetail,
+    pendingChatAsk?.messageId,
     chatQueue.length,
     chatOpen,
     scrollChatToBottom,
@@ -2267,7 +2315,19 @@ export function DesktopApp({
             <div className="chat-title-row">
               <img src={brand.avatar} alt={brand.name} className="brand-avatar sm" />
               <div>
-                <h3>{brand.assistantName}</h3>
+                <div className="chat-title-head-line">
+                  <h3>{brand.assistantName}</h3>
+                  {chatBusy && (
+                    <span className="chat-live-pill" title={chatStatusDetail || tr("正在处理中", "Processing")}>
+                      <span className="chat-live-dot" aria-hidden="true" />
+                      {chatStreaming?.content
+                        ? tr("实时输出中", "Streaming")
+                        : (chatStreaming?.tools || []).some((t) => t.status === "in_progress")
+                        ? tr("执行工具中", "Running tool")
+                        : tr("思考中", "Thinking")}
+                    </span>
+                  )}
+                </div>
                 <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                   <select
                     className="mini-model-select"
@@ -2452,6 +2512,32 @@ export function DesktopApp({
               undercover={undercover}
             />
           </div>
+
+          {pendingChatAsk && (
+            <div className="askq-wrap chat-askq-wrap">
+              <AskQuestionCard
+                keyId={`assistant:${pendingChatAsk.messageId}`}
+                questions={pendingChatAsk.questions}
+                disabled={chatBusy}
+                onSubmit={({ text, answers }) => {
+                  if (!text && (!answers || Object.keys(answers).length === 0)) return;
+                  scrollChatToBottom(true);
+                  return onAnswerChatQuestion?.({
+                    messageId: pendingChatAsk.messageId,
+                    text,
+                    answers,
+                    cancel: false,
+                  });
+                }}
+                onDismiss={() =>
+                  onAnswerChatQuestion?.({
+                    messageId: pendingChatAsk.messageId,
+                    cancel: true,
+                  })
+                }
+              />
+            </div>
+          )}
 
           <AssistantChatComposer
             chatBusy={chatBusy}

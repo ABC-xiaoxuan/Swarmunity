@@ -245,8 +245,14 @@ def _range(f, size, kind, ext, header, head):
 
 
 def _prepare_general_file(uploads: Path, att: dict, filename: str, url: str) -> dict:
-    """Validate and preserve upstream general `file-` attachments (code, zip, logs, legacy resends)."""
-    from .uploads import InvalidUploadError, normalize_file_mime, resolve_upload_filename, sanitize_display_filename
+    """Validate and preserve upstream general `file-` attachments (code, zip, logs, large archives)."""
+    from .uploads import (
+        InvalidUploadError,
+        get_max_large_upload_bytes,
+        normalize_file_mime,
+        resolve_upload_filename,
+        sanitize_display_filename,
+    )
 
     if att.get('kind', 'file') != 'file':
         raise ValueError('附件标识或类型不符')
@@ -257,7 +263,8 @@ def _prepare_general_file(uploads: Path, att: dict, filename: str, url: str) -> 
     if target.is_symlink() or not target.is_file():
         raise ValueError('附件不存在或路径不安全')
     info = target.stat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= MAX_UPLOAD_BYTES:
+    max_general_bytes = max(MAX_UPLOAD_BYTES, get_max_large_upload_bytes())
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= max_general_bytes:
         raise ValueError('附件不是有效的普通文件')
     display_name = sanitize_display_filename(str(att.get('name') or filename))
     mime_type = normalize_file_mime(display_name, str(att.get('mime_type') or ''))
