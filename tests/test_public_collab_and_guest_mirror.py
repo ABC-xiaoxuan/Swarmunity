@@ -143,7 +143,7 @@ def test_relay_public_room_allows_anonymous_and_logged_in_while_isolating_privat
             "token": priv_tok,
             "work_id": "work-priv-1",
             "title": "私密协作",
-            "allowed_nodes": ["friend-only"],
+            "allowed_nodes": ["friend-only@testserver"],
             "is_public": False,
         },
     )
@@ -213,7 +213,7 @@ def test_relay_public_room_allows_anonymous_and_logged_in_while_isolating_privat
     r_revoke = client.post(
         "/api/relay-collab/rooms",
         headers={"X-Zhongling-Node-Id": "host-pc", "X-Zhongling-Tunnel-Secret": "host-sec"},
-        json={"token": pub_tok, "work_id": "work-pub-1", "title": "钟灵的会客厅", "allowed_nodes": ["host-pc"], "is_public": False},
+        json={"token": pub_tok, "work_id": "work-pub-1", "title": "钟灵的会客厅", "allowed_nodes": ["host-pc@testserver"], "is_public": False},
     )
     assert r_revoke.status_code == 200
     assert client.get(f"/room/{pub_tok}", follow_redirects=False).status_code == 302

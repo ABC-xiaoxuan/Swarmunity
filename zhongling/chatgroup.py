@@ -15,6 +15,7 @@ from pathlib import Path
 from fastapi import HTTPException
 
 from . import chatgroup_media as media
+from .a2a_proto import normalize_node_address, normalize_node_address_list
 from .chatgroup_common import TERMINAL, field, require, uid
 from .chatgroup_patrol import Patrol
 from .chatgroup_policy import Discussion, normalize_policy
@@ -34,9 +35,23 @@ ROUND_END = {"done", "stopped", "expired"}
 
 def identifiers(values, limit=16):
     require(isinstance(values, list) and len(values) <= limit and all(
-        isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", v) for v in values
+        isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_.@-]{1,160}", v) for v in values
     ), "成员或节点列表无效")
     return list(dict.fromkeys(values))
+
+
+def node_address(value):
+    try:
+        return normalize_node_address(value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+def node_addresses(values, limit=64):
+    try:
+        return normalize_node_address_list(values, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
 
 
 def skills(values):
@@ -170,7 +185,7 @@ class Room:
         if approvals and not inbox:
             states += ("approval",)
         jobs = [d for d in self.room["deliveries"] if self.owns(d) and d["state"] in states]
-        view = dict(title=self.room["title"], autonomy_version=1,
+        view = dict(title=self.room["title"], node_id=self.node, autonomy_version=1,
                     members=[self.member_view(m) for m in self.members.values()], deliveries=jobs)
         if approvals:
             view.update(approval_version=1, frozen=self.frozen, freeze_revision=self.freeze_revision)
@@ -594,7 +609,7 @@ class Room:
             self.patrol.run(body.get("member"), body.get("revision"), manual=True)
         elif op == "access":
             require(self.host, "只有房主可以修改授权", 403)
-            allowed = identifiers(body.get("allowed_nodes"), 64)
+            allowed = node_addresses(body.get("allowed_nodes"), 64)
             self.room["allowed_nodes"] = allowed
             for m in self.members.values():
                 if m["active"] and m["node_id"] != self.node and m["node_id"] not in allowed:
@@ -677,6 +692,7 @@ class ChatgroupStore:
         self.path = path
 
     def execute(self, node: str, body: dict) -> dict:
+        node = node_address(node)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS rooms(token TEXT PRIMARY KEY, host TEXT, title TEXT, acl TEXT, data TEXT)")
@@ -723,7 +739,7 @@ class ChatgroupStore:
                         db.execute("INSERT INTO creations VALUES(?,?,?)", (node, key, token))
             if op == "create":
                 data = dict(token=token, title=field(body.get("title"), 80, "群名称"),
-                            host_node_id=node, allowed_nodes=identifiers(body.get("allowed_nodes", []), 64),
+                            host_node_id=node, allowed_nodes=node_addresses(body.get("allowed_nodes", []), 64),
                             members={}, messages=[], deliveries=[], space=[])
             else:
                 require(isinstance(token, str) and TOKEN.fullmatch(token), "群 ID 无效")

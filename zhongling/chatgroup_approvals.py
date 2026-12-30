@@ -103,7 +103,7 @@ class Approvals:
             if rules is not None:
                 state = await node._v2_state(b["room"])
                 member = next((m for m in state["members"] if m["id"] == mid and m["active"]
-                               and m["node_id"] == node.node), None)
+                               and m["node_id"] == state.get("node_id", node.node)), None)
                 require(state.get("approval_version") == 1 and not state["frozen"], "请更新中继或解除暂停", 409)
                 require(member and b["engine"] != "inbox" and not b.get("pending_policy")
                         and node._matches(b, member, b), "请先核对本机成员和房间授权", 409)

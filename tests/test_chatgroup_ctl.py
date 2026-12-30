@@ -53,7 +53,9 @@ def test_directory_and_agent_permissions(room):
     assert room("create", "交流", "--client-id", "create-1")[0] == {
         "op": "create", "title": "交流", "allowed_nodes": [], "client_id": "create-1",
     }
-    assert room("access", "cg_x", "--allow", "a", "--allow", "b")[0]["allowed_nodes"] == ["a", "b"]
+    assert room("access", "cg_x", "--allow", "a@example.com", "--allow", "b@r1.example.com")[0]["allowed_nodes"] == [
+        "a@example.com", "b@example.com",
+    ]
     assert room("access", "cg_x", "--host-only")[0]["allowed_nodes"] == []
     link = "https://example.invalid/zl/room/cg_x"
     assert room("attach", link, "work-123", "--name", "研究员")[0] == {

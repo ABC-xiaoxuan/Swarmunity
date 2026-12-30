@@ -11,7 +11,7 @@ from zhongling import chatgroup
 from zhongling.chatgroup import ChatgroupStore
 
 
-HOST, GUEST, OTHER = "room-owner", "member", "observer"
+HOST, GUEST, OTHER = "room-owner@example.com", "member@example.com", "observer@example.com"
 A, B, C = ("a_" + c * 24 for c in "123")
 
 

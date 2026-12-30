@@ -121,6 +121,49 @@ def format_address(node_id: str, relay_host: str = "") -> str:
     return f"{nid}@{host}" if host else nid
 
 
+_NODE_PART_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_DOMAIN_PART_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,126}[a-z0-9])?$|^[a-z0-9]$")
+
+
+def normalize_node_address(raw: Any) -> str:
+    """Validate and normalize a strict canonical 'node@domain' address.
+
+    Collapses shard subdomains (e.g. alice@r1.example.com -> alice@example.com)
+    while preserving LAN relay IDs (e.g. bob@relay-b), IPs, and localhost.
+    Rejects bare node IDs without '@domain'.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("节点地址必须使用 节点@域名 格式，例如 alice@example.com")
+    s = raw.strip()
+    if not s or "@" not in s:
+        raise ValueError(f"节点地址「{s}」缺少域名，必须使用 节点@域名 格式（例如 alice@example.com）")
+    node, raw_host = s.split("@", 1)
+    node = node.strip()
+    host = raw_host.strip().lower()
+    if not _NODE_PART_RE.fullmatch(node):
+        raise ValueError(f"无效的节点名「{node}」")
+    if not host or "@" in host or ".." in host or not _DOMAIN_PART_RE.fullmatch(host):
+        raise ValueError(f"无效的节点域名「{raw_host}」")
+    apex = to_apex_domain(host)
+    if not apex or not _DOMAIN_PART_RE.fullmatch(apex):
+        raise ValueError(f"无效的节点域名「{raw_host}」")
+    return f"{node}@{apex}"
+
+
+def normalize_node_address_list(values: Any, *, limit: int = 64) -> list[str]:
+    """Validate, normalize, and deduplicate a list of strict 'node@domain' addresses."""
+    if not isinstance(values, list) or len(values) > limit:
+        raise ValueError(f"白名单节点列表无效（最多 {limit} 项）")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in values:
+        addr = normalize_node_address(item)
+        if addr not in seen:
+            seen.add(addr)
+            out.append(addr)
+    return out
+
+
 def _auto_summary(text: str, limit: int = 160) -> str:
     flat = " ".join(str(text or "").replace("\r", " ").replace("\n", " ").split()).strip()
     if len(flat) <= limit:

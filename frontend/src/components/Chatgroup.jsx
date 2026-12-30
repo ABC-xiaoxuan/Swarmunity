@@ -19,9 +19,9 @@ async function request(op, payload, signal) {
 
 function InputNodes({ value, setValue }) {
   return (
-    <label>获准节点
-      <input type="text" placeholder="节点 ID，多个用逗号分隔" value={value} onChange={e => setValue(e.target.value)} />
-      <small>留空时只有房主节点能进入。分享链接不会授予额外权限。</small>
+    <label>获准节点（节点@域名）
+      <input type="text" placeholder="如 alice@example.com，多个用逗号分隔" value={value} onChange={e => setValue(e.target.value)} />
+      <small>必须填完整 节点@域名；留空时只有房主节点能进入。分享链接不会授予额外权限。</small>
     </label>
   );
 }

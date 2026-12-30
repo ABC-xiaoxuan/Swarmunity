@@ -75,6 +75,7 @@ from .media_viewer import (
     resolve_site_asset,
 )
 from .models import ChatMessage, DashboardSnapshot, ManagedRecord, ManagedWorkSnapshot
+from .a2a_proto import normalize_node_address, normalize_node_address_list
 from .collab import CollabManager
 from .chatgroup_node import ChatgroupNode
 from .group_assistant import GroupAssistant
@@ -1700,8 +1701,14 @@ async def ui_set_session_collab_mode(work_id: str, body: CollabModeReq):
 
 async def _set_session_collab_mode(work_id: str, body: CollabModeReq):
     assert http_client is not None and collab_mgr is not None
-    if body.mode == "collab" and not body.is_public and not any(n.strip() for n in body.allowed_nodes or []):
-        raise HTTPException(400, "请勾选「公开房间」或明确填写允许加入的节点名")
+    clean_allowed: list[str] | None = None
+    if body.allowed_nodes is not None:
+        try:
+            clean_allowed = normalize_node_address_list(body.allowed_nodes, limit=64)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    if body.mode == "collab" and not body.is_public and not clean_allowed:
+        raise HTTPException(400, "请勾选「公开房间」或明确填写允许加入的节点地址（节点@域名）")
     found = False
     title = ""
     after_msg_id = ""
@@ -1746,7 +1753,7 @@ async def _set_session_collab_mode(work_id: str, body: CollabModeReq):
             mode=body.mode,
             title=title,
             host_name=body.host_name,
-            allowed_nodes=body.allowed_nodes,
+            allowed_nodes=clean_allowed,
             is_public=body.is_public,
             after_msg_id=after_msg_id,
             after_msg_count=after_msg_count,
@@ -1807,9 +1814,12 @@ async def _enforce_guest_mirror_permission(work_id: str, pending: dict[str, Any]
 async def ui_create_assistant_guest_room(body: AssistantGuestRoomReq):
     """Fork the active assistant session into a strictly read-only memory-only collab guest room."""
     assert http_client is not None and collab_mgr is not None and assistant_mgr is not None
-    clean_allowed = [str(n).strip() for n in (body.allowed_nodes or []) if str(n).strip()]
+    try:
+        clean_allowed = normalize_node_address_list(body.allowed_nodes or [], limit=64)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not body.is_public and not clean_allowed:
-        raise HTTPException(status_code=400, detail="请勾选「公开房间」或填写允许加入的节点名")
+        raise HTTPException(status_code=400, detail="请勾选「公开房间」或填写允许加入的节点地址（节点@域名）")
 
     st = await asyncio.to_thread(assistant_mgr.get_state, False)
     engine = str(st.get("effective_engine") or "agy").strip().lower()
@@ -2006,8 +2016,13 @@ async def ui_collab_room_send(work_id: str, body: CollabRoomSendReq):
     room = collab_mgr.get_session(work_id)
     if not room["relay_synced"]:
         raise HTTPException(403, "房间未同步到中继")
-    if not room.get("is_public") and body.sender_node.strip() not in room["allowed_nodes"]:
-        raise HTTPException(403, "节点未获授权")
+    if not room.get("is_public"):
+        try:
+            sender_addr = normalize_node_address(body.sender_node)
+        except ValueError:
+            raise HTTPException(403, "节点未获授权") from None
+        if sender_addr not in room["allowed_nodes"]:
+            raise HTTPException(403, "节点未获授权")
     speaker = body.sender.strip() or body.sender_node.strip() or "访客"
     formatted, pending_ids = collab_mgr.prepare_outbound_prompt(
         work_id,

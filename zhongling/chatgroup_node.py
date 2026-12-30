@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import HTTPException
 
+from .a2a_proto import format_address, normalize_node_address_list, to_apex_domain
 from .bridge import normalize_relay_ws_url
 from .chatgroup import ChatgroupStore, ENGINES, LIVE, TOKEN, field, require, skills, uid
 from .chatgroup_approvals import Approvals
@@ -242,7 +243,8 @@ class ChatgroupNode:
         self.assistant = assistant
         self._available_until = 0
         self._available = False
-        self.node = config.get("node_id") or "local"
+        self.raw_node = config.get("node_id") or "local"
+        self.node = format_address(self.raw_node, "local")
         self.base = ""
         self.headers = {}
         if config.get("enabled"):
@@ -251,9 +253,11 @@ class ChatgroupNode:
             if not (parsed.netloc and config.get("node_id") and config.get("secret")):
                 raise ValueError("不完整的中继配置")
             self.base = ws.removesuffix("/tunnel/ws").replace("wss://", "https://", 1).replace("ws://", "http://", 1)
-            self.headers = {"X-Zhongling-Node-Id": self.node, "X-Zhongling-Tunnel-Secret": config["secret"]}
+            domain = to_apex_domain(parsed.hostname or "") or "local"
+            self.node = format_address(self.raw_node, domain)
+            self.headers = {"X-Zhongling-Node-Id": self.raw_node, "X-Zhongling-Tunnel-Secret": config["secret"]}
         self.local = ChatgroupStore(data_dir / "chatgroups.sqlite3")
-        scope = hashlib.sha256(f"{self.base}\n{self.node}".encode()).hexdigest()[:24]
+        scope = hashlib.sha256(f"{self.base}\n{self.raw_node}".encode()).hexdigest()[:24]
         self.path = data_dir / "chatgroup_nodes" / (scope + ".json")
         self.bindings = json.loads(self.path.read_text("utf8")) if self.path.exists() else {}
         self.membership_lock = asyncio.Lock()
@@ -435,7 +439,7 @@ class ChatgroupNode:
             if policy.get("patrol_minutes") or policy.get("accept_dispatch"):
                 require(current.get("patrol_version") == 1, "中继尚未支持周期巡检，请先升级中继", 409)
             member = next((m for m in current["members"] if m["id"] == mid and m["active"]
-                           and m["node_id"] == self.node), None)
+                           and m["node_id"] == current.get("node_id", self.node)), None)
             require(member, "该授权已失效", 409)
             # Persist the exact decision before I/O. A lost ACK must not cause
             # an implicit rollback to auto-publish, or removal of an upgraded seat.
@@ -581,6 +585,11 @@ class ChatgroupNode:
         require("attachments" not in body or op in MEDIA_OPS, "请使用附件发送入口")
         if op not in ("list", "create"):
             cmd["room"] = parse_room(body.get("room"), self.base)
+        if op in ("create", "access") and "allowed_nodes" in cmd and self.base:
+            try:
+                cmd["allowed_nodes"] = normalize_node_address_list(cmd["allowed_nodes"], limit=64)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
         if op == "media_get":
             return await self._relay(cmd)
         if op in MEDIA_OPS:
@@ -647,7 +656,7 @@ class ChatgroupNode:
                 m.pop("approvals", None)
                 m.pop("local_cwd", None)
                 b = self.bindings.get(m["id"])
-                if not b or b["room"] != state["token"] or m["node_id"] != self.node:
+                if not b or b["room"] != state["token"] or m["node_id"] != state.get("node_id", self.node):
                     continue
                 if not b.get("assistant"):
                     m["work_id"] = b["work_id"]
@@ -904,7 +913,7 @@ class ChatgroupNode:
 
     async def _sync(self, mid, b, state, known_runs):
         member = next((m for m in state.get("members", []) if m["id"] == mid and m["active"]
-                       and m["node_id"] == self.node
+                       and m["node_id"] == state.get("node_id", self.node)
                        and (m.get("role") == "assistant") == b.get("assistant", False)), None)
         legacy = not b.get("assistant") and self.collab.is_collab(b["work_id"])
         queued = next(((d["id"], d["revision"]) for d in state.get("deliveries", [])

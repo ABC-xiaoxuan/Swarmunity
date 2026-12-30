@@ -28,14 +28,14 @@ def test_collab_mode_transitions_prefix_and_timeline(tmp_path: Path):
         mode="collab",
         title="联调项目",
         host_name="swfly",
-        allowed_nodes=["daiweixuan"],
+        allowed_nodes=["daiweixuan@r1.example.com"],
         after_msg_id="m2",
         after_msg_count=2,
         sync_relay=False,
     )
     assert rec["mode"] == "collab"
     assert rec["room_token"].startswith("rm_")
-    assert rec["allowed_nodes"] == ["daiweixuan"]
+    assert rec["allowed_nodes"] == ["daiweixuan@example.com"]
 
     # First outbound prompt in collab mode includes one-time transition preamble + speaker prefix
     with patch("zhongling.collab.is_english", return_value=False):
@@ -154,7 +154,7 @@ def test_relay_collab_room_lifecycle_and_access_control(tmp_path: Path, monkeypa
     r_up = client.post(
         "/api/relay-collab/rooms",
         headers={"X-Zhongling-Node-Id": "host-pc", "X-Zhongling-Tunnel-Secret": "host-sec"},
-        json={"token": tok, "work_id": "work-99", "title": "协作测试", "allowed_nodes": ["friend-a"]},
+        json={"token": tok, "work_id": "work-99", "title": "协作测试", "allowed_nodes": ["friend-a@testserver"]},
     )
     assert r_up.status_code == 200
 
@@ -180,7 +180,7 @@ def test_relay_collab_room_lifecycle_and_access_control(tmp_path: Path, monkeypa
     # select their own view, including behind a relay path prefix.
     monkeypatch.setitem(relay_mod.relay_state.tunnels, "friend-a", object())
     group = relay_mod.relay_state.chatgroups.execute(
-        "host-pc", dict(op="create", title="Group", allowed_nodes=["friend-a"]))
+        "host-pc@testserver", dict(op="create", title="Group", allowed_nodes=["friend-a@testserver"]))
     for token, view in ((tok, "collab_room"), (group["token"], "chatgroup")):
         path = f"/room/{token}"
         redirect = friend.get(path, headers={"X-Forwarded-Prefix": "/zl"}, follow_redirects=False)

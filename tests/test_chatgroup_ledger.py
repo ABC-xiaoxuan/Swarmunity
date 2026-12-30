@@ -10,7 +10,7 @@ from zhongling import chatgroup
 from zhongling.chatgroup import ChatgroupStore
 
 
-HOST, GUEST, OBSERVER = "alpha", "beta", "observer"
+HOST, GUEST, OBSERVER = "alpha@example.com", "beta@example.com", "observer@example.com"
 A, B = "a_" + "1" * 24, "a_" + "2" * 24
 
 
@@ -50,14 +50,14 @@ def denied(status, fn, *args, **kwargs):
 
 
 def test_identity_access_and_revocation(group):
-    assert group.store.execute("unknown", {"op": "list"})["rooms"] == []
-    denied(403, group.call, "unknown")
-    denied(403, group.call, GUEST, "access", allowed_nodes=["unknown"])
+    assert group.store.execute("unknown@example.com", {"op": "list"})["rooms"] == []
+    denied(403, group.call, "unknown@example.com")
+    denied(403, group.call, GUEST, "access", allowed_nodes=["unknown@example.com"])
     denied(403, group.call, HOST, "detach", member=B)
     denied(409, group.call, HOST, "attach", member=B, name="Reviewer", engine="codex")
     state = group.call(GUEST, "send", author=A, text="hello", work_id="secret", history=["private"])
     assert not state["allowed_nodes"]
-    assert state["messages"][0]["author"] == state["me"] == "h_beta"
+    assert state["messages"][0]["author"] == state["me"] == "h_" + GUEST
     assert "private" not in str(state) and "secret" not in str(state)
     agents = [m for m in state["members"] if m["kind"] == "agent"]
     assert {(m["id"], m["node_id"], m["name"]) for m in agents} == {
@@ -107,7 +107,7 @@ def test_reject_untyped_requests_without_mutating_state(group):
 
 def test_concurrent_retries_and_restart_share_receipts(group):
     def send(_):
-        state = group.call(HOST, "send", text="one", client_id="cli:sample.1", targets=[A, A, B, "h_beta"])
+        state = group.call(HOST, "send", text="one", client_id="cli:sample.1", targets=[A, A, B, "h_" + GUEST])
         return state["messages"][-1]["id"]
 
     with ThreadPoolExecutor(max_workers=4) as threads:
@@ -135,7 +135,7 @@ def test_active_assignment_keeps_its_quote_when_timeline_rotates(group):
 
 
 def test_worker_poll_only_includes_context_for_local_pending_prompts(group):
-    denied(403, group.call, "outside", "poll")
+    denied(403, group.call, "outside@example.com", "poll")
     quote = group.call(HOST, "send", text="constraints")["messages"][0]
     group.call(HOST, "space", kind="decision", text="public goal")
     group.call(HOST, "space", kind="task", text="check", target=B)
@@ -161,7 +161,7 @@ def test_directed_reply_and_single_hop_handoff(group):
     d = group.assign(target=A)
     group.act(HOST, "ack", d, event="claim")
     group.act(HOST, "ack", d, event="review")
-    for targets in ([A], ["h_beta"], [A, B]):
+    for targets in ([A], ["h_" + GUEST], [A, B]):
         denied(400, group.act, HOST, "publish", d, targets=targets, text=text)
     assert len(group.call(HOST)["messages"]) == 2
     handoff = dict(text="please verify", targets=[B], client_id="pub-1")
@@ -283,11 +283,11 @@ def test_space_is_public_to_members_and_does_not_dispatch(group):
     state = group.call(OBSERVER)
     assert not state["deliveries"] and len(state["space"]) == 5
     first = state["space"][0]
-    assert first["target"] == A and first["author"] == "h_beta" and not first["done"]
+    assert first["target"] == A and first["author"] == "h_" + GUEST and not first["done"]
     for _ in range(2):
         assert group.call(HOST, "toggle", item=first["id"], client_id="toggle-1")["space"][0]["done"]
     denied(404, group.call, GUEST, "toggle", item=state["space"][1]["id"])
-    denied(403, group.call, "unknown", "toggle", item=first["id"])
+    denied(403, group.call, "unknown@example.com", "toggle", item=first["id"])
 
 
 def test_presence_is_scoped_and_expires_without_detach(group, monkeypatch):
@@ -325,7 +325,7 @@ def test_freeze_fences_every_attempt_but_keeps_human_discussion(group):
     denied(409, group.assign)
     denied(409, start_review, group)
     group.act(HOST, "control", queued, action="stop")
-    group.call(GUEST, "send", text="@A discuss", targets=["h_alpha"])
+    group.call(GUEST, "send", text="@A discuss", targets=["h_" + HOST])
     group.call(HOST, "space", text="pending decision", kind="note")
     denied(409, group.call, HOST, "freeze", revision=0, frozen=False)
     state = group.call(HOST, "freeze", revision=1, frozen=False)
@@ -428,7 +428,7 @@ def test_round_deadline_cannot_be_extended_or_skip_failed_members(group, monkeyp
 
 
 def test_round_revoke_synthesizer_stops_all_and_invalid_rosters_are_atomic(group):
-    for params in (dict(ttl=1), dict(targets=[]), dict(targets=["h_alpha"]), dict(synthesizer="h_beta")):
+    for params in (dict(ttl=1), dict(targets=[]), dict(targets=["h_" + HOST]), dict(synthesizer="h_" + GUEST)):
         denied(400, group.call, HOST, "round", **dict(dict(text="t", targets=[A], synthesizer=B), **params))
     assert not group.call(HOST)["messages"]
     group.call(HOST, "round", text="gather", targets=[A], synthesizer=B)

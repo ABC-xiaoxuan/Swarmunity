@@ -12,7 +12,7 @@ class GuestReplayTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         path = Path(temp.name)
         self.mgr = CollabManager(state_file=path / 'rooms.json', relay_cfg_path=path / 'relay.json')
-        self.mgr.set_mode('room', mode='collab', host_name='Host', allowed_nodes=['guest'],
+        self.mgr.set_mode('room', mode='collab', host_name='Host', allowed_nodes=['guest@example.com'],
                           after_msg_id='old', after_msg_count=1, sync_relay=False)
         self.room = self.mgr._sessions['room']
         self.room['relay_synced'] = True
@@ -70,7 +70,7 @@ class GuestReplayTests(unittest.TestCase):
         with TemporaryDirectory() as td:
             path = Path(td)
             mgr = CollabManager(state_file=path / 'rooms_en.json', relay_cfg_path=path / 'relay.json')
-            mgr.set_mode('room', mode='collab', host_name='Host', allowed_nodes=['guest'],
+            mgr.set_mode('room', mode='collab', host_name='Host', allowed_nodes=['guest@example.com'],
                          after_msg_id='old', after_msg_count=1, sync_relay=False)
             room = mgr._sessions['room']
             room['relay_synced'] = True
@@ -96,7 +96,7 @@ class GuestReplayTests(unittest.TestCase):
         with TemporaryDirectory() as td:
             path = Path(td)
             mgr = CollabManager(state_file=path / 'rooms_mix.json', relay_cfg_path=path / 'relay.json')
-            mgr.set_mode('room', mode='collab', host_name='Host', allowed_nodes=['guest'],
+            mgr.set_mode('room', mode='collab', host_name='Host', allowed_nodes=['guest@example.com'],
                          after_msg_id='pre', after_msg_count=1, sync_relay=False)
             room = mgr._sessions['room']
             room['relay_synced'] = True

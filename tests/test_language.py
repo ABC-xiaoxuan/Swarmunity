@@ -76,7 +76,7 @@ def test_bilingual_prompts_switch_with_effective_lang(tmp_path: Path, monkeypatc
     assert "fresh successor session" in h_succ_en
 
     cm = CollabManager(state_file=tmp_path / "collab.json")
-    cm.set_mode("w1", mode="collab", host_name="Alice", allowed_nodes=["bob"], sync_relay=False)
+    cm.set_mode("w1", mode="collab", host_name="Alice", allowed_nodes=["bob@example.com"], sync_relay=False)
     prompt_en, _ = cm.prepare_outbound_prompt("w1", "let's ship", is_host=False)
     assert "This session has switched to [Collaborative Session]" in prompt_en
     assert "Collaborator: let's ship" in prompt_en
@@ -91,7 +91,7 @@ def test_bilingual_prompts_switch_with_effective_lang(tmp_path: Path, monkeypatc
     assert "[Swarmunity 标准会话交接（Handoff）]" in h_doc_zh
 
     cm2 = CollabManager(state_file=tmp_path / "collab2.json")
-    cm2.set_mode("w2", mode="collab", host_name="Alice", allowed_nodes=["bob"], sync_relay=False)
+    cm2.set_mode("w2", mode="collab", host_name="Alice", allowed_nodes=["bob@example.com"], sync_relay=False)
     prompt_zh, _ = cm2.prepare_outbound_prompt("w2", "开工", is_host=False)
     assert "本会话已转换为「协作 Session」" in prompt_zh
     assert "协作者：开工" in prompt_zh

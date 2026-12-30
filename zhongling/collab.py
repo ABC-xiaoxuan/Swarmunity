@@ -24,6 +24,7 @@ from typing import Any
 
 import httpx
 
+from .a2a_proto import normalize_node_address_list
 from .config import BASE_DIR, DATA_DIR
 from .lang import is_english
 
@@ -638,11 +639,11 @@ class CollabManager:
         if target_mode not in ("solo", "collab"):
             raise ValueError("会话模式仅支持 solo（普通）或 collab（协作）")
 
-        clean_allowed = [
-            str(x).strip()
-            for x in (allowed_nodes if allowed_nodes is not None else [])
-            if str(x).strip()
-        ]
+        clean_allowed = (
+            normalize_node_address_list(allowed_nodes, limit=64)
+            if allowed_nodes is not None
+            else []
+        )
 
         old_token_to_revoke = ""
         token_to_upsert = ""

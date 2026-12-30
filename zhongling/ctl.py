@@ -1173,6 +1173,13 @@ def _add_room_commands(sub: argparse._SubParsersAction) -> None:
             raise argparse.ArgumentTypeError("ID 不能为空")
         return value
 
+    def node_addr(value: str) -> str:
+        from .a2a_proto import normalize_node_address
+        try:
+            return normalize_node_address(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from None
+
     def clearable(value: str) -> str:
         # Windows PowerShell 5.1 drops empty arguments passed to native programs.
         return "" if value == "-" else value
@@ -1203,9 +1210,11 @@ def _add_room_commands(sub: argparse._SubParsersAction) -> None:
     command("list", "列出本节点可访问的群聊")
     create = command("create", "创建群聊，默认仅本节点可进")
     create.add_argument("title")
-    create.add_argument("--allow", dest="allowed_nodes", type=identifier, action="append", metavar="NODE", help="允许的节点 ID，可重复")
+    create.add_argument("--allow", dest="allowed_nodes", type=node_addr, action="append", metavar="NODE@DOMAIN",
+                        help="允许的节点地址（节点@域名，如 alice@example.com），可重复")
     access = command("access", "房主替换允许进入的节点清单").add_mutually_exclusive_group(required=True)
-    access.add_argument("--allow", dest="allowed_nodes", type=identifier, action="append", metavar="NODE", help="允许的节点 ID，可重复")
+    access.add_argument("--allow", dest="allowed_nodes", type=node_addr, action="append", metavar="NODE@DOMAIN",
+                        help="允许的节点地址（节点@域名，如 alice@example.com），可重复")
     access.add_argument("--host-only", action="store_true", help="只允许房主节点")
     status = command("status", "进入群聊，查看成员、时间线、投递状态和群空间", "state")
     status.add_argument("--drafts", action="store_true", help="同时显示本机未公开的 Agent 草稿")

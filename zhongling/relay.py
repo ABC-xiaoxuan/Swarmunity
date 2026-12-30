@@ -59,8 +59,11 @@ from .a2a_proto import (
     extract_mail_content,
     format_address,
     normalize_envelope,
+    normalize_node_address,
+    normalize_node_address_list,
     parse_address,
     sanitize_attachment_filename,
+    to_apex_domain,
 )
 from .config import BASE_DIR, WEB_DIR
 from .chatgroup import ChatgroupStore, TOKEN as GROUP_TOKEN
@@ -1650,6 +1653,23 @@ class _RelayState:
                     self._public_room_send_hits.pop(k, None)
         return True
 
+    def canonical_relay_domain(self, request: Request | None = None) -> str:
+        host = self.mesh.display_host(self.a2a_relay_host)
+        if not host and request is not None:
+            host = (
+                str(request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
+                or str(request.headers.get("host") or "").split(":")[0].strip().lower()
+            )
+        return to_apex_domain(host) or "local"
+
+    def canonical_node_address(self, node_id: str, request: Request | None = None) -> str:
+        nid = str(node_id or "").strip()
+        if not nid:
+            return ""
+        if "@" in nid:
+            return normalize_node_address(nid)
+        return normalize_node_address(format_address(nid, self.canonical_relay_domain(request)))
+
     def upsert_collab_room(
         self,
         host_node_id: str,
@@ -1668,7 +1688,7 @@ class _RelayState:
         clean_wid = work_id.strip()
         if not clean_wid:
             raise ValueError("缺少 work_id")
-        clean_allowed = [str(x).strip() for x in (allowed_nodes or []) if str(x).strip()]
+        clean_allowed = normalize_node_address_list(allowed_nodes or [], limit=64)
         with self._config_lock:
             existing = self.collab_rooms.get(clean_tok)
             if existing and existing.get("host_node_id") != host_node_id:
@@ -1761,7 +1781,8 @@ class _RelayState:
                     return str(it.get("host_relay_id") or "").strip().lower()
         return ""
 
-    def list_joined_collab_rooms(self, visitor_node: str) -> list[dict[str, Any]]:
+    def list_joined_collab_rooms(self, visitor_node: str, request: Request | None = None) -> list[dict[str, Any]]:
+        visitor_addr = self.canonical_node_address(visitor_node, request)
         with self._config_lock:
             raw_list = list(self.joined_collab_rooms.get(visitor_node) or [])
             out: list[dict[str, Any]] = []
@@ -1772,7 +1793,7 @@ class _RelayState:
                 if live is not None:
                     host_nid = str(live.get("host_node_id") or "")
                     allowed = live.get("allowed_nodes") or []
-                    accessible = not allowed or visitor_node in allowed or visitor_node == host_nid
+                    accessible = bool(live.get("is_public")) or visitor_node == host_nid or visitor_addr in allowed
                     host_online = host_nid in self.tunnels
                 elif host_relay_id and self.mesh.enabled:
                     host_nid = str(it.get("host_node_id") or "")
@@ -2752,27 +2773,50 @@ async def s2s_a2a_attachment_download(att_id: str, request: Request):
     )
 
 
-def _check_s2s_room_allowed(room: dict[str, Any], visitor_node: str, sender_relay_id: str) -> None:
+def _s2s_visitor_address(visitor_node: str, sender_relay_id: str, trust_scope: str) -> str:
+    if not visitor_node:
+        return ""
+    if "@" in visitor_node:
+        return normalize_node_address(visitor_node)
+    effective_host = (
+        relay_state.mesh.public_host
+        if (trust_scope == "cluster" and relay_state.mesh.public_host)
+        else sender_relay_id
+    )
+    return normalize_node_address(format_address(visitor_node, effective_host))
+
+
+def _check_s2s_room_allowed(
+    room: dict[str, Any],
+    visitor_node: str,
+    sender_relay_id: str,
+    trust_scope: str = "peer",
+) -> str:
     if room.get("is_public"):
-        return
+        try:
+            return _s2s_visitor_address(visitor_node, sender_relay_id, trust_scope) if visitor_node else ""
+        except ValueError:
+            return ""
     if not visitor_node:
         raise HTTPException(status_code=401, detail="该协作房间需要登录后访问")
+    try:
+        visitor_addr = _s2s_visitor_address(visitor_node, sender_relay_id, trust_scope)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     allowed = room.get("allowed_nodes") or []
-    if not allowed:
-        return
-    visitor_full = format_address(visitor_node, sender_relay_id)
-    if visitor_full not in allowed and visitor_node not in allowed:
+    if visitor_addr not in allowed:
         raise HTTPException(status_code=403, detail="当前节点不在该协作房间的允许名单内")
+    return visitor_addr
 
 
 @app.get("/s2s/collab/room/{token}/meta")
 async def s2s_collab_room_meta(token: str, request: Request):
-    sender_relay_id, _ = await _require_s2s_peer(request, b"")
+    sender_relay_id, trust_scope = await _require_s2s_peer(request, b"")
     visitor_node = str(request.query_params.get("visitor") or "").strip()
     room = relay_state.get_collab_room(token)
     if room is None:
         raise HTTPException(status_code=410, detail="该协作房间不存在或已切换回普通 Session")
-    _check_s2s_room_allowed(room, visitor_node, sender_relay_id)
+    _check_s2s_room_allowed(room, visitor_node, sender_relay_id, trust_scope)
     host_nid = str(room.get("host_node_id") or "")
     return {
         "ok": True,
@@ -2792,12 +2836,12 @@ async def s2s_collab_room_meta(token: str, request: Request):
 
 @app.get("/s2s/collab/room/{token}/state")
 async def s2s_collab_room_state(token: str, request: Request, limit: int = 80):
-    sender_relay_id, _ = await _require_s2s_peer(request, b"")
+    sender_relay_id, trust_scope = await _require_s2s_peer(request, b"")
     visitor_node = str(request.query_params.get("visitor") or "").strip()
     room = relay_state.get_collab_room(token)
     if room is None:
         raise HTTPException(status_code=410, detail="该协作房间不存在或已切换回普通 Session")
-    _check_s2s_room_allowed(room, visitor_node, sender_relay_id)
+    visitor_addr = _check_s2s_room_allowed(room, visitor_node, sender_relay_id, trust_scope)
     host_nid = str(room["host_node_id"])
     wid = str(room["work_id"])
     if host_nid not in relay_state.tunnels:
@@ -2821,8 +2865,8 @@ async def s2s_collab_room_state(token: str, request: Request, limit: int = 80):
                 pass
         raise HTTPException(status_code=status, detail=detail)
     data = json.loads(body.decode("utf-8", errors="replace"))
-    data["visitor_node"] = format_address(visitor_node, sender_relay_id) if visitor_node else ""
-    data["host_node"] = format_address(host_nid, relay_state.mesh.relay_id)
+    data["visitor_node"] = visitor_addr
+    data["host_node"] = relay_state.canonical_node_address(host_nid, request)
     data["host_relay_id"] = relay_state.mesh.relay_id
     data["is_host"] = False
     data["is_public"] = bool(room.get("is_public", False))
@@ -2836,7 +2880,7 @@ async def s2s_collab_room_state(token: str, request: Request, limit: int = 80):
 @app.post("/s2s/collab/room/{token}/send")
 async def s2s_collab_room_send(token: str, request: Request):
     raw_body = await request.body()
-    sender_relay_id, _ = await _require_s2s_peer(request, raw_body)
+    sender_relay_id, trust_scope = await _require_s2s_peer(request, raw_body)
     try:
         payload = json.loads(raw_body.decode("utf-8"))
         if not isinstance(payload, dict):
@@ -2850,20 +2894,20 @@ async def s2s_collab_room_send(token: str, request: Request):
     room = relay_state.get_collab_room(token)
     if room is None:
         raise HTTPException(status_code=410, detail="该协作房间不存在或已切换回普通 Session")
-    _check_s2s_room_allowed(room, visitor_node, sender_relay_id)
+    visitor_addr = _check_s2s_room_allowed(room, visitor_node, sender_relay_id, trust_scope)
     host_nid = str(room["host_node_id"])
     wid = str(room["work_id"])
     if host_nid not in relay_state.tunnels:
         raise HTTPException(status_code=503, detail=f"房主主机「{host_nid}@{relay_state.mesh.relay_id}」当前离线")
     sender_label = (
         str(payload.get("sender") or "").strip()
-        or (format_address(visitor_node, sender_relay_id) if visitor_node else "访客")
+        or (visitor_addr if visitor_addr else "访客")
     )
     fwd_payload = json.dumps(
         {
             "prompt": prompt_txt[:24000],
             "sender": sender_label[:48],
-            "sender_node": format_address(visitor_node, sender_relay_id) if visitor_node else "",
+            "sender_node": visitor_addr,
             "images": [],
         },
         ensure_ascii=False,
@@ -3287,7 +3331,8 @@ def _require_room_access(token: str, request: Request) -> tuple[str, dict[str, A
         raise HTTPException(status_code=401, detail="缺少有效节点凭证或登录会话")
     allowed = room.get("allowed_nodes") or []
     host_nid = str(room.get("host_node_id") or "")
-    if allowed and nid != host_nid and nid not in allowed:
+    visitor_addr = relay_state.canonical_node_address(nid, request)
+    if nid != host_nid and visitor_addr not in allowed:
         raise HTTPException(status_code=403, detail="当前节点不在该协作房间的允许名单内")
     return nid, room
 
@@ -3326,7 +3371,7 @@ async def api_relay_collab_delete_room(token: str, request: Request):
 @app.get("/api/relay-collab/joined")
 async def api_relay_collab_joined(request: Request):
     nid = _require_release_auth(request)
-    return {"ok": True, "rooms": relay_state.list_joined_collab_rooms(nid)}
+    return {"ok": True, "rooms": relay_state.list_joined_collab_rooms(nid, request=request)}
 
 
 @app.delete("/api/relay-collab/joined/{token}")
@@ -3339,7 +3384,8 @@ async def api_relay_collab_remove_joined(token: str, request: Request):
 @app.post("/relay/chatgroup")
 def relay_chatgroup(body: dict, request: Request):
     # No browser-supplied author or work_id. Node BFFs authenticate like A2A.
-    return relay_state.chatgroups.execute(_require_a2a_node(request), body)
+    actor = relay_state.canonical_node_address(_require_a2a_node(request), request)
+    return relay_state.chatgroups.execute(actor, body)
 
 
 @app.get("/room/{token}")
@@ -3353,7 +3399,8 @@ async def collab_room_page(token: str, request: Request):
         if not nid:
             return RedirectResponse(url=f"{_url_prefix(request)}/login?next=room/{clean_tok}", status_code=302)
         # Use the visitor's own node shell and picker. Never proxy to the host's session.
-        await asyncio.to_thread(relay_state.chatgroups.execute, nid, {"op": "state", "room": clean_tok})
+        actor = relay_state.canonical_node_address(nid, request)
+        await asyncio.to_thread(relay_state.chatgroups.execute, actor, {"op": "state", "room": clean_tok})
         return RedirectResponse(url=f"{_url_prefix(request)}/?chatgroup={clean_tok}", status_code=302)
 
     room = relay_state.get_collab_room(clean_tok)
@@ -3409,7 +3456,8 @@ async def collab_room_page(token: str, request: Request):
         )
     allowed = room.get("allowed_nodes") or []
     host_nid = str(room.get("host_node_id") or "")
-    if not is_public and allowed and nid != host_nid and nid not in allowed:
+    visitor_addr = relay_state.canonical_node_address(nid, request)
+    if not is_public and nid != host_nid and visitor_addr not in allowed:
         return HTMLResponse(
             "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'><title>无权进入</title>"
             "<body style='font-family:sans-serif;background:#0f1117;color:#e5e7eb;display:grid;place-items:center;min-height:100vh;margin:0'>"
@@ -3481,7 +3529,8 @@ async def api_room_state(token: str, request: Request, limit: int = 80):
         raise HTTPException(status_code=401, detail="缺少有效节点凭证或登录会话")
     allowed = room.get("allowed_nodes") or []
     host_nid = str(room["host_node_id"])
-    if not is_public and allowed and nid != host_nid and nid not in allowed:
+    visitor_addr = relay_state.canonical_node_address(nid, request) if nid else ""
+    if not is_public and nid != host_nid and visitor_addr not in allowed:
         raise HTTPException(status_code=403, detail="当前节点不在该协作房间的允许名单内")
     wid = str(room["work_id"])
     if host_nid not in relay_state.tunnels:
@@ -3508,8 +3557,8 @@ async def api_room_state(token: str, request: Request, limit: int = 80):
     data = json.loads(body.decode("utf-8", errors="replace"))
     if nid:
         relay_state.record_joined_collab_room(nid, room, live_title=str(data.get("title") or ""))
-    data["visitor_node"] = nid
-    data["host_node"] = host_nid
+    data["visitor_node"] = visitor_addr
+    data["host_node"] = relay_state.canonical_node_address(host_nid, request)
     data["is_host"] = bool(nid and nid == host_nid)
     data["is_public"] = is_public
     data["is_anonymous"] = not bool(nid)
@@ -3573,7 +3622,8 @@ async def api_room_send(token: str, body_req: RelayRoomSendReq, request: Request
             raise HTTPException(status_code=429, detail="发言过于频繁，请稍后再试")
     allowed = room.get("allowed_nodes") or []
     host_nid = str(room["host_node_id"])
-    if not is_public and allowed and nid != host_nid and nid not in allowed:
+    visitor_addr = relay_state.canonical_node_address(nid, request) if nid else ""
+    if not is_public and nid != host_nid and visitor_addr not in allowed:
         raise HTTPException(status_code=403, detail="当前节点不在该协作房间的允许名单内")
     wid = str(room["work_id"])
     if host_nid not in relay_state.tunnels:
@@ -3582,7 +3632,7 @@ async def api_room_send(token: str, body_req: RelayRoomSendReq, request: Request
         {
             "prompt": body_req.prompt.strip(),
             "sender": (body_req.sender.strip() or nid or "访客")[:48],
-            "sender_node": nid,
+            "sender_node": visitor_addr,
             "images": [],
         },
         ensure_ascii=False,

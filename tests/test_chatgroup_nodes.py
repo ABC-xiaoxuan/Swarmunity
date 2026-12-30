@@ -132,7 +132,7 @@ def group_relay(tmp_path, monkeypatch):
 async def pair(path: Path, relay_app, stack, engine="codex"):
     a = Node("alpha", path, TestEngine("private-wid-A"), stack, relay_app)
     b = Node("beta", path, TestEngine("private-wid-B", engine), stack, relay_app)
-    room = await a.call("create", title="Study", allowed_nodes=["beta"])
+    room = await a.call("create", title="Study", allowed_nodes=["beta@relay.invalid"])
     a.token = b.token = room["token"]
     assert (await b.call("list"))["rooms"][0]["share_url"] == room["share_url"]
     await b.call(room="https://other.invalid/room/" + a.token, status=400)
@@ -159,7 +159,7 @@ def test_two_nodes_private_review_and_handoff(tmp_path, group_relay):
                         quote=gossip["messages"][0]["id"], work_id="PRIVATE INVALID",
                         author=b.mid, history="PRIVATE HISTORY")
             first = await b.call("send", **send)
-            assert first["messages"][-1]["author"] == "h_beta"
+            assert first["messages"][-1]["author"] == "h_beta@relay.invalid"
             assert len((await b.call("send", **send))["deliveries"]) == 1
             a.engine.busy = True
             await a.worker.tick()
@@ -298,7 +298,7 @@ def test_local_only_rejects_legacy_shared_session(tmp_path, group_relay):
     async def scenario():
         async with AsyncExitStack() as stack:
             node = Node("local", tmp_path, TestEngine("work-a"), stack, group_relay, local=True)
-            await node.call("create", title="demo", allowed_nodes=["remote"], status=400)
+            await node.call("create", title="demo", allowed_nodes=["remote@relay.invalid"], status=400)
             local = await node.call("create", title="demo")
             assert local["local_only"] and not local["share_url"]
             node.token = local["token"]
@@ -868,7 +868,7 @@ def test_local_seat_rejects_ungranted_coordinator_work(tmp_path, group_relay):
             async def inconsistent_poll(cmd):
                 state = await original(cmd)
                 if cmd["op"] == "poll":
-                    state["deliveries"][0].update(dispatched_by="h_alpha", task_id="not-granted")
+                    state["deliveries"][0].update(dispatched_by="h_alpha@relay.invalid", task_id="not-granted")
                 return state
 
             b.worker._relay = inconsistent_poll

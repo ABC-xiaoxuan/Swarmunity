@@ -23,9 +23,9 @@ AGENT = "a_" + "a" * 24
 @pytest.fixture
 def call(tmp_path):
     path = tmp_path / "rooms.sqlite3"
-    room = ChatgroupStore(path).execute("a", dict(op="create", title="Study", allowed_nodes=["b", "c"]))
+    room = ChatgroupStore(path).execute("a@example.com", dict(op="create", title="Study", allowed_nodes=["b@example.com", "c@example.com"]))
 
-    def invoke(op="state", node="a", **fields):
+    def invoke(op="state", node="a@example.com", **fields):
         body = {"room": room["token"], "op": op, **fields}
         return ChatgroupStore(path).execute(node, body)
 
@@ -41,7 +41,7 @@ def denied(code, fn, *args, **kwargs):
 
 def test_concurrent_retry_private_storage_and_acl(call):
     def post(_):
-        return call("media_send", node="b", attachments=[PNG, CSV], text="", client_id="repeat")
+        return call("media_send", node="b@example.com", attachments=[PNG, CSV], text="", client_id="repeat")
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         list(pool.map(post, range(5)))
@@ -53,22 +53,22 @@ def test_concurrent_retry_private_storage_and_acl(call):
     with closing(sqlite3.connect(call.path)) as db:
         assert db.execute("SELECT count(*) FROM room_media").fetchone() == (2,)
         assert PNG["data"] not in db.execute("SELECT data FROM rooms").fetchone()[0]
-    original = call("media_get", node="c", attachment=a["id"])
+    original = call("media_get", node="c@example.com", attachment=a["id"])
     assert original["data"] == PNG["data"]
-    thumb = call("media_get", node="c", attachment=a["id"], thumbnail=True)
+    thumb = call("media_get", node="c@example.com", attachment=a["id"], thumbnail=True)
     with Image.open(io.BytesIO(base64.b64decode(thumb["data"]))) as pic:
         assert pic.format == "PNG" and max(pic.size) <= 512
-    assert call("media_get", node="b", attachment=b["id"])["data"] == CSV["data"]
+    assert call("media_get", node="b@example.com", attachment=b["id"])["data"] == CSV["data"]
     denied(400, call, "media_get", attachment=b["id"], thumbnail=True)
-    denied(403, call, "media_remove", node="c", attachment=a["id"], client_id="denied")
+    denied(403, call, "media_remove", node="c@example.com", attachment=a["id"], client_id="denied")
     other = call("create", title="Other")
     denied(410, call, "media_get", attachment=a["id"], room=other["token"])
-    call("access", allowed_nodes=["b"])
+    call("access", allowed_nodes=["b@example.com"])
     for thumbnail in (True, False):
-        denied(403, call, "media_get", node="c", attachment=a["id"], thumbnail=thumbnail)
-    denied(403, call, "media_send", node="c", attachments=[CSV], client_id="revoked")
+        denied(403, call, "media_get", node="c@example.com", attachment=a["id"], thumbnail=thumbnail)
+    denied(403, call, "media_send", node="c@example.com", attachments=[CSV], client_id="revoked")
     for _ in range(2):
-        call("media_remove", node="b", attachment=a["id"], client_id="same")
+        call("media_remove", node="b@example.com", attachment=a["id"], client_id="same")
     denied(410, call, "media_get", attachment=a["id"])
     call("media_remove", attachment=b["id"], client_id="admin")
     assert call()["messages"][0]["removed_attachments"] == 2
@@ -161,4 +161,4 @@ def test_container_headers_roundtrip_without_supplying_to_engine(call, ext, kind
     state = call("media_send", attachments=[file], targets=[AGENT], client_id="fixture")
     stored = state["messages"][0]["attachments"][0]
     assert stored["kind"] == kind and not state["deliveries"][0]["image_ids"]
-    assert call("media_get", node="b", attachment=stored["id"])["data"] == file["data"]
+    assert call("media_get", node="b@example.com", attachment=stored["id"])["data"] == file["data"]

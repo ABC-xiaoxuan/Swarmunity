@@ -10,7 +10,7 @@ from test_chatgroup_nodes import _PICTURE, group_relay, pair
 
 
 def rules(requests="manual", results="manual", development="manual", **more):
-    return dict(dict(sources=["h_alpha"], limit=4, minutes=15, requests=requests,
+    return dict(dict(sources=["h_alpha@relay.invalid"], limit=4, minutes=15, requests=requests,
                      results=results, development=development), **more)
 
 
@@ -308,7 +308,7 @@ def test_only_explicitly_selected_agent_handoff_can_be_received(tmp_path, group_
             a, b = await pair(tmp_path, group_relay, stack, "agy")
             await a.attach()
             await b.attach()
-            for i, source in enumerate(("h_alpha", a.mid)):
+            for i, source in enumerate(("h_alpha@relay.invalid", a.mid)):
                 await grant(b, rules("auto", sources=[source]), rev=i)
                 await a.call("send", text="ask", targets=[a.mid], client_id=f"request{i}")
                 await a.worker.tick()

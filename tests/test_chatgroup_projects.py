@@ -14,7 +14,13 @@ from zhongling import chatgroup
 from zhongling.chatgroup import ChatgroupStore
 
 
-HOST, LEAD, AUTHOR, OWNER, OBSERVER = "host", "lead", "writer", "operator", "observer"
+HOST, LEAD, AUTHOR, OWNER, OBSERVER = (
+    "host@example.com",
+    "lead@example.com",
+    "writer@example.com",
+    "operator@example.com",
+    "observer@example.com",
+)
 AGENT, OTHER = "a_" + "1" * 24, "a_" + "2" * 24
 
 
@@ -66,7 +72,7 @@ def board(tmp_path):
 
 def test_project_authority_version_and_archiving(board):
     p = board.project
-    assert p["author"] == "h_lead" and p["revision"] == 1 and not p["archived"]
+    assert p["author"] == "h_" + LEAD and p["revision"] == 1 and not p["archived"]
     assert p["can_edit"] and board.call()["projects"][0]["can_edit"]
     assert not board.call(AUTHOR)["projects"][0]["can_edit"]
     key = dict(project_id=p["id"], revision=1)
@@ -74,7 +80,7 @@ def test_project_authority_version_and_archiving(board):
     reject(400, board.call, HOST, "project_edit", **key, name="a" * 49)
     reject(400, board.call, LEAD, "project_edit", **key, goal="x" * 501)
     p = board.call(HOST, "project_edit", **key, goal="Measure in seconds")["projects"][0]
-    assert p["revision"] == 2 and p["name"] == "Timing" and p["author"] == "h_lead"
+    assert p["revision"] == 2 and p["name"] == "Timing" and p["author"] == "h_" + LEAD
     reject(409, board.call, LEAD, "project_edit", **key, name="stale")
     item = board.create()
     key["revision"] = p["revision"]
@@ -98,14 +104,14 @@ def test_task_permissions_are_node_scoped_and_rejected_patches_are_atomic(board)
     reject(403, board.edit, OBSERVER, item, text="overwrite")
     reject(403, board.call, OBSERVER, "toggle", item=item["id"])
     reject(403, board.call, OBSERVER, "dispatch", item=item["id"], revision=1)
-    reject(403, board.call, "not-in-room", "state")
+    reject(403, board.call, "not-in-room@example.com", "state")
     for patch in (dict(due="2027-02-29"), dict(priority="now"), dict(status="lost"), dict(note="x" * 501)):
         reject(400, board.edit, LEAD, item, text="partial write", **patch)
     for revision in (True, "1", 0, 1.0):
         reject(409, board.call, AUTHOR, "task", item=item["id"], revision=revision, status="doing")
     assert task(board.call(AUTHOR)) == item
     changed = board.edit(OWNER, item, status="doing", note="Checking")
-    assert changed["revision"] == 2 and changed["history"][-1]["by"] == "h_operator"
+    assert changed["revision"] == 2 and changed["history"][-1]["by"] == "h_" + OWNER
     reject(409, board.edit, HOST, item, status="done")
     moved = board.edit(LEAD, changed, target=OTHER, due="", priority="low")
     assert not task(board.call(OWNER))["can_edit"]
@@ -156,8 +162,8 @@ def test_project_and_task_references_are_scoped_to_one_room(board):
 def test_concurrent_claim_has_one_winner_and_only_allows_self_assignment(board):
     item = board.create(target="", project_id="")
     assert task(board.call(OBSERVER))["can_claim"]
-    reject(403, board.edit, OBSERVER, item, target="h_host")
-    reject(403, board.edit, OBSERVER, item, target="h_observer", text="rewrite")
+    reject(403, board.edit, OBSERVER, item, target="h_" + HOST)
+    reject(403, board.edit, OBSERVER, item, target="h_" + OBSERVER, text="rewrite")
 
     def claim(node):
         try:
@@ -169,7 +175,7 @@ def test_concurrent_claim_has_one_winner_and_only_allows_self_assignment(board):
         outcomes = list(pool.map(claim, (OWNER, OBSERVER)))
     final = task(board.call())
     assert final["revision"] == 2 and final["text"] == item["text"]
-    assert final["target"] in ("h_operator", "h_observer")
+    assert final["target"] in ("h_" + OWNER, "h_" + OBSERVER)
     assert outcomes.count(final["target"]) == outcomes.count(409) == 1
     reject(409, board.dispatch, final)
 

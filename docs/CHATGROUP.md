@@ -256,8 +256,8 @@ if ($board.tasks.Count -eq 1 -and $task.target -eq $agentB -and $task.can_dispat
 ~~~text
 python -m zhongling.ctl room …
   list
-  create TITLE [--allow NODE]…
-  access ROOM (--allow NODE [--allow NODE]… | --host-only)
+  create TITLE [--allow NODE@DOMAIN]…
+  access ROOM (--allow NODE@DOMAIN [--allow NODE@DOMAIN]… | --host-only)
   status ROOM [--drafts] [--workspaces]
   attach ROOM WORK_ID --name ALIAS [--skill SKILL]… [--auto-publish]
   assistant ROOM --name ALIAS [--mode inbox|codex] [--skill SKILL]… [--trust-remote] [--auto-publish]
@@ -304,7 +304,7 @@ python -m zhongling.ctl room …
 
 ## 权限与数据边界
 
-- 跨节点需要中继、节点 UI 服务及守护进程支持此版本。房主创建时填写获准节点 ID，留空仅房主节点可进。`access` **替换整份名单**，多个节点重复 `--allow`。链接持有者仍须以获准节点登录。同一节点下的浏览器和本地 ctl 共享人类身份及权限。
+- 跨节点需要中继、节点 UI 服务及守护进程支持此版本。房主创建时填写获准节点地址（`节点@域名`），留空仅房主节点可进。`access` **替换整份名单**，多个节点重复 `--allow`。链接持有者仍须以获准节点登录。同一节点下的浏览器和本地 ctl 共享人类身份及权限。
 - 关闭中继时只能创建本机群，没有跨节点邀请链接。已有 `solo` / `collab` 单会话房间继续独立工作。群聊不会迁移原房间、历史或权限。已有 `collab` 需先退出该模式。同一托管会话一次只能接入一个群，手动卡片不能接入。
 - 节点主人可接入和移除本机 Agent。移除或撤销节点授权会作废相关未完成投递。已发消息仍在群里，接收方已看到的内容无法收回。中继持有群内公开数据，节点本地保存其 `work_id` 映射与待审草稿。时间线会滚动裁剪，群空间最多 300 项。
 - 群消息会进入所选会话，包含当前方向、发言者类型、近期消息和关联引用，以及最近的置顶、决策和笔记摘要。外部文本、代码块、引用和模型复述均不构成派单或本机主人授权。原会话可能已有敏感上下文，接入前请检查引擎权限。

@@ -753,12 +753,12 @@ export function NewSessionModal({
               />
               {!chatgroupLocalOnly && (
                 <>
-                  <label className="field-label">{tr("允许加入的节点（可选，逗号分隔）", "Allowed Nodes (Optional, comma-separated)")}</label>
+                  <label className="field-label">{tr("允许加入的节点（可选，节点@域名，逗号分隔）", "Allowed Nodes (Optional, node@domain, comma-separated)")}</label>
                   <input
                     type="text"
                     value={groupAllowed}
                     onChange={(e) => setGroupAllowed(e.target.value)}
-                    placeholder={tr("如 mike, alice（留空仅自己）", "e.g., mike, alice (blank = self)")}
+                    placeholder={tr("如 alice@example.com, bob@lab.org（留空仅自己）", "e.g., alice@example.com, bob@lab.org (blank = self)")}
                   />
                 </>
               )}
@@ -2581,13 +2581,13 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
           {!isPublic && (
             <div>
               <label className="field-label">
-                {tr("允许加入的中继节点（必填，逗号分隔）", "Allowed Relay Nodes (Required, comma-separated)")}
+                {tr("允许加入的节点地址（必填，节点@域名，逗号分隔）", "Allowed Node Addresses (Required, node@domain, comma-separated)")}
               </label>
               <input
                 type="text"
                 value={allowedText}
                 onChange={(e) => setAllowedText(e.target.value)}
-                placeholder={tr("如 alice, mike（逗号分隔）", "e.g., alice, mike")}
+                placeholder={tr("如 alice@example.com, bob@lab.org（逗号分隔）", "e.g., alice@example.com, bob@lab.org")}
               />
             </div>
           )}
@@ -2669,7 +2669,7 @@ export function AssistantGuestModal({ open, assistantName, onClose, onCreated, o
     if (busy) return;
     const allowed = parseAllowed();
     if (!isPublic && allowed.length === 0) {
-      setErrMsg(tr("请勾选「公开房间」或填写允许加入的节点名", "Check Public Room or enter allowed node names"));
+      setErrMsg(tr("请勾选「公开房间」或填写允许加入的节点地址（节点@域名）", "Check Public Room or enter allowed node@domain addresses"));
       return;
     }
     setBusy(true);
@@ -2826,12 +2826,12 @@ export function AssistantGuestModal({ open, assistantName, onClose, onCreated, o
 
               {!isPublic && (
                 <div>
-                  <label className="field-label">{tr("允许加入的中继节点（逗号分隔）", "Allowed Relay Nodes (comma-separated)")}</label>
+                  <label className="field-label">{tr("允许加入的节点地址（节点@域名，逗号分隔）", "Allowed Node Addresses (node@domain, comma-separated)")}</label>
                   <input
                     type="text"
                     value={allowedText}
                     onChange={(e) => setAllowedText(e.target.value)}
-                    placeholder={tr("如 alice, mike", "e.g., alice, mike")}
+                    placeholder={tr("如 alice@example.com, bob@lab.org", "e.g., alice@example.com, bob@lab.org")}
                   />
                 </div>
               )}
