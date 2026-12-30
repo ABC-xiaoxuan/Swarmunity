@@ -14,4 +14,6 @@ For rollout, deploy Relay verification support before deploying Portal/Gateway s
 
 E2EE RPC request IDs are retained for the full replay window. The bounded replay cache removes only expired entries. If it remains full after expired entries are removed, new request IDs are rejected until capacity becomes available. It must not evict still-valid IDs to make room, because doing so would permit captured ciphertext to be replayed.
 
-Tests must cover valid cross-component token verification, endpoint scope, expiry, password-update revocation, and replay-cache saturation. Do not test against a live relay or publish test manifests or credentials.
+The relay proxy and local UI BFF enforce the 32 MiB E2EE RPC body cap while streaming input. A declared oversized `Content-Length` is rejected before reading, and chunked or inaccurate-length streams stop as soon as the cap is crossed.
+
+Tests must cover valid cross-component token verification, endpoint scope, expiry, password-update revocation, replay-cache saturation, and bounded body reads in both layers. Do not test against a live relay or publish test manifests or credentials.

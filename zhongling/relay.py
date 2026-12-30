@@ -4592,6 +4592,28 @@ async def relayed_e2ee_sse(request: Request):
 
 RELAY_STREAM_THRESHOLD_BYTES = 16 * 1024 * 1024  # Legacy bridge fallback (>16MB Range chunks)
 RELAY_STREAM_CHUNK_BYTES = 2 * 1024 * 1024
+E2EE_RPC_MAX_REQUEST_BYTES = 32 * 1024 * 1024
+
+
+async def _read_bounded_e2ee_rpc_body(request: Request) -> bytes:
+    content_length = str(request.headers.get("content-length") or "").strip()
+    if content_length:
+        try:
+            declared = int(content_length)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid E2EE Content-Length") from exc
+        if declared < 0:
+            raise HTTPException(status_code=400, detail="Invalid E2EE Content-Length")
+        if declared > E2EE_RPC_MAX_REQUEST_BYTES:
+            raise HTTPException(status_code=413, detail="E2EE request body exceeds size limit")
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > E2EE_RPC_MAX_REQUEST_BYTES:
+            raise HTTPException(status_code=413, detail="E2EE request body exceeds size limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 _RELAY_PASSTHROUGH_HEADERS = (
     "content-type",
@@ -4854,7 +4876,12 @@ def _extract_upload_start_size(request: Request, body: bytes) -> int:
 async def relay_api_proxy(request: Request, path: str):
     nid = _require_authed_node(request)
     t_req0 = time.perf_counter()
-    body = await request.body() if request.method not in ("GET", "HEAD") else b""
+    if request.method in ("GET", "HEAD"):
+        body = b""
+    elif path.strip("/") == "e2ee/rpc":
+        body = await _read_bounded_e2ee_rpc_body(request)
+    else:
+        body = await request.body()
     fwd_headers: dict[str, str] = {}
     for hname in ("content-type", "range", "if-range", "if-none-match", "if-modified-since", "x-swarmunity-e2ee"):
         if hname in request.headers:

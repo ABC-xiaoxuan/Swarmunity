@@ -8,8 +8,10 @@ import time
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from zhongling import bridge as bridge_mod, e2ee as e2ee_mod, relay as relay_mod, ui_server
 from zhongling.e2ee import (
@@ -142,6 +144,61 @@ def test_e2ee_replay_cache_never_evicts_live_request_ids(tmp_path: Path, monkeyp
         mgr.decrypt_rpc_request(third)
     with pytest.raises(PermissionError):
         mgr.decrypt_rpc_request(first)
+
+
+def test_e2ee_rpc_body_limits_stop_streaming_at_configured_cap(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(ui_server, "_E2EE_MAX_RPC_BYTES", 4)
+    monkeypatch.setattr(relay_mod, "E2EE_RPC_MAX_REQUEST_BYTES", 4)
+
+    def make_request(chunks: list[bytes], content_length: bytes | None = None):
+        received = 0
+
+        async def receive():
+            nonlocal received
+            if received >= len(chunks):
+                return {"type": "http.request", "body": b"", "more_body": False}
+            body = chunks[received]
+            received += 1
+            return {"type": "http.request", "body": body, "more_body": received < len(chunks)}
+
+        headers = [(b"content-length", content_length)] if content_length is not None else []
+        scope = {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/e2ee/rpc",
+            "raw_path": b"/api/e2ee/rpc",
+            "query_string": b"",
+            "headers": headers,
+            "server": ("test", 80),
+            "client": ("127.0.0.1", 12345),
+        }
+        return Request(scope, receive), lambda: received
+
+    async def run_checks():
+        for read_bounded in (
+            ui_server._read_bounded_e2ee_rpc_body,
+            relay_mod._read_bounded_e2ee_rpc_body,
+        ):
+            request, received = make_request([b"123", b"45", b"must-not-read"])
+            with pytest.raises(HTTPException) as exc:
+                await read_bounded(request)
+            assert exc.value.status_code == 413
+            assert received() == 2
+
+            request, received = make_request([b"must-not-read"], b"999")
+            with pytest.raises(HTTPException) as exc:
+                await read_bounded(request)
+            assert exc.value.status_code == 413
+            assert received() == 0
+
+            request, _ = make_request([b"12", b"34"])
+            assert await read_bounded(request) == b"1234"
+
+    import asyncio
+
+    asyncio.run(run_checks())
 
 
 def test_ui_server_e2ee_rpc_and_bridge_isolation(tmp_path: Path, monkeypatch):

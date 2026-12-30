@@ -4238,6 +4238,29 @@ async def sse_multiplex(request: Request, delta: bool = True, client_id: str = "
 # --- End-to-End Encryption (E2EE) Envelope & Config Endpoints ---
 
 _E2EE_MAX_RPC_BYTES = 32 * 1024 * 1024
+
+
+async def _read_bounded_e2ee_rpc_body(request: Request) -> bytes:
+    content_length = str(request.headers.get("content-length") or "").strip()
+    if content_length:
+        try:
+            declared = int(content_length)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="无效的 E2EE Content-Length") from exc
+        if declared < 0:
+            raise HTTPException(status_code=400, detail="无效的 E2EE Content-Length")
+        if declared > _E2EE_MAX_RPC_BYTES:
+            raise HTTPException(status_code=413, detail="E2EE 请求体超过上限")
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > _E2EE_MAX_RPC_BYTES:
+            raise HTTPException(status_code=413, detail="E2EE 请求体超过上限")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 _E2EE_ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"})
 _E2EE_STRIP_REQ_HEADERS = frozenset(
     {
@@ -4455,9 +4478,7 @@ async def api_e2ee_handoff_link(request: Request):
 async def api_e2ee_rpc(request: Request):
     """Decrypt AES-256-GCM inner HTTP request, dispatch in-process to local UI app, and encrypt response."""
     mgr = _get_e2ee_mgr()
-    raw = await request.body()
-    if len(raw) > _E2EE_MAX_RPC_BYTES:
-        raise HTTPException(status_code=413, detail="E2EE 请求体超过上限")
+    raw = await _read_bounded_e2ee_rpc_body(request)
     try:
         hdr, inner_body = mgr.decrypt_rpc_request(raw)
     except RuntimeError as exc:
