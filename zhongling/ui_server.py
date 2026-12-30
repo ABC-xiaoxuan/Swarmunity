@@ -3631,7 +3631,7 @@ async def api_media_site(request: Request, token: str, rel_path: str):
         "Accept-Ranges": "bytes",
         "Cache-Control": "private, no-store",
         "Content-Security-Policy": (
-            "sandbox allow-same-origin; default-src 'self'; script-src 'none'; "
+            "sandbox allow-scripts; default-src 'self'; script-src 'self' 'unsafe-inline'; "
             "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
             "font-src 'self' data:; connect-src 'none'; object-src 'none'; "
             "form-action 'none'; base-uri 'none'; frame-ancestors 'self'"

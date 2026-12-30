@@ -648,11 +648,11 @@ def test_publish_release_main_portal_vs_direct_ssh_and_sync_relay(
         ["publish_release.py", "--version", "2026.12.29-1301", "--no-sync-relays", "--sync-relay"],
     )
     pub.main()
-    assert [c[0] for c in calls] == ["portal", "sync_relay"]
-    assert calls[0][1]["portal_url"] == "https://portal.example.com"
-    assert calls[0][1]["portal_token"] == "env-override-token"
-    assert calls[0][1]["sync_relays"] is False
-    assert calls[1][1]["host"] == "10.0.0.1"
+    assert [c[0] for c in calls] == ["sync_relay", "portal"]
+    assert calls[0][1]["host"] == "10.0.0.1"
+    assert calls[1][1]["portal_url"] == "https://portal.example.com"
+    assert calls[1][1]["portal_token"] == "env-override-token"
+    assert calls[1][1]["sync_relays"] is False
     local_info = json.loads((tmp_path / "release_info.json").read_text(encoding="utf-8"))
     assert local_info["version"] == "2026.12.29-1301"
 
@@ -679,3 +679,43 @@ def test_publish_release_main_portal_vs_direct_ssh_and_sync_relay(
 def test_publish_release_ssh_scripts_chown_releases_dir_for_zhongling_user():
     script_text = (Path(__file__).resolve().parent.parent / "scripts" / "publish_release.py").read_text(encoding="utf-8")
     assert "chown -R zhongling:zhongling {releases_dir}" in script_text
+    assert '"zhongling/ota_signing.py"' in script_text
+
+
+def test_ota_signing_module_defers_cryptography_import_until_verify(monkeypatch: pytest.MonkeyPatch):
+    import builtins
+    import importlib
+
+    real_import = builtins.__import__
+
+    def _block_cryptography(name, *args, **kwargs):
+        if name == "cryptography" or name.startswith("cryptography."):
+            raise ImportError("simulated missing cryptography")
+        return real_import(name, *args, **kwargs)
+
+    for key in list(sys.modules):
+        if key == "cryptography" or key.startswith("cryptography."):
+            monkeypatch.delitem(sys.modules, key, raising=False)
+    monkeypatch.setattr(builtins, "__import__", _block_cryptography)
+
+    import zhongling.ota_signing as ota_mod
+
+    reloaded = importlib.reload(ota_mod)
+    assert reloaded.verify_ota_signature({"version": "1.0"}, require_signature=False) is None
+    with pytest.raises(RuntimeError, match="cryptography"):
+        reloaded.verify_ota_signature(
+            {
+                "version": "1.0",
+                "sha256": "0" * 64,
+                "size": 1,
+                "file_count": 1,
+                "published_at": "2026-12-30T00:00:00Z",
+                "notes": "",
+                "signature": {
+                    "algorithm": "Ed25519",
+                    "key_id": reloaded.PRODUCTION_KEY_ID,
+                    "value": "AAAA",
+                },
+            },
+            require_signature=True,
+        )

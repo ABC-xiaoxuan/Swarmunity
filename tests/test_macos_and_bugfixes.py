@@ -152,7 +152,7 @@ def test_swarm_posix_path_extraction_and_media_url_encoding(tmp_path: Path):
     assert len(token) == 64
 
 
-def test_html_media_preview_is_sandboxed_and_scriptless(tmp_path: Path):
+def test_html_media_preview_is_sandboxed_in_opaque_origin(tmp_path: Path):
     html_file = tmp_path / "untrusted report.html"
     html_file.write_text("<script>fetch('/api/admin/')</script><h1>Report</h1>", encoding="utf-8")
     preview_url = media_viewer.register_site_root(html_file)
@@ -160,9 +160,11 @@ def test_html_media_preview_is_sandboxed_and_scriptless(tmp_path: Path):
     response = TestClient(ui_server.app).get(preview_url)
     assert response.status_code == 200
     policy = response.headers["content-security-policy"]
-    assert "sandbox allow-same-origin" in policy
-    assert "script-src 'none'" in policy
+    assert "sandbox allow-scripts" in policy
+    assert "allow-same-origin" not in policy
     assert "connect-src 'none'" in policy
+    assert "form-action 'none'" in policy
+    assert "object-src 'none'" in policy
     assert response.headers["x-content-type-options"] == "nosniff"
     assert "no-store" in response.headers["cache-control"]
 

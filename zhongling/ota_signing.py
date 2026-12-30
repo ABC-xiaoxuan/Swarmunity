@@ -7,10 +7,10 @@ import hashlib
 import json
 import os
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 SIGNATURE_ALGORITHM = "Ed25519"
 PRODUCTION_KEY_ID = "ota-prod-2026-12"
@@ -102,6 +102,11 @@ def verify_ota_signature(
     if key_bytes is None:
         raise ValueError(f"OTA signing key {key_id} is not trusted")
     try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError as exc:
+        raise RuntimeError("OTA Ed25519 signature verification requires the 'cryptography' package") from exc
+    try:
         signature_bytes = base64.b64decode(encoded, validate=True)
         Ed25519PublicKey.from_public_bytes(key_bytes).verify(signature_bytes, canonical_ota_payload(manifest))
     except (ValueError, InvalidSignature) as exc:
@@ -114,5 +119,11 @@ def verify_ota_signature(
 def sign_ota_manifest(manifest: dict[str, Any], key_id: str, private_key: Ed25519PrivateKey) -> dict[str, str]:
     if not _KEY_ID_RE.fullmatch(str(key_id)):
         raise ValueError("OTA signing key id is invalid")
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as _Ed25519PrivateKey
+    except ImportError as exc:
+        raise RuntimeError("OTA Ed25519 signing requires the 'cryptography' package") from exc
+    if not isinstance(private_key, _Ed25519PrivateKey):
+        raise ValueError("OTA signing private key must be an Ed25519PrivateKey")
     signature = base64.b64encode(private_key.sign(canonical_ota_payload(manifest))).decode("ascii")
     return {"algorithm": SIGNATURE_ALGORITHM, "key_id": str(key_id), "value": signature}

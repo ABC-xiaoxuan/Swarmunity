@@ -1153,7 +1153,7 @@ export function ResultViewerModal({
               src={appUrl(info.site_url)}
               title={info.name}
               className="rv-iframe"
-              sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+              sandbox="allow-scripts"
             />
           ) : kind === "video" ? (
             <div style={{ position: "relative", width: "100%", height: "100%", display: "flex", flexDirection: "column" }}>

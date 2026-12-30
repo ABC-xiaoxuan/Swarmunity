@@ -44,6 +44,7 @@ RELAY_SYNC_FILES = (
     "zhongling/tunnel_proto.py",
     "zhongling/relay_mesh.py",
     "zhongling/transfer_guard.py",
+    "zhongling/ota_signing.py",
     "zhongling/chatgroup_common.py",
     "zhongling/chatgroup_media.py",
     "zhongling/chatgroup_policy.py",
