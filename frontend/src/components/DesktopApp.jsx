@@ -1036,7 +1036,7 @@ export function DesktopApp({
   toast,
 }) {
   const { lang, toggleLang, tr } = useI18n();
-  const [activeTab, setActiveTab] = useState("active");
+  const [activeTab, setActiveTab] = useState("attention");
   const [search, setSearch] = useState("");
   const [showManual, setShowManual] = useState(() => {
     try {

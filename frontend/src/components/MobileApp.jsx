@@ -728,7 +728,7 @@ export function MobileApp({
       onOpenChatTab?.();
     }
   }, [jumpAssistantSeq]);
-  const [filterTab, setFilterTab] = useState("all"); // "attention" | "all" | "running" | "hibernated" | "ideas"
+  const [filterTab, setFilterTab] = useState("attention"); // "attention" | "all" | "running" | "hibernated" | "ideas"
   const [search, setSearch] = useState("");
   const [showManual, setShowManual] = useState(() => {
     try {
