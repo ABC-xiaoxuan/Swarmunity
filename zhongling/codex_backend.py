@@ -451,12 +451,21 @@ class _CodexWorkerRuntime:
 class CodexSwarmBackend:
     """Persistent `codex app-server --stdio` backend for Zhongling."""
 
+    _ssh_host_cfg: dict[str, Any] | None = None
+    _ssh_host_id: str = ""
+    _ssh_label: str = ""
+
     def __init__(
         self,
         store: ManagedStore,
         on_update: Callable[[], None] | None = None,
         on_alert: Callable[[str, str, str, str], None] | None = None,
+        *,
+        ssh_host_cfg: dict[str, Any] | None = None,
     ) -> None:
+        self._ssh_host_cfg = dict(ssh_host_cfg) if isinstance(ssh_host_cfg, dict) and ssh_host_cfg.get("target") else None
+        self._ssh_host_id = str(self._ssh_host_cfg.get("id") or "").strip().lower() if self._ssh_host_cfg else ""
+        self._ssh_label = str(self._ssh_host_cfg.get("label") or self._ssh_host_id) if self._ssh_host_cfg else ""
         self._store = store
         self._on_update = on_update
         self._on_alert = on_alert
@@ -481,7 +490,7 @@ class CodexSwarmBackend:
 
         # Pre-populate persisted managed Codex sessions in hibernated state (instant startup)
         for rec in self._store.list_managed():
-            if rec.source_type == "codex":
+            if rec.source_type == "codex" and str(rec.ssh_host or "").strip().lower() == self._ssh_host_id:
                 self._workers[rec.work_id] = _CodexWorkerRuntime(rec.work_id, rec.cwd, rec)
 
     def is_alive(self) -> bool:
@@ -642,12 +651,17 @@ class CodexSwarmBackend:
 
     def _start_process_locked(self) -> None:
         self._cleanup_process_locked()
-        codex, extra_args, extra_env = resolve_codex_runtime()
-        raw_env_args = os.environ.get("SWARMUNITY_CODEX_EXTRA_ARGS", "").strip()
-        env_cli_args = shlex.split(raw_env_args) if raw_env_args else []
-        cmd = [codex, *extra_args, *env_cli_args, "app-server", "--stdio"]
         env = os.environ.copy()
-        env.update(extra_env)
+        if self._ssh_host_cfg:
+            from .ssh_hosts import build_remote_engine_command
+
+            cmd = build_remote_engine_command(self._ssh_host_cfg, "codex")
+        else:
+            codex, extra_args, extra_env = resolve_codex_runtime()
+            raw_env_args = os.environ.get("SWARMUNITY_CODEX_EXTRA_ARGS", "").strip()
+            env_cli_args = shlex.split(raw_env_args) if raw_env_args else []
+            cmd = [codex, *extra_args, *env_cli_args, "app-server", "--stdio"]
+            env.update(extra_env)
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -1374,9 +1388,14 @@ class CodexSwarmBackend:
         reasoning_effort: str | None = None,
         service_tier: str = '',
     ) -> ManagedRecord:
-        run_cwd = cwd.strip() if cwd.strip() else str(Path.home())
-        if not Path(run_cwd).is_dir():
-            raise ValueError(f"工作目录不存在：{run_cwd}")
+        if self._ssh_host_cfg:
+            run_cwd = cwd.strip() or str(self._ssh_host_cfg.get("default_cwd") or "").strip() or "."
+            cwd_leaf = run_cwd.rstrip("/\\").rsplit("/", 1)[-1].rsplit("\\", 1)[-1] or self._ssh_label or "remote"
+        else:
+            run_cwd = cwd.strip() if cwd.strip() else str(Path.home())
+            if not Path(run_cwd).is_dir():
+                raise ValueError(f"工作目录不存在：{run_cwd}")
+            cwd_leaf = Path(run_cwd).name
 
         self.ensure_started()
         params: dict[str, Any] = {
@@ -1387,7 +1406,7 @@ class CodexSwarmBackend:
         if model and model.strip():
             params["model"] = model.strip()
 
-        res = self._rpc_call("thread/start", params, timeout=30.0)
+        res = self._rpc_call("thread/start", params, timeout=40.0 if self._ssh_host_cfg else 30.0)
         th = res.get("thread") or {}
         tid = str(th.get("id") or "")
         if not tid:
@@ -1397,7 +1416,7 @@ class CodexSwarmBackend:
         rec = self._store.register_managed(
             work_id=tid,
             cwd=run_cwd,
-            title=title.strip() or f"Codex · {Path(run_cwd).name}",
+            title=title.strip() or f"Codex · {cwd_leaf}",
             project=project.strip(),
             mode=mode or "auto",
             model=model.strip() or str(res.get("model") or ""),
@@ -1405,6 +1424,8 @@ class CodexSwarmBackend:
             auto_approve=auto_approve,
             source_type="codex",
             service_tier=service_tier,
+            ssh_host=self._ssh_host_id,
+            ssh_label=self._ssh_label,
         )
         w = _CodexWorkerRuntime(tid, run_cwd, rec)
         w.connected = True
@@ -1443,7 +1464,7 @@ class CodexSwarmBackend:
             "approvalPolicy": "on-request",
             "sandbox": _mode_to_sandbox(mode),
         }
-        if cwd and Path(cwd.strip()).is_dir():
+        if cwd and (self._ssh_host_cfg or Path(cwd.strip()).is_dir()):
             params["cwd"] = cwd.strip()
 
         res = self._rpc_call("thread/resume", params, timeout=30.0)
@@ -1496,7 +1517,7 @@ class CodexSwarmBackend:
             "approvalPolicy": "on-request",
             "sandbox": _mode_to_sandbox(eff_mode),
         }
-        if cwd and Path(cwd.strip()).is_dir():
+        if cwd and (self._ssh_host_cfg or Path(cwd.strip()).is_dir()):
             params["cwd"] = cwd.strip()
 
         res = self._rpc_call("thread/fork", params, timeout=30.0)
@@ -1555,7 +1576,7 @@ class CodexSwarmBackend:
             "approvalPolicy": "on-request",
             "sandbox": _mode_to_sandbox(w.mode),
         }
-        if w.cwd and Path(w.cwd).is_dir():
+        if w.cwd and (self._ssh_host_cfg or Path(w.cwd).is_dir()):
             params["cwd"] = w.cwd
         try:
             res = self._rpc_call("thread/resume", params, timeout=30.0)
@@ -1794,7 +1815,7 @@ class CodexSwarmBackend:
                 if service_tier and any(isinstance(t, dict) and t.get('id') == service_tier for t in tiers):
                     params['serviceTierForTurn'] = service_tier
 
-            if w.cwd and Path(w.cwd).is_dir():
+            if w.cwd and (self._ssh_host_cfg or Path(w.cwd).is_dir()):
                 params["cwd"] = w.cwd
 
             if group_turn:

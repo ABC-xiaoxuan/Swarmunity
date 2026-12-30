@@ -4322,6 +4322,53 @@ async def api_patch_engine_settings(body: dict[str, Any]):
     return {"ok": True, **st}
 
 
+@app.get("/api/ssh/hosts")
+async def api_list_ssh_hosts():
+    from .ssh_hosts import get_ssh_hosts_manager
+
+    return {"ok": True, "hosts": get_ssh_hosts_manager().list_hosts()}
+
+
+@app.post("/api/ssh/hosts")
+async def api_upsert_ssh_host(body: dict[str, Any]):
+    from .ssh_hosts import get_ssh_hosts_manager
+
+    try:
+        host = await asyncio.to_thread(get_ssh_hosts_manager().upsert_host, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "host": host, "hosts": get_ssh_hosts_manager().list_hosts()}
+
+
+@app.delete("/api/ssh/hosts/{host_id}")
+async def api_delete_ssh_host(host_id: str):
+    from .ssh_hosts import get_ssh_hosts_manager
+
+    removed = await asyncio.to_thread(get_ssh_hosts_manager().delete_host, host_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="未找到该远程主机")
+    return {"ok": True, "hosts": get_ssh_hosts_manager().list_hosts()}
+
+
+@app.post("/api/ssh/hosts/{host_id}/test")
+async def api_test_ssh_host(host_id: str):
+    from .ssh_hosts import get_ssh_hosts_manager, probe_ssh_host
+
+    host_cfg = get_ssh_hosts_manager().get_host(host_id)
+    if not host_cfg:
+        raise HTTPException(status_code=404, detail="未找到该远程主机")
+    res = await asyncio.to_thread(probe_ssh_host, host_cfg)
+    return {"host_id": host_cfg["id"], **res}
+
+
+@app.get("/api/ssh/config-aliases")
+async def api_ssh_config_aliases():
+    from .ssh_hosts import parse_ssh_config_aliases
+
+    aliases = await asyncio.to_thread(parse_ssh_config_aliases)
+    return {"ok": True, "aliases": aliases}
+
+
 @app.get("/api/e2ee/status")
 async def api_e2ee_status():
     """Return non-secret KDF params + key_id so trusted E2EE frontend can derive & verify passphrase locally."""

@@ -454,6 +454,16 @@ const PATHS = {
       <line x1="12" y1="16" x2="12" y2="19.8" />
     </>
   ),
+  "remote-host": (
+    <>
+      <rect x="4.5" y="3.5" width="15" height="10.2" rx="1.8" fill="currentColor" fillOpacity="0.1" />
+      <line x1="12" y1="13.7" x2="12" y2="18.2" />
+      <line x1="3.5" y1="18.5" x2="20.5" y2="18.5" />
+      <circle cx="12" cy="18.5" r="1.7" fill="currentColor" />
+      <circle cx="5" cy="18.5" r="1.1" fill="currentColor" />
+      <circle cx="19" cy="18.5" r="1.1" fill="currentColor" />
+    </>
+  ),
   laptop: (
     <>
       <rect x="5" y="5" width="14" height="10.5" rx="1.6" fill="currentColor" fillOpacity="0.08" />

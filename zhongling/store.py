@@ -206,6 +206,8 @@ class ManagedStore:
         guest_readonly: bool = False,
         source_type: str = "agy",
         service_tier: str = '',
+        ssh_host: str = "",
+        ssh_label: str = "",
     ) -> ManagedRecord:
         with self._lock:
             now = _utc_now_iso()
@@ -223,18 +225,25 @@ class ManagedStore:
                     existing.mode = mode
                 if reasoning_effort is not None:
                     existing.reasoning_effort = reasoning_effort.strip() or None
+                if ssh_host and not existing.ssh_host:
+                    existing.ssh_host = ssh_host.strip().lower()
+                if ssh_label and not existing.ssh_label:
+                    existing.ssh_label = ssh_label.strip()
                 existing.updated_at = now
                 self._save_record(existing)
-                if cwd:
+                if cwd and not existing.ssh_host:
                     self.remember_cwd(cwd)
                 return existing.model_copy(deep=True)
 
+            clean_ssh = ssh_host.strip().lower()
             rec = ManagedRecord(
                 work_id=work_id,
                 source_type=source_type if source_type in ("agy", "codex", "opencode", "kiro", "manual") else "agy",
                 title=title.strip() or f"会话 {work_id[:8]}",
                 project=project.strip() or _project_from_cwd(cwd),
                 cwd=cwd.strip(),
+                ssh_host=clean_ssh,
+                ssh_label=(ssh_label.strip() or clean_ssh) if clean_ssh else "",
                 model=model,
                 service_tier=service_tier,
                 mode=mode or "auto",
@@ -246,7 +255,7 @@ class ManagedStore:
             )
             self._records[work_id] = rec
             self._save_record(rec)
-            if cwd:
+            if cwd and not clean_ssh:
                 self.remember_cwd(cwd)
             return rec.model_copy(deep=True)
 

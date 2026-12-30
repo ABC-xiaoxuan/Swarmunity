@@ -20,6 +20,7 @@ import json
 import os
 import posixpath
 import random
+import re
 import socket
 import time
 from pathlib import Path
@@ -37,13 +38,18 @@ from .http_compress import is_compressible_content_type
 from .tunnel_proto import STREAM_CHUNK_BYTES, TUNNEL_CAPABILITIES, pack_binary_frame
 
 
+_STRICT_E2EE_COLLAB_ROOM_RE = re.compile(r"^/api/collab/room/[A-Za-z0-9._-]+/(?:state|send)$")
+
+
 def _is_path_allowed_in_strict_e2ee(path: str) -> bool:
-    """In strict E2EE mode, only `/api/e2ee/status` and `/api/e2ee/rpc` may pass over the Relay."""
+    """In strict E2EE mode, only `/api/e2ee/status`, `/api/e2ee/rpc`, and active collab room endpoints pass."""
     s = str(path or "").strip()
     if not s.startswith("/"):
         s = "/" + s
     norm = posixpath.normpath(s)
-    return norm in ("/api/e2ee/status", "/api/e2ee/rpc")
+    if norm in ("/api/e2ee/status", "/api/e2ee/rpc"):
+        return True
+    return bool(_STRICT_E2EE_COLLAB_ROOM_RE.fullmatch(norm))
 
 
 def _prepare_bridge_headers(raw_headers: dict[str, Any] | None) -> dict[str, str]:

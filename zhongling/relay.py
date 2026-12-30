@@ -14,7 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import gzip
 import hashlib
 import hmac
@@ -147,6 +147,64 @@ class NodeCredential:
     password_updated_at: int = 0
 
 
+SSE_QUEUE_MAX_ITEMS = 32
+SSE_QUEUE_MAX_BYTES = 8 * 1024 * 1024
+
+
+class _BoundedSSEQueue:
+    """Bounded per-stream SSE buffer enforcing both item count and total UTF-8 byte caps."""
+
+    def __init__(self, *, max_items: int = SSE_QUEUE_MAX_ITEMS, max_bytes: int = SSE_QUEUE_MAX_BYTES) -> None:
+        self.max_items = max(1, int(max_items))
+        self.max_bytes = max(1, int(max_bytes))
+        self._buf: deque[tuple[str, int]] = deque()
+        self.total_bytes: int = 0
+        self._closed: bool = False
+        self._has_data = asyncio.Event()
+
+    def qsize(self) -> int:
+        return len(self._buf)
+
+    def put_chunk(self, chunk: str) -> bool:
+        if self._closed:
+            return False
+        size = len(chunk.encode("utf-8", errors="replace"))
+        if size > self.max_bytes:
+            return False
+        while self._buf and (len(self._buf) >= self.max_items or self.total_bytes + size > self.max_bytes):
+            _, old_size = self._buf.popleft()
+            self.total_bytes = max(0, self.total_bytes - old_size)
+        self._buf.append((chunk, size))
+        self.total_bytes += size
+        self._has_data.set()
+        return True
+
+    def put_eof(self) -> None:
+        self._closed = True
+        self._has_data.set()
+
+    def clear(self) -> None:
+        self._buf.clear()
+        self.total_bytes = 0
+        self._closed = True
+        self._has_data.set()
+
+    async def get(self, timeout: float | None = None) -> str | None:
+        while True:
+            if self._buf:
+                chunk, size = self._buf.popleft()
+                self.total_bytes = max(0, self.total_bytes - size)
+                if not self._buf and not self._closed:
+                    self._has_data.clear()
+                return chunk
+            if self._closed:
+                return None
+            if timeout is None:
+                await self._has_data.wait()
+            else:
+                await asyncio.wait_for(self._has_data.wait(), timeout=timeout)
+
+
 @dataclass
 class _NodeTunnel:
     node_id: str
@@ -161,7 +219,7 @@ class _NodeTunnel:
     pending_streams: dict[str, tuple[asyncio.Future[dict[str, Any]], asyncio.Queue[bytes | None]]] = field(
         default_factory=dict
     )
-    sse_queues: dict[str, asyncio.Queue[str | None]] = field(default_factory=dict)
+    sse_queues: dict[str, _BoundedSSEQueue] = field(default_factory=dict)
 
     async def send_json(self, payload: dict[str, Any]) -> None:
         async with self.send_lock:
@@ -182,7 +240,7 @@ class _NodeTunnel:
         self.pending_streams.clear()
         for q in list(self.sse_queues.values()):
             try:
-                q.put_nowait(None)
+                q.clear()
             except Exception:
                 pass
         self.sse_queues.clear()
@@ -4179,21 +4237,13 @@ async def tunnel_websocket(ws: WebSocket):
                             chunk = str(msg.get("data") or "")
                     else:
                         chunk = str(msg.get("data") or "")
-                    if q.full():
-                        try:
-                            q.get_nowait()
-                        except asyncio.QueueEmpty:
-                            pass
-                    await q.put(chunk)
+                    q.put_chunk(chunk)
                 continue
             if mtype == "sse_end":
                 sid = str(msg.get("id") or "")
-                q = tunnel.sse_queues.get(sid)
+                q = tunnel.sse_queues.pop(sid, None)
                 if q is not None:
-                    try:
-                        q.put_nowait(None)
-                    except Exception:
-                        pass
+                    q.put_eof()
                 continue
     except (WebSocketDisconnect, asyncio.TimeoutError, Exception):
         pass
@@ -4469,10 +4519,30 @@ async def _stream_relayed_sse(request: Request, *, upstream_path: str = "/api/ev
     nid = _require_authed_node(request)
 
     async def gen():
-        stream_id = uuid.uuid4().hex[:10]
+        stream_id = ""
         last_keepalive = time.monotonic()
         active_tunnel: _NodeTunnel | None = None
-        queue: asyncio.Queue[str | None] | None = None
+        queue: _BoundedSSEQueue | None = None
+
+        async def _detach_stream(*, send_close: bool = True) -> None:
+            nonlocal active_tunnel, queue, stream_id
+            prev_tunnel = active_tunnel
+            prev_queue = queue
+            prev_sid = stream_id
+            active_tunnel = None
+            queue = None
+            stream_id = ""
+            if prev_tunnel is not None and prev_sid:
+                popped = prev_tunnel.sse_queues.pop(prev_sid, None)
+                if popped is not None:
+                    popped.clear()
+                if send_close:
+                    try:
+                        await prev_tunnel.send_json({"type": "sse_close", "id": prev_sid})
+                    except Exception:
+                        pass
+            if prev_queue is not None:
+                prev_queue.clear()
 
         try:
             while True:
@@ -4481,37 +4551,39 @@ async def _stream_relayed_sse(request: Request, *, upstream_path: str = "/api/ev
 
                 tunnel = relay_state.tunnels.get(nid)
                 if tunnel is None:
-                    if active_tunnel is not None:
-                        active_tunnel = None
-                        queue = None
+                    await _detach_stream(send_close=False)
                     yield f"event: daemon_status\ndata: {json.dumps({'alive': False, 'remote_offline': True, 'node_id': nid}, ensure_ascii=False)}\n\n"
                     await asyncio.sleep(2.5)
                     continue
 
                 if tunnel is not active_tunnel or queue is None:
+                    await _detach_stream(send_close=True)
+                    new_sid = uuid.uuid4().hex[:10]
+                    new_queue = _BoundedSSEQueue(
+                        max_items=SSE_QUEUE_MAX_ITEMS,
+                        max_bytes=SSE_QUEUE_MAX_BYTES,
+                    )
                     active_tunnel = tunnel
-                    queue = asyncio.Queue(maxsize=32)
-                    stream_id = uuid.uuid4().hex[:10]
-                    tunnel.sse_queues[stream_id] = queue
+                    queue = new_queue
+                    stream_id = new_sid
+                    tunnel.sse_queues[new_sid] = new_queue
                     try:
-                        sse_open_msg: dict[str, Any] = {"type": "sse_open", "id": stream_id}
+                        sse_open_msg: dict[str, Any] = {"type": "sse_open", "id": new_sid}
                         if request.url.query:
                             sse_open_msg["query"] = request.url.query
                         if upstream_path != "/api/events":
                             sse_open_msg["path"] = upstream_path
                         await tunnel.send_json(sse_open_msg)
                     except Exception:
-                        active_tunnel = None
-                        queue = None
+                        await _detach_stream(send_close=False)
                         await asyncio.sleep(1.5)
                         continue
 
                 try:
-                    chunk = await asyncio.wait_for(queue.get(), timeout=1.0)
+                    chunk = await queue.get(timeout=1.0)
                     if chunk is None:
-                        # Tunnel dropped or local SSE closed; loop to reconnect
-                        active_tunnel = None
-                        queue = None
+                        # Tunnel dropped or local SSE closed; detach cleanly before reconnecting
+                        await _detach_stream(send_close=False)
                         continue
                     last_keepalive = time.monotonic()
                     yield chunk
@@ -4523,12 +4595,7 @@ async def _stream_relayed_sse(request: Request, *, upstream_path: str = "/api/ev
         except asyncio.CancelledError:
             pass
         finally:
-            if active_tunnel is not None:
-                active_tunnel.sse_queues.pop(stream_id, None)
-                try:
-                    await active_tunnel.send_json({"type": "sse_close", "id": stream_id})
-                except Exception:
-                    pass
+            await _detach_stream(send_close=True)
 
     return StreamingResponse(
         gen(),

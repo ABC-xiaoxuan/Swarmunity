@@ -995,7 +995,15 @@ export function MobileApp({
               <span>{selectedItem.title}</span>
             </div>
             <div className="m-chat-sub">
-              {selectedItem.source_type === "codex" ? "Codex" : selectedItem.source_type === "opencode" ? "OpenCode" : selectedItem.source_type === "kiro" ? "Kiro" : selectedItem.source_type === "agy" ? "agy" : tr("手动", "Manual")} ·{" "}
+              {selectedItem.source_type === "codex" ? "Codex" : selectedItem.source_type === "opencode" ? "OpenCode" : selectedItem.source_type === "kiro" ? "Kiro" : selectedItem.source_type === "agy" ? "agy" : tr("手动", "Manual")}
+              {selectedItem.ssh_host ? (
+                <>
+                  {" · "}
+                  <span className="m-ssh-inline">
+                    <Icon name="remote-host" size={11} /> {selectedItem.ssh_label || selectedItem.ssh_host}
+                  </span>
+                </>
+              ) : null}{" · "}
               {statusText}
             </div>
           </div>
@@ -2083,6 +2091,11 @@ export function MobileApp({
                     <span className={`m-eng-tag ${it.source_type === "codex" ? "codex" : it.source_type === "opencode" ? "opencode" : it.source_type === "kiro" ? "kiro" : "agy"}`}>
                       {it.source_type === "codex" ? "Codex" : it.source_type === "opencode" ? "OpenCode" : it.source_type === "kiro" ? "Kiro" : it.source_type === "agy" ? "agy" : tr("手动", "Manual")}
                     </span>
+                    {it.ssh_host ? (
+                      <span className="m-ssh-tag" title={`SSH · ${it.ssh_label || it.ssh_host}`}>
+                        <Icon name="remote-host" size={11} /> {it.ssh_label || it.ssh_host}
+                      </span>
+                    ) : null}
                     <span className="m-proj-name">{it.project}</span>
                     <span className="m-state-txt">· {STATE_LABELS[displayState] || displayState}</span>
                   </div>

@@ -1502,14 +1502,22 @@ class _WorkerRuntime:
 class SwarmManager:
     """Persistent ACP Swarm Manager owning all Zhongling-managed sessions."""
 
+    _ssh_host_cfg: dict[str, Any] | None = None
+    _ssh_host_id: str = ""
+    _ssh_label: str = ""
+
     def __init__(
         self,
         store: ManagedStore,
         on_update: Callable[[], None] | None = None,
         on_alert: Callable[[str, str, str, str], None] | None = None,
         engine: str = "agy",
+        ssh_host_cfg: dict[str, Any] | None = None,
     ) -> None:
         self.engine = engine if engine in ("agy", "opencode", "kiro") else "agy"
+        self._ssh_host_cfg = dict(ssh_host_cfg) if isinstance(ssh_host_cfg, dict) and ssh_host_cfg.get("target") else None
+        self._ssh_host_id = str(self._ssh_host_cfg.get("id") or "").strip().lower() if self._ssh_host_cfg else ""
+        self._ssh_label = str(self._ssh_host_cfg.get("label") or self._ssh_host_id) if self._ssh_host_cfg else ""
         self._store = store
         self._on_update = on_update
         self._on_alert = on_alert
@@ -1551,10 +1559,10 @@ class SwarmManager:
 
         # Pre-populate persisted managed sessions in hibernated state (instant startup, 0 processes spawned!)
         for rec in self._store.list_managed():
-            if rec.source_type == self.engine:
+            if rec.source_type == self.engine and str(rec.ssh_host or "").strip().lower() == self._ssh_host_id:
                 self._workers[rec.work_id] = _WorkerRuntime(rec.work_id, rec.cwd, rec)
 
-        if self.engine == "agy":
+        if self.engine == "agy" and not self._ssh_host_id:
             self._watchdog_thread = threading.Thread(
                 target=self._stale_running_watchdog_loop,
                 name="agy-stale-running-watchdog",
@@ -1628,7 +1636,7 @@ class SwarmManager:
 
     def _sync_transcript_if_disconnected_locked(self, w: _WorkerRuntime) -> None:
         """Refresh hibernated/disconnected worker messages when transcript.jsonl advances on disk."""
-        if self.engine != "agy":
+        if self.engine != "agy" or self._ssh_host_id:
             return
         if w.connected and self.is_alive():
             return
@@ -1645,7 +1653,7 @@ class SwarmManager:
         with self._lock:
             w = self._workers.get(session_id)
             if w is None:
-                return load_messages_from_transcript(session_id) if self.engine == "agy" else []
+                return load_messages_from_transcript(session_id) if (self.engine == "agy" and not self._ssh_host_id) else []
             self._sync_transcript_if_disconnected_locked(w)
             msgs = [m.model_copy(deep=True) for m in w.messages]
             if w.streaming_message is not None:
@@ -1712,7 +1720,11 @@ class SwarmManager:
 
     def _start_process_locked(self) -> None:
         self._cleanup_process_locked()
-        if self.engine == "opencode":
+        if self._ssh_host_cfg:
+            from .ssh_hosts import build_remote_engine_command
+
+            cmd = build_remote_engine_command(self._ssh_host_cfg, self.engine)
+        elif self.engine == "opencode":
             exe = _find_opencode_exe()
             if not exe:
                 raise RuntimeError("本机未检测到 OpenCode CLI，请确认 opencode 已加入 PATH")
@@ -2858,14 +2870,17 @@ class SwarmManager:
         auto_approve: bool = True,
         reasoning_effort: str | None = None,
     ) -> ManagedRecord:
-        run_cwd = cwd.strip() if cwd.strip() else str(Path.home())
-        if self.engine in ("opencode", "kiro") and run_cwd and Path(run_cwd).is_dir():
-            run_cwd = str(Path(run_cwd).resolve())
-        if not Path(run_cwd).is_dir():
-            raise ValueError(f"工作目录不存在：{run_cwd}")
+        if self._ssh_host_cfg:
+            run_cwd = cwd.strip() or str(self._ssh_host_cfg.get("default_cwd") or "").strip() or "."
+        else:
+            run_cwd = cwd.strip() if cwd.strip() else str(Path.home())
+            if self.engine in ("opencode", "kiro") and run_cwd and Path(run_cwd).is_dir():
+                run_cwd = str(Path(run_cwd).resolve())
+            if not Path(run_cwd).is_dir():
+                raise ValueError(f"工作目录不存在：{run_cwd}")
 
         self.ensure_started()
-        res = self._rpc_call("session/new", {"cwd": run_cwd, "mcpServers": []}, timeout=25.0)
+        res = self._rpc_call("session/new", {"cwd": run_cwd, "mcpServers": []}, timeout=35.0 if self._ssh_host_cfg else 25.0)
         sid = str(res.get("sessionId") or "")
         if not sid:
             raise RuntimeError("ACP session/new 未返回 sessionId")
@@ -2881,6 +2896,8 @@ class SwarmManager:
             reasoning_effort=clean_effort,
             auto_approve=auto_approve,
             source_type=self.engine,
+            ssh_host=self._ssh_host_id,
+            ssh_label=self._ssh_label,
         )
         w = _WorkerRuntime(sid, run_cwd, rec)
         w.connected = True
@@ -3087,7 +3104,10 @@ class SwarmManager:
 
         # Transparently reconnect hibernated worker via session/resume (with session/load fallback)
         self.ensure_started()
-        run_cwd = w.cwd if (w.cwd and Path(w.cwd).is_dir()) else str(Path.home())
+        if self._ssh_host_cfg:
+            run_cwd = w.cwd.strip() or str(self._ssh_host_cfg.get("default_cwd") or "").strip() or "."
+        else:
+            run_cwd = w.cwd if (w.cwd and Path(w.cwd).is_dir()) else str(Path.home())
         try:
             res = self._resume_session_rpc(session_id, run_cwd)
         except Exception:
@@ -3624,15 +3644,17 @@ class OpenCodeSwarmBackend(SwarmManager):
         on_alert: Callable[[str, str, str, str], None] | None = None,
         *,
         cache_path: Path | None = None,
+        ssh_host_cfg: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__(store, on_update=on_update, on_alert=on_alert, engine="opencode")
+        super().__init__(store, on_update=on_update, on_alert=on_alert, engine="opencode", ssh_host_cfg=ssh_host_cfg)
         self._models_cache_path = cache_path
         self._model_probe_lock = threading.Lock()
         self._last_model_probe_ts = 0.0
         self._model_probing = False
-        cached = load_opencode_models_cache(self._models_cache_path)
-        if cached:
-            self._available_models = cached
+        if not self._ssh_host_cfg:
+            cached = load_opencode_models_cache(self._models_cache_path)
+            if cached:
+                self._available_models = cached
 
     def refresh_models(self, *, force: bool = False, timeout: float = 8.0) -> list[dict[str, str]]:
         """Probe `opencode models` via CLI (non-fatal) and refresh in-memory catalog + disk cache."""
@@ -3817,12 +3839,14 @@ class KiroSwarmBackend(SwarmManager):
         on_alert: Callable[[str, str, str, str], None] | None = None,
         *,
         cache_path: Path | None = None,
+        ssh_host_cfg: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__(store, on_update=on_update, on_alert=on_alert, engine="kiro")
+        super().__init__(store, on_update=on_update, on_alert=on_alert, engine="kiro", ssh_host_cfg=ssh_host_cfg)
         self._models_cache_path = cache_path
-        cached = load_kiro_models_cache(self._models_cache_path)
-        if cached:
-            self._available_models = cached
+        if not self._ssh_host_cfg:
+            cached = load_kiro_models_cache(self._models_cache_path)
+            if cached:
+                self._available_models = cached
 
     def is_available(self) -> bool:
         """Non-blocking passive probe: returns False cleanly when kiro-cli is not installed."""

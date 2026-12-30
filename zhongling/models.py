@@ -52,6 +52,8 @@ class ManagedRecord(BaseModel):
     title: str = ""
     project: str = ""
     cwd: str = ""
+    ssh_host: str = ""
+    ssh_label: str = ""
     model: str | None = None
     mode: str = "auto"
     reasoning_effort: str | None = None
@@ -77,6 +79,7 @@ class SwarmWorkerState(BaseModel):
     session_id: str
     engine: Literal["agy", "codex", "opencode", "kiro"] = "agy"
     cwd: str
+    ssh_host: str = ""
     connected: bool = False
     status: Literal["idle", "running", "waiting_permission", "error", "hibernated"] = "hibernated"
     status_detail: str = ""
@@ -108,6 +111,8 @@ class ManagedWorkSnapshot(BaseModel):
     title: str
     project: str
     cwd: str = ""
+    ssh_host: str = ""
+    ssh_label: str = ""
     state: WorkState = "hibernated"
     needs_attention: bool = False
     attention_reason: str = ""

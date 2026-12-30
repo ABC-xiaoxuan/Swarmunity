@@ -9101,3 +9101,111 @@ textarea[rows="1"]::placeholder,
   flex-shrink: 0;
   accent-color: var(--amber);
 }
+
+/* Remote SSH Host Badges & Controls */
+.card-top-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.card-remote-corner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--indigo-bg);
+  border: 1px solid var(--indigo-border);
+  color: var(--indigo);
+  flex-shrink: 0;
+}
+.tag-chip.tag-ssh {
+  color: var(--indigo);
+  background: var(--indigo-bg);
+  border-color: var(--indigo-border);
+  font-weight: 500;
+}
+.m-ssh-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--indigo);
+  background: var(--indigo-bg);
+  border: 1px solid var(--indigo-border);
+  line-height: 1.55;
+  flex-shrink: 0;
+}
+.m-ssh-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--indigo);
+}
+.ssh-host-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.ssh-host-pill {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-soft);
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+.ssh-host-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.ssh-host-pill.is-active {
+  border-color: var(--indigo-border);
+  background: var(--indigo-bg);
+  color: var(--indigo);
+}
+.ssh-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.ssh-host-item {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+}
+.ssh-alias-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-subtle);
+}
+.ssh-alias-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ssh-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+}

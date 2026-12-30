@@ -219,6 +219,7 @@ export default function App() {
   const [engineSettings, setEngineSettings] = useState(null);
   const [engineDiagnostics, setEngineDiagnostics] = useState(null);
   const [engineSettingsLoading, setEngineSettingsLoading] = useState(false);
+  const [sshHosts, setSshHosts] = useState([]);
   const [reloadingUi, setReloadingUi] = useState(false);
 
   const [selectedWorkId, setSelectedWorkId] = useState(null);
@@ -956,6 +957,11 @@ export default function App() {
             if (es.engines) setEngineSettings(es.engines);
             if (es.diagnostics) setEngineDiagnostics(es.diagnostics);
           }
+        })
+        .catch(() => {});
+      api("/api/ssh/hosts")
+        .then((sh) => {
+          if (!cancelled && Array.isArray(sh?.hosts)) setSshHosts(sh.hosts);
         })
         .catch(() => {});
       void healthPromise;
@@ -2420,6 +2426,16 @@ export default function App() {
     }
   };
 
+  const refreshSshHosts = useCallback(async () => {
+    try {
+      const res = await api("/api/ssh/hosts");
+      if (Array.isArray(res?.hosts)) setSshHosts(res.hosts);
+      return res?.hosts || [];
+    } catch (_) {
+      return [];
+    }
+  }, []);
+
   const refreshEngineSettings = useCallback(async (forceProbe = false) => {
     setEngineSettingsLoading(true);
     try {
@@ -2886,6 +2902,7 @@ export default function App() {
         tab: "fresh",
         prefill: {
           cwd: it.cwd,
+          ssh_host: it.ssh_host || "",
           project: it.project || "",
           engine: eng,
           model: it.model || "",
@@ -3353,6 +3370,7 @@ export default function App() {
         snapshot={snapshot}
         defaultModes={defaultModes}
         engineSettings={engineSettings}
+        sshHosts={sshHosts}
         chatgroupLocalOnly={chatgroupLocalOnly}
         contacts={a2aState?.contacts || []}
         relayUrl={a2aState?.relay_url || ""}
@@ -3425,6 +3443,8 @@ export default function App() {
         engineSettingsLoading={engineSettingsLoading}
         onRefreshEngineSettings={refreshEngineSettings}
         onUpdateEngineSettings={handleUpdateEngineSettings}
+        sshHosts={sshHosts}
+        onRefreshSshHosts={refreshSshHosts}
         assistantEngineCfg={assistantEngineCfg}
         onChangeAssistantEngine={handleChangeAssistantEngine}
         opencodeModels={mergedOpenCodeModels}

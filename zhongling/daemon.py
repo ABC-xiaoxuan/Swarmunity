@@ -73,6 +73,7 @@ class NewManagedReq(BaseModel):
     cwd: str = ""
     service_tier: str = ''
     engine: str = "agy"
+    ssh_host: str = ""
     title: str = ""
     project: str = ""
     model: str | None = None
@@ -238,6 +239,76 @@ class DaemonRuntime:
             on_update=self.schedule_broadcast,
             on_alert=self._push_alert,
         )
+        self._remote_lock = threading.RLock()
+        self._remote_backends: dict[tuple[str, str], Any] = {}
+
+    def get_backend(self, engine: str, ssh_host: str = ""):
+        eng = str(engine or "agy").strip().lower()
+        clean_ssh = str(ssh_host or "").strip().lower()
+        if not clean_ssh:
+            if eng == "codex":
+                return self.codex
+            if eng == "opencode":
+                return self.opencode
+            if eng == "kiro":
+                return self.kiro
+            return self.swarm
+
+        from .ssh_hosts import get_ssh_hosts_manager
+
+        host_cfg = get_ssh_hosts_manager().get_host(clean_ssh)
+        if not host_cfg:
+            raise ValueError(f"未找到远程 SSH 主机配置：{clean_ssh}")
+
+        key = (clean_ssh, eng)
+        with self._remote_lock:
+            existing = self._remote_backends.get(key)
+            if existing is not None:
+                # Refresh label/config if user edited host entry
+                existing._ssh_host_cfg = dict(host_cfg)
+                existing._ssh_label = str(host_cfg.get("label") or clean_ssh)
+                return existing
+            if eng == "codex":
+                backend = CodexSwarmBackend(
+                    self.store,
+                    on_update=self.schedule_broadcast,
+                    on_alert=self._push_alert,
+                    ssh_host_cfg=host_cfg,
+                )
+            elif eng == "opencode":
+                backend = OpenCodeSwarmBackend(
+                    self.store,
+                    on_update=self.schedule_broadcast,
+                    on_alert=self._push_alert,
+                    ssh_host_cfg=host_cfg,
+                )
+            elif eng == "kiro":
+                backend = KiroSwarmBackend(
+                    self.store,
+                    on_update=self.schedule_broadcast,
+                    on_alert=self._push_alert,
+                    ssh_host_cfg=host_cfg,
+                )
+            else:
+                backend = SwarmManager(
+                    self.store,
+                    on_update=self.schedule_broadcast,
+                    on_alert=self._push_alert,
+                    engine="agy",
+                    ssh_host_cfg=host_cfg,
+                )
+            self._remote_backends[key] = backend
+            return backend
+
+    def shutdown_remote_backends(self) -> None:
+        with self._remote_lock:
+            backends = list(self._remote_backends.values())
+            self._remote_backends.clear()
+        for b in backends:
+            try:
+                b.shutdown()
+            except Exception:
+                pass
 
     def is_codex(self, work_id: str) -> bool:
         rec = self.store.get(work_id)
@@ -245,6 +316,11 @@ class DaemonRuntime:
 
     def backend_for(self, work_id: str):
         rec = self.store.get(work_id)
+        if rec and rec.ssh_host:
+            try:
+                return self.get_backend(rec.source_type, rec.ssh_host)
+            except ValueError:
+                pass
         if rec and rec.source_type == "codex":
             return self.codex
         if rec and rec.source_type == "opencode":
@@ -338,6 +414,8 @@ class DaemonRuntime:
                     title=rec.title or (w.auto_title if w and w.auto_title else f"会话 {rec.work_id[:8]}"),
                     project=rec.project or "未归类",
                     cwd=rec.cwd,
+                    ssh_host=rec.ssh_host,
+                    ssh_label=rec.ssh_label,
                     state=state,
                     needs_attention=needs_attn,
                     attention_reason=reason,
@@ -615,6 +693,7 @@ class DaemonRuntime:
         await asyncio.to_thread(self.codex.shutdown)
         await asyncio.to_thread(self.opencode.shutdown)
         await asyncio.to_thread(self.kiro.shutdown)
+        await asyncio.to_thread(self.shutdown_remote_backends)
 
 
 daemon_runtime = DaemonRuntime()
@@ -677,6 +756,7 @@ async def daemon_shutdown():
                 daemon_runtime.codex.shutdown,
                 daemon_runtime.opencode.shutdown,
                 daemon_runtime.kiro.shutdown,
+                daemon_runtime.shutdown_remote_backends,
             ):
                 try:
                     fn()
@@ -773,7 +853,17 @@ def _list_dirs_payload(path: str, recent: list[str], is_windows: bool | None = N
 
 
 @app.get("/api/fs/dirs")
-async def list_dirs(path: str = ""):
+async def list_dirs(path: str = "", ssh_host: str = ""):
+    if ssh_host.strip():
+        from .ssh_hosts import get_ssh_hosts_manager, list_remote_dirs
+
+        host_cfg = get_ssh_hosts_manager().get_host(ssh_host)
+        if not host_cfg:
+            raise HTTPException(status_code=404, detail=f"未找到远程 SSH 主机：{ssh_host}")
+        try:
+            return await asyncio.to_thread(list_remote_dirs, host_cfg, path)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
     recent = daemon_runtime.store.get_recent_cwds()
     return await asyncio.to_thread(_list_dirs_payload, path, recent)
 
@@ -851,9 +941,21 @@ async def discover_sessions(limit: int = 60, engine: str = "all"):
 @app.post("/api/managed/new")
 async def create_managed_new(body: NewManagedReq):
     try:
+        ssh_host = (body.ssh_host or "").strip()
+        if ssh_host:
+            backend = daemon_runtime.get_backend(body.engine, ssh_host)
+        elif body.engine == "codex":
+            backend = daemon_runtime.codex
+        elif body.engine == "opencode":
+            backend = daemon_runtime.opencode
+        elif body.engine == "kiro":
+            backend = daemon_runtime.kiro
+        else:
+            backend = daemon_runtime.swarm
+
         if body.engine == "codex":
             rec = await asyncio.to_thread(
-                daemon_runtime.codex.create_fresh_managed,
+                backend.create_fresh_managed,
                 body.cwd,
                 body.title,
                 body.project,
@@ -864,33 +966,9 @@ async def create_managed_new(body: NewManagedReq):
                 body.reasoning_effort,
                 service_tier=body.service_tier,
             )
-        elif body.engine == "opencode":
-            rec = await asyncio.to_thread(
-                daemon_runtime.opencode.create_new_managed,
-                body.cwd,
-                body.title,
-                body.project,
-                body.model,
-                body.mode,
-                body.prompt,
-                body.auto_approve,
-                body.reasoning_effort,
-            )
-        elif body.engine == "kiro":
-            rec = await asyncio.to_thread(
-                daemon_runtime.kiro.create_new_managed,
-                body.cwd,
-                body.title,
-                body.project,
-                body.model,
-                body.mode,
-                body.prompt,
-                body.auto_approve,
-                body.reasoning_effort,
-            )
         else:
             rec = await asyncio.to_thread(
-                daemon_runtime.swarm.create_new_managed,
+                backend.create_new_managed,
                 body.cwd,
                 body.title,
                 body.project,

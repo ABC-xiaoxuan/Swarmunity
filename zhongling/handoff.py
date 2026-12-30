@@ -1110,6 +1110,7 @@ def build_handoff_doc_prompt(
     next_focus: str = "",
     source_engine: str = "",
     target_engine: str = "",
+    inline_only: bool = False,
 ) -> str:
     src_norm = str(source_engine or "").strip().lower()
     tgt_norm = str(target_engine or "").strip().lower()
@@ -1125,20 +1126,28 @@ def build_handoff_doc_prompt(
             if src_norm and tgt_norm and src_norm != tgt_norm
             else f"The current session \"{title}\"{proj_hint} has a long context and is being handed off to a clean successor session.\n"
         )
+        output_section = (
+            f"### Output Method (Remote SSH Session)\n"
+            f"Do NOT try to write to local host paths. Output the complete Markdown handoff document directly in your reply wrapped between `{HANDOFF_START_MARKER}` and `{HANDOFF_END_MARKER}`.\n\n"
+            if inline_only
+            else (
+                f"### Output Method (prefer writing to file)\n"
+                f"1. **Preferred**: Write the complete Markdown handoff document directly to: `{target_path}`\n"
+                f"2. **Fallback**: If directory/sandbox permissions prevent writing to that path, include the full document in your final reply wrapped between `{HANDOFF_START_MARKER}` and `{HANDOFF_END_MARKER}`.\n\n"
+            )
+        )
         return (
             f"[Swarmunity Standard Session Handoff]\n"
             f"{cross_hint}"
             f"Do **NOT** edit any project code or run heavy builds/tests right now. Focus solely on writing a high-density, strictly factual Markdown handoff document:\n\n"
-            f"### Output Method (prefer writing to file)\n"
-            f"1. **Preferred**: Write the complete Markdown handoff document directly to: `{target_path}`\n"
-            f"2. **Fallback**: If directory/sandbox permissions prevent writing to that path, include the full document in your final reply wrapped between `{HANDOFF_START_MARKER}` and `{HANDOFF_END_MARKER}`.\n\n"
+            f"{output_section}"
             f"### Required 5 Sections (concise, factual, NEVER include plaintext passwords or API keys)\n"
             f"1. **Collaboration Rules & Constraints**: style/persona expectations, verification iron rules, safety boundaries, and off-limits paths/resources.\n"
             f"2. **Environment, Paths & Existing Assets**: local/remote working directories, shell/command caveats, cached artifacts and outputs ready to reuse.\n"
             f"3. **Current Progress & Code Baseline**: completed modules & key file paths, git branch & uncommitted changes, passing test baseline.\n"
             f"4. **Open Issues, Pain Points & Exact Metrics**: measured numbers, repro conditions, and ruled-out dead ends.\n"
             f"5. **Immediate Next Steps**: clear prioritized TODOs and exact entry points.{focus_block}\n\n"
-            f"Once written, reply briefly with \"Handoff document ready\"."
+            + ("" if inline_only else "Once written, reply briefly with \"Handoff document ready\".")
         )
     focus_block = (
         f"\n- **用户指定的下一步重点**（请重点写入第 5 节并给出直接可执行的起手方案）：{next_focus.strip()}"
@@ -1151,20 +1160,28 @@ def build_handoff_doc_prompt(
         if src_norm and tgt_norm and src_norm != tgt_norm
         else f"当前会话「{title}」{proj_hint}上下文已较长，用户准备开一个干净的新会话无缝接棒。\n"
     )
+    output_section_zh = (
+        f"### 输出方式（远程 SSH 会话）\n"
+        f"请不要尝试写文件到本机路径，直接把完整 Markdown 交接文档全文放在你的最终回复里，并用 `{HANDOFF_START_MARKER}` 和 `{HANDOFF_END_MARKER}` 包裹。\n\n"
+        if inline_only
+        else (
+            f"### 输出方式（二选一，优先写文件）\n"
+            f"1. **优先**：用写文件工具将完整 Markdown 交接文档直接保存到：`{target_path}`\n"
+            f"2. **兜底**：如果因目录/沙箱权限无法写入上述路径，请把完整交接文档全文直接放在最终回复里，并用 `{HANDOFF_START_MARKER}` 和 `{HANDOFF_END_MARKER}` 包裹。\n\n"
+        )
+    )
     return (
         f"[Swarmunity 标准会话交接（Handoff）]\n"
         f"{cross_hint}"
         f"请你现在**不要修改任何业务代码、不要跑耗时构建/测试**，只专注写一份高密度、纯事实的交接文档（Markdown）：\n\n"
-        f"### 输出方式（二选一，优先写文件）\n"
-        f"1. **优先**：用写文件工具将完整 Markdown 交接文档直接保存到：`{target_path}`\n"
-        f"2. **兜底**：如果因目录/沙箱权限无法写入上述路径，请把完整交接文档全文直接放在最终回复里，并用 `{HANDOFF_START_MARKER}` 和 `{HANDOFF_END_MARKER}` 包裹。\n\n"
+        f"{output_section_zh}"
         f"### 必须包含的 5 个标准章节（简洁准确、无废话、严禁写入明文密码/API Key）\n"
         f"1. **协作定位与铁律**：人设/回复风格要求、验收与自检铁律、安全红线与严禁触碰的资源/路径。\n"
         f"2. **环境、路径与现有资产**：本机/远端工作目录、环境与命令避坑、已算好/已落盘可直接复用的缓存与产物路径。\n"
         f"3. **当前进展与代码基线**：已完成的核心模块与关键文件路径、Git 分支与未提交改动概况、当前测试通过基线。\n"
         f"4. **当前痛点、未决问题与精确数据**：保留关键实测数值、复现条件、以及已经排除的死胡同（防止新会话重踩坑）。\n"
         f"5. **下一步直接行动**：清晰的优先待办与具体落手点。{focus_block}\n\n"
-        f"写完后简短回复「交接文档已写好」即可。"
+        + ("" if inline_only else "写完后简短回复「交接文档已写好」即可。")
     )
 
 
@@ -1536,6 +1553,7 @@ class HandoffManager:
         priority = str(memory_meta.get("priority") or "normal")
         auto_queue_ideas = bool(memory_meta.get("auto_queue_ideas", False))
         old_ideas = list(memory_meta.get("ideas") or [])
+        ssh_host = str(initial_item.get("ssh_host") or memory_meta.get("ssh_host") or "").strip()
 
         source_label = engine_display_name(source_engine)
         target_label = engine_display_name(target_engine)
@@ -1581,6 +1599,7 @@ class HandoffManager:
                         next_focus=next_focus,
                         source_engine=source_engine,
                         target_engine=target_engine,
+                        inline_only=bool(ssh_host),
                     )
                     send_ok = False
                     try:
@@ -1688,7 +1707,7 @@ class HandoffManager:
                     fallback_used=fallback_used,
                     fallback_reason=fallback_reason,
                 )
-                need_inline_doc = used_inline_fallback or (
+                need_inline_doc = bool(ssh_host) or used_inline_fallback or (
                     target_engine == "codex" and not _is_path_within(target_path, cwd)
                 )
                 starter_prompt = build_successor_prompt(
@@ -1723,6 +1742,7 @@ class HandoffManager:
                         pass
                 new_payload: dict[str, Any] = {
                     "engine": target_engine,
+                    "ssh_host": ssh_host,
                     "cwd": cwd,
                     "title": successor_title,
                     "project": project,

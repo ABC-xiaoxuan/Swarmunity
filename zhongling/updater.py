@@ -334,6 +334,12 @@ class NodeUpdater:
         bcfg = load_bridge_config()
         raw = _read_relay_raw_config()
         relay_url = str(bcfg.get("relay_url") or "").strip().rstrip("/")
+        if relay_url.startswith("wss://"):
+            relay_url = "https://" + relay_url[len("wss://") :]
+        elif relay_url.startswith("ws://"):
+            relay_url = "http://" + relay_url[len("ws://") :]
+        if relay_url.endswith("/tunnel/ws"):
+            relay_url = relay_url[: -len("/tunnel/ws")].rstrip("/")
         node_id = str(bcfg.get("node_id") or "").strip()
         secret = str(bcfg.get("secret") or "").strip()
         auto_update = bool(raw.get("auto_update", False))

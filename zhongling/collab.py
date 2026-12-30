@@ -283,6 +283,22 @@ def _normalize_relay_hint(raw: str) -> str:
     return s.lower()
 
 
+def _relay_http_base(raw_url: str) -> str:
+    """Convert relay_url (including `wss://.../tunnel/ws`) to clean `http(s)://...` base."""
+    u = str(raw_url or "").strip().rstrip("/")
+    if not u:
+        return ""
+    if u.startswith("wss://"):
+        u = "https://" + u[len("wss://") :]
+    elif u.startswith("ws://"):
+        u = "http://" + u[len("ws://") :]
+    elif not u.startswith(("http://", "https://")):
+        u = "https://" + u
+    if u.endswith("/tunnel/ws"):
+        u = u[: -len("/tunnel/ws")]
+    return u.rstrip("/")
+
+
 def _load_local_relay_config(relay_cfg_path: Path | None = None) -> dict[str, str]:
     p = relay_cfg_path or (BASE_DIR / "relay.json")
     if not p.is_file():
@@ -292,7 +308,7 @@ def _load_local_relay_config(relay_cfg_path: Path | None = None) -> dict[str, st
         if not isinstance(raw, dict):
             return {}
         return {
-            "relay_url": str(raw.get("relay_url") or "").strip().rstrip("/"),
+            "relay_url": _relay_http_base(str(raw.get("relay_url") or "")),
             "node_id": str(raw.get("node_id") or "").strip(),
             "tunnel_secret": str(raw.get("tunnel_secret") or "").strip(),
         }

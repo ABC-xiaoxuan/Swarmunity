@@ -158,6 +158,7 @@ export function NewSessionModal({
   snapshot,
   defaultModes = null,
   engineSettings = null,
+  sshHosts = [],
   chatgroupLocalOnly = false,
   contacts = [],
   relayUrl = "",
@@ -171,6 +172,7 @@ export function NewSessionModal({
   const { tr } = useI18n();
   const [tab, setTab] = useState(initialTab);
   const [engine, setEngine] = useState("agy");
+  const [sshHost, setSshHost] = useState("");
   const [cwd, setCwd] = useState("");
   const [title, setTitle] = useState("");
   const [project, setProject] = useState("");
@@ -238,8 +240,11 @@ export function NewSessionModal({
       setProject(prefill.project || "");
       setPrompt(prefill.prompt || "");
       const nextEng = prefill.engine || "agy";
+      const nextSsh = String(prefill.ssh_host || "").trim();
+      setSshHost(nextSsh);
       const defs = resolveEngineDefaults(nextEng, engineSettings, defaultModes, snapshot);
-      setCwd(prefill.cwd || defs.cwd || "");
+      const sshDefCwd = nextSsh ? (sshHosts.find((h) => h.id === nextSsh)?.default_cwd || "") : "";
+      setCwd(prefill.cwd || sshDefCwd || defs.cwd || "");
       setEngine(nextEng);
       const nextModel = prefill.model || defs.model || "";
       setModel(nextModel);
@@ -259,6 +264,7 @@ export function NewSessionModal({
       setTitle("");
       setProject("");
       setPrompt("");
+      setSshHost("");
       setEngine(nextEng);
       setModel(defs.model);
       setMode(defs.mode);
@@ -310,9 +316,11 @@ export function NewSessionModal({
 
   if (!open) return null;
 
-  async function loadDir(path = "") {
+  async function loadDir(path = "", targetSsh = sshHost) {
     try {
-      const data = await api(`/api/fs/dirs?path=${encodeURIComponent(path)}`);
+      const q = new URLSearchParams({ path: path || "" });
+      if (targetSsh) q.set("ssh_host", targetSsh);
+      const data = await api(`/api/fs/dirs?${q.toString()}`);
       setDirData(data);
     } catch (err) {
       toast(tr(`读取目录失败: ${err.message}`, `Failed to read directory: ${err.message}`), "warn");
@@ -336,10 +344,13 @@ export function NewSessionModal({
     if (submitting) return;
     setSubmitting(true);
     try {
-      let effectiveCwd = cwd.trim() || dirData.home || "";
-      if (!effectiveCwd) {
-        const fsInfo = await api("/api/fs/dirs").catch(() => ({}));
-        effectiveCwd = fsInfo?.home || fsInfo?.current || "";
+      let effectiveCwd = cwd.trim();
+      if (!effectiveCwd && !sshHost) {
+        effectiveCwd = dirData.home || "";
+        if (!effectiveCwd) {
+          const fsInfo = await api("/api/fs/dirs").catch(() => ({}));
+          effectiveCwd = fsInfo?.home || fsInfo?.current || "";
+        }
       }
       const cleanPrompt = prompt.trim();
       const autoTitle =
@@ -349,6 +360,7 @@ export function NewSessionModal({
         method: "POST",
         body: JSON.stringify({
           engine,
+          ssh_host: sshHost || "",
           cwd: effectiveCwd,
           title: autoTitle,
           project: project.trim(),
@@ -547,7 +559,46 @@ export function NewSessionModal({
               placeholder={tr("留空将自动命名", "Auto-named if left blank")}
             />
 
-            <label className="field-label">{tr("关联本地文件夹（可选，一般聊天不用填）", "Working Directory (Optional)")}</label>
+            {Array.isArray(sshHosts) && sshHosts.length > 0 && (
+              <>
+                <label className="field-label">{tr("运行位置", "Execution Host")}</label>
+                <div className="ssh-host-strip">
+                  <button
+                    type="button"
+                    className={`ssh-host-pill ${!sshHost ? "is-active" : ""}`}
+                    onClick={() => {
+                      setSshHost("");
+                      setShowBrowser(false);
+                      setCwd(resolveEngineDefaults(engine, engineSettings, defaultModes, snapshot).cwd || "");
+                    }}
+                  >
+                    <Icon name="monitor" size={13} /> {tr("本机", "Local PC")}
+                  </button>
+                  {sshHosts.map((h) => (
+                    <button
+                      key={h.id}
+                      type="button"
+                      className={`ssh-host-pill ${sshHost === h.id ? "is-active" : ""}`}
+                      onClick={() => {
+                        setSshHost(h.id);
+                        setShowBrowser(false);
+                        setDirData({ current: "", parent: "", entries: [], recent: [] });
+                        setCwd(h.default_cwd || "");
+                      }}
+                      title={`${h.target}${h.port && Number(h.port) !== 22 ? `:${h.port}` : ""}`}
+                    >
+                      <Icon name="remote-host" size={13} /> {h.label || h.id}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+
+            <label className="field-label">
+              {sshHost
+                ? tr("远程机工作目录（留空使用远程主目录）", "Remote Working Directory (blank = remote $HOME)")
+                : tr("关联本地文件夹（可选，一般聊天不用填）", "Working Directory (Optional)")}
+            </label>
             <div className="path-input-row">
               <div style={{ position: "relative", flex: 1, display: "flex", alignItems: "center" }}>
                 <input
@@ -555,7 +606,7 @@ export function NewSessionModal({
                   type="text"
                   value={cwd}
                   onChange={(e) => setCwd(e.target.value)}
-                  placeholder={tr("留空默认主目录", "Default home folder")}
+                  placeholder={sshHost ? "/home/user/project" : tr("留空默认主目录", "Default home folder")}
                   style={{ width: "100%", paddingRight: cwd ? 28 : undefined }}
                 />
                 {cwd && (
@@ -1247,6 +1298,8 @@ export function SettingsModal({
   engineSettingsLoading = false,
   onRefreshEngineSettings,
   onUpdateEngineSettings,
+  sshHosts = [],
+  onRefreshSshHosts,
   assistantEngineCfg,
   onChangeAssistantEngine,
   opencodeModels = [],
@@ -1316,6 +1369,7 @@ export function SettingsModal({
     setTotpCode("");
     setE2eeMsg({ ok: false, text: "" });
     onRefreshEngineSettings?.(false);
+    onRefreshSshHosts?.();
     api("/api/e2ee/config")
       .then((res) => {
         if (alive && res) {
@@ -2134,6 +2188,8 @@ export function SettingsModal({
               onRefreshOpenCodeModels={onRefreshOpenCodeModels}
               onRefreshProbe={onRefreshEngineSettings}
               onUpdateEngine={onUpdateEngineSettings}
+              sshHosts={sshHosts}
+              onRefreshSshHosts={onRefreshSshHosts}
             />
           )}
 

@@ -20,12 +20,22 @@ export function EngineSettingsPanel({
   onRefreshOpenCodeModels,
   onRefreshProbe,
   onUpdateEngine,
+  sshHosts = [],
+  onRefreshSshHosts,
 }) {
   const { tr } = useI18n();
   const [activeEng, setActiveEng] = useState("agy");
   const [codexRefreshing, setCodexRefreshing] = useState(false);
   const [cwdDraft, setCwdDraft] = useState("");
   const [saveNotice, setSaveNotice] = useState("");
+  const [sshFormOpen, setSshFormOpen] = useState(false);
+  const [sshDraft, setSshDraft] = useState({ id: "", label: "", target: "", port: "22", default_cwd: "", identity_file: "", proxy_jump: "" });
+  const [sshBusy, setSshBusy] = useState(false);
+  const [sshMsg, setSshMsg] = useState({ ok: false, text: "" });
+  const [sshAliases, setSshAliases] = useState([]);
+  const [sshAliasesOpen, setSshAliasesOpen] = useState(false);
+  const [sshProbes, setSshProbes] = useState({});
+  const [testingHostId, setTestingHostId] = useState("");
 
   const curCfg = engineSettings?.[activeEng] || {
     enabled: true,
@@ -103,6 +113,80 @@ export function EngineSettingsPanel({
     }
   };
 
+  const handleLoadSshAliases = async () => {
+    setSshMsg({ ok: false, text: "" });
+    try {
+      const res = await api("/api/ssh/config-aliases");
+      const list = Array.isArray(res?.aliases) ? res.aliases : [];
+      setSshAliases(list);
+      setSshAliasesOpen(true);
+      if (list.length === 0) {
+        setSshMsg({ ok: false, text: tr("未在本机 ~/.ssh/config 找到可导入的 Host 别名", "No importable Host aliases found in ~/.ssh/config") });
+      }
+    } catch (err) {
+      setSshMsg({ ok: false, text: err?.message || tr("读取 ~/.ssh/config 失败", "Failed to read ~/.ssh/config") });
+    }
+  };
+
+  const handleSaveSshHost = async (e) => {
+    e?.preventDefault?.();
+    if (sshBusy) return;
+    setSshBusy(true);
+    setSshMsg({ ok: false, text: "" });
+    try {
+      await api("/api/ssh/hosts", {
+        method: "POST",
+        body: JSON.stringify({
+          id: sshDraft.id || "",
+          label: sshDraft.label.trim(),
+          target: sshDraft.target.trim(),
+          port: Number(sshDraft.port || 22) || 22,
+          default_cwd: sshDraft.default_cwd.trim(),
+          identity_file: sshDraft.identity_file.trim(),
+          proxy_jump: sshDraft.proxy_jump.trim(),
+        }),
+      });
+      await onRefreshSshHosts?.();
+      setSshFormOpen(false);
+      setSshAliasesOpen(false);
+      setSshDraft({ id: "", label: "", target: "", port: "22", default_cwd: "", identity_file: "", proxy_jump: "" });
+      setSshMsg({ ok: true, text: tr("远程主机已保存（新建对话可直接选择该环境）", "Remote SSH host saved") });
+    } catch (err) {
+      setSshMsg({ ok: false, text: err?.message || tr("保存失败", "Failed to save") });
+    } finally {
+      setSshBusy(false);
+    }
+  };
+
+  const handleDeleteSshHost = async (h) => {
+    if (!window.confirm(tr(`确定移除远程主机「${h.label || h.id}」吗？`, `Remove remote host "${h.label || h.id}"?`))) return;
+    setSshBusy(true);
+    setSshMsg({ ok: false, text: "" });
+    try {
+      await api(`/api/ssh/hosts/${encodeURIComponent(h.id)}`, { method: "DELETE" });
+      await onRefreshSshHosts?.();
+      setSshMsg({ ok: true, text: tr("已移除远程主机", "Remote host removed") });
+    } catch (err) {
+      setSshMsg({ ok: false, text: err?.message || tr("移除失败", "Failed to remove") });
+    } finally {
+      setSshBusy(false);
+    }
+  };
+
+  const handleTestSshHost = async (h) => {
+    if (testingHostId) return;
+    setTestingHostId(h.id);
+    setSshMsg({ ok: false, text: "" });
+    try {
+      const res = await api(`/api/ssh/hosts/${encodeURIComponent(h.id)}/test`, { method: "POST" });
+      setSshProbes((prev) => ({ ...prev, [h.id]: res }));
+    } catch (err) {
+      setSshProbes((prev) => ({ ...prev, [h.id]: { ok: false, error: err?.message || "连接测试失败" } }));
+    } finally {
+      setTestingHostId("");
+    }
+  };
+
   return (
     <div className="eng-panel">
       <div className="eng-tab-strip">
@@ -111,7 +195,81 @@ export function EngineSettingsPanel({
           const cfg = engineSettings?.[e.id];
           const hidden = cfg && cfg.enabled === false;
           const dotCls = d.alive ? "is-alive" : d.installed ? "is-ready" : "is-missing";
-          return (
+          const handleLoadSshAliases = async () => {
+    setSshMsg({ ok: false, text: "" });
+    try {
+      const res = await api("/api/ssh/config-aliases");
+      const list = Array.isArray(res?.aliases) ? res.aliases : [];
+      setSshAliases(list);
+      setSshAliasesOpen(true);
+      if (list.length === 0) {
+        setSshMsg({ ok: false, text: tr("未在本机 ~/.ssh/config 找到可导入的 Host 别名", "No importable Host aliases found in ~/.ssh/config") });
+      }
+    } catch (err) {
+      setSshMsg({ ok: false, text: err?.message || tr("读取 ~/.ssh/config 失败", "Failed to read ~/.ssh/config") });
+    }
+  };
+
+  const handleSaveSshHost = async (e) => {
+    e?.preventDefault?.();
+    if (sshBusy) return;
+    setSshBusy(true);
+    setSshMsg({ ok: false, text: "" });
+    try {
+      await api("/api/ssh/hosts", {
+        method: "POST",
+        body: JSON.stringify({
+          id: sshDraft.id || "",
+          label: sshDraft.label.trim(),
+          target: sshDraft.target.trim(),
+          port: Number(sshDraft.port || 22) || 22,
+          default_cwd: sshDraft.default_cwd.trim(),
+          identity_file: sshDraft.identity_file.trim(),
+          proxy_jump: sshDraft.proxy_jump.trim(),
+        }),
+      });
+      await onRefreshSshHosts?.();
+      setSshFormOpen(false);
+      setSshAliasesOpen(false);
+      setSshDraft({ id: "", label: "", target: "", port: "22", default_cwd: "", identity_file: "", proxy_jump: "" });
+      setSshMsg({ ok: true, text: tr("远程主机已保存（新建对话可直接选择该环境）", "Remote SSH host saved") });
+    } catch (err) {
+      setSshMsg({ ok: false, text: err?.message || tr("保存失败", "Failed to save") });
+    } finally {
+      setSshBusy(false);
+    }
+  };
+
+  const handleDeleteSshHost = async (h) => {
+    if (!window.confirm(tr(`确定移除远程主机「${h.label || h.id}」吗？`, `Remove remote host "${h.label || h.id}"?`))) return;
+    setSshBusy(true);
+    setSshMsg({ ok: false, text: "" });
+    try {
+      await api(`/api/ssh/hosts/${encodeURIComponent(h.id)}`, { method: "DELETE" });
+      await onRefreshSshHosts?.();
+      setSshMsg({ ok: true, text: tr("已移除远程主机", "Remote host removed") });
+    } catch (err) {
+      setSshMsg({ ok: false, text: err?.message || tr("移除失败", "Failed to remove") });
+    } finally {
+      setSshBusy(false);
+    }
+  };
+
+  const handleTestSshHost = async (h) => {
+    if (testingHostId) return;
+    setTestingHostId(h.id);
+    setSshMsg({ ok: false, text: "" });
+    try {
+      const res = await api(`/api/ssh/hosts/${encodeURIComponent(h.id)}/test`, { method: "POST" });
+      setSshProbes((prev) => ({ ...prev, [h.id]: res }));
+    } catch (err) {
+      setSshProbes((prev) => ({ ...prev, [h.id]: { ok: false, error: err?.message || "连接测试失败" } }));
+    } finally {
+      setTestingHostId("");
+    }
+  };
+
+  return (
             <button
               key={e.id}
               type="button"
@@ -335,6 +493,236 @@ export function EngineSettingsPanel({
             ) : null}
           </div>
         </div>
+      </div>
+
+      {/* Remote SSH Hosts Card */}
+      <div className="card-block subtle" style={{ display: "flex", flexDirection: "column", gap: 9 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+          <div>
+            <strong style={{ fontSize: 13 }}>
+              <Icon name="remote-host" size={14} /> {tr("远程 SSH 主机（Remote-SSH）", "Remote SSH Hosts")}
+            </strong>
+            <div className="muted-sm" style={{ marginTop: 2 }}>
+              {tr(
+                "通过免密 SSH 直接在远程机拉起 agy / Codex / OpenCode / Kiro 会话，无需在远程机安装 Swarmunity。",
+                "Launch remote agy / Codex / OpenCode / Kiro sessions over passwordless SSH without installing Swarmunity remotely."
+              )}
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <button type="button" className="btn btn-xs btn-ghost" disabled={sshBusy} onClick={handleLoadSshAliases}>
+              {tr("读取 ~/.ssh/config", "Import ~/.ssh/config")}
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              onClick={() => {
+                setSshDraft({ id: "", label: "", target: "", port: "22", default_cwd: "", identity_file: "", proxy_jump: "" });
+                setSshFormOpen((v) => !v);
+                setSshMsg({ ok: false, text: "" });
+              }}
+            >
+              {sshFormOpen ? tr("收起", "Close") : <><Icon name="plus" size={12} /> {tr("添加主机", "Add Host")}</>}
+            </button>
+          </div>
+        </div>
+
+        {sshAliasesOpen && sshAliases.length > 0 && (
+          <div className="ssh-alias-box">
+            <div className="muted-sm" style={{ marginBottom: 5 }}>
+              {tr("点选以下本机 ~/.ssh/config 别名自动填入：", "Click an alias from ~/.ssh/config to prefill:")}
+            </div>
+            <div className="ssh-alias-chips">
+              {sshAliases.map((a) => (
+                <button
+                  key={a.alias}
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={() => {
+                    setSshDraft({
+                      id: "",
+                      label: a.alias,
+                      target: a.alias,
+                      port: String(a.port || 22),
+                      default_cwd: "",
+                      identity_file: "",
+                      proxy_jump: "",
+                    });
+                    setSshFormOpen(true);
+                  }}
+                >
+                  <Icon name="remote-host" size={11} /> {a.alias}
+                  {a.hostname ? <span className="muted-sm"> ({a.hostname})</span> : null}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {sshFormOpen && (
+          <form className="ssh-form" onSubmit={handleSaveSshHost}>
+            <div className="two-col" style={{ gap: 8 }}>
+              <div>
+                <label className="field-label">{tr("显示名称", "Label")}</label>
+                <input
+                  type="text"
+                  value={sshDraft.label}
+                  onChange={(e) => setSshDraft((d) => ({ ...d, label: e.target.value }))}
+                  placeholder={tr("如：实验室 4090", "e.g. Lab GPU")}
+                />
+              </div>
+              <div>
+                <label className="field-label">{tr("SSH 目标（user@host 或别名）*", "SSH Target (user@host or alias) *")}</label>
+                <input
+                  type="text"
+                  required
+                  value={sshDraft.target}
+                  onChange={(e) => setSshDraft((d) => ({ ...d, target: e.target.value }))}
+                  placeholder="user@192.168.1.50"
+                />
+              </div>
+            </div>
+            <div className="two-col" style={{ gap: 8 }}>
+              <div>
+                <label className="field-label">{tr("默认远程目录（可选）", "Default Remote Path (Optional)")}</label>
+                <input
+                  type="text"
+                  value={sshDraft.default_cwd}
+                  onChange={(e) => setSshDraft((d) => ({ ...d, default_cwd: e.target.value }))}
+                  placeholder="/home/user/workspace"
+                />
+              </div>
+              <div>
+                <label className="field-label">{tr("端口", "Port")}</label>
+                <input
+                  type="text"
+                  value={sshDraft.port}
+                  onChange={(e) => setSshDraft((d) => ({ ...d, port: e.target.value }))}
+                  placeholder="22"
+                />
+              </div>
+            </div>
+            <div className="two-col" style={{ gap: 8 }}>
+              <div>
+                <label className="field-label">{tr("私钥路径（可选，留空走默认密钥）", "Identity File (Optional)")}</label>
+                <input
+                  type="text"
+                  value={sshDraft.identity_file}
+                  onChange={(e) => setSshDraft((d) => ({ ...d, identity_file: e.target.value }))}
+                  placeholder="~/.ssh/id_ed25519"
+                />
+              </div>
+              <div>
+                <label className="field-label">{tr("跳板机 ProxyJump（可选）", "ProxyJump (Optional)")}</label>
+                <input
+                  type="text"
+                  value={sshDraft.proxy_jump}
+                  onChange={(e) => setSshDraft((d) => ({ ...d, proxy_jump: e.target.value }))}
+                  placeholder="bastion@jump-host"
+                />
+              </div>
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+              <button type="button" className="btn btn-xs btn-ghost" onClick={() => setSshFormOpen(false)}>
+                {tr("取消", "Cancel")}
+              </button>
+              <button type="submit" className="btn btn-xs btn-primary" disabled={sshBusy}>
+                {sshBusy ? tr("保存中…", "Saving…") : tr("保存远程主机", "Save Host")}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {Array.isArray(sshHosts) && sshHosts.length > 0 ? (
+          <div className="ssh-card-list">
+            {sshHosts.map((h) => {
+              const probe = sshProbes[h.id];
+              const testing = testingHostId === h.id;
+              return (
+                <div key={h.id} className="ssh-host-item">
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span className="tag-chip tag-ssh">
+                          <Icon name="remote-host" size={12} /> {h.label || h.id}
+                        </span>
+                        <code style={{ fontSize: 12 }}>
+                          {h.target}
+                          {h.port && Number(h.port) !== 22 ? `:${h.port}` : ""}
+                        </code>
+                        {h.default_cwd && <span className="muted-sm mono">{h.default_cwd}</span>}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: 5, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        disabled={testing || sshBusy}
+                        onClick={() => handleTestSshHost(h)}
+                      >
+                        {testing ? tr("测试中…", "Testing…") : tr("测试连接", "Test")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        disabled={sshBusy}
+                        onClick={() => {
+                          setSshDraft({
+                            id: h.id,
+                            label: h.label || "",
+                            target: h.target || "",
+                            port: String(h.port || 22),
+                            default_cwd: h.default_cwd || "",
+                            identity_file: h.identity_file || "",
+                            proxy_jump: h.proxy_jump || "",
+                          });
+                          setSshFormOpen(true);
+                        }}
+                      >
+                        {tr("编辑", "Edit")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        disabled={sshBusy}
+                        onClick={() => handleDeleteSshHost(h)}
+                      >
+                        {tr("删除", "Delete")}
+                      </button>
+                    </div>
+                  </div>
+                  {probe && (
+                    <div className="muted-sm" style={{ marginTop: 5, color: probe.ok ? "var(--jade)" : "var(--coral)" }}>
+                      {probe.ok ? (
+                        <>
+                          <Icon name="check" size={12} /> {probe.os_name || "Remote"} · {probe.home_dir || "~"} ·{" "}
+                          {Object.entries(probe.engines || {})
+                            .filter(([, p]) => Boolean(p))
+                            .map(([k]) => engineDisplayName(k))
+                            .join(" / ") || tr("未检测到已安装引擎 CLI", "No engine CLI detected in PATH")}
+                        </>
+                      ) : (
+                        <>
+                          <Icon name="alert" size={12} /> {probe.error || tr("连接失败", "Connection failed")}
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="muted-sm">
+            {tr("暂未配置远程 SSH 主机。添加后即可在「新建对话」中一键创建远程会话，并在任务卡上显示远程角标。", "No remote SSH hosts configured yet.")}
+          </div>
+        )}
+
+        {sshMsg.text && (
+          <div className="muted-sm" style={{ color: sshMsg.ok ? "var(--jade)" : "var(--coral)" }}>
+            <Icon name={sshMsg.ok ? "check" : "alert"} size={12} /> {sshMsg.text}
+          </div>
+        )}
       </div>
     </div>
   );
