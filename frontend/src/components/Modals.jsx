@@ -2,6 +2,7 @@ import CodexOptions from './CodexOptions';
 import React, { useEffect, useRef, useState } from "react";
 import { Icon } from "./Icons";
 import { api, appUrl, engineDisplayName, fmtRelative, getBrandAssets, getCodexEfforts, getEngineEfforts, getEngineModels, getEngineModes, hasKiroSupport } from "../api";
+import { E2EE_GITHUB_PAGES_URL } from "../e2ee";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useI18n } from "../i18n";
 import { PluginErrorBoundary } from "../plugins";
@@ -1228,6 +1229,13 @@ export function SettingsModal({
   const [otaInfo, setOtaInfo] = useState(null);
   const [otaBusy, setOtaBusy] = useState(false);
   const [otaMsg, setOtaMsg] = useState("");
+  const [e2eeInfo, setE2eeInfo] = useState(null);
+  const [e2eeCanManage, setE2eeCanManage] = useState(false);
+  const [e2eeEditOpen, setE2eeEditOpen] = useState(false);
+  const [e2eePass1, setE2eePass1] = useState("");
+  const [e2eePass2, setE2eePass2] = useState("");
+  const [e2eeBusy, setE2eeBusy] = useState(false);
+  const [e2eeMsg, setE2eeMsg] = useState({ ok: false, text: "" });
   const [packBusy, setPackBusy] = useState(false);
   const [packMsg, setPackMsg] = useState({ ok: false, text: "" });
   const packInputRef = useRef(null);
@@ -1247,6 +1255,27 @@ export function SettingsModal({
     if (!open) return;
     let alive = true;
     setOtaMsg("");
+    setE2eeEditOpen(false);
+    setE2eePass1("");
+    setE2eePass2("");
+    setE2eeMsg({ ok: false, text: "" });
+    api("/api/e2ee/config")
+      .then((res) => {
+        if (alive && res) {
+          setE2eeInfo(res);
+          setE2eeCanManage(Boolean(res.can_manage));
+        }
+      })
+      .catch(() => {
+        api("/api/e2ee/status")
+          .then((res) => {
+            if (alive && res) {
+              setE2eeInfo(res);
+              setE2eeCanManage(false);
+            }
+          })
+          .catch(() => {});
+      });
     setPackMsg({ ok: false, text: "" });
     setPluginMsg({ ok: false, text: "" });
     setPwOpen(false);
@@ -1361,6 +1390,85 @@ export function SettingsModal({
       setPluginMsg({ ok: false, text: err.message || tr("卸载失败", "Uninstall failed") });
     } finally {
       setPluginBusy(false);
+    }
+  };
+
+  const handleSaveE2eePassphrase = async (e) => {
+    e?.preventDefault?.();
+    if (e2eeBusy) return;
+    if (!e2eePass1 || e2eePass1.length < 8) {
+      setE2eeMsg({ ok: false, text: tr("加密口令至少需要 8 个字符", "Passphrase must be at least 8 characters") });
+      return;
+    }
+    if (e2eePass1 !== e2eePass2) {
+      setE2eeMsg({ ok: false, text: tr("两次输入的加密口令不一致", "Passphrases do not match") });
+      return;
+    }
+    setE2eeBusy(true);
+    setE2eeMsg({ ok: false, text: "" });
+    try {
+      const res = await api("/api/e2ee/config", {
+        method: "POST",
+        body: JSON.stringify({ passphrase: e2eePass1, enabled: true }),
+      });
+      setE2eeInfo(res);
+      setE2eeCanManage(true);
+      setE2eeEditOpen(false);
+      setE2eePass1("");
+      setE2eePass2("");
+      setE2eeMsg({
+        ok: true,
+        text: tr(
+          `已开启端到端全加密（当前为兼容模式，密钥指纹 ${res.key_id || ""}）`,
+          `E2EE enabled in compatible mode (Key ID ${res.key_id || ""})`
+        ),
+      });
+    } catch (err) {
+      setE2eeMsg({ ok: false, text: err?.message || tr("保存失败", "Failed to save") });
+    } finally {
+      setE2eeBusy(false);
+    }
+  };
+
+  const handleToggleE2eeStrict = async (nextStrict) => {
+    if (e2eeBusy) return;
+    setE2eeBusy(true);
+    setE2eeMsg({ ok: false, text: "" });
+    try {
+      const res = await api("/api/e2ee/config", {
+        method: "POST",
+        body: JSON.stringify({ strict: Boolean(nextStrict) }),
+      });
+      setE2eeInfo(res);
+      setE2eeMsg({
+        ok: true,
+        text: res.strict
+          ? tr("已开启「强制全加密」：中继明文请求将被本机直接拒绝（本机 127.0.0.1 仍可直连）", "Strict E2EE enabled: plaintext relay requests are blocked (localhost unaffected)")
+          : tr("已切回「兼容模式」：普通中继入口与全加密前端均可访问", "Switched to compatible mode: both standard relay UI and E2EE frontend work"),
+      });
+    } catch (err) {
+      setE2eeMsg({ ok: false, text: err?.message || tr("切换失败", "Toggle failed") });
+    } finally {
+      setE2eeBusy(false);
+    }
+  };
+
+  const handleDisableE2ee = async () => {
+    if (e2eeBusy) return;
+    setE2eeBusy(true);
+    setE2eeMsg({ ok: false, text: "" });
+    try {
+      const res = await api("/api/e2ee/config", {
+        method: "POST",
+        body: JSON.stringify({ disable: true }),
+      });
+      setE2eeInfo(res);
+      setE2eeEditOpen(false);
+      setE2eeMsg({ ok: true, text: tr("已关闭端到端全加密", "End-to-End Encryption disabled") });
+    } catch (err) {
+      setE2eeMsg({ ok: false, text: err?.message || tr("关闭失败", "Disable failed") });
+    } finally {
+      setE2eeBusy(false);
     }
   };
 
@@ -2018,6 +2126,133 @@ export function SettingsModal({
               </button>
             </div>
           </div>
+
+          {e2eeInfo && (
+            <div className="card-block subtle" style={{ marginTop: 4 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <div style={{ flex: 1, minWidth: 180 }}>
+                  <strong><Icon name="shield" size={14} /> {tr("端到端全加密（E2EE）", " End-to-End Encryption (E2EE)")}</strong>
+                  <div className="muted-sm" style={{ marginTop: 2 }}>
+                    {e2eeInfo.enabled ? (
+                      <>
+                        {e2eeInfo.strict
+                          ? tr("已开启 · 强制全加密（拒收中继明文）", "Enabled · Strict Mode (plaintext relay blocked)")
+                          : tr("已开启 · 兼容模式（普通入口与全加密并存）", "Enabled · Compatible Mode")}
+                        {e2eeInfo.key_id ? (
+                          <>
+                            {" · "}
+                            {tr("指纹 ", "Key ID ")}
+                            <code>{e2eeInfo.key_id}</code>
+                          </>
+                        ) : null}
+                      </>
+                    ) : (
+                      tr("未开启 · 设置自定义口令后，中继仅转发密文，无法查看对话与文件", "Disabled · Set a custom passphrase so your relay only sees ciphertext")
+                    )}
+                  </div>
+                  <div className="muted-sm" style={{ marginTop: 3 }}>
+                    {tr("GitHub 公开可信前端：", "Trusted GitHub Pages UI: ")}
+                    <a href={E2EE_GITHUB_PAGES_URL} target="_blank" rel="noreferrer">
+                      <code>{E2EE_GITHUB_PAGES_URL}</code>
+                    </a>
+                  </div>
+                  {!e2eeCanManage && (
+                    <div className="muted-sm" style={{ marginTop: 3, color: "var(--amber)" }}>
+                      {tr("为防止中继篡改，请在本机 127.0.0.1:3721 或已解锁的 GitHub 全加密前端中修改此配置。", "For security, manage E2EE settings from localhost (127.0.0.1:3721) or the unlocked GitHub E2EE frontend.")}
+                    </div>
+                  )}
+                  {e2eeMsg.text && (
+                    <div
+                      className="muted-sm"
+                      style={{ marginTop: 3, color: e2eeMsg.ok ? "var(--green, #4ade80)" : "var(--red, #f87171)" }}
+                    >
+                      {e2eeMsg.text}
+                    </div>
+                  )}
+                </div>
+                {e2eeCanManage && (
+                  <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-primary"
+                      disabled={e2eeBusy}
+                      onClick={() => setE2eeEditOpen((v) => !v)}
+                    >
+                      {e2eeEditOpen
+                        ? tr("收起", "Close")
+                        : e2eeInfo.enabled
+                        ? tr("修改口令", "Change Passphrase")
+                        : tr("设置加密口令", "Set Passphrase")}
+                    </button>
+                    {e2eeInfo.enabled && (
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        disabled={e2eeBusy}
+                        onClick={handleDisableE2ee}
+                      >
+                        {tr("关闭", "Disable")}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {e2eeCanManage && e2eeInfo.enabled && (
+                <label style={{ display: "flex", alignItems: "flex-start", gap: 8, marginTop: 8, cursor: "pointer", fontSize: 12.5 }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(e2eeInfo.strict)}
+                    disabled={e2eeBusy}
+                    onChange={(e) => handleToggleE2eeStrict(e.target.checked)}
+                    style={{ marginTop: 2, width: 15, height: 15, flexShrink: 0 }}
+                  />
+                  <div>
+                    <div style={{ fontWeight: 600 }}>
+                      {tr("开启「强制全加密」", "Enforce Strict E2EE Mode")}
+                    </div>
+                    <div className="muted-sm" style={{ marginTop: 2 }}>
+                      {tr("勾选后本机桥接会直接拒收中继明文请求，只接受 GitHub 可信前端的加密通道（本机 127.0.0.1 照常直连）。", "Blocks all plaintext relay traffic; only encrypted requests from the trusted frontend are accepted (localhost unaffected).")}
+                    </div>
+                  </div>
+                </label>
+              )}
+
+              {e2eeCanManage && e2eeEditOpen && (
+                <form onSubmit={handleSaveE2eePassphrase} style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 10 }}>
+                  <div className="muted-sm">
+                    {tr("口令仅在本机派生为密钥，绝不发给中继；忘记口令可在本机重新设置。", "Derived locally only; never sent to relay. If forgotten, reset it from localhost.")}
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <input
+                      type="password"
+                      value={e2eePass1}
+                      onChange={(e) => setE2eePass1(e.target.value)}
+                      placeholder={tr("输入自定义加密口令（至少 8 位）", "Custom passphrase (min 8 chars)")}
+                      autoComplete="new-password"
+                      style={{ flex: 1, minWidth: 180 }}
+                    />
+                    <input
+                      type="password"
+                      value={e2eePass2}
+                      onChange={(e) => setE2eePass2(e.target.value)}
+                      placeholder={tr("再次确认加密口令", "Confirm passphrase")}
+                      autoComplete="new-password"
+                      style={{ flex: 1, minWidth: 180 }}
+                    />
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                    <button type="button" className="btn btn-xs btn-ghost" onClick={() => setE2eeEditOpen(false)}>
+                      {tr("取消", "Cancel")}
+                    </button>
+                    <button type="submit" className="btn btn-xs btn-primary" disabled={e2eeBusy}>
+                      {e2eeBusy ? tr("正在派生密钥…", "Deriving key…") : tr("保存并开启全加密", "Save & Enable E2EE")}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          )}
 
           {otaInfo && (
             <div className="card-block subtle" style={{ marginTop: 4 }}>

@@ -13,6 +13,7 @@ AGENTS.local.md
 
 # Exported distribution archives
 dist_packages/
+gh-pages-dist/
 
 # Python environments & caches
 .venv/

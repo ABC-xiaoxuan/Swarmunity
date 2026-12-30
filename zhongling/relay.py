@@ -74,6 +74,7 @@ from .transfer_guard import RelayTransferGuard, TransferLimitExceeded
 class LoginReq(BaseModel):
     node_id: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=256)
+    return_token: bool = False
 
 
 class ChangePasswordReq(BaseModel):
@@ -1865,10 +1866,80 @@ def _get_client_ip(headers: Any, client: Any) -> str:
     return str(getattr(client, "host", "") or "unknown")
 
 
+_CORS_E2EE_PATHS = frozenset(
+    {
+        "/api/auth/login",
+        "/api/auth/logout",
+        "/api/e2ee/status",
+        "/api/e2ee/rpc",
+        "/api/e2ee/events",
+        "/relay/health",
+    }
+)
+
+
+def _is_cors_e2ee_path(path: str) -> bool:
+    return path in _CORS_E2EE_PATHS
+
+
+def _cors_allowed_origin(request: Request) -> str:
+    """Allow trusted cross-origin E2EE shells (HTTPS origins & localhost) via Bearer auth (never cookies)."""
+    origin = str(request.headers.get("origin") or "").strip()
+    if not origin or origin.lower() == "null":
+        return ""
+    try:
+        p = urlparse(origin)
+    except Exception:
+        return ""
+    scheme = (p.scheme or "").lower()
+    host = (p.hostname or "").lower()
+    if not host:
+        return ""
+    if scheme == "https":
+        return origin
+    if scheme == "http" and host in ("localhost", "127.0.0.1"):
+        return origin
+    return ""
+
+
+def _apply_e2ee_cors_headers(resp: Response, origin: str) -> None:
+    if not origin:
+        return
+    resp.headers["Access-Control-Allow-Origin"] = origin
+    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Swarmunity-E2EE"
+    resp.headers["Access-Control-Expose-Headers"] = "X-Swarmunity-E2EE, Content-Type"
+    resp.headers["Access-Control-Max-Age"] = "600"
+    existing_vary = resp.headers.get("Vary", "")
+    if "origin" not in existing_vary.lower():
+        resp.headers["Vary"] = f"{existing_vary}, Origin".strip(", ") if existing_vary else "Origin"
+
+
+def _has_bearer_auth(request: Request) -> bool:
+    auth = str(request.headers.get("authorization") or "").strip()
+    return len(auth) > 7 and auth[:7].lower() == "bearer "
+
+
+def _is_cross_origin_request(request: Request) -> bool:
+    origin = str(request.headers.get("origin") or "").strip()
+    if not origin:
+        return False
+    orig_host = (urlparse(origin).netloc or "").strip().lower()
+    req_host = (
+        str(request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
+        or str(request.headers.get("host") or "").strip().lower()
+    )
+    return bool(orig_host and req_host and orig_host != req_host)
+
+
 def _check_same_origin_csrf(request: Request) -> str | None:
     """Reject cross-site state-changing browser requests (defense-in-depth alongside SameSite=Lax)."""
     if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
         return None
+    # Cross-origin E2EE trusted shells authenticate via explicit Bearer token (or password login), never cookies.
+    if _is_cors_e2ee_path(request.url.path) and _cors_allowed_origin(request):
+        if request.url.path == "/api/auth/login" or _has_bearer_auth(request):
+            return None
     sfs = str(request.headers.get("sec-fetch-site") or "").strip().lower()
     if sfs and sfs not in ("same-origin", "none"):
         return f"跨站请求已被拦截 (Sec-Fetch-Site={sfs})"
@@ -1876,23 +1947,29 @@ def _check_same_origin_csrf(request: Request) -> str | None:
     if origin:
         if origin.lower() == "null":
             return "跨站空来源请求已被拦截"
-        orig_host = (urlparse(origin).netloc or "").strip().lower()
-        req_host = (
-            str(request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
-            or str(request.headers.get("host") or "").strip().lower()
-        )
-        if orig_host and req_host and orig_host != req_host:
+        if _is_cross_origin_request(request):
             return "跨站来源请求已被拦截"
     return None
 
 
 @app.middleware("http")
 async def _security_and_cache_middleware(request: Request, call_next):
+    cors_origin = _cors_allowed_origin(request) if _is_cors_e2ee_path(request.url.path) else ""
+    if request.method == "OPTIONS" and cors_origin:
+        preflight = Response(status_code=204)
+        _apply_e2ee_cors_headers(preflight, cors_origin)
+        return preflight
+
     csrf_err = _check_same_origin_csrf(request)
     if csrf_err:
-        return JSONResponse({"detail": csrf_err}, status_code=403)
+        resp_err = JSONResponse({"detail": csrf_err}, status_code=403)
+        if cors_origin:
+            _apply_e2ee_cors_headers(resp_err, cors_origin)
+        return resp_err
 
     resp = await call_next(request)
+    if cors_origin:
+        _apply_e2ee_cors_headers(resp, cors_origin)
     # Standard security response headers (SAMEORIGIN preserves same-origin PDF/HTML iframe previews)
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
@@ -1912,6 +1989,11 @@ async def _security_and_cache_middleware(request: Request, call_next):
 
 
 def _get_authed_node(request: Request) -> str | None:
+    auth = str(request.headers.get("authorization") or "").strip()
+    if len(auth) > 7 and auth[:7].lower() == "bearer ":
+        return relay_state.verify_session_token(auth[7:].strip())
+    if _is_cross_origin_request(request):
+        return None
     token = request.cookies.get(COOKIE_NAME)
     return relay_state.verify_session_token(token)
 
@@ -3099,14 +3181,15 @@ async def api_login(body: LoginReq, request: Request):
     relay_state.clear_failed_logins(client_ip, node_id)
     token = relay_state.sign_session_token(node_id)
     tunnel = relay_state.tunnels.get(node_id)
-    resp = JSONResponse(
-        {
-            "ok": True,
-            "node_id": node_id,
-            "node_online": tunnel is not None,
-            "hostname": tunnel.hostname if tunnel else "",
-        }
-    )
+    payload: dict[str, Any] = {
+        "ok": True,
+        "node_id": node_id,
+        "node_online": tunnel is not None,
+        "hostname": tunnel.hostname if tunnel else "",
+    }
+    if body.return_token:
+        payload["session_token"] = token
+    resp = JSONResponse(payload)
     prefix = _url_prefix(request)
     cookie_path = f"{prefix}/" if prefix else "/"
     resp.set_cookie(
@@ -4251,8 +4334,7 @@ async def remote_local_open(request: Request):
     return {"ok": True, "action": "remote_copy", "path": url, "name": name}
 
 
-@app.get("/api/events")
-async def relayed_sse(request: Request):
+async def _stream_relayed_sse(request: Request, *, upstream_path: str = "/api/events") -> StreamingResponse:
     nid = _require_authed_node(request)
 
     async def gen():
@@ -4284,6 +4366,8 @@ async def relayed_sse(request: Request):
                         sse_open_msg: dict[str, Any] = {"type": "sse_open", "id": stream_id}
                         if request.url.query:
                             sse_open_msg["query"] = request.url.query
+                        if upstream_path != "/api/events":
+                            sse_open_msg["path"] = upstream_path
                         await tunnel.send_json(sse_open_msg)
                     except Exception:
                         active_tunnel = None
@@ -4322,6 +4406,16 @@ async def relayed_sse(request: Request):
     )
 
 
+@app.get("/api/events")
+async def relayed_sse(request: Request):
+    return await _stream_relayed_sse(request, upstream_path="/api/events")
+
+
+@app.get("/api/e2ee/events")
+async def relayed_e2ee_sse(request: Request):
+    return await _stream_relayed_sse(request, upstream_path="/api/e2ee/events")
+
+
 RELAY_STREAM_THRESHOLD_BYTES = 16 * 1024 * 1024  # Legacy bridge fallback (>16MB Range chunks)
 RELAY_STREAM_CHUNK_BYTES = 2 * 1024 * 1024
 
@@ -4336,6 +4430,7 @@ _RELAY_PASSTHROUGH_HEADERS = (
     "server-timing",
     "x-swarmunity-preview",
     "x-swarmunity-media-cache",
+    "x-swarmunity-e2ee",
 )
 
 
@@ -4581,7 +4676,7 @@ async def relay_api_proxy(request: Request, path: str):
     t_req0 = time.perf_counter()
     body = await request.body() if request.method not in ("GET", "HEAD") else b""
     fwd_headers: dict[str, str] = {}
-    for hname in ("content-type", "range", "if-range", "if-none-match", "if-modified-since"):
+    for hname in ("content-type", "range", "if-range", "if-none-match", "if-modified-since", "x-swarmunity-e2ee"):
         if hname in request.headers:
             fwd_headers[hname] = request.headers[hname]
 

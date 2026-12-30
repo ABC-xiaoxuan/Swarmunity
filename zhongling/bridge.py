@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import json
 import os
+import posixpath
 import random
 import socket
 import time
@@ -31,8 +32,30 @@ import websockets
 from . import __version__
 from .a2a_proto import to_apex_domain
 from .config import BASE_DIR, DEFAULT_HOST, DEFAULT_PORT
+from .e2ee import is_e2ee_strict_enabled
 from .http_compress import is_compressible_content_type
 from .tunnel_proto import STREAM_CHUNK_BYTES, TUNNEL_CAPABILITIES, pack_binary_frame
+
+
+def _is_path_allowed_in_strict_e2ee(path: str) -> bool:
+    """In strict E2EE mode, only `/api/e2ee/status` and `/api/e2ee/rpc` may pass over the Relay."""
+    s = str(path or "").strip()
+    if not s.startswith("/"):
+        s = "/" + s
+    norm = posixpath.normpath(s)
+    return norm in ("/api/e2ee/status", "/api/e2ee/rpc")
+
+
+def _prepare_bridge_headers(raw_headers: dict[str, Any] | None) -> dict[str, str]:
+    cleaned: dict[str, str] = {}
+    for k, v in (raw_headers or {}).items():
+        lk = str(k or "").strip().lower()
+        if not lk or lk in ("x-swarmunity-via-bridge", "x-swarmunity-e2ee-verified", "x-swarmunity-bridge-push"):
+            continue
+        cleaned[lk] = str(v)
+    cleaned["x-swarmunity-via-bridge"] = "1"
+    cleaned.setdefault("accept-encoding", "identity")
+    return cleaned
 
 
 BOOTSTRAP_TIMEOUT_SEC = 3.0
@@ -422,8 +445,36 @@ async def run_bridge_forever(
                         method = str(msg.get("method") or "GET").upper()
                         path = str(msg.get("path") or "/")
                         query = str(msg.get("query") or "")
-                        headers = dict(msg.get("headers") or {})
-                        headers.setdefault("accept-encoding", "identity")
+                        headers = _prepare_bridge_headers(msg.get("headers"))
+                        if is_e2ee_strict_enabled() and not _is_path_allowed_in_strict_e2ee(path):
+                            err_body = json.dumps(
+                                {
+                                    "detail": "本机已开启强制全加密模式，请通过 GitHub 公开可信前端加密访问",
+                                    "e2ee_required": True,
+                                },
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                            try:
+                                await _send_json(
+                                    {
+                                        "type": "http_stream_start",
+                                        "id": req_id,
+                                        "status": 426,
+                                        "headers": {
+                                            "content-type": "application/json",
+                                            "content-length": str(len(err_body)),
+                                            "cache-control": "no-store",
+                                        },
+                                        "local_ms": 0.0,
+                                    }
+                                )
+                                await _send_bytes(
+                                    pack_binary_frame({"type": "http_stream_chunk", "id": req_id, "seq": 0}, err_body)
+                                )
+                                await _send_json({"type": "http_stream_end", "id": req_id, "total_bytes": len(err_body)})
+                            finally:
+                                stream_tasks.pop(req_id, None)
+                            return
                         url = f"{local_base}{path}" + (f"?{query}" if query else "")
                         t0 = time.perf_counter()
                         started = False
@@ -502,8 +553,39 @@ async def run_bridge_forever(
                         method = str(msg.get("method") or "GET").upper()
                         path = str(msg.get("path") or "/")
                         query = str(msg.get("query") or "")
-                        headers = dict(msg.get("headers") or {})
-                        headers.setdefault("accept-encoding", "identity")
+                        headers = _prepare_bridge_headers(msg.get("headers"))
+                        if is_e2ee_strict_enabled() and not _is_path_allowed_in_strict_e2ee(path):
+                            err_body = json.dumps(
+                                {
+                                    "detail": "本机已开启强制全加密模式，请通过 GitHub 公开可信前端加密访问",
+                                    "e2ee_required": True,
+                                },
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                            if relay_supports_bin:
+                                await _send_bytes(
+                                    pack_binary_frame(
+                                        {
+                                            "type": "http_resp_bin",
+                                            "id": req_id,
+                                            "status": 426,
+                                            "headers": {"content-type": "application/json", "cache-control": "no-store"},
+                                            "local_ms": 0.0,
+                                        },
+                                        err_body,
+                                    )
+                                )
+                            else:
+                                await _send_json(
+                                    {
+                                        "type": "http_resp",
+                                        "id": req_id,
+                                        "status": 426,
+                                        "headers": {"content-type": "application/json", "cache-control": "no-store"},
+                                        "body_b64": base64.b64encode(err_body).decode("ascii"),
+                                    }
+                                )
+                            return
                         raw_b64 = msg.get("body_b64") or ""
                         body = base64.b64decode(raw_b64) if raw_b64 else b""
 
@@ -588,9 +670,25 @@ async def run_bridge_forever(
                                     }
                                 )
 
-                    async def _pump_sse(stream_id: str, query: str = "") -> None:
+                    async def _pump_sse(stream_id: str, query: str = "", path: str = "/api/events") -> None:
+                        target_path = "/api/e2ee/events" if path == "/api/e2ee/events" else "/api/events"
+                        if is_e2ee_strict_enabled() and target_path != "/api/e2ee/events":
+                            try:
+                                await _send_json(
+                                    {
+                                        "type": "sse_chunk",
+                                        "id": stream_id,
+                                        "data": 'event: e2ee_required\ndata: {"e2ee_required":true}\n\n',
+                                    }
+                                )
+                                await _send_json({"type": "sse_end", "id": stream_id})
+                            except Exception:
+                                pass
+                            finally:
+                                sse_tasks.pop(stream_id, None)
+                            return
                         try:
-                            sse_url = f"{local_base}/api/events" + (f"?{query}" if query else "")
+                            sse_url = f"{local_base}{target_path}" + (f"?{query}" if query else "")
                             async with httpx.AsyncClient(timeout=None, trust_env=False) as sse_client:
                                 async with sse_client.stream("GET", sse_url) as resp:
                                     buf: list[str] = []
@@ -660,8 +758,9 @@ async def run_bridge_forever(
                         elif mtype == "sse_open":
                             sid = str(msg.get("id") or "")
                             q = str(msg.get("query") or "")
+                            spath = str(msg.get("path") or "/api/events")
                             if sid and sid not in sse_tasks:
-                                sse_tasks[sid] = asyncio.create_task(_pump_sse(sid, q))
+                                sse_tasks[sid] = asyncio.create_task(_pump_sse(sid, q, spath))
                         elif mtype == "sse_close":
                             sid = str(msg.get("id") or "")
                             t = sse_tasks.pop(sid, None)

@@ -26,13 +26,16 @@ const katexWoff2Only = () => ({
   },
 });
 
+const pagesOutDir = String(process.env.VITE_PAGES_OUT_DIR || "").trim();
+const isPagesBuild = Boolean(pagesOutDir);
+
 export default defineConfig({
-  plugins: [react(), staticSubpathPrefix(), katexWoff2Only()],
+  plugins: isPagesBuild ? [react(), katexWoff2Only()] : [react(), staticSubpathPrefix(), katexWoff2Only()],
   // Relative base + static/ prefix so `static/dist/...` resolves cleanly at BOTH `/` (local) and `/zl/` (public subpath)!
   base: "./",
   build: {
-    outDir: "../web",
-    emptyOutDir: false,
+    outDir: isPagesBuild ? pagesOutDir : "../web",
+    emptyOutDir: isPagesBuild,
     assetsDir: "dist",
     sourcemap: false,
     rollupOptions: {

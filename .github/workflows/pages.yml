@@ -1,0 +1,67 @@
+name: Deploy Trusted E2EE Frontend (GitHub Pages)
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "frontend/**"
+      - "web/assets/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: "frontend/package-lock.json"
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Build Trusted E2EE Frontend
+        working-directory: frontend
+        env:
+          VITE_TRUSTED_E2EE_SHELL: "1"
+          VITE_COMMIT_SHA: ${{ github.sha }}
+          VITE_PAGES_OUT_DIR: "../gh-pages-dist"
+        run: npm run build
+
+      - name: Bundle default SVG assets and .nojekyll
+        run: |
+          mkdir -p gh-pages-dist/static/assets
+          cp -r web/assets/* gh-pages-dist/static/assets/ || true
+          touch gh-pages-dist/.nojekyll
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "gh-pages-dist"
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

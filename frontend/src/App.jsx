@@ -27,6 +27,7 @@ import { RoutinesModal } from "./components/RoutinesModal";
 import { ResultViewerModal } from "./components/ResultViewerModal";
 import { UsageModal } from "./components/UsageModal";
 import { CUSTOM_UI_SDK, CustomUiErrorBanner, CustomUiErrorBoundary, useCustomUi } from "./customUi";
+import { createAppEventSource } from "./e2ee";
 import { applyRemoteLangMode, getBrowserLang, setLangSyncHandler, useI18n } from "./i18n";
 import {
   PluginErrorBoundary,
@@ -880,7 +881,7 @@ export default function App() {
       void healthPromise;
       void prefsPromise;
       const cid = sseClientIdRef.current;
-      es = new EventSource(appUrl(`/api/events?delta=1&client_id=${encodeURIComponent(cid)}`));
+      es = createAppEventSource(`/api/events?delta=1&client_id=${encodeURIComponent(cid)}`);
       let pendingSnap = null;
       let snapTimer = null;
       let lastSnapTs = 0;

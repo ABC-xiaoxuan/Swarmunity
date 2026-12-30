@@ -169,8 +169,15 @@ export async function api(url, options = {}) {
   });
   if (res.status === 401) {
     clearCachedSnapshot();
-    window.location.href = appUrl("login");
-    throw new Error(tr("登录已失效，正在跳转验证页…", "Session expired, redirecting to login…"));
+    const isE2eeHost =
+      import.meta.env.VITE_TRUSTED_E2EE_SHELL === "1" ||
+      (typeof window !== "undefined" &&
+        (window.location.hostname.endsWith(".github.io") ||
+          new URLSearchParams(window.location.search).get("e2ee") === "1"));
+    if (!isE2eeHost) {
+      window.location.href = appUrl("login");
+    }
+    throw new Error(tr("登录已失效，请重新连接", "Session expired, please reconnect"));
   }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
@@ -193,8 +200,15 @@ export async function apiConditional(url, etagRef) {
   const res = await fetch(appUrl(url), { headers, cache: "no-store" });
   if (res.status === 401) {
     clearCachedSnapshot();
-    window.location.href = appUrl("login");
-    throw new Error(tr("登录已失效，正在跳转验证页…", "Session expired, redirecting to login…"));
+    const isE2eeHost =
+      import.meta.env.VITE_TRUSTED_E2EE_SHELL === "1" ||
+      (typeof window !== "undefined" &&
+        (window.location.hostname.endsWith(".github.io") ||
+          new URLSearchParams(window.location.search).get("e2ee") === "1"));
+    if (!isE2eeHost) {
+      window.location.href = appUrl("login");
+    }
+    throw new Error(tr("登录已失效，请重新连接", "Session expired, please reconnect"));
   }
   if (res.status === 304) {
     return { notModified: true, data: null };

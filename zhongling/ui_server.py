@@ -75,8 +75,10 @@ from .media_viewer import (
     resolve_site_asset,
 )
 from .models import ChatMessage, DashboardSnapshot, ManagedRecord, ManagedWorkSnapshot
+import posixpath
 from .a2a_proto import format_address, normalize_node_address, normalize_node_address_list, to_apex_domain
 from .collab import CollabManager
+from .e2ee import E2EEManager
 from .chatgroup_node import ChatgroupNode
 from .group_assistant import GroupAssistant
 from .persona import PersonaManager
@@ -175,6 +177,13 @@ class CollabRoomSendReq(BaseModel):
     sender: str = ""
     sender_node: str = ""
     images: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class E2EEConfigReq(BaseModel):
+    passphrase: str | None = None
+    enabled: bool | None = None
+    strict: bool | None = None
+    disable: bool = False
 
 
 class ChatReq(BaseModel):
@@ -850,10 +859,21 @@ def _adjust_dashboard_clients(delta: int) -> int:
     return cur
 
 
+e2ee_mgr: E2EEManager | None = None
+
+
+def _get_e2ee_mgr() -> E2EEManager:
+    global e2ee_mgr
+    if e2ee_mgr is None:
+        e2ee_mgr = E2EEManager()
+    return e2ee_mgr
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global http_client, style_mgr, memory_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, routine_mgr, brand_mgr, a2a_mgr, handoff_mgr, plugin_mgr, collab_mgr, node_updater
+    global http_client, style_mgr, memory_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, routine_mgr, brand_mgr, a2a_mgr, handoff_mgr, plugin_mgr, collab_mgr, node_updater, e2ee_mgr
     http_client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0), trust_env=False)
+    e2ee_mgr = E2EEManager()
     handoff_mgr = HandoffManager(_get_daemon_url)
     plugin_mgr = PluginManager(
         daemon_url_getter=_get_daemon_url,
@@ -4187,6 +4207,213 @@ async def sse_multiplex(request: Request, delta: bool = True, client_id: str = "
         gen(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
+
+
+# --- End-to-End Encryption (E2EE) Envelope & Config Endpoints ---
+
+_E2EE_MAX_RPC_BYTES = 32 * 1024 * 1024
+_E2EE_ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"})
+_E2EE_STRIP_REQ_HEADERS = frozenset(
+    {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "x-swarmunity-via-bridge",
+        "x-swarmunity-e2ee-verified",
+        "x-swarmunity-bridge-push",
+    }
+)
+_E2EE_FORWARD_RESP_HEADERS = (
+    "content-type",
+    "content-disposition",
+    "accept-ranges",
+    "content-range",
+    "cache-control",
+    "etag",
+    "last-modified",
+    "x-swarmunity-preview",
+    "x-swarmunity-media-cache",
+)
+
+
+def _require_local_or_e2ee_verified(request: Request) -> None:
+    via_bridge = request.headers.get("x-swarmunity-via-bridge") == "1"
+    e2ee_ok = request.headers.get("x-swarmunity-e2ee-verified") == "1"
+    if via_bridge and not e2ee_ok:
+        raise HTTPException(
+            status_code=403,
+            detail="安全策略禁止通过中继明文修改全加密设置，请在本机 127.0.0.1:3721 或已解锁的全加密前端中操作",
+        )
+
+
+def _normalize_e2ee_inner_path(raw_path: str) -> str:
+    s = str(raw_path or "").strip()
+    if not s.startswith("/"):
+        s = "/" + s
+    norm = posixpath.normpath(s)
+    if s.endswith("/") and norm != "/":
+        norm += "/"
+    if not (norm.startswith("/api/") or norm.startswith("/static/")):
+        raise ValueError("E2EE 仅允许访问 /api/* 与 /static/* 接口")
+    if norm in ("/api/e2ee/rpc", "/api/e2ee/events") or norm.startswith("/api/e2ee/rpc/") or norm.startswith("/api/e2ee/events/"):
+        raise ValueError("不允许递归调用 E2EE 通道")
+    return norm
+
+
+@app.get("/api/e2ee/status")
+async def api_e2ee_status():
+    """Return non-secret KDF params + key_id so trusted E2EE frontend can derive & verify passphrase locally."""
+    return JSONResponse(_get_e2ee_mgr().get_public_status(), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/e2ee/config")
+async def api_e2ee_get_config(request: Request):
+    _require_local_or_e2ee_verified(request)
+    st = _get_e2ee_mgr().get_public_status()
+    st["can_manage"] = True
+    return JSONResponse(st, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/e2ee/config")
+async def api_e2ee_set_config(body: E2EEConfigReq, request: Request):
+    _require_local_or_e2ee_verified(request)
+    mgr = _get_e2ee_mgr()
+    try:
+        if body.disable:
+            st = await asyncio.to_thread(mgr.disable)
+        else:
+            st = await asyncio.to_thread(
+                mgr.configure,
+                passphrase=body.passphrase,
+                enabled=body.enabled,
+                strict=body.strict,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    st["can_manage"] = True
+    return JSONResponse(st, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/e2ee/rpc")
+async def api_e2ee_rpc(request: Request):
+    """Decrypt AES-256-GCM inner HTTP request, dispatch in-process to local UI app, and encrypt response."""
+    mgr = _get_e2ee_mgr()
+    raw = await request.body()
+    if len(raw) > _E2EE_MAX_RPC_BYTES:
+        raise HTTPException(status_code=413, detail="E2EE 请求体超过上限")
+    try:
+        hdr, inner_body = mgr.decrypt_rpc_request(raw)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    req_id = str(hdr.get("id") or "")
+    method = str(hdr.get("method") or "GET").upper()
+    if method not in _E2EE_ALLOWED_METHODS:
+        raise HTTPException(status_code=400, detail=f"不支持的 HTTP 方法：{method}")
+    try:
+        inner_path = _normalize_e2ee_inner_path(str(hdr.get("path") or ""))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    inner_query = str(hdr.get("query") or "").lstrip("?")
+    inner_url = inner_path + (f"?{inner_query}" if inner_query else "")
+
+    raw_hdrs = hdr.get("headers") if isinstance(hdr.get("headers"), dict) else {}
+    fwd_headers: dict[str, str] = {}
+    for k, v in raw_hdrs.items():
+        lk = str(k or "").strip().lower()
+        if not lk or lk in _E2EE_STRIP_REQ_HEADERS:
+            continue
+        fwd_headers[lk] = str(v)
+    fwd_headers["x-swarmunity-e2ee-verified"] = "1"
+    fwd_headers.setdefault("accept-encoding", "identity")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://e2ee.local",
+        timeout=httpx.Timeout(120.0, connect=5.0),
+    ) as inner_cli:
+        resp = await inner_cli.request(
+            method=method,
+            url=inner_url,
+            headers=fwd_headers,
+            content=inner_body if (inner_body and method not in ("GET", "HEAD")) else None,
+        )
+
+    out_headers: dict[str, str] = {}
+    for hname in _E2EE_FORWARD_RESP_HEADERS:
+        hv = resp.headers.get(hname)
+        if hv:
+            out_headers[hname] = hv
+    resp_bytes = resp.content if (resp.content and method != "HEAD") else b""
+    enc_packet = mgr.encrypt_rpc_response(
+        req_id=req_id,
+        status=resp.status_code,
+        headers=out_headers,
+        body=resp_bytes,
+    )
+    return Response(
+        content=enc_packet,
+        status_code=200,
+        media_type="application/octet-stream",
+        headers={
+            "Cache-Control": "no-store, no-cache",
+            "X-Swarmunity-E2EE": "1",
+        },
+    )
+
+
+@app.get("/api/e2ee/events")
+async def api_e2ee_events(request: Request, delta: bool = True, client_id: str = "", stream_id: str = ""):
+    """Encrypted SSE stream wrapping `sse_multiplex`; every event payload is AES-256-GCM ciphertext."""
+    mgr = _get_e2ee_mgr()
+    st = mgr.get_public_status()
+    if not st.get("enabled"):
+        raise HTTPException(status_code=409, detail="本机尚未开启 E2EE 全加密模式")
+    clean_sid = str(stream_id or "").strip()[:64] or secrets.token_hex(8)
+    plain_resp = await sse_multiplex(request, delta=delta, client_id=client_id)
+
+    async def enc_gen():
+        seq = 0
+        yield f"event: e2ee_hello\ndata: {json.dumps({'v': 1, 'stream_id': clean_sid, 'key_id': st.get('key_id', '')}, separators=(',', ':'))}\n\n"
+        async for raw_chunk in plain_resp.body_iterator:
+            chunk_str = raw_chunk.decode("utf-8", errors="replace") if isinstance(raw_chunk, (bytes, bytearray)) else str(raw_chunk)
+            if not chunk_str:
+                continue
+            stripped = chunk_str.strip()
+            if not stripped or stripped.startswith(":"):
+                yield chunk_str
+                continue
+            ev_name = "message"
+            data_lines: list[str] = []
+            for line in chunk_str.splitlines():
+                if line.startswith("event:"):
+                    ev_name = line[6:].strip() or "message"
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip())
+            if not data_lines:
+                continue
+            seq += 1
+            try:
+                enc_json = mgr.encrypt_sse_event(clean_sid, seq, ev_name, "\n".join(data_lines))
+                yield f"event: e2ee\ndata: {enc_json}\n\n"
+            except Exception:
+                break
+
+    return StreamingResponse(
+        enc_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-store",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            "X-Swarmunity-E2EE": "1",
+        },
     )
 
 
