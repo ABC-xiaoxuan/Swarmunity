@@ -1013,7 +1013,13 @@ export function MobileApp({
               <button
                 type="button"
                 className="m-icon-btn"
-                onClick={() => onPreviewMedia?.(selectedItem.cwd)}
+                onClick={() => {
+                  const browseTarget =
+                    selectedItem.ssh_host && String(selectedItem.cwd).startsWith("/")
+                      ? `ssh://${selectedItem.ssh_host}${selectedItem.cwd}`
+                      : selectedItem.cwd;
+                  onPreviewMedia?.(browseTarget);
+                }}
                 title={tr("浏览目录结果画廊（图片/EXR/HTML）", "Browse media gallery")}
                 aria-label={tr("结果画廊", "Gallery")}
               >
@@ -1183,6 +1189,8 @@ export function MobileApp({
         ) : (
           <MessageList
             workId={selectedItem.work_id}
+            sessionCwd={selectedItem.cwd || ""}
+            sshHost={selectedItem.ssh_host || ""}
             messages={sessionDetail?.messages || EMPTY_MESSAGES}
             hasMoreOlder={Boolean(sessionDetail?.has_more)}
             totalMessages={Number(sessionDetail?.total_messages || 0)}
@@ -1376,7 +1384,11 @@ export function MobileApp({
                           className="btn btn-primary"
                           onClick={() => {
                             setShowMoreSheet(false);
-                            onPreviewMedia?.(selectedItem.cwd);
+                            const browseTarget =
+                              selectedItem.ssh_host && String(selectedItem.cwd).startsWith("/")
+                                ? `ssh://${selectedItem.ssh_host}${selectedItem.cwd}`
+                                : selectedItem.cwd;
+                            onPreviewMedia?.(browseTarget);
                           }}
                         >
                           <Icon name="image" size={14} /> {tr("查看目录文件", "Browse Files")}

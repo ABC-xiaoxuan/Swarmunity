@@ -3469,9 +3469,82 @@ async def api_ingest_memory_event(body: MemoryEventReq):
 # --- Read-Only Graphics & Media Preview API (works locally & remotely over WSS tunnel!) ---
 
 
+def _resolve_media_path_maybe_remote(raw_path: str, ssh_host: str = "") -> tuple[str, str | None]:
+    """Resolve a local path or `ssh://<host_id>/<remote_path>` URI (or explicit `ssh_host`) to a local readable file path.
+
+    Returns `(local_path, remote_uri_or_None)`.
+    """
+    from .ssh_hosts import fetch_remote_media_file, get_ssh_hosts_manager, parse_ssh_media_uri
+
+    parsed = parse_ssh_media_uri(raw_path)
+    host_id = ""
+    remote_path = ""
+    if parsed is not None:
+        host_id, remote_path = parsed
+    elif ssh_host and str(ssh_host).strip():
+        host_id = str(ssh_host).strip().lower()
+        remote_path = str(raw_path or "").strip()
+    else:
+        return raw_path, None
+
+    host_cfg = get_ssh_hosts_manager().get_host(host_id)
+    if host_cfg is None:
+        raise FileNotFoundError(f"未找到远程 SSH 主机：{host_id}")
+    cached_path = fetch_remote_media_file(host_cfg, remote_path)
+    return str(cached_path), f"ssh://{host_id}{remote_path}"
+
+
 @app.get("/api/media/inspect")
-async def api_media_inspect(path: str):
+async def api_media_inspect(path: str, ssh_host: str = ""):
     try:
+        from .ssh_hosts import get_ssh_hosts_manager, list_remote_media_dir, parse_ssh_media_uri
+
+        parsed = parse_ssh_media_uri(path)
+        remote_target: tuple[str, str] | None = (
+            parsed
+            if parsed is not None
+            else ((ssh_host.strip().lower(), path.strip()) if ssh_host and ssh_host.strip() else None)
+        )
+        if remote_target is not None:
+            hid, rpath = remote_target
+            host_cfg = get_ssh_hosts_manager().get_host(hid)
+            if host_cfg is None:
+                raise FileNotFoundError(f"未找到远程 SSH 主机：{hid}")
+            try:
+                local_path, remote_uri = await asyncio.to_thread(_resolve_media_path_maybe_remote, path, ssh_host)
+            except FileNotFoundError:
+                # Remote path may be a directory -> fall back to remote directory gallery listing
+                listing = await asyncio.to_thread(list_remote_media_dir, host_cfg, rpath)
+                import posixpath as _pp
+
+                clean_dir = str(listing.get("dir") or f"ssh://{hid}{rpath}")
+                name = _pp.basename(rpath.rstrip("/")) or hid
+                return {
+                    "path": clean_dir,
+                    "name": name,
+                    "parent": str(listing.get("parent") or ""),
+                    "kind": "dir",
+                    "size": 0,
+                    "mtime": 0,
+                    "remote_host": hid,
+                    "listing": listing,
+                }
+            info = await asyncio.to_thread(inspect_media, local_path)
+            if remote_uri and isinstance(info, dict):
+                import posixpath as _pp
+
+                info = dict(info)
+                info["path"] = remote_uri
+                rparent = _pp.dirname(rpath)
+                info["parent"] = f"ssh://{hid}{rparent}" if rparent and rparent != rpath else ""
+                info["remote_host"] = hid
+                try:
+                    sib_listing = await asyncio.to_thread(list_remote_media_dir, host_cfg, rparent, limit=60)
+                    info["siblings"] = sib_listing.get("items") or []
+                except Exception:
+                    info["siblings"] = []
+            return info
+
         return await asyncio.to_thread(inspect_media, path)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -3482,8 +3555,18 @@ async def api_media_inspect(path: str):
 
 
 @app.get("/api/media/list")
-async def api_media_list(path: str):
+async def api_media_list(path: str, ssh_host: str = ""):
     try:
+        from .ssh_hosts import get_ssh_hosts_manager, list_remote_media_dir, parse_ssh_media_uri
+
+        parsed = parse_ssh_media_uri(path)
+        if parsed is not None or (ssh_host and ssh_host.strip()):
+            hid = parsed[0] if parsed is not None else ssh_host.strip().lower()
+            rdir = parsed[1] if parsed is not None else path.strip()
+            host_cfg = get_ssh_hosts_manager().get_host(hid)
+            if host_cfg is None:
+                raise FileNotFoundError(f"未找到远程 SSH 主机：{hid}")
+            return await asyncio.to_thread(list_remote_media_dir, host_cfg, rdir)
         return await asyncio.to_thread(list_directory_media, path)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -3502,11 +3585,13 @@ async def api_media_render(
     max_dim: int = 1440,
     fmt: str = "webp",
     quality: int = 82,
+    ssh_host: str = "",
 ):
     t0 = time.perf_counter()
     try:
+        local_path, _ = await asyncio.to_thread(_resolve_media_path_maybe_remote, path, ssh_host)
         data, mime, etag, cache_hit = await asyncio.to_thread(
-            render_media_image_cached, path, ev, tm, max_dim, fmt, quality
+            render_media_image_cached, local_path, ev, tm, max_dim, fmt, quality
         )
         dur_ms = (time.perf_counter() - t0) * 1000.0
         inm = (request.headers.get("if-none-match") or "").strip()
@@ -3536,9 +3621,13 @@ async def api_media_diff(
     mode: str = "abs",
     max_dim: int = 1600,
     fmt: str = "webp",
+    ssh_host_a: str = "",
+    ssh_host_b: str = "",
 ):
     try:
-        data, mime = await asyncio.to_thread(render_diff_image, path_a, path_b, ev, gain, mode, max_dim, fmt)
+        local_a, _ = await asyncio.to_thread(_resolve_media_path_maybe_remote, path_a, ssh_host_a)
+        local_b, _ = await asyncio.to_thread(_resolve_media_path_maybe_remote, path_b, ssh_host_b)
+        data, mime = await asyncio.to_thread(render_diff_image, local_a, local_b, ev, gain, mode, max_dim, fmt)
         return Response(content=data, media_type=mime, headers={"Cache-Control": "private, max-age=15"})
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -3549,9 +3638,17 @@ async def api_media_diff(
 
 
 @app.get("/api/media/diff-stats")
-async def api_media_diff_stats(path_a: str, path_b: str, ev: float = 0.0):
+async def api_media_diff_stats(
+    path_a: str,
+    path_b: str,
+    ev: float = 0.0,
+    ssh_host_a: str = "",
+    ssh_host_b: str = "",
+):
     try:
-        return await asyncio.to_thread(compute_diff_stats, path_a, path_b, ev)
+        local_a, _ = await asyncio.to_thread(_resolve_media_path_maybe_remote, path_a, ssh_host_a)
+        local_b, _ = await asyncio.to_thread(_resolve_media_path_maybe_remote, path_b, ssh_host_b)
+        return await asyncio.to_thread(compute_diff_stats, local_a, local_b, ev)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -3575,12 +3672,14 @@ async def api_media_raw(
     download: bool = False,
     preview: bool = False,
     max_height: int = 720,
+    ssh_host: str = "",
 ):
     t0 = time.perf_counter()
     try:
         range_hdr = request.headers.get("range")
         head_only = request.method == "HEAD"
-        orig_p = await asyncio.to_thread(parse_media_path, path)
+        local_path, _ = await asyncio.to_thread(_resolve_media_path_maybe_remote, path, ssh_host)
+        orig_p = await asyncio.to_thread(parse_media_path, local_path)
         serve_path = str(orig_p)
         preview_tag = ""
         if preview and not download and orig_p.is_file() and classify_path(orig_p) == "video":

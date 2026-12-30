@@ -27,7 +27,46 @@ function normalizeExtractedPath(raw) {
   return s.trim();
 }
 
-function extractResultPaths(rawText) {
+function joinRelativePath(baseCwd, rel) {
+  const base = String(baseCwd || "").trim().replace(/[\\/]+$/, "");
+  const cleanRel = String(rel || "").trim().replace(/^\.[\\/]/, "");
+  if (!base || !cleanRel) return "";
+  const isWin = /^[a-zA-Z]:[\\/]/.test(base);
+  const sep = isWin ? "\\" : "/";
+  const parts = (isWin ? base.replaceAll("/", "\\").split("\\") : base.split("/")).filter((p, idx) => idx === 0 || Boolean(p));
+  for (const seg of cleanRel.split(/[\\/]+/)) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length > 1) parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  if (isWin) return parts.join(sep);
+  const joined = parts.join("/");
+  return joined.startsWith("/") ? joined : `/${joined}`;
+}
+
+function resolveMediaTargetPath(raw, { cwd = "", sshHost = "" } = {}) {
+  let p = normalizeExtractedPath(raw);
+  if (!p || p.length > 360) return "";
+  if (/^(?:https?:|data:|blob:)/i.test(p)) return "";
+  if (/^ssh:\/\//i.test(p)) return p;
+  const isWinAbs = /^[a-zA-Z]:[\\/]/.test(p);
+  const isPosixAbs = p.startsWith("/");
+  if (!isWinAbs && !isPosixAbs) {
+    if (!cwd) return "";
+    p = joinRelativePath(cwd, p);
+    if (!p) return "";
+  }
+  const cleanHost = String(sshHost || "").trim().toLowerCase();
+  if (cleanHost && p.startsWith("/")) {
+    return `ssh://${cleanHost}${p}`;
+  }
+  return p;
+}
+
+function extractResultPaths(rawText, { cwd = "", sshHost = "" } = {}) {
   const src = String(rawText || "");
   if (!src) return [];
   // Strip fenced code blocks to avoid catching code template paths like `dummy.exr`
@@ -35,14 +74,24 @@ function extractResultPaths(rawText) {
   const seen = new Set();
   const out = [];
 
-  const push = (candidate) => {
+  const push = (candidate, allowRelative = false) => {
     if (out.length >= 8) return;
-    const p = normalizeExtractedPath(candidate);
+    let p = normalizeExtractedPath(candidate);
     if (!p || p.length > 360) return;
+    if (/^(?:https?:|data:|blob:)/i.test(p)) return;
+    const isSshUri = /^ssh:\/\//i.test(p);
     const isWinAbs = /^[a-zA-Z]:[\\/]/.test(p);
     const isPosixAbs = /^\/(?:Users|home|Volumes|opt|srv|workspace|workspaces|projects|tmp|var|mnt|data)\//i.test(p);
-    if (!isWinAbs && !isPosixAbs) return;
+    if (!isSshUri && !isWinAbs && !isPosixAbs) {
+      if (!allowRelative || !cwd || !/^[A-Za-z0-9._\-\u4e00-\u9fff][^\s<>"'`)\]*|?,;]*$/.test(p)) return;
+      p = joinRelativePath(cwd, p);
+      if (!p) return;
+    }
     if (!RESULT_EXT_RE.test(p)) return;
+    const cleanHost = String(sshHost || "").trim().toLowerCase();
+    if (cleanHost && !isSshUri && p.startsWith("/")) {
+      p = `ssh://${cleanHost}${p}`;
+    }
     const key = p.replaceAll("\\", "/").toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
@@ -61,22 +110,34 @@ function extractResultPaths(rawText) {
 
   // 1) Codex file citations
   let rest = cleaned.replace(/:codex-file-citation\{[^}\n]*path=["']([^"'\n]+)["'][^}\n]*\}/gi, (_, p) => {
-    push(p);
+    push(p, true);
     return " ";
   });
-  // 2) file:// URLs (strip matched spans so raw drive/POSIX regexes don't re-match `e:///...` or `/Users/...`)
+  // 2) Markdown images ![alt](path) (supports both relative & absolute paths)
+  rest = rest.replace(/!\[[^\]\n]*\]\(([^)\s]+)\)/g, (_, p) => {
+    push(p, true);
+    return " ";
+  });
+  // 3) file:// URLs
   rest = rest.replace(/file:\/\/\/[^\s<>"'`)\]]+/gi, (m) => {
-    push(m);
+    push(m, false);
     return " ";
   });
-  // 3) Raw Windows drive paths ending in viewable media/report extension
+  // 4) Backtick-quoted relative media paths when session cwd is available
+  if (cwd) {
+    rest = rest.replace(/`([^`\n\s]+\.(?:exr|hdr|pfm|png|jpe?g|webp|gif|bmp|tiff?|html?|mp4|webm|svg))`/gi, (m, p) => {
+      push(p, true);
+      return " ";
+    });
+  }
+  // 5) Raw Windows drive paths ending in viewable media/report extension
   rest = rest.replace(/(?<![a-zA-Z])[a-zA-Z]:[\\/][^\s<>"'`)\]*|?,;]+\.(?:exr|hdr|pfm|png|jpe?g|webp|gif|bmp|tiff?|html?|mp4|webm|svg)/gi, (m) => {
-    push(m);
+    push(m, false);
     return " ";
   });
-  // 4) Raw macOS/Linux POSIX absolute paths ending in viewable media/report extension
+  // 6) Raw macOS/Linux POSIX absolute paths ending in viewable media/report extension
   for (const m of rest.matchAll(/(?:^|[\s"'`(\[=,:;])(\/(?:Users|home|Volumes|opt|srv|workspace|workspaces|projects|tmp|var|mnt|data)\/[^\s<>"'`)\]*|?,;]+\.(?:exr|hdr|pfm|png|jpe?g|webp|gif|bmp|tiff?|html?|mp4|webm|svg))/gi)) {
-    push(m[1]);
+    push(m[1], false);
   }
   return out;
 }
@@ -215,7 +276,7 @@ function sameObjectArray(a, b, keys) {
 }
 
 function areSingleMessagePropsEqual(prev, next) {
-  if (prev.workId !== next.workId) return false;
+  if (prev.workId !== next.workId || prev.sessionCwd !== next.sessionCwd || prev.sshHost !== next.sshHost) return false;
   if (prev.onCopyText !== next.onCopyText || prev.onPreviewMedia !== next.onPreviewMedia) return false;
   const a = prev.msg;
   const b = next.msg;
@@ -242,7 +303,14 @@ function areSingleMessagePropsEqual(prev, next) {
   return true;
 }
 
-export const SingleMessage = React.memo(function SingleMessage({ msg, workId, onCopyText, onPreviewMedia }) {
+export const SingleMessage = React.memo(function SingleMessage({
+  msg,
+  workId,
+  sessionCwd = "",
+  sshHost = "",
+  onCopyText,
+  onPreviewMedia,
+}) {
   const { tr } = useI18n();
   const { effectiveText, effectiveProgress } = useMemo(() => {
     const rawProgress = Array.isArray(msg.progress_logs) ? msg.progress_logs.filter((s) => String(s || "").trim()) : [];
@@ -270,17 +338,39 @@ export const SingleMessage = React.memo(function SingleMessage({ msg, workId, on
     return { effectiveText: text, effectiveProgress: progress };
   }, [msg.text, msg.streaming, msg.progress_logs, msg.tools]);
 
+  const mdOpts = useMemo(
+    () => ({
+      resolveImage: (rawUrl) => {
+        const clean = String(rawUrl || "").trim();
+        if (!clean) return null;
+        if (/^https?:\/\//i.test(clean)) {
+          return { src: clean, name: clean.split("/").pop() || "image", previewPath: "" };
+        }
+        const resolved = resolveMediaTargetPath(clean, { cwd: sessionCwd, sshHost });
+        if (!resolved || !IMG_EXT_RE.test(resolved)) return null;
+        const isHdr = HDR_EXT_RE.test(resolved);
+        return {
+          src: mediaRenderUrl(resolved, { maxDim: 960, tm: isHdr ? "aces" : "none" }),
+          name: resolved.split(/[\\/]/).pop() || "image",
+          previewPath: resolved,
+        };
+      },
+    }),
+    [sessionCwd, sshHost]
+  );
+
   const html = useMemo(
-    () => (msg.role === "assistant" && effectiveText ? renderMarkdown(effectiveText) : ""),
-    [msg.role, effectiveText]
+    () => (msg.role === "assistant" && effectiveText ? renderMarkdown(effectiveText, mdOpts) : ""),
+    [msg.role, effectiveText, mdOpts]
   );
   const resultItems = useMemo(() => {
     if (msg.role !== "assistant" || msg.streaming) return [];
-    const fromFinal = effectiveText ? extractResultPaths(effectiveText) : [];
+    const ctx = { cwd: sessionCwd, sshHost };
+    const fromFinal = effectiveText ? extractResultPaths(effectiveText, ctx) : [];
     if (fromFinal.length > 0) return fromFinal;
-    if (effectiveProgress.length > 0) return extractResultPaths(effectiveProgress.join("\n"));
+    if (effectiveProgress.length > 0) return extractResultPaths(effectiveProgress.join("\n"), ctx);
     return [];
-  }, [msg.role, effectiveText, effectiveProgress, msg.streaming]);
+  }, [msg.role, effectiveText, effectiveProgress, msg.streaming, sessionCwd, sshHost]);
 
   if (msg.role === "mode_switch") {
     return (
@@ -464,6 +554,8 @@ const AUTO_LOAD_COOLDOWN_MS = 320;
 export const MessageList = React.memo(function MessageList({
   messages,
   workId,
+  sessionCwd = "",
+  sshHost = "",
   hasMoreOlder = false,
   totalMessages = 0,
   loadingOlder = false,
@@ -731,6 +823,22 @@ export const MessageList = React.memo(function MessageList({
       }
       return;
     }
+    const inlineImg = e.target.closest("img.md-inline-img[data-preview-path]");
+    if (inlineImg) {
+      e.preventDefault();
+      e.stopPropagation();
+      const previewPath = inlineImg.dataset.previewPath || "";
+      if (previewPath) {
+        const msgBox = inlineImg.closest(".msg-row");
+        const siblings = msgBox
+          ? Array.from(msgBox.querySelectorAll("img.md-inline-img[data-preview-path]"))
+              .map((el) => el.dataset.previewPath || "")
+              .filter(Boolean)
+          : [previewPath];
+        onPreviewMedia?.(previewPath, "", siblings);
+      }
+      return;
+    }
     const localLink = e.target.closest("a.md-local-link, a[href^='file:']");
     if (localLink) {
       e.preventDefault();
@@ -778,12 +886,22 @@ export const MessageList = React.memo(function MessageList({
               key={m.id || `old-${m.created_at || ""}-${m.role}-${visibleOlderMsgs.length - idx}`}
               msg={m}
               workId={workId}
+              sessionCwd={sessionCwd}
+              sshHost={sshHost}
               onCopyText={onCopyText}
               onPreviewMedia={onPreviewMedia}
             />
           ))}
           {latestMsgs.map((m, idx) => (
-            <SingleMessage key={m.id || `cur-${idx}`} msg={m} workId={workId} onCopyText={onCopyText} onPreviewMedia={onPreviewMedia} />
+            <SingleMessage
+              key={m.id || `cur-${idx}`}
+              msg={m}
+              workId={workId}
+              sessionCwd={sessionCwd}
+              sshHost={sshHost}
+              onCopyText={onCopyText}
+              onPreviewMedia={onPreviewMedia}
+            />
           ))}
         </div>
       )}

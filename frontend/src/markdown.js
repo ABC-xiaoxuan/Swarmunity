@@ -398,7 +398,7 @@ function replaceCodexFileCitations(str, pushCitation) {
   return out;
 }
 
-function replaceMarkdownLinks(str, pushLink) {
+function replaceMarkdownLinks(str, pushLink, pushImage = null) {
   let out = "";
   let i = 0;
   const n = str.length;
@@ -408,6 +408,7 @@ function replaceMarkdownLinks(str, pushLink) {
       out += str.slice(i);
       break;
     }
+    const isImage = Boolean(pushImage && openB > i && str[openB - 1] === "!");
     const closeB = str.indexOf("]", openB + 1);
     if (closeB === -1 || str[closeB + 1] !== "(") {
       out += str.slice(i, openB + 1);
@@ -432,6 +433,14 @@ function replaceMarkdownLinks(str, pushLink) {
     }
     const label = str.slice(openB + 1, closeB);
     const url = str.slice(closeB + 2, j);
+    if (isImage && valid && url && !label.includes("\n")) {
+      const imgTok = pushImage(url, label);
+      if (imgTok) {
+        out += str.slice(i, openB - 1) + imgTok;
+        i = j + 1;
+        continue;
+      }
+    }
     if (valid && label && url && !label.includes("\n")) {
       out += str.slice(i, openB) + pushLink(url, label);
       i = j + 1;
@@ -450,7 +459,7 @@ function sanitizeControlChars(str) {
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
 }
 
-export function renderInlineMd(raw) {
+export function renderInlineMd(raw, opts = null) {
   const codeTokens = [];
   let s = sanitizeControlChars(raw).replace(/`([^`\n]+)`/g, (_, code) => {
     const idx = codeTokens.length;
@@ -475,6 +484,23 @@ export function renderInlineMd(raw) {
     linkTokens.push(buildLinkHtml(url, labelHtml));
     return `\u0000LINK${idx}\u0000`;
   };
+  const pushImage =
+    opts && typeof opts.resolveImage === "function"
+      ? (url, altRaw) => {
+          const resolved = opts.resolveImage(url, altRaw);
+          if (!resolved || !resolved.src) return null;
+          const idx = linkTokens.length;
+          const altText = String(altRaw || resolved.name || "").trim();
+          const previewAttr = resolved.previewPath
+            ? ` data-preview-path="${esc(resolved.previewPath)}"`
+            : "";
+          const capHtml = altText ? `<figcaption class="md-inline-img-cap">${esc(altText)}</figcaption>` : "";
+          linkTokens.push(
+            `<figure class="md-inline-img-wrap"><img class="md-inline-img" src="${esc(resolved.src)}" alt="${esc(altText)}" loading="lazy"${previewAttr} />${capHtml}</figure>`
+          );
+          return `\u0000LINK${idx}\u0000`;
+        }
+      : null;
   const pushCitation = (url, labelRaw, purpose) => {
     const idx = linkTokens.length;
     const iconSvg =
@@ -486,7 +512,7 @@ export function renderInlineMd(raw) {
   };
 
   s = replaceCodexFileCitations(s, pushCitation);
-  s = replaceMarkdownLinks(s, pushLink);
+  s = replaceMarkdownLinks(s, pushLink, pushImage);
   s = s.replace(/<((?:https?:|file:|mailto:)[^>\s]+)>/gi, (_, url) => pushLink(url, url));
   s = esc(s);
 
@@ -559,9 +585,10 @@ function extractCodeFences(src, pushBlock) {
   return out.join("\n");
 }
 
-export function renderMarkdown(mdText) {
+export function renderMarkdown(mdText, opts = null) {
   const src = sanitizeControlChars(mdText).trim();
   if (!src) return "";
+  const inline = opts ? (s) => renderInlineMd(s, opts) : renderInlineMd;
 
   const blocks = [];
   const pushBlock = (htmlStr) => {
@@ -604,7 +631,7 @@ export function renderMarkdown(mdText) {
       i++;
     } else if (hMatch) {
       const level = hMatch[1].length;
-      html.push(`<h${level}>${renderInlineMd(hMatch[2].trim())}</h${level}>`);
+      html.push(`<h${level}>${inline(hMatch[2].trim())}</h${level}>`);
       i++;
     } else if (trimmed.startsWith(">")) {
       const qLines = [];
@@ -612,7 +639,7 @@ export function renderMarkdown(mdText) {
         qLines.push(lines[i].trim().replace(/^>\s?/, ""));
         i++;
       }
-      html.push(`<blockquote>${qLines.map(renderInlineMd).join("<br />")}</blockquote>`);
+      html.push(`<blockquote>${qLines.map(inline).join("<br />")}</blockquote>`);
     } else if (
       trimmed.includes("|") &&
       i + 1 < lines.length &&
@@ -651,7 +678,7 @@ export function renderMarkdown(mdText) {
         i++;
       }
       html.push(
-        `<div class="md-table-wrap"><table><thead><tr>${headers.map((h) => `<th>${renderInlineMd(h)}</th>`).join("")}</tr></thead><tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${renderInlineMd(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`
+        `<div class="md-table-wrap"><table><thead><tr>${headers.map((h) => `<th>${inline(h)}</th>`).join("")}</tr></thead><tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`
       );
     } else if (/^[-*+]\s+/.test(trimmed)) {
       const baseIndent = getIndent(line);
@@ -669,7 +696,7 @@ export function renderMarkdown(mdText) {
           break;
         }
         if (/^[-*+]\s+/.test(curTrim) && curIndent <= baseIndent) {
-          let body = renderInlineMd(curTrim.replace(/^[-*+]\s+/, ""));
+          let body = inline(curTrim.replace(/^[-*+]\s+/, ""));
           i++;
           // Collect nested indented sub-bullets under this item
           const subBullets = [];
@@ -678,7 +705,7 @@ export function renderMarkdown(mdText) {
             const subTrim = subRaw.trim();
             const subIndent = getIndent(subRaw);
             if (subTrim && subIndent > baseIndent && /^[-*+]\s+/.test(subTrim)) {
-              subBullets.push(`<li>${renderInlineMd(subTrim.replace(/^[-*+]\s+/, ""))}</li>`);
+              subBullets.push(`<li>${inline(subTrim.replace(/^[-*+]\s+/, ""))}</li>`);
               i++;
             } else {
               break;
@@ -714,7 +741,7 @@ export function renderMarkdown(mdText) {
           const num = parseInt(m[1], 10);
           const valAttr = num !== expectedNum ? ` value="${num}"` : "";
           expectedNum = num + 1;
-          let body = renderInlineMd(m[2]);
+          let body = inline(m[2]);
           i++;
           // Collect nested sub-bullets (indented OR immediate unindented sub-bullets before next numbered item)
           const subBullets = [];
@@ -733,7 +760,7 @@ export function renderMarkdown(mdText) {
               break;
             }
             if (/^[-*+]\s+/.test(subTrim)) {
-              subBullets.push(`<li>${renderInlineMd(subTrim.replace(/^[-*+]\s+/, ""))}</li>`);
+              subBullets.push(`<li>${inline(subTrim.replace(/^[-*+]\s+/, ""))}</li>`);
               i++;
             } else {
               break;
@@ -757,18 +784,18 @@ export function renderMarkdown(mdText) {
         !/^\u0000FENCE\d+\u0000$/.test(lines[i].trim()) &&
         !/^(#{1,4}\s+\S|[-*+]\s+|\d+\.\s+|>\s?|(-{3,}|\*{3,}|_{3,})$)/.test(lines[i].trim())
       ) {
-        paraLines.push(renderInlineMd(lines[i]));
+        paraLines.push(inline(lines[i]));
         i++;
       }
       if (paraLines.length === 0 && i < lines.length) {
-        paraLines.push(renderInlineMd(lines[i]));
+        paraLines.push(inline(lines[i]));
         i++;
       }
       html.push(`<p>${paraLines.join("<br />")}</p>`);
     }
 
     if (i <= prevI) {
-      html.push(`<p>${renderInlineMd(lines[prevI])}</p>`);
+      html.push(`<p>${inline(lines[prevI])}</p>`);
       i = prevI + 1;
     }
   }

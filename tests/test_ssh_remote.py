@@ -112,6 +112,38 @@ Host lab-4090 gpu-box
         self.assertEqual(dirs["parent"], "/home/dev")
         self.assertEqual(dirs["entries"], ["/home/dev/work/repoA", "/home/dev/work/repoB"])
 
+    def test_parse_ssh_media_uri_and_cached_fetch(self) -> None:
+        from io import BytesIO
+        from zhongling.ssh_hosts import fetch_remote_media_file, parse_ssh_media_uri
+
+        self.assertIsNone(parse_ssh_media_uri(r"G:\clight\render.png"))
+        self.assertEqual(
+            parse_ssh_media_uri("ssh://wuyou/home/wuyou/lightsampler/oracle_experiments/../overview.png"),
+            ("wuyou", "/home/wuyou/lightsampler/overview.png"),
+        )
+        with self.assertRaises(ValueError):
+            parse_ssh_media_uri("ssh://bad host!/home/a.png")
+
+        cfg = normalize_ssh_host_entry({"id": "wuyou", "label": "wuyou", "target": "wuyou@ssh.example.com"})
+        png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload"
+        with TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            fake_proc = Mock()
+            fake_proc.stdout = BytesIO(png_bytes)
+            fake_proc.communicate.return_value = (b"", b"")
+            fake_proc.returncode = 0
+            with patch("zhongling.ssh_hosts._stat_remote_file", return_value=(len(png_bytes), 123456789)) as m_stat:
+                with patch("zhongling.ssh_hosts.subprocess.Popen", return_value=fake_proc) as m_popen:
+                    p1 = fetch_remote_media_file(cfg, "/home/wuyou/test/overview.png", cache_dir=cache_dir)
+                    self.assertTrue(p1.is_file())
+                    self.assertEqual(p1.name, "overview.png")
+                    self.assertEqual(p1.read_bytes(), png_bytes)
+                    # Second call with same (size, mtime_ns) hits local disk cache without re-running ssh cat!
+                    p2 = fetch_remote_media_file(cfg, "/home/wuyou/test/overview.png", cache_dir=cache_dir)
+                    self.assertEqual(p1, p2)
+                    self.assertEqual(m_popen.call_count, 1)
+                    self.assertEqual(m_stat.call_count, 2)
+
 
 class TestRemoteSshBackendsAndApi(unittest.TestCase):
     def test_remote_swarm_and_codex_skip_local_cwd_and_tag_records(self) -> None:

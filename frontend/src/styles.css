@@ -9370,3 +9370,28 @@ textarea[rows="1"]::placeholder,
   font-size: 11.5px;
   color: var(--red, #dc2626);
 }
+
+/* Inline Markdown images inside assistant messages (local & remote SSH) */
+.md-inline-img-wrap {
+  margin: 8px 0 10px;
+  display: inline-flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 100%;
+}
+.md-inline-img {
+  display: block;
+  max-width: min(100%, 560px);
+  max-height: 420px;
+  width: auto;
+  height: auto;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  cursor: zoom-in;
+  object-fit: contain;
+}
+.md-inline-img-cap {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}

@@ -2071,7 +2071,11 @@ export function DesktopApp({
                         className="topbar-menu-item"
                         onClick={() => {
                           setDrawerMenuOpen(false);
-                          onPreviewMedia?.(selectedItem.cwd);
+                          const browseTarget =
+                            selectedItem.ssh_host && String(selectedItem.cwd).startsWith("/")
+                              ? `ssh://${selectedItem.ssh_host}${selectedItem.cwd}`
+                              : selectedItem.cwd;
+                          onPreviewMedia?.(browseTarget);
                         }}
                       >
                         <Icon name="image" size={14} />
@@ -2263,6 +2267,8 @@ export function DesktopApp({
               ) : (
                 <MessageList
                   workId={selectedItem.work_id}
+                  sessionCwd={selectedItem.cwd || ""}
+                  sshHost={selectedItem.ssh_host || ""}
                   messages={sessionDetail?.messages || EMPTY_MESSAGES}
                   hasMoreOlder={Boolean(sessionDetail?.has_more)}
                   totalMessages={Number(sessionDetail?.total_messages || 0)}
