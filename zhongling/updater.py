@@ -38,6 +38,7 @@ import httpx
 from . import __version__
 from .bridge import load_bridge_config
 from .config import BASE_DIR, DATA_DIR, ensure_data_dirs
+from .ota_signing import verify_ota_signature
 
 RELEASE_INFO_FILE = BASE_DIR / "release_info.json"
 OTA_FULL_RESTART_CODE = 76
@@ -422,6 +423,7 @@ class NodeUpdater:
             remote = st.get("remote") or {}
             if not remote.get("available", True) or not remote.get("version"):
                 return {"ok": False, "detail": "公网中继尚未发布代码包", "status": self.get_status()}
+            verify_ota_signature(remote)
             if not force and not st.get("update_available"):
                 with self._lock:
                     self._last_result = f"已是最新版本 ({st['current'].get('version')})"

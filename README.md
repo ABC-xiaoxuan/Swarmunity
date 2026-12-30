@@ -73,7 +73,8 @@ Open-source local use and self-hosted relays are **100% free forever**. When you
 ### 4. OTA Updates (No Git Required)
 Nodes installed from the full repository include `zhongling/updater.py` and can stay up to date directly from their connected Relay without using `git`:
 - **Manual 1-click update**: Open **Settings → Check / Apply Update** in the web UI.
-- **Automatic idle update (opt-in)**: Set `"auto_update": true` in `relay.json` (default `false`; optional `"auto_update_interval_sec": 300`). Updates are verified by SHA-256 + `py_compile`, keep rolling backups in `data/update_backup/`, never touch `data/` or `relay.json`, and only apply when zero sessions and zero assistant turns are running.
+- **Automatic idle update (opt-in)**: Set `"auto_update": true` in `relay.json` (default `false`; optional `"auto_update_interval_sec": 300`). Updates are verified by SHA-256 + `py_compile`; when the relay/client signature policy is enabled, Ed25519 verification is required before extraction. Updates keep rolling backups in `data/update_backup/`, never touch `data/` or `relay.json`, and only apply when zero sessions and zero assistant turns are running.
+- **Signed OTA rollout**: See [docs/OTA_SIGNATURE_ROLLOUT.md](docs/OTA_SIGNATURE_ROLLOUT.md) for compatibility staging, trusted public key configuration, rotation, and revocation.
 
 ### 5. Export a Clean Shareable Node Kit
 ```bash

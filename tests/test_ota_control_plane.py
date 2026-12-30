@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib.util
 import io
@@ -12,9 +13,22 @@ from typing import Any
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 
 from zhongling import relay as relay_mod
+from zhongling import updater as updater_mod
+from zhongling.ota_signing import (
+    PRODUCTION_KEY_ID,
+    PRODUCTION_PUBLIC_KEY_B64,
+    PRODUCTION_PUBLIC_KEY_SHA256,
+    canonical_ota_payload,
+    signature_required,
+    sign_ota_manifest,
+    trusted_public_keys,
+    verify_ota_signature,
+)
 
 
 def _load_publish_module():
@@ -74,6 +88,195 @@ def _manifest_for(tar_bytes: bytes, *, version: str = "2026.12.29-1000", notes: 
         "published_at": "2026-12-29T02:00:00Z",
         "notes": notes,
     }
+
+
+def test_relay_requires_and_verifies_ed25519_release_signatures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from base64 import b64encode
+
+    key = Ed25519PrivateKey.generate()
+    public_bytes = key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    monkeypatch.setenv(
+        "SWARMUNITY_OTA_TRUSTED_PUBLIC_KEYS_JSON",
+        json.dumps({"release-test": b64encode(public_bytes).decode("ascii")}),
+    )
+    monkeypatch.setenv("SWARMUNITY_OTA_REQUIRE_SIGNATURE", "1")
+    _setup_relay(
+        tmp_path,
+        monkeypatch,
+        {
+            "mgmt_token": "ota-mgmt-secret",
+            "nodes": [{"node_id": "alice", "access_password": "pw", "tunnel_secret": "sec"}],
+        },
+    )
+    client = TestClient(relay_mod.app)
+    headers = {"Authorization": "Bearer ota-mgmt-secret"}
+    tar_bytes = _make_tar_gz([("run.py", b"print('signed')\n", None)])
+    manifest = _manifest_for(tar_bytes, version="2026.12.29-signed")
+    manifest["signature"] = sign_ota_manifest(manifest, "release-test", key)
+
+    accepted = client.put(
+        "/internal/mgmt/release",
+        headers=headers,
+        files={"file": ("latest.tar.gz", tar_bytes, "application/gzip")},
+        data={"manifest": json.dumps(manifest)},
+    )
+    assert accepted.status_code == 200, accepted.text
+    latest = client.get(
+        "/relay/release/latest",
+        headers={"X-Zhongling-Node-Id": "alice", "X-Zhongling-Tunnel-Secret": "sec"},
+    )
+    assert latest.status_code == 200
+    assert latest.json()["signature"]["key_id"] == "release-test"
+
+    tampered = dict(manifest, notes="changed after signing")
+    rejected = client.put(
+        "/internal/mgmt/release",
+        headers=headers,
+        files={"file": ("latest.tar.gz", tar_bytes, "application/gzip")},
+        data={"manifest": json.dumps(tampered)},
+    )
+    assert rejected.status_code == 400
+    assert client.get("/internal/mgmt/release", headers=headers).json()["version"] == "2026.12.29-signed"
+
+
+def test_publisher_signing_helper_uses_only_operator_supplied_private_key(tmp_path: Path) -> None:
+    publisher = _load_publish_module()
+    key = Ed25519PrivateKey.generate()
+    key_path = tmp_path / "test-only-key.pem"
+    key_path.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+    manifest = {
+        "version": "2026.12.29-signed",
+        "sha256": "a" * 64,
+        "size": 1024,
+        "file_count": 5,
+        "published_at": "2026-12-29T12:00:00Z",
+        "notes": "test only",
+    }
+    signed = publisher._sign_release_manifest(manifest, str(key_path), "test-key")
+    public_bytes = key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    assert verify_ota_signature(
+        signed,
+        public_keys={"test-key": public_bytes},
+        require_signature=True,
+    ) == signed["signature"]
+
+
+def test_portal_relay_canonical_signature_payload_interop_vector() -> None:
+    manifest = {
+        "version": "2026.12.29",
+        "sha256": "a" * 64,
+        "size": 1234,
+        "file_count": 3,
+        "published_at": "2026-12-29T10:00:00Z",
+        "notes": "interop",
+    }
+    expected = (
+        '{"file_count":3,"notes":"interop","published_at":"2026-12-29T10:00:00Z",'
+        f'"sha256":"{"a" * 64}","size":1234,"version":"2026.12.29"}}'
+    )
+    assert canonical_ota_payload(manifest) == expected.encode("utf-8")
+
+
+def test_ota_builtin_production_public_key_anchor_and_rotation_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SWARMUNITY_OTA_TRUSTED_PUBLIC_KEYS_JSON", raising=False)
+    monkeypatch.delenv("SWARMUNITY_OTA_REQUIRE_SIGNATURE", raising=False)
+    assert signature_required() is False
+    expected_pem = (
+        "-----BEGIN PUBLIC KEY-----\n"
+        "MCowBQYDK2VwAyEAZeIIU2jymBN5y6PVcYuLWEkq17tE0aFDwOjwaT8COnU=\n"
+        "-----END PUBLIC KEY-----\n"
+    )
+    pem_key = serialization.load_pem_public_key(expected_pem.encode("ascii"))
+    raw_key = pem_key.public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    assert len(raw_key) == 32
+    assert hashlib.sha256(raw_key).hexdigest() == PRODUCTION_PUBLIC_KEY_SHA256
+    assert raw_key == base64.b64decode(PRODUCTION_PUBLIC_KEY_B64, validate=True)
+    assert trusted_public_keys()[PRODUCTION_KEY_ID] == raw_key
+
+    # Rotation adds a distinct key id while retaining this built-in anchor.
+    rotated_raw = bytes(range(32))
+    monkeypatch.setenv(
+        "SWARMUNITY_OTA_TRUSTED_PUBLIC_KEYS_JSON",
+        json.dumps({"ota-next-test": base64.b64encode(rotated_raw).decode("ascii")}),
+    )
+    keys = trusted_public_keys()
+    assert keys[PRODUCTION_KEY_ID] == raw_key
+    assert keys["ota-next-test"] == rotated_raw
+
+    # Configuration cannot silently replace a compiled trust anchor under the same id.
+    monkeypatch.setenv(
+        "SWARMUNITY_OTA_TRUSTED_PUBLIC_KEYS_JSON",
+        json.dumps({PRODUCTION_KEY_ID: base64.b64encode(b"\0" * 32).decode("ascii")}),
+    )
+    with pytest.raises(ValueError, match="conflicts with a built-in trust anchor"):
+        trusted_public_keys()
+
+
+def test_ota_production_interoperability_fixture_and_rejection_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
+    canonical = (
+        b'{"file_count":0,"notes":"interop fixture only","published_at":"2026-12-29T00:00:00Z",'
+        b'"sha256":"0000000000000000000000000000000000000000000000000000000000000000",'
+        b'"size":0,"version":"ota-prod-2026-12-interop-fixture"}'
+    )
+    manifest = {
+        "version": "ota-prod-2026-12-interop-fixture",
+        "sha256": "0" * 64,
+        "size": 0,
+        "file_count": 0,
+        "published_at": "2026-12-29T00:00:00Z",
+        "notes": "interop fixture only",
+        "signature": {
+            "algorithm": "Ed25519",
+            "key_id": "ota-prod-2026-12",
+            "value": "UfbJMaRA5WV7MsWUnLuXZ70gwvgr4nOlcDYnucItie/wR5wxKiyId5SlgFiPrRm9mb00vjgHq/ZgYEpjUycADg==",
+        },
+    }
+    assert canonical_ota_payload(manifest) == canonical
+    assert hashlib.sha256(canonical).hexdigest() == "d459aca3cf88da3b41aabcfed2b9812e9db0e8cb117e33c9380a3944d9af851f"
+    monkeypatch.delenv("SWARMUNITY_OTA_TRUSTED_PUBLIC_KEYS_JSON", raising=False)
+    assert relay_mod.verify_ota_signature(manifest, require_signature=True) == manifest["signature"]
+    assert updater_mod.verify_ota_signature(manifest, require_signature=True) == manifest["signature"]
+
+    tampered = {**manifest, "notes": "tampered"}
+    with pytest.raises(ValueError, match="signature verification failed"):
+        relay_mod.verify_ota_signature(tampered, require_signature=True)
+    unknown_key = {**manifest, "signature": {**manifest["signature"], "key_id": "unknown-prod-key"}}
+    with pytest.raises(ValueError, match="not trusted"):
+        verify_ota_signature(unknown_key, require_signature=True)
+    bad_algorithm = {**manifest, "signature": {**manifest["signature"], "algorithm": "RSA"}}
+    with pytest.raises(ValueError, match="metadata is invalid"):
+        verify_ota_signature(bad_algorithm, require_signature=True)
+    bad_signature = {**manifest, "signature": {**manifest["signature"], "value": "not-base64"}}
+    with pytest.raises(ValueError, match="encoding is invalid|verification failed"):
+        verify_ota_signature(bad_signature, require_signature=True)
+
+    monkeypatch.setenv("SWARMUNITY_OTA_TRUSTED_PUBLIC_KEYS_JSON", '{"bad-key":"not-base64"}')
+    with pytest.raises(ValueError, match="Invalid Base64 OTA public key"):
+        verify_ota_signature(manifest, require_signature=True)
+    monkeypatch.delenv("SWARMUNITY_OTA_TRUSTED_PUBLIC_KEYS_JSON", raising=False)
+    unsigned = {key: value for key, value in manifest.items() if key != "signature"}
+    monkeypatch.setenv("SWARMUNITY_OTA_REQUIRE_SIGNATURE", "0")
+    assert verify_ota_signature(unsigned) is None
+    monkeypatch.setenv("SWARMUNITY_OTA_REQUIRE_SIGNATURE", "1")
+    with pytest.raises(ValueError, match="signature is required"):
+        verify_ota_signature(unsigned)
 
 
 def test_mgmt_release_auth_404_401_403(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

@@ -28,6 +28,11 @@ import urllib.error
 import urllib.request
 import uuid
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from zhongling.ota_signing import PRODUCTION_KEY_ID, sign_ota_manifest
+
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -139,6 +144,26 @@ def _pack_bundle(version: str, notes: str) -> tuple[bytes, dict]:
         "notes": notes,
     }
     return tar_bytes, manifest
+
+
+def _sign_release_manifest(manifest: dict, key_file: str, key_id: str) -> dict:
+    """Sign release metadata using an operator-provided offline Ed25519 PEM key."""
+    if not key_file:
+        return manifest
+    if not key_id:
+        raise RuntimeError("使用 OTA 离线签名密钥时必须同时设置 SWARMUNITY_OTA_SIGNING_KEY_ID")
+    key_path = Path(os.path.expandvars(os.path.expanduser(key_file)))
+    if not key_path.is_file():
+        raise RuntimeError("OTA 离线签名密钥文件不可读")
+    try:
+        private_key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError("OTA 离线签名密钥必须是未加密的 Ed25519 PEM 私钥") from exc
+    if not isinstance(private_key, Ed25519PrivateKey):
+        raise RuntimeError("OTA 离线签名密钥必须是 Ed25519 私钥")
+    signed = dict(manifest)
+    signed["signature"] = sign_ota_manifest(signed, key_id, private_key)
+    return signed
 
 
 def _encode_multipart_form(
@@ -493,6 +518,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="打包并发布 Swarmunity 公网 OTA 代码包（支持门户统一分发或 SSH 直传）")
     parser.add_argument("--version", default="", help="版本号（默认 YYYY.MM.DD-HHMM）")
     parser.add_argument("--notes", default="", help="本次更新简述")
+    parser.add_argument(
+        "--signing-key-file",
+        default=os.environ.get("SWARMUNITY_OTA_SIGNING_KEY_FILE", ""),
+        help="离线 Ed25519 PEM 私钥路径（仅本地读取，不上传）",
+    )
+    parser.add_argument(
+        "--signing-key-id",
+        default=os.environ.get("SWARMUNITY_OTA_SIGNING_KEY_ID") or PRODUCTION_KEY_ID,
+        help="与中继/客户端信任配置匹配的 OTA 公钥 ID",
+    )
     parser.add_argument("--build", action="store_true", help="发布前先执行 npm run build")
     parser.add_argument("--sync-relay", action="store_true", help="顺带通过 SSH 同步中继服务文件并重启中继")
     parser.add_argument("--portal-url", default=os.environ.get("SWARMUNITY_PORTAL_URL") or str(cfg.get("portal_url") or ""), help="门户统一发布地址（如 https://portal.example.com）")
@@ -521,6 +556,7 @@ def main() -> None:
 
     ver = args.version.strip() or _default_version()
     tar_bytes, manifest = _pack_bundle(ver, args.notes.strip())
+    manifest = _sign_release_manifest(manifest, args.signing_key_file.strip(), args.signing_key_id.strip())
 
     if use_portal:
         if args.sync_relay:

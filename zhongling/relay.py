@@ -67,6 +67,7 @@ from .a2a_proto import (
     to_apex_domain,
 )
 from .config import BASE_DIR, WEB_DIR
+from .ota_signing import verify_ota_signature
 from .chatgroup import ChatgroupStore, TOKEN as GROUP_TOKEN
 from .relay_mesh import PeerRecord, RelayMesh, sanitize_relay_id
 from .transfer_guard import RelayTransferGuard, TransferLimitExceeded
@@ -2135,7 +2136,7 @@ def _read_release_status(releases_dir: Path | None = None) -> dict[str, Any]:
         data = json.loads(manifest_file.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return empty
-        return {
+        status = {
             "available": True,
             "version": str(data.get("version") or ""),
             "sha256": str(data.get("sha256") or ""),
@@ -2143,6 +2144,17 @@ def _read_release_status(releases_dir: Path | None = None) -> dict[str, Any]:
             "published_at": str(data.get("published_at") or ""),
             "notes": str(data.get("notes") or ""),
         }
+        signature = verify_ota_signature(
+            {
+                **status,
+                "file_count": int(data.get("file_count") or 0),
+                "signature": data.get("signature"),
+            }
+        )
+        if signature is not None:
+            status["file_count"] = int(data.get("file_count") or 0)
+            status["signature"] = signature
+        return status
     except Exception:
         return empty
 
@@ -3116,24 +3128,7 @@ async def relay_health(request: Request):
 @app.get("/relay/release/latest")
 async def relay_release_latest(request: Request):
     _require_release_auth(request)
-    manifest_file = RELEASES_DIR / "manifest.json"
-    bundle_file = RELEASES_DIR / "latest.tar.gz"
-    if not manifest_file.is_file() or not bundle_file.is_file():
-        return {"available": False, "version": "", "sha256": "", "size": 0, "published_at": "", "notes": ""}
-    try:
-        data = json.loads(manifest_file.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError("invalid manifest")
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"读取发布清单失败：{exc}") from exc
-    return {
-        "available": True,
-        "version": str(data.get("version") or ""),
-        "sha256": str(data.get("sha256") or ""),
-        "size": int(data.get("size") or bundle_file.stat().st_size),
-        "published_at": str(data.get("published_at") or ""),
-        "notes": str(data.get("notes") or ""),
-    }
+    return _read_release_status()
 
 
 @app.get("/relay/release/download")
@@ -4704,6 +4699,12 @@ async def internal_mgmt_put_release(request: Request):
         "published_at": published_at,
         "notes": str(manifest_obj.get("notes") or ""),
     }
+    try:
+        signature = verify_ota_signature({**manifest_out, "signature": manifest_obj.get("signature")})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if signature is not None:
+        manifest_out["signature"] = signature
 
     rand = secrets.token_hex(6)
     tar_tmp = RELEASES_DIR / f"latest.tar.gz.tmp.{rand}"
