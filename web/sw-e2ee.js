@@ -120,7 +120,11 @@ async function handleEncryptedSubresource(request, relPath, query) {
     },
     body: packet,
   });
-  if (!relayRes.ok || relayRes.headers.get("x-swarmunity-e2ee") !== "1") {
+  const isEnc =
+    relayRes.ok &&
+    (relayRes.headers.get("x-swarmunity-e2ee") === "1" ||
+      String(relayRes.headers.get("content-type") || "").toLowerCase().includes("application/octet-stream"));
+  if (!isEnc) {
     return relayRes;
   }
   const enc = new Uint8Array(await relayRes.arrayBuffer());
