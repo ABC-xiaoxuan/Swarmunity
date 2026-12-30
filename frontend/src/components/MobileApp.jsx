@@ -1969,8 +1969,8 @@ export function MobileApp({
       {/* Clean single-row filter pills */}
       <div className="m-filter-bar">
         {[
-          ["attention", "bell", tr(`待处理${visibleAttnCount ? ` (${visibleAttnCount})` : ""}`, `Waiting${visibleAttnCount ? ` (${visibleAttnCount})` : ""}`)],
           ["all", "", tr(`活跃 (${activeCount})`, `Active (${activeCount})`)],
+          ["attention", "bell", tr(`待处理${visibleAttnCount ? ` (${visibleAttnCount})` : ""}`, `Waiting${visibleAttnCount ? ` (${visibleAttnCount})` : ""}`)],
           ["running", "bolt", tr(`运行中${counts.running ? ` (${counts.running})` : ""}`, `Running${counts.running ? ` (${counts.running})` : ""}`)],
           ["collab", "users", tr(`多人${collabCount ? ` (${collabCount})` : ""}`, `Collab${collabCount ? ` (${collabCount})` : ""}`)],
           ["ideas", "bulb", tr("有草稿", "Drafts")],
