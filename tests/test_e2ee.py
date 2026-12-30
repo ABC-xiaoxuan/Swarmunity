@@ -203,6 +203,8 @@ def test_ui_server_e2ee_rpc_and_bridge_isolation(tmp_path: Path, monkeypatch):
     assert bridge_mod._is_path_allowed_in_strict_e2ee("/api/snapshot") is False
     assert bridge_mod._is_path_allowed_in_strict_e2ee("/api/e2ee/config") is False
     assert bridge_mod._is_path_allowed_in_strict_e2ee("/api/e2ee/../snapshot") is False
+    bridge_src = Path(bridge_mod.__file__).read_text(encoding="utf-8")
+    assert '"x-swarmunity-e2ee"' in bridge_src
 
 
 def test_relay_cors_bearer_auth_and_csrf_protection(tmp_path: Path, monkeypatch):

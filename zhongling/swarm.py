@@ -2892,8 +2892,9 @@ class SwarmManager:
             known_avail_models = list(w.available_models or self._available_models or [])
             known_avail_efforts = list(w.available_efforts or self._available_efforts or [])
 
-        eff_model = w.model or model
-        eff_effort = w.reasoning_effort or clean_effort
+        requested_model = (model or "").strip() or None
+        eff_model = requested_model or w.model
+        eff_effort = clean_effort or w.reasoning_effort
         if self.engine == "agy" and known_avail_models:
             valid_ids = {m["id"] for m in known_avail_models if isinstance(m, dict) and m.get("id")}
             if eff_model and valid_ids and eff_model not in valid_ids:
@@ -2990,7 +2991,7 @@ class SwarmManager:
         with self._lock:
             self._workers[session_id] = w
 
-        self._apply_mode_model_if_needed(w, mode, w.model or rec.model, reasoning_effort=w.reasoning_effort or rec.reasoning_effort)
+        self._apply_mode_model_if_needed(w, mode, rec.model or w.model, reasoning_effort=rec.reasoning_effort or w.reasoning_effort)
         self._store.log_journal(f"[Swarm] 接管历史会话 {session_id[:8]} ({run_cwd})")
         self._notify(force=True)
         return self._store.get(session_id) or rec
@@ -3054,7 +3055,7 @@ class SwarmManager:
         with self._lock:
             self._workers[new_sid] = w
 
-        self._apply_mode_model_if_needed(w, mode, w.model or rec.model, reasoning_effort=w.reasoning_effort or rec.reasoning_effort)
+        self._apply_mode_model_if_needed(w, mode, rec.model or w.model, reasoning_effort=rec.reasoning_effort or w.reasoning_effort)
         self._store.log_journal(f"[Swarm] 从 {session_id[:8]} Fork 出独立会话 {new_sid[:8]} ({run_cwd})")
         self._notify(force=True)
         return self._store.get(new_sid) or rec
@@ -3259,6 +3260,7 @@ class SwarmManager:
             if reasoning_effort is not None:
                 w.reasoning_effort = reasoning_effort.strip() or None
             eff_effort = w.reasoning_effort
+            eff_model = (model or "").strip() or w.model
             needs_wake = not (w.connected and self.is_alive())
             w.status = "running"
             w.status_detail = "正在唤醒休眠 Worker…" if needs_wake else "正在思考…"
@@ -3302,7 +3304,7 @@ class SwarmManager:
 
         threading.Thread(
             target=self._run_prompt_turn,
-            args=(session_id, prompt_blocks, mode, model, group_turn),
+            args=(session_id, prompt_blocks, mode, eff_model, group_turn),
             daemon=True,
         ).start()
         return st
@@ -3928,7 +3930,7 @@ class KiroSwarmBackend(SwarmManager):
             w.status_detail = "已接管并热连接，可以直接继续聊"
             self._capture_session_meta(w, res)
 
-        self._apply_mode_model_if_needed(w, mode, w.model or rec.model, reasoning_effort=w.reasoning_effort or rec.reasoning_effort)
+        self._apply_mode_model_if_needed(w, mode, rec.model or w.model, reasoning_effort=rec.reasoning_effort or w.reasoning_effort)
         self._store.log_journal(f"[Swarm] 接管 Kiro 历史会话 {session_id[:8]} ({run_cwd})")
         self._notify(force=True)
         return self._store.get(session_id) or rec

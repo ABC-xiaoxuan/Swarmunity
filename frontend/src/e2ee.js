@@ -311,6 +311,13 @@ async function syncKeysToServiceWorker(cfg) {
   }
 }
 
+function isEncryptedRpcResponse(res) {
+  if (!res || !res.ok) return false;
+  if (res.headers.get("x-swarmunity-e2ee") === "1") return true;
+  const ct = String(res.headers.get("content-type") || "").toLowerCase();
+  return ct.includes("application/octet-stream");
+}
+
 export async function encryptedSingleRpc({
   relayBase,
   sessionToken,
@@ -344,7 +351,7 @@ export async function encryptedSingleRpc({
     },
     body: packet,
   });
-  if (!res.ok || res.headers.get("x-swarmunity-e2ee") !== "1") {
+  if (!isEncryptedRpcResponse(res)) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err?.detail || `HTTP ${res.status}`);
   }
@@ -451,8 +458,7 @@ export async function installE2eeTransport(cfg) {
       return relayRes;
     }
 
-    const isEncryptedResp = relayRes.ok && relayRes.headers.get("x-swarmunity-e2ee") === "1";
-    if (!isEncryptedResp) {
+    if (!isEncryptedRpcResponse(relayRes)) {
       return relayRes;
     }
 

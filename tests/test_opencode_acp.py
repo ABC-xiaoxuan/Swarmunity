@@ -111,6 +111,101 @@ class OpenCodeACPTests(unittest.TestCase):
         self.assertIn("session/new", [call.args[0] for call in backend._rpc_call.call_args_list])
         backend.shutdown()
 
+    def test_new_opencode_session_applies_explicit_model_over_server_default(self) -> None:
+        class FakeStore:
+            record = None
+
+            def list_managed(self):
+                return []
+
+            def register_managed(self, **kwargs):
+                self.record = ManagedRecord(**kwargs)
+                return self.record
+
+            def patch_record(self, _work_id, patch):
+                if self.record is not None:
+                    for k, v in patch.items():
+                        setattr(self.record, k, v)
+                return self.record
+
+            def get(self, _work_id):
+                return self.record
+
+            def log_journal(self, _message):
+                return None
+
+        store = FakeStore()
+        backend = OpenCodeSwarmBackend(store)
+        backend.ensure_started = Mock()
+        backend._notify = Mock()
+
+        calls: list[tuple[str, dict]] = []
+
+        def fake_rpc(method: str, params: dict, timeout=None, **_kwargs):
+            calls.append((method, dict(params)))
+            if method == "session/new":
+                return {
+                    "sessionId": "oc-chosen-1",
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "category": "model",
+                            "currentValue": "dogapi/claude-opus-4-6",
+                            "options": [
+                                {"value": "dogapi/claude-opus-4-6", "name": "dogapi / claude-opus-4-6"},
+                                {"value": "dogapi/claude-opus-5-5-thinking", "name": "dogapi / claude-opus-5-5-thinking"},
+                            ],
+                        },
+                        {
+                            "id": "mode",
+                            "category": "mode",
+                            "currentValue": "build",
+                            "options": [
+                                {"value": "build", "name": "Build"},
+                                {"value": "plan", "name": "Plan"},
+                            ],
+                        },
+                    ],
+                }
+            if method == "session/set_config_option":
+                return {
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "category": "model",
+                            "currentValue": params["value"],
+                            "options": [
+                                {"value": "dogapi/claude-opus-4-6", "name": "dogapi / claude-opus-4-6"},
+                                {"value": "dogapi/claude-opus-5-5-thinking", "name": "dogapi / claude-opus-5-5-thinking"},
+                            ],
+                        }
+                    ]
+                }
+            return {}
+
+        backend._rpc_call = fake_rpc
+        backend.send_prompt = Mock()
+
+        rec = backend.create_new_managed(
+            ".",
+            title="审稿2",
+            model="dogapi/claude-opus-5-5-thinking",
+            mode="build",
+            prompt="审这个论文",
+        )
+
+        self.assertEqual(rec.model, "dogapi/claude-opus-5-5-thinking")
+        set_model_calls = [
+            p for m, p in calls if m == "session/set_config_option" and p.get("configId") == "model"
+        ]
+        self.assertEqual(
+            set_model_calls,
+            [{"sessionId": "oc-chosen-1", "configId": "model", "value": "dogapi/claude-opus-5-5-thinking"}],
+        )
+        backend.send_prompt.assert_called_once()
+        self.assertEqual(backend.send_prompt.call_args.kwargs.get("model"), "dogapi/claude-opus-5-5-thinking")
+        backend.shutdown()
+
     def test_discovers_unmanaged_opencode_sessions_from_acp_list(self) -> None:
         backend = object.__new__(OpenCodeSwarmBackend)
         backend.ensure_started = Mock()

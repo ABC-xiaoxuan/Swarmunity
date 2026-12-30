@@ -437,6 +437,7 @@ async def run_bridge_forever(
                         "last-modified",
                         "x-swarmunity-preview",
                         "x-swarmunity-media-cache",
+                        "x-swarmunity-e2ee",
                         "server-timing",
                     )
 
