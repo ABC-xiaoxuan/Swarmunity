@@ -9,6 +9,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.requests import Request
+from starlette.websockets import WebSocketDisconnect
 
 from zhongling import relay
 
@@ -73,6 +74,27 @@ def test_get_client_ip_ignores_spoofed_leftmost_xff():
     # Without X-Real-IP, still takes rightmost XFF (proxy-appended), NEVER attacker-controlled leftmost!
     hdrs_no_real = {"x-forwarded-for": "9.9.9.9, 198.51.100.88"}
     assert relay._get_client_ip(hdrs_no_real, SimpleNamespace(host="127.0.0.1")) == "198.51.100.88"
+
+
+def test_get_client_ip_ignores_forwarding_headers_from_untrusted_peer(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ZHONGLING_TRUSTED_PROXY_IPS", "127.0.0.1,::1")
+    headers = {"x-real-ip": "198.51.100.77", "x-forwarded-for": "198.51.100.77"}
+    assert relay._get_client_ip(headers, SimpleNamespace(host="203.0.113.9")) == "203.0.113.9"
+    assert relay._get_client_ip(headers, SimpleNamespace(host="127.0.0.1")) == "198.51.100.77"
+
+
+def test_tunnel_websocket_rejects_cross_origin_but_allows_native_no_origin():
+    assert relay._check_tunnel_ws_origin({"origin": "https://evil.example", "host": "relay.example"}) is not None
+    assert relay._check_tunnel_ws_origin({"origin": "https://relay.example", "host": "relay.example"}) is None
+    assert relay._check_tunnel_ws_origin({"host": "relay.example"}) is None
+
+    client = TestClient(relay.app)
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(
+            "/tunnel/ws",
+            headers={"Host": "relay.example", "Origin": "https://evil.example"},
+        ):
+            pass
 
 
 def test_dual_rate_limit_blocks_distributed_proxy_pool_on_single_node():
