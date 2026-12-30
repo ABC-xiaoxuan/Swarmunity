@@ -366,7 +366,62 @@ def test_p2p_cross_relay_collab_room_proxy(tmp_path: Path, monkeypatch: pytest.M
             assert joined[0]["active"] is True
             assert joined[0]["host_online"] is True
 
+            # Visiting /room/{token} while bob's node is online preserves &relay= in the 302 redirect!
+            st_b.tunnels["bob"] = _NodeTunnel(node_id="bob", ws=_FakeWebSocket(), hostname="bob-pc")  # type: ignore[arg-type]
+            bob_cookie = st_b.sign_session_token("bob")
+            r_page = await client.get(
+                "http://relay-b.local/room/rm_aabbccddeeff1122?relay=relay-a",
+                headers={"Cookie": f"{relay_mod.COOKIE_NAME}={bob_cookie}"},
+                follow_redirects=False,
+            )
+            assert r_page.status_code == 302
+            assert r_page.headers["location"] == "/?collab_room=rm_aabbccddeeff1122&relay=relay-a"
+
+            # Unauthorized user dup still receives 403 on /room/{token}
+            dup_cookie = st_b.sign_session_token("dup")
+            r_page_denied = await client.get(
+                "http://relay-b.local/room/rm_aabbccddeeff1122?relay=relay-a",
+                headers={"Cookie": f"{relay_mod.COOKIE_NAME}={dup_cookie}"},
+                follow_redirects=False,
+            )
+            assert r_page_denied.status_code == 403
+
     asyncio.run(scenario())
+
+
+def test_resolve_collab_room_peer_url_and_apex_hint():
+    from zhongling.relay_mesh import PeerRecord, RelayMesh
+
+    mesh = RelayMesh()
+    mesh.enabled = True
+    mesh.relay_id = "r2.other.org"
+    peer_r1 = PeerRecord(
+        relay_id="r1-shard",
+        url="https://r1.smucloud.com",
+        trust_scope="peer",
+        last_seen=time.time(),
+    )
+    mesh._peers["r1-shard"] = peer_r1
+
+    # Full URL hint resolves via hostname extraction
+    assert mesh.get_peer("https://r1.smucloud.com/room/rm_0123456789abcdef") is peer_r1
+    assert mesh.resolve_collab_room_peer("rm_0123456789abcdef", hint_relay="https://r1.smucloud.com") is peer_r1
+
+    # Apex domain hint resolves unique shard peer before gossip arrives
+    assert mesh.resolve_collab_room_peer("rm_0123456789abcdef", hint_relay="smucloud.com") is peer_r1
+
+    # When multiple shards exist under the same apex domain, confirmed gossip beats ambiguous apex hint
+    peer_r2 = PeerRecord(
+        relay_id="r2-shard",
+        url="https://r2.smucloud.com",
+        trust_scope="peer",
+        collab_rooms={"rm_fedcba9876543210"},
+        last_seen=time.time(),
+    )
+    mesh._peers["r2-shard"] = peer_r2
+    assert mesh.resolve_collab_room_peer("rm_fedcba9876543210", hint_relay="smucloud.com") is peer_r2
+    # Unconfirmed token with ambiguous multi-shard apex hint stays None (no wrong routing)
+    assert mesh.resolve_collab_room_peer("rm_9999999999999999", hint_relay="smucloud.com") is None
 
 
 def test_p2p_s2s_security_replay_skew_loop_and_pairwise_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

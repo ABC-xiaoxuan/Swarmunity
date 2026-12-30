@@ -391,18 +391,31 @@ class RelayMesh:
         key = str(relay_id_or_host or "").strip().lower()
         if not key:
             return None
+        candidates: list[str] = [key]
+        if "://" in key:
+            parsed_key = urlparse(key)
+            if parsed_key.hostname:
+                host_key = parsed_key.hostname.strip().lower()
+                if host_key and host_key not in candidates:
+                    candidates.append(host_key)
+                if parsed_key.port:
+                    netloc_key = f"{host_key}:{parsed_key.port}"
+                    if netloc_key not in candidates:
+                        candidates.append(netloc_key)
         with self._lock:
-            direct = self._peers.get(key)
-            if direct is not None:
-                return direct
-            clean = sanitize_relay_id(key)
-            if clean and clean in self._peers:
-                return self._peers[clean]
+            for cand in candidates:
+                direct = self._peers.get(cand)
+                if direct is not None:
+                    return direct
+                clean = sanitize_relay_id(cand)
+                if clean and clean in self._peers:
+                    return self._peers[clean]
+            cand_set = set(candidates)
             for p in self._peers.values():
                 parsed = urlparse(p.url)
-                if parsed.hostname and parsed.hostname.lower() == key:
+                if parsed.hostname and parsed.hostname.lower() in cand_set:
                     return p
-                if parsed.netloc and parsed.netloc.lower() == key:
+                if parsed.netloc and parsed.netloc.lower() in cand_set:
                     return p
         return None
 
@@ -488,19 +501,35 @@ class RelayMesh:
         clean_tok = str(token or "").strip().lower()
         if not clean_tok:
             return None
+        now = time.time()
+        with self._lock:
+            # 1. Prefer live peer confirmed via gossip to host this exact room token
+            for p in self._peers.values():
+                if p.is_alive(now, self.peer_ttl_sec) and clean_tok in p.collab_rooms:
+                    return p
+        # 2. Explicit relay hint (essential for brand-new rooms before gossip propagates)
         if hint_relay:
             p = self.get_peer(hint_relay)
             if p is not None:
                 return p
-        now = time.time()
         with self._lock:
-            for p in self._peers.values():
-                if p.is_alive(now, self.peer_ttl_sec) and clean_tok in p.collab_rooms:
-                    return p
-            # Fallback: even if peer missed one heartbeat, check cached room token within 3x TTL
+            # 3. Fallback: even if peer missed one heartbeat, check cached room token within 3x TTL
             for p in self._peers.values():
                 if p.last_seen > 0 and (now - p.last_seen) <= (self.peer_ttl_sec * 3) and clean_tok in p.collab_rooms:
                     return p
+            # 4. Apex-domain hint (e.g. "smucloud.com") matching a unique shard peer (e.g. "r1.smucloud.com")
+            if hint_relay:
+                raw_hint = str(hint_relay).strip().lower()
+                hint_host = (urlparse(raw_hint).hostname or "").strip().lower() if "://" in raw_hint else raw_hint
+                if hint_host:
+                    suffix = f".{hint_host}"
+                    domain_matches = [
+                        p
+                        for p in self._peers.values()
+                        if (urlparse(p.url).hostname or "").strip().lower().endswith(suffix)
+                    ]
+                    if len(domain_matches) == 1:
+                        return domain_matches[0]
         return None
 
     def list_remote_a2a_peers(self) -> list[dict[str, Any]]:

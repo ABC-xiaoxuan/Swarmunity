@@ -21,6 +21,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -264,6 +265,22 @@ def strip_llm_transition_preamble(text: str) -> str:
     if _LLM_TRANSITION_START not in raw:
         return raw
     return _LLM_TRANSITION_RE.sub("", raw).strip()
+
+
+def _normalize_relay_hint(raw: str) -> str:
+    """Normalize a relay hint (bare domain, relay_id, or full http(s) URL) to a clean host/id token."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if "://" in s:
+        try:
+            parsed = urlparse(s)
+            host = (parsed.hostname or "").strip().lower()
+            if host:
+                return f"{host}:{parsed.port}" if parsed.port else host
+        except Exception:
+            return ""
+    return s.lower()
 
 
 def _load_local_relay_config(relay_cfg_path: Path | None = None) -> dict[str, str]:
@@ -516,7 +533,7 @@ class CollabManager:
         if not relay_url or not node_id or not secret:
             return 503, {"detail": "未配置 relay.json，无法在本地读取外部协作房间"}
         params: dict[str, Any] = {"limit": max(10, min(int(limit or 120), 200))}
-        clean_hint = str(relay_hint or "").strip().lower()
+        clean_hint = _normalize_relay_hint(relay_hint)
         if clean_hint:
             params["relay"] = clean_hint
         try:
@@ -552,7 +569,7 @@ class CollabManager:
         if not relay_url or not node_id or not secret:
             return 503, {"detail": "未配置 relay.json，无法在本地发送到外部协作房间"}
         params: dict[str, Any] = {}
-        clean_hint = str(relay_hint or "").strip().lower()
+        clean_hint = _normalize_relay_hint(relay_hint)
         if clean_hint:
             params["relay"] = clean_hint
         try:
