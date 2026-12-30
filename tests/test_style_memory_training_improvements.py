@@ -262,3 +262,64 @@ def test_learn_worker_separates_injections_and_applies_semantic_calibration(isol
     assert snap["metrics"]["intent_hit_rate"] == 100.0
     listed = mgr.list_feedback(outcome="manual_aligned")
     assert listed["total"] == 1 and listed["items"][0]["effective_alignment"] == "aligned"
+
+
+def test_progressive_auto_learn_thresholds_and_noop_version_stability(isolated_style_mgr, monkeypatch):
+    # 1) Progressive XP curve: higher version & fuller rulebook -> higher surprise threshold and longer cooldown
+    b0, c0 = sm.compute_auto_learn_thresholds(0, 0)
+    assert (b0, c0) == (0.0, 0.0)
+    b1, c1 = sm.compute_auto_learn_thresholds(1, 5)
+    b25, c25 = sm.compute_auto_learn_thresholds(25, 30)
+    b200, c200 = sm.compute_auto_learn_thresholds(200, 55)
+    assert b1 < b25 < b200 <= sm.AUTO_LEARN_MAX_SURPRISE_BITS
+    assert c1 < c25 < c200 == sm.AUTO_LEARN_MAX_COOLDOWN_SEC
+
+    # 2) No-op learn review must NOT bump version (preserves KV prefix cache) and records kind="noop"
+    mgr = isolated_style_mgr
+    mgr._profile["version"] = 207
+    mgr._profile["identity_summary"] = "已有画像"
+    mgr._profile["rules"] = [
+        {
+            "id": "r-1",
+            "category": "沟通",
+            "trigger": "日常汇报",
+            "pattern": "直给结论",
+            "confidence": 0.8,
+            "alpha": 8.0,
+            "beta": 2.0,
+            "evidence_count": 6,
+            "locked": False,
+        }
+    ]
+    fake_sessions = [
+        {
+            "work_id": "w-noop",
+            "title": "Routine",
+            "project": "P",
+            "engine": "agy",
+            "note": "",
+            "pairs": [{"origin": "user", "prev_agent": "汇报", "text": "继续推进"}],
+        }
+    ]
+    monkeypatch.setattr(mgr, "_collect_delta_batches", lambda force_full: (fake_sessions, {"w-noop": 1}, 1))
+    monkeypatch.setattr(
+        sm,
+        "run_structured_llm",
+        lambda *a, **kw: {
+            "identity_summary": "",
+            "learn_summary": "现有画像已覆盖，无需升版",
+            "hits_analysis": "符合已有规律",
+            "misses_analysis": "无",
+            "session_updates": [],
+            "upsert_rules": [],
+            "merge_rules": [],
+            "weaken_rule_ids": [],
+            "new_exemplars": [],
+            "manual_alignments": [],
+        },
+    )
+    mgr._learn_worker(force_full=False)
+    assert mgr._profile["version"] == 207
+    assert "保持 v207" in mgr._learn_status
+    revs = mgr._read_review_lines()
+    assert revs and revs[-1]["kind"] == "noop" and revs[-1]["version"] == 207

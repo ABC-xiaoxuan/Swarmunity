@@ -67,7 +67,48 @@ _UI_VISIBLE_MESSAGES = 240
 _SLIM_REPLAY_MAX_MESSAGES = 800
 _SLIM_REPLAY_MAX_CHARS = 120_000
 _SLIM_REPLAY_CODEX_MAX_CHARS = 60_000
+# agy hard-truncates single <USER_REQUEST> payloads at 192,000 UTF-8 bytes
+# (Chinese characters take 3 bytes each). Keep first-turn payloads well below
+# 192 KB with generous headroom so bootstrap + plugin digests + slim replay +
+# the user's live message ALWAYS arrive 100% intact.
+_AGY_USER_REQUEST_HARD_LIMIT_BYTES = 192_000
+_SLIM_FIRST_TURN_MAX_BYTES = 150_000
+_SLIM_CODEX_FIRST_TURN_MAX_BYTES = 110_000
+_SLIM_REPLAY_MAX_BYTES = 128_000
+_SLIM_REPLAY_CODEX_MAX_BYTES = 90_000
 _SLIM_REPLAY_MSG_MAX_CHARS = 1_200
+_SLIM_REPLAY_HEADER = (
+    "[SLIM_CONTEXT_REPLAY — 无损文字记忆续接]\n"
+    "以下是你和用户此前完整保留的纯文本对话记录（已剥离历史视频帧、大图与冗长工具日志，为你释放了上下文空间）。\n"
+    "请自然延续所有共同记忆、约定与情感脉络，无需特意提及“我刚看过记录”；"
+    "同时语气严格以最新人设为准，保持克制、平淡、自然的熟人感，不要延续此前亢奋或捧哏口吻：\n\n"
+)
+_SLIM_REPLAY_FOOTER = "\n[/SLIM_CONTEXT_REPLAY]\n"
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _utf8_tail_slice(text: str, max_bytes: int) -> str:
+    """Return a valid UTF-8 tail slice of `text` fitting strictly within `max_bytes`."""
+    if max_bytes <= 0 or not text:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    ellipsis = "…"
+    ell_bytes = len(ellipsis.encode("utf-8"))
+    if max_bytes <= ell_bytes:
+        return ""
+    tail_budget = max_bytes - ell_bytes
+    tail_raw = raw[-tail_budget:]
+    # Drop any leading UTF-8 continuation bytes (0b10xxxxxx) so decode is lossless.
+    idx = 0
+    while idx < len(tail_raw) and (tail_raw[idx] & 0xC0) == 0x80:
+        idx += 1
+    tail_str = tail_raw[idx:].decode("utf-8", errors="ignore").lstrip()
+    return f"{ellipsis}{tail_str}" if tail_str else ""
 _SLIM_REPLAY_SKIP_PREFIXES: tuple[str, ...] = (
     "✉️ 已发站内信",
     "✉️ 收到来自",
@@ -1635,6 +1676,7 @@ class AssistantSessionManager:
 
         brand_name = self._get_brand_name()
         plugins_block, plugins_fp = self._get_enabled_plugins_prompt()
+        plugin_digests_block = self._get_plugin_bootstrap_digests()
         mem_index_txt = ""
         if getattr(self, "_memory_mgr", None) is not None:
             try:
@@ -1687,7 +1729,7 @@ Default response language: natural, concise English (unless the user writes in a
    - `python -m zhongling.ctl plugins` / `plugin-help <plugin_id>` / `plugin-call <plugin_id> <GET|POST|PUT|PATCH|DELETE> <path> [--json '<JSON>' | --data-file '<path>']` : inspect enabled plugins, load full guide on demand via `plugin-help`, and call plugin APIs.
 4. **NEVER call built-in `schedule` or `sleep` loops inside this assistant session** (that blocks the user's input bar). Always use `python -m zhongling.ctl watch ...` instead and finish your turn immediately.
 5. NEVER edit project source files or kill the `3722` Daemon process; stick to chatting, media listening, status checks, and `zhongling.ctl`.
-{chr(10) + persona_block if persona_block else ""}{mem_section_en}{chr(10) + "[Enabled Community Plugin Capabilities]" + chr(10) + plugins_block if plugins_block else ""}
+{chr(10) + persona_block if persona_block else ""}{mem_section_en}{chr(10) + "[Enabled Community Plugin Capabilities]" + chr(10) + plugins_block if plugins_block else ""}{chr(10) + "[Plugin Cross-Slim State Digests]" + chr(10) + plugin_digests_block if plugin_digests_block else ""}
 [/ZHONGLING_ASSISTANT_BOOTSTRAP]"""
             self._staged_plugins_fp = plugins_fp
             return guide, persona_ver
@@ -1735,7 +1777,7 @@ Default response language: natural, concise English (unless the user writes in a
    - `python -m zhongling.ctl plugins` / `plugin-help <plugin_id>` / `plugin-call <plugin_id> <GET|POST|PUT|PATCH|DELETE> <path> [--json '<JSON>' | --data-file '<路径>']` ：查看已安装社区插件、按需运行 `plugin-help <plugin_id>` 拉取完整调用指南，并调用插件后端能力（仅在用户明确提出对应插件需求时调用）。
 4. **严禁在本助理会话里调用内置 `schedule` 工具或 `sleep` 循环盯盘**（那会卡住当前聊天轮次导致用户输入框被锁死在停止按钮！需要「等某个 session 跑完再通知另一个/提醒我」时，一律用上面的 `python -m zhongling.ctl watch ...`，挂完立刻结束本轮回复）。
 5. 严禁修改项目源码文件或杀掉 `3722` 进程；只做聊天、听音频、查状态或通过 `zhongling.ctl` 操作。
-{chr(10) + persona_block if persona_block else ""}{mem_section_zh}{chr(10) + "[已启用的社区插件助理能力]" + chr(10) + plugins_block if plugins_block else ""}
+{chr(10) + persona_block if persona_block else ""}{mem_section_zh}{chr(10) + "[已启用的社区插件助理能力]" + chr(10) + plugins_block if plugins_block else ""}{chr(10) + "[插件跨瘦身状态摘要]" + chr(10) + plugin_digests_block if plugin_digests_block else ""}
 [/ZHONGLING_ASSISTANT_BOOTSTRAP]"""
         self._staged_plugins_fp = plugins_fp
         return guide, persona_ver
@@ -1807,19 +1849,78 @@ Default response language: natural, concise English (unless the user writes in a
                 self._last_anchor_tokens = self._used_tokens
         self._prev_turn_tokens = self._used_tokens
 
-    def _build_slim_replay_block(self) -> str:
+    @staticmethod
+    def _trim_replay_to_utf8_bytes(replay: str, max_bytes: int) -> str:
+        """Keep the newest lines of `replay` within `max_bytes` UTF-8 bytes (trims oldest lines from head)."""
+        clean = str(replay or "").strip()
+        if not clean or max_bytes <= 0:
+            return ""
+        if _utf8_len(clean) <= max_bytes:
+            return clean
+        lines = [ln for ln in clean.splitlines() if ln.strip()]
+        if not lines:
+            return ""
+        kept: list[str] = []
+        total_bytes = 0
+        for ln in reversed(lines):
+            ln_bytes = _utf8_len(ln)
+            sep_bytes = 1 if kept else 0
+            if total_bytes + sep_bytes + ln_bytes > max_bytes:
+                if not kept:
+                    # Even the single newest line exceeds max_bytes -> preserve its UTF-8 tail
+                    trimmed = _utf8_tail_slice(ln, max_bytes)
+                    if trimmed:
+                        kept.append(trimmed)
+                break
+            kept.append(ln)
+            total_bytes += sep_bytes + ln_bytes
+        kept.reverse()
+        return "\n".join(kept)
+
+    def _build_slim_replay_block(self, max_body_bytes: int | None = None) -> str:
         with self._lock:
             replay = str(self._slim_replay_transcript or "").strip()
         if not replay:
             return ""
-        return (
-            "[SLIM_CONTEXT_REPLAY — 无损文字记忆续接]\n"
-            "以下是你和用户此前完整保留的纯文本对话记录（已剥离历史视频帧、大图与冗长工具日志，为你释放了上下文空间）。\n"
-            "请自然延续所有共同记忆、约定与情感脉络，无需特意提及“我刚看过记录”；"
-            "同时语气严格以最新人设为准，保持克制、平淡、自然的熟人感，不要延续此前亢奋或捧哏口吻：\n\n"
-            f"{replay}\n"
-            "[/SLIM_CONTEXT_REPLAY]\n"
-        )
+        if max_body_bytes is not None:
+            replay = self._trim_replay_to_utf8_bytes(replay, max_body_bytes)
+            if not replay:
+                return ""
+        return f"{_SLIM_REPLAY_HEADER}{replay}{_SLIM_REPLAY_FOOTER}"
+
+    def _assemble_first_turn_text(
+        self,
+        *,
+        boot_txt: str,
+        tail_parts: list[str],
+        include_slim_replay: bool,
+        max_total_bytes: int,
+    ) -> str:
+        """Assemble first-turn prompt while dynamically deducting bootstrap, plugin digests, and user input bytes from slim replay."""
+        clean_tail = [p for p in tail_parts if p]
+        base_parts = [p for p in (boot_txt, *clean_tail) if p]
+        base_without_replay = "\n\n".join(base_parts)
+        if not include_slim_replay:
+            return base_without_replay
+
+        with self._lock:
+            raw_replay = str(self._slim_replay_transcript or "").strip()
+        if not raw_replay:
+            return base_without_replay
+
+        # Exact UTF-8 overhead added when inserting replay_blk between boot_txt and tail_parts
+        wrapper_overhead = _utf8_len(f"\n\n{_SLIM_REPLAY_HEADER}{_SLIM_REPLAY_FOOTER}")
+        fixed_bytes = _utf8_len(base_without_replay) + wrapper_overhead
+        remaining_bytes = max_total_bytes - fixed_bytes
+        if remaining_bytes <= 0:
+            # Never truncate bootstrap or the user's current message; drop replay instead
+            return base_without_replay
+
+        trimmed_replay = self._trim_replay_to_utf8_bytes(raw_replay, remaining_bytes)
+        if not trimmed_replay:
+            return base_without_replay
+        replay_blk = f"{_SLIM_REPLAY_HEADER}{trimmed_replay}{_SLIM_REPLAY_FOOTER}"
+        return "\n\n".join([p for p in (boot_txt, replay_blk, *clean_tail) if p])
 
     @staticmethod
     def _format_messages_for_slim_replay(
@@ -1827,6 +1928,7 @@ Default response language: natural, concise English (unless the user writes in a
         *,
         keep_messages: int = _SLIM_REPLAY_MAX_MESSAGES,
         max_chars: int = _SLIM_REPLAY_MAX_CHARS,
+        max_bytes: int | None = _SLIM_REPLAY_MAX_BYTES,
     ) -> str:
         recent = [m for m in (messages or [])[-max(1, keep_messages) :] if isinstance(m, dict)]
         lines: list[str] = []
@@ -1854,15 +1956,25 @@ Default response language: natural, concise English (unless the user writes in a
 
         if not lines:
             return ""
-        # Keep the newest lines within max_chars budget
+        # Keep the newest lines within BOTH max_chars and max_bytes (UTF-8) budgets
         kept: list[str] = []
-        total = 0
+        total_chars = 0
+        total_bytes = 0
         for ln in reversed(lines):
-            add = len(ln) + 1
-            if kept and total + add > max_chars:
+            sep = 1 if kept else 0
+            add_chars = len(ln) + sep
+            add_bytes = _utf8_len(ln) + sep
+            if max_chars is not None and kept and total_chars + add_chars > max_chars:
+                break
+            if max_bytes is not None and total_bytes + add_bytes > max_bytes:
+                if not kept:
+                    trimmed = _utf8_tail_slice(ln, max_bytes)
+                    if trimmed:
+                        kept.append(trimmed)
                 break
             kept.append(ln)
-            total += add
+            total_chars += add_chars
+            total_bytes += add_bytes
         kept.reverse()
         return "\n".join(kept)
 
@@ -1870,6 +1982,7 @@ Default response language: natural, concise English (unless the user writes in a
         """Losslessly strip video frames / heavy tool bloat & accumulated prompt injections by starting a fresh LLM thread seeded with deep pure-text dialogue."""
         eff = self.get_effective_engine()
         char_budget = _SLIM_REPLAY_CODEX_MAX_CHARS if eff == "codex" else _SLIM_REPLAY_MAX_CHARS
+        byte_budget = _SLIM_REPLAY_CODEX_MAX_BYTES if eff == "codex" else _SLIM_REPLAY_MAX_BYTES
         with self._lock:
             if self._running:
                 raise ValueError("助理正在回复中，请等这一轮说完再执行上下文瘦身")
@@ -1879,6 +1992,7 @@ Default response language: natural, concise English (unless the user writes in a
                 self._messages,
                 keep_messages=keep_messages,
                 max_chars=char_budget,
+                max_bytes=byte_budget,
             )
             # Reset ONLY underlying LLM thread pointers & token counters; preserve UI messages!
             self._session_id = ""
@@ -1954,6 +2068,18 @@ Default response language: natural, concise English (unless the user writes in a
             return pmgr.build_assistant_plugins_prompt()
         except Exception:
             return "", ""
+
+    def _get_plugin_bootstrap_digests(self) -> str:
+        pmgr = getattr(self, "_plugin_mgr", None)
+        if pmgr is None:
+            return ""
+        fn = getattr(pmgr, "build_assistant_bootstrap_digests", None)
+        if not callable(fn):
+            return ""
+        try:
+            return str(fn() or "").strip()
+        except Exception:
+            return ""
 
     def _build_plugins_delta_if_changed(self, current_fp: str) -> tuple[str, str]:
         if getattr(self, "_plugin_mgr", None) is None:
@@ -2852,16 +2978,13 @@ Default response language: natural, concise English (unless the user writes in a
         parts: list[str] = []
         new_persona_ver = self._voice_persona_ver if voice_mode else self._injected_persona_ver
 
+        boot_txt = ""
         did_anchor = False
         if include_bootstrap:
             boot_txt, new_persona_ver = (
                 self._build_voice_bootstrap_prefix() if voice_mode else self._build_bootstrap_prefix()
             )
-            parts.append(boot_txt)
             if not voice_mode:
-                replay_blk = self._build_slim_replay_block()
-                if replay_blk:
-                    parts.append(replay_blk)
                 did_anchor = True
         else:
             delta_txt, new_persona_ver = self._build_persona_delta_if_changed(current_ver=new_persona_ver)
@@ -2950,7 +3073,17 @@ Default response language: natural, concise English (unless the user writes in a
         elif any(b.get("type") == "image" for b in acp_media_blocks):
             parts.append("看看我刚发的图。")
 
-        blocks: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(parts)}]
+        if include_bootstrap:
+            full_prompt_text = self._assemble_first_turn_text(
+                boot_txt=boot_txt,
+                tail_parts=parts,
+                include_slim_replay=not voice_mode,
+                max_total_bytes=_SLIM_FIRST_TURN_MAX_BYTES,
+            )
+        else:
+            full_prompt_text = "\n\n".join(parts)
+
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": full_prompt_text}]
         blocks.extend(acp_media_blocks)
         return blocks, new_persona_ver
 
@@ -2985,14 +3118,11 @@ Default response language: natural, concise English (unless the user writes in a
         self._register_internal_id(tid)
 
         parts: list[str] = []
+        boot_txt = ""
         persona_ver = self._codex_persona_ver
         did_anchor = False
         if need_boot:
             boot_txt, persona_ver = self._build_bootstrap_prefix()
-            parts.append(boot_txt)
-            replay_blk = self._build_slim_replay_block()
-            if replay_blk:
-                parts.append(replay_blk)
             did_anchor = True
         else:
             delta_txt, persona_ver = self._build_persona_delta_if_changed(current_ver=self._codex_persona_ver)
@@ -3067,9 +3197,19 @@ Default response language: natural, concise English (unless the user writes in a
                     self._streaming_message["event_seq"] = int(self._streaming_message.get("event_seq") or 0) + 1
                     self._status_detail = _friendly_tool_status(title)
 
+        if need_boot:
+            codex_prompt_text = self._assemble_first_turn_text(
+                boot_txt=boot_txt,
+                tail_parts=parts,
+                include_slim_replay=True,
+                max_total_bytes=_SLIM_CODEX_FIRST_TURN_MAX_BYTES,
+            )
+        else:
+            codex_prompt_text = "\n\n".join(parts)
+
         full_text, stop_reason = cc.run_turn(
             tid,
-            "\n\n".join(parts),
+            codex_prompt_text,
             image_paths=img_paths,
             model=cmodel or None,
             reasoning_effort=ceffort or None,
@@ -3118,14 +3258,11 @@ Default response language: natural, concise English (unless the user writes in a
     ) -> tuple[list[dict[str, Any]], int, bool]:
         """Build ACP prompt blocks for OpenCode (text + optional ACP images, graceful audio degradation)."""
         parts: list[str] = []
+        boot_txt = ""
         persona_ver = self._opencode_persona_ver
         did_anchor = False
         if include_bootstrap:
             boot_txt, persona_ver = self._build_bootstrap_prefix()
-            parts.append(boot_txt)
-            replay_blk = self._build_slim_replay_block()
-            if replay_blk:
-                parts.append(replay_blk)
             did_anchor = True
         else:
             delta_txt, persona_ver = self._build_persona_delta_if_changed(current_ver=self._opencode_persona_ver)
@@ -3192,7 +3329,17 @@ Default response language: natural, concise English (unless the user writes in a
         elif notes:
             parts.append("请查看以上附件说明并回复我。")
 
-        blocks: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(parts)}]
+        if include_bootstrap:
+            oc_prompt_text = self._assemble_first_turn_text(
+                boot_txt=boot_txt,
+                tail_parts=parts,
+                include_slim_replay=True,
+                max_total_bytes=_SLIM_FIRST_TURN_MAX_BYTES,
+            )
+        else:
+            oc_prompt_text = "\n\n".join(parts)
+
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": oc_prompt_text}]
         blocks.extend(media_blocks)
         return blocks, persona_ver, bool(media_blocks)
 

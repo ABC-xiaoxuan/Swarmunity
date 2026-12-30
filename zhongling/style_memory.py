@@ -48,7 +48,40 @@ MAX_FEEDBACK_ALIGNMENTS = 1500
 AUTO_MILESTONE_EVERY_REVIEWS = 12
 AUTO_LEARN_MIN_FEEDBACK = 25
 AUTO_LEARN_MIN_SURPRISE_BITS = 22.0
+AUTO_LEARN_MAX_SURPRISE_BITS = 150.0
+AUTO_LEARN_MAX_COOLDOWN_SEC = 24 * 3600.0
 BETA_MAX_EFFECTIVE_N = 30.0
+
+
+def compute_auto_learn_thresholds(version: int, active_rules: int = 0) -> tuple[float, float]:
+    """Return `(min_surprise_bits, min_cooldown_sec)` with progressive maturity damping.
+
+    Cold-start profiles learn quickly; mature profiles require both a longer cooldown
+    and substantially higher accumulated surprise before triggering auto-learning.
+    """
+    v = max(0, int(version or 0))
+    r = max(0, int(active_rules or 0))
+    if v == 0:
+        return 0.0, 0.0
+
+    if v <= 15:
+        ratio = (v - 1) / 14.0
+        bits = 24.0 + ratio * 16.0          # 24 -> 40 bits
+        cooldown_h = 2.0 + ratio * 2.0      # 2h -> 4h
+    elif v <= 50:
+        ratio = (v - 15) / 35.0
+        bits = 40.0 + ratio * 30.0          # 40 -> 70 bits
+        cooldown_h = 4.0 + ratio * 6.0      # 4h -> 10h
+    else:
+        bits = min(AUTO_LEARN_MAX_SURPRISE_BITS, 70.0 + (v - 50) * 0.4)
+        cooldown_h = min(24.0, 12.0 + (v - 50) * 0.12)  # 12h -> 24h by v150
+
+    # Saturated rulebook also enforces a mature floor regardless of version number
+    if r >= 45:
+        bits = max(bits, 70.0)
+        cooldown_h = max(cooldown_h, 12.0)
+
+    return round(bits, 1), min(AUTO_LEARN_MAX_COOLDOWN_SEC, round(cooldown_h * 3600.0, 1))
 AUTO_PREDICT_STALE_HOURS = 18
 AUTO_PREDICT_DISMISS_STREAK_LIMIT = 2
 DEFAULT_PREDICT_MODEL = "gemini-4-neon-low"
@@ -2223,6 +2256,8 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
             last_summary = ""
             sessions_meta = {s["work_id"]: s for s in filtered_sessions}
             fb_consumed = fb_cursor + routine_fb_count
+            any_material_change = False
+            version_bumped_this_run = False
 
             for b_idx, (batch_sessions, batch_fb) in enumerate(batches, 1):
                 with self._lock:
@@ -2281,6 +2316,7 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
 4. **绝不把「猜错」惩罚成「变保守」**：
    - 用户追求「有效」而非「安全」；真正偏离时优先反思是不是先验预测太保守、太顺着 Agent 菜单或停留在局部修补，而用户直接跳到了更高杠杆方案。
 5. **记录每个会话的长期决策卡 (`session_updates`)** & **归并重叠规则 (`merge_rules`)** & **绝不覆写已有 `identity_summary`**（已有时输出空字符串 `""`）。
+6. **成熟期克制改版（允许零改动 No-op）**：当已有规则库已经较饱满（例如 `>= 30` 条）且本批只是局部项目细节、一次性临时操作或已被现有规则覆盖时，**不要为了交作业强行新建规则、微调措辞或凑范例**！请直接将 `upsert_rules`、`merge_rules`、`weaken_rule_ids`、`new_exemplars` 留空数组 `[]`，在 `learn_summary` 里简明写清「现有画像已覆盖本批样本，无需升级版本」即可。
 
 【当前已有风格档案（先验 Prior）】
 {current_digest}
@@ -2358,11 +2394,13 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                         self._append_archived_rules(merged_archived, reason="merged")
 
                     # 4. Weaken list via Beta negative evidence (never touch locked rules)
+                    weakened_cnt = 0
                     for wid_r in res.get("weaken_rule_ids") or []:
                         r = rules_by_id.get(str(wid_r).strip())
                         if r and not r.get("locked"):
                             _bayesian_update_rule(r, neg_weight=2.0)
                             r["updated_at"] = now
+                            weakened_cnt += 1
 
                     # 4b. Persist LLM semantic alignment calibration for manual-typed replies
                     cal_map = dict(self._profile.get("feedback_alignments") or {})
@@ -2387,6 +2425,7 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                     # 5. Upsert rules via Beta conjugate posterior (diminishing returns on repeated hits)
                     added_cnt = 0
                     reinf_cnt = 0
+                    rewritten_cnt = 0
                     for up in res.get("upsert_rules") or []:
                         if not isinstance(up, dict):
                             continue
@@ -2399,6 +2438,12 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                         if rid and rid in rules_by_id:
                             r = rules_by_id[rid]
                             if not r.get("locked"):
+                                if (
+                                    r.get("trigger") != trig
+                                    or r.get("pattern") != pat
+                                    or r.get("category") != cat
+                                ):
+                                    rewritten_cnt += 1
                                 r["trigger"] = trig
                                 r["pattern"] = pat
                                 r["category"] = cat
@@ -2448,14 +2493,17 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
 
                     # Guard against goldfish-memory recency bias: incremental batches NEVER overwrite an
                     # existing identity_summary; only initial bootstrap or full Deep Rollup may update it!
+                    identity_updated = False
                     if (
                         not str(self._profile.get("identity_summary") or "").strip()
                         and str(res.get("identity_summary") or "").strip()
                     ):
                         self._profile["identity_summary"] = str(res["identity_summary"]).strip()
+                        identity_updated = True
 
                     # 6. Merge exemplars (archive overflow instead of hard slicing, and reject non-user quotes!)
                     exs = list(self._profile.get("exemplars") or [])
+                    new_ex_cnt = 0
                     for ex in res.get("new_exemplars") or []:
                         if not isinstance(ex, dict):
                             continue
@@ -2474,6 +2522,7 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                                 "created_at": now,
                             },
                         )
+                        new_ex_cnt += 1
                     if len(exs) > MAX_ACTIVE_EXEMPLARS:
                         arch_ex = list(self._profile.get("archived_exemplars") or [])
                         arch_ex = exs[MAX_ACTIVE_EXEMPLARS:] + arch_ex
@@ -2481,8 +2530,21 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                         exs = exs[:MAX_ACTIVE_EXEMPLARS]
                     self._profile["exemplars"] = exs
 
-                    # 7. Append structured permanent review record to reviews.jsonl!
-                    self._profile["version"] = int(self._profile.get("version") or 0) + 1
+                    # 7. Only bump version on real structural/content changes, and at most ONCE per learn run!
+                    batch_material_change = bool(
+                        added_cnt > 0
+                        or merged_cnt > 0
+                        or weakened_cnt > 0
+                        or rewritten_cnt > 0
+                        or new_ex_cnt > 0
+                        or identity_updated
+                        or int(self._profile.get("version") or 0) == 0
+                    )
+                    if batch_material_change:
+                        any_material_change = True
+                        if not version_bumped_this_run:
+                            self._profile["version"] = int(self._profile.get("version") or 0) + 1
+                            version_bumped_this_run = True
                     b_adopted = sum(
                         1
                         for x in batch_fb
@@ -2493,12 +2555,14 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                         )
                     )
                     b_rate = round((b_adopted / len(batch_fb)) * 100, 1) if batch_fb else None
-                    last_summary = str(res.get("learn_summary") or "已完成增量复盘进化").strip()
+                    last_summary = str(res.get("learn_summary") or (
+                        "已完成增量复盘进化" if batch_material_change else "已完成核验，现有画像已覆盖本批样本，无需升版"
+                    )).strip()
                     rev_entry = {
                         "id": f"rev-{uuid.uuid4().hex[:8]}",
                         "at": now,
                         "local": local_now,
-                        "kind": "incremental",
+                        "kind": "incremental" if batch_material_change else "noop",
                         "version": self._profile["version"],
                         "batch": f"{b_idx}/{total_batches}",
                         "sessions_covered": list({s["title"] for s in batch_sessions}),
@@ -2530,21 +2594,25 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                     if b_idx == total_batches:
                         self._profile["watermarks"] = new_watermarks
                         self._profile["learned_feedback_cursor"] = len(all_fb)
-                    self._save_profile(snapshot_version=True)
+                    self._save_profile(snapshot_version=batch_material_change)
 
-            # 8. Auto-trigger pyramidal milestone rollup whenever >= AUTO_MILESTONE_EVERY_REVIEWS reviews accumulate!
-            all_revs = self._read_review_lines()
-            with self._lock:
-                last_ms_cnt = int(self._profile.get("last_milestone_review_count") or 0)
-            if len(all_revs) - last_ms_cnt >= AUTO_MILESTONE_EVERY_REVIEWS:
-                try:
-                    ms_title = self._run_deep_rollup_core()
-                    last_summary = f"{last_summary}（并完成阶段总复盘：{ms_title}）"
-                except Exception as rollup_exc:
-                    last_summary = f"{last_summary}（阶段总复盘稍后重试：{str(rollup_exc)[:60]}）"
+            # 8. Auto-trigger pyramidal milestone rollup only after real profile changes accumulate
+            if any_material_change:
+                all_revs = self._read_review_lines()
+                with self._lock:
+                    last_ms_cnt = int(self._profile.get("last_milestone_review_count") or 0)
+                if len(all_revs) - last_ms_cnt >= AUTO_MILESTONE_EVERY_REVIEWS:
+                    try:
+                        ms_title = self._run_deep_rollup_core()
+                        last_summary = f"{last_summary}（并完成阶段总复盘：{ms_title}）"
+                    except Exception as rollup_exc:
+                        last_summary = f"{last_summary}（阶段总复盘稍后重试：{str(rollup_exc)[:60]}）"
 
             with self._lock:
-                self._learn_status = f"✓ 已进化到 v{self._profile['version']}：{last_summary}"
+                if any_material_change:
+                    self._learn_status = f"✓ 已进化到 v{self._profile['version']}：{last_summary}"
+                else:
+                    self._learn_status = f"✓ 已核验（保持 v{self._profile['version']}）：{last_summary}"
         except Exception as exc:
             with self._lock:
                 self._learn_status = f"✗ 学习异常：{str(exc)[:100]}"
@@ -2822,10 +2890,16 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                         e_snap = list(self._profile.get("exemplars") or [])
                         c_snap = dict(self._profile.get("feedback_alignments") or {})
                     surprise_bits = sum(_feedback_surprise_bits(x, r_snap, e_snap, c_snap)[0] for x in unlearned_items)
+                    min_bits, min_cooldown = compute_auto_learn_thresholds(prof_ver, len(r_snap))
+                    effective_interval = max(float(interval_sec), min_cooldown)
+                    periodic_min_bits = max(12.0, min_bits * 0.35)
                     if (
                         prof_ver == 0
-                        or surprise_bits >= AUTO_LEARN_MIN_SURPRISE_BITS
-                        or (elapsed >= interval_sec and (surprise_bits >= 6.0 or len(unlearned_items) >= 3))
+                        or (elapsed >= min_cooldown and surprise_bits >= min_bits)
+                        or (
+                            elapsed >= effective_interval
+                            and (surprise_bits >= periodic_min_bits or (prof_ver < 15 and len(unlearned_items) >= 3))
+                        )
                     ):
                         self.trigger_learn(force_full=False)
 
