@@ -316,6 +316,7 @@ export function A2AMailModal({
         onOpenCollabRoom({
           token: m[1].toLowerCase(),
           title: "",
+          share_url: /^https?:\/\//i.test(href) ? href : "",
           host_node: formatDisplayAddress(activeThread?.peer_address || ""),
           host_relay: relayHint,
         });

@@ -3610,6 +3610,7 @@ async def collab_room_page(token: str, request: Request):
         return RedirectResponse(url=f"{_url_prefix(request)}/?chatgroup={clean_tok}", status_code=302)
 
     room = relay_state.get_collab_room(clean_tok)
+    remote_verified = False
     if room is None and relay_state.mesh.enabled:
         hint_relay = str(request.query_params.get("relay") or "").strip().lower() or (
             relay_state.get_joined_collab_relay_hint(nid, clean_tok) if nid else ""
@@ -3628,6 +3629,7 @@ async def collab_room_page(token: str, request: Request):
                     meta_room = (r.json() or {}).get("room")
                     if isinstance(meta_room, dict):
                         room = meta_room
+                        remote_verified = True
                 elif r.status_code == 403 and nid:
                     return HTMLResponse(
                         "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'><title>无权进入</title>"
@@ -3663,7 +3665,7 @@ async def collab_room_page(token: str, request: Request):
     allowed = room.get("allowed_nodes") or []
     host_nid = str(room.get("host_node_id") or "")
     visitor_addr = relay_state.canonical_node_address(nid, request)
-    if not is_public and nid != host_nid and visitor_addr not in allowed:
+    if not remote_verified and not is_public and nid != host_nid and visitor_addr not in allowed:
         return HTMLResponse(
             "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'><title>无权进入</title>"
             "<body style='font-family:sans-serif;background:#0f1117;color:#e5e7eb;display:grid;place-items:center;min-height:100vh;margin:0'>"
@@ -3676,7 +3678,9 @@ async def collab_room_page(token: str, request: Request):
     relay_state.record_joined_collab_room(nid, room)
     if nid in relay_state.tunnels:
         # Visitor's own node is online: open inside native Swarmunity UI (reusing standard mobile/desktop session view)
-        return RedirectResponse(url=f"{_url_prefix(request)}/?collab_room={clean_tok}", status_code=302)
+        redirect_relay = str(room.get("host_relay_id") or "").strip().lower()
+        relay_qs = f"&relay={quote(redirect_relay, safe='')}" if redirect_relay else ""
+        return RedirectResponse(url=f"{_url_prefix(request)}/?collab_room={clean_tok}{relay_qs}", status_code=302)
     room_file = WEB_DIR / "collab_room.html"
     if room_file.exists():
         return FileResponse(str(room_file))

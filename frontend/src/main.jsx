@@ -14,6 +14,7 @@ const CollabRoomView = React.lazy(() => import("./components/CollabRoomView"));
 const searchParams = new URLSearchParams(window.location.search);
 const groupRoom = searchParams.get("chatgroup");
 const collabRoom = searchParams.get("collab_room");
+const collabRelay = searchParams.get("relay") || "";
 const pluginOnly = searchParams.has("plugin_only");
 
 async function bootstrap() {
@@ -48,7 +49,7 @@ async function bootstrap() {
           </p>
         }
       >
-        <CollabRoomView token={collabRoom} />
+        <CollabRoomView token={collabRoom} relay={collabRelay} />
       </React.Suspense>
     ) : (
       <App />

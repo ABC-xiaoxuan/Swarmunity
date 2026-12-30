@@ -169,3 +169,16 @@ def test_collab_external_room_forwards_relay_hint(tmp_path: Path, monkeypatch):
     st2, _ = mgr.send_external_room_message("rm_1122334455667788", "hi", sender="Bob", relay_hint="studio.org")
     assert st2 == 200
     assert captured[-1] == ("POST", {"relay": "studio.org"})
+
+    # Full URL relay hints should normalize cleanly to host[:port]
+    st3, _ = mgr.fetch_external_room_state(
+        "rm_1122334455667788", limit=80, relay_hint="https://r1.studio.org/room/rm_1122334455667788"
+    )
+    assert st3 == 200
+    assert captured[-1] == ("GET", {"limit": 80, "relay": "r1.studio.org"})
+
+    st4, _ = mgr.send_external_room_message(
+        "rm_1122334455667788", "hi", sender="Bob", relay_hint="https://r1.studio.org:8443/room/rm_1122334455667788"
+    )
+    assert st4 == 200
+    assert captured[-1] == ("POST", {"relay": "r1.studio.org:8443"})

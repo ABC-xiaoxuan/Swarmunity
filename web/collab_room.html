@@ -294,6 +294,22 @@
 
     const tokenMatch = location.pathname.match(/\/room\/(rm_[a-f0-9]{12,40})\/?$/i);
     const roomToken = tokenMatch ? tokenMatch[1].toLowerCase() : "";
+    const relayHint = (() => {
+      try {
+        const raw = (new URLSearchParams(location.search).get("relay") || "").trim();
+        if (!raw) return "";
+        if (/^https?:\/\//i.test(raw)) return (new URL(raw).host || "").trim().toLowerCase();
+        return raw.toLowerCase();
+      } catch (_) {
+        return "";
+      }
+    })();
+    const relayQuerySuffix = relayHint ? `&relay=${encodeURIComponent(relayHint)}` : "";
+    const relaySendQuery = relayHint ? `?relay=${encodeURIComponent(relayHint)}` : "";
+    const isGenericNotFound = (detail) => {
+      const s = String(detail || "").trim().toLowerCase();
+      return !s || s === "not found" || s === "404 not found" || s === "http 404";
+    };
 
     const titleEl = document.getElementById("room-title");
     const badgeCollab = document.getElementById("badge-collab");
@@ -505,10 +521,20 @@
     async function pollOnce() {
       if (!roomToken) return;
       try {
-        const res = await fetch(`../api/room/${encodeURIComponent(roomToken)}/state?limit=100`, { cache: "no-store" });
+        const res = await fetch(`../api/room/${encodeURIComponent(roomToken)}/state?limit=100${relayQuerySuffix}`, { cache: "no-store" });
         const data = await res.json().catch(() => ({}));
         if (res.status === 401) {
           location.href = `../login?next=room/${encodeURIComponent(roomToken)}`;
+          return;
+        }
+        if (res.status === 404 && isGenericNotFound(data.detail)) {
+          roomErr.textContent = T(
+            "当前中继或节点未找到该协作接口/房间路由（HTTP 404），并非房主已结束协作",
+            "Collab room route/endpoint not found on current relay or node (HTTP 404) — not closed by host"
+          );
+          statusBar.textContent = `⚠ ${roomErr.textContent}`;
+          statusBar.classList.remove("hidden");
+          pollTimer = setTimeout(pollOnce, 10000);
           return;
         }
         if (res.status === 410 || res.status === 404) {
@@ -540,7 +566,7 @@
       btnSend.disabled = true;
       btnSend.textContent = T("发送中…", "Sending…");
       try {
-        const res = await fetch(`../api/room/${encodeURIComponent(roomToken)}/send`, {
+        const res = await fetch(`../api/room/${encodeURIComponent(roomToken)}/send${relaySendQuery}`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ prompt: text, sender: currentSpeaker() }),

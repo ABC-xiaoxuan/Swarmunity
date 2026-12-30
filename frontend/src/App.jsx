@@ -3551,8 +3551,10 @@ export default function App() {
               setActiveExternalCollab({
                 token: tok,
                 title: room.title || "",
+                share_url: room.share_url || "",
                 host_node_id: room.host_node || "",
-                host_relay_id: room.host_relay || "",
+                host_relay: room.host_relay || "",
+                host_relay_id: room.host_relay_id || room.host_relay || "",
                 guest_mirror: Boolean(room.guest_mirror),
                 assistant_name: room.assistant_name || "",
               });

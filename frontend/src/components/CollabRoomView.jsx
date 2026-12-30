@@ -12,7 +12,44 @@ function engineDisplay(src) {
   return "agy";
 }
 
-export default function CollabRoomView({ token, initialRoom = null, onBack = null, onCopyText = null, inDrawer = false }) {
+function normalizeRelayHint(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      return (new URL(s).host || "").trim().toLowerCase();
+    } catch (_) {
+      return "";
+    }
+  }
+  return s.toLowerCase();
+}
+
+function isGenericNotFoundDetail(detail) {
+  const s = String(detail || "").trim().toLowerCase();
+  return !s || s === "not found" || s === "404 not found" || s === "http 404";
+}
+
+function getValidHttpUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  try {
+    const u = new URL(s);
+    if (u.protocol === "http:" || u.protocol === "https:") {
+      return u.toString();
+    }
+  } catch (_) {}
+  return "";
+}
+
+export default function CollabRoomView({
+  token,
+  relay = "",
+  initialRoom = null,
+  onBack = null,
+  onCopyText = null,
+  inDrawer = false,
+}) {
   const isMobile = useIsMobile();
   const { lang, setLang, tr } = useI18n();
 
@@ -88,7 +125,20 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
       .catch(() => {});
   }, [onBack]);
 
-  const relayHint = String(initialRoom?.host_relay_id || initialRoom?.host_relay || "").trim();
+  const urlRelayHint = (() => {
+    try {
+      return new URLSearchParams(window.location.search).get("relay") || "";
+    } catch (_) {
+      return "";
+    }
+  })();
+  const relayHint = normalizeRelayHint(
+    relay ||
+      initialRoom?.host_relay ||
+      initialRoom?.host_relay_id ||
+      initialRoom?.relay ||
+      urlRelayHint
+  );
   const relayQuerySuffix = relayHint ? `&relay=${encodeURIComponent(relayHint)}` : "";
   const relaySendQuery = relayHint ? `?relay=${encodeURIComponent(relayHint)}` : "";
 
@@ -117,6 +167,16 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
         const body = await res.json().catch(() => ({}));
         if (res.status === 401) {
           window.location.href = appUrl(`/login?next=room/${encodeURIComponent(token)}`);
+          return;
+        }
+        if (res.status === 404 && isGenericNotFoundDetail(body?.detail)) {
+          setErrMsg(
+            trRef.current(
+              "当前中继或节点未找到该协作接口/房间路由（HTTP 404），并非房主已结束协作；请检查服务端或网关配置，或直接打开房主原分享链接",
+              "Collab room route/endpoint not found on current relay or node (HTTP 404) — this does not mean the host ended the session. Check your relay/server setup or open the host's original share link."
+            )
+          );
+          pollTimerRef.current = setTimeout(poll, 10000);
           return;
         }
         if (res.status === 404 || res.status === 410) {
@@ -186,14 +246,21 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
 
   const title = data?.title || initialRoom?.title || token || tr("协作 Session", "Collab Session");
   const hostLabel = data?.host_name || data?.host_node || initialRoom?.host_node_id || "";
+  const shareUrl = getValidHttpUrl(data?.share_url || initialRoom?.share_url);
   const engineLabel = engineDisplay(data?.source_type || initialRoom?.source_type);
   const isRunning = data?.worker_status === "running" || data?.state === "running";
-  const displayState = closedMsg ? "hibernated" : isRunning ? "running" : data?.last_error ? "error" : "waiting_input";
+  const displayState = closedMsg
+    ? "hibernated"
+    : isRunning
+    ? "running"
+    : errMsg || data?.last_error
+    ? "error"
+    : "waiting_input";
   const statusText = closedMsg
     ? tr("已结束", "Closed")
     : isRunning
     ? data?.status_detail || tr("运行中…", "Running…")
-    : data?.last_error
+    : errMsg || data?.last_error
     ? tr("异常", "Error")
     : tr("在线", "Online");
 
@@ -268,6 +335,14 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
         return;
       }
       if (!res.ok) {
+        if (res.status === 404 && isGenericNotFoundDetail(body?.detail)) {
+          throw new Error(
+            tr(
+              "当前中继或节点未找到协作发送接口（HTTP 404），请直接打开房主原分享链接",
+              "Collab send endpoint not found on current relay or node (HTTP 404); try opening the host's original share link"
+            )
+          );
+        }
         throw new Error(body.detail || tr(`发送失败 (HTTP ${res.status})`, `Send failed (HTTP ${res.status})`));
       }
       setSending(false);
@@ -323,10 +398,21 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
         </header>
 
         {(closedMsg || errMsg || data?.last_error) && (
-          <div className="m-error-handoff-bar">
+          <div className="m-error-handoff-bar" style={{ gap: 8, flexWrap: "wrap" }}>
             <span className="m-error-handoff-text">
               {closedMsg ? <><Icon name="user" size={14} /> {closedMsg}</> : <><Icon name="alert" size={14} /> {errMsg || data?.last_error}</>}
             </span>
+            {!closedMsg && shareUrl && (
+              <a
+                href={shareUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn-xs btn-primary"
+                style={{ textDecoration: "none", whiteSpace: "nowrap", flexShrink: 0 }}
+              >
+                {tr("直接打开房主原链接 ↗", "Open host link ↗")}
+              </a>
+            )}
           </div>
         )}
 
@@ -470,9 +556,27 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
               color: "var(--coral)",
               fontSize: 12.5,
               borderBottom: "1px solid var(--border)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
             }}
           >
-            {closedMsg ? <><Icon name="user" size={14} /> {closedMsg}</> : <><Icon name="alert" size={14} /> {errMsg || data?.last_error}</>}
+            <span>
+              {closedMsg ? <><Icon name="user" size={14} /> {closedMsg}</> : <><Icon name="alert" size={14} /> {errMsg || data?.last_error}</>}
+            </span>
+            {!closedMsg && shareUrl && (
+              <a
+                href={shareUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn-xs btn-primary"
+                style={{ textDecoration: "none", whiteSpace: "nowrap", flexShrink: 0 }}
+              >
+                {tr("直接打开房主原链接 ↗", "Open host link ↗")}
+              </a>
+            )}
           </div>
         )}
 
@@ -606,9 +710,27 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
             color: "var(--coral)",
             fontSize: 12.5,
             borderBottom: "1px solid var(--border)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            flexWrap: "wrap",
           }}
         >
-          {closedMsg ? <><Icon name="user" size={14} /> {closedMsg}</> : <><Icon name="alert" size={14} /> {errMsg || data?.last_error}</>}
+          <span>
+            {closedMsg ? <><Icon name="user" size={14} /> {closedMsg}</> : <><Icon name="alert" size={14} /> {errMsg || data?.last_error}</>}
+          </span>
+          {!closedMsg && shareUrl && (
+            <a
+              href={shareUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn btn-xs btn-primary"
+              style={{ textDecoration: "none", whiteSpace: "nowrap", flexShrink: 0 }}
+            >
+              {tr("直接打开房主原链接 ↗", "Open host link ↗")}
+            </a>
+          )}
         </div>
       )}
 
