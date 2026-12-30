@@ -290,6 +290,7 @@ async function syncKeysToServiceWorker(cfg) {
               type: "E2EE_CONFIG",
               relayBase: cfg.relayBase,
               sessionToken: cfg.sessionToken,
+              unlockToken: cfg.unlockToken || "",
               c2sRaw: Array.from(cfg.c2sRaw),
               s2cRaw: Array.from(cfg.s2cRaw),
               basePath: BASE_PATH,
@@ -310,6 +311,62 @@ async function syncKeysToServiceWorker(cfg) {
   }
 }
 
+export async function encryptedSingleRpc({
+  relayBase,
+  sessionToken,
+  c2sKey,
+  s2cKey,
+  method = "POST",
+  path,
+  bodyObj = null,
+  unlockToken = "",
+}) {
+  const base = normalizeRelayBase(relayBase);
+  const reqId = randomId(12);
+  const headers = {};
+  let bodyBytes = new Uint8Array(0);
+  if (bodyObj !== null && bodyObj !== undefined) {
+    headers["content-type"] = "application/json";
+    bodyBytes = te.encode(JSON.stringify(bodyObj));
+  }
+  if (unlockToken) headers["x-e2ee-unlock-token"] = unlockToken;
+  const packet = await encryptRpcRequest(
+    c2sKey,
+    { id: reqId, ts: Math.floor(Date.now() / 1000), method, path, query: "", headers },
+    bodyBytes
+  );
+  const res = await nativeFetch(`${base}/api/e2ee/rpc`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${sessionToken}`,
+      "Content-Type": "application/octet-stream",
+      "X-Swarmunity-E2EE": "1",
+    },
+    body: packet,
+  });
+  if (!res.ok || res.headers.get("x-swarmunity-e2ee") !== "1") {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err?.detail || `HTTP ${res.status}`);
+  }
+  const decrypted = await decryptRpcResponse(s2cKey, reqId, new Uint8Array(await res.arrayBuffer()));
+  let data = null;
+  try {
+    data = JSON.parse(td.decode(decrypted.body));
+  } catch (_) {}
+  return { status: decrypted.status, data };
+}
+
+export function setE2eeUnlockToken(token) {
+  if (!_activeTransport) return;
+  _activeTransport.unlockToken = String(token || "").trim();
+  const saved = loadSavedE2eeSession();
+  if (saved) {
+    const isPersist = Boolean(localStorage.getItem(STORAGE_KEY_PERSIST));
+    saveE2eeSession({ ...saved, unlockToken: _activeTransport.unlockToken }, isPersist);
+  }
+  syncKeysToServiceWorker(_activeTransport).catch(() => {});
+}
+
 export async function installE2eeTransport(cfg) {
   const relayBase = normalizeRelayBase(cfg.relayBase);
   if (!_nativeFetch) {
@@ -319,6 +376,7 @@ export async function installE2eeTransport(cfg) {
     relayBase,
     nodeId: cfg.nodeId,
     sessionToken: cfg.sessionToken,
+    unlockToken: String(cfg.unlockToken || "").trim(),
     keyId: cfg.keyId,
     c2sKey: cfg.c2sKey,
     s2cKey: cfg.s2cKey,
@@ -356,6 +414,9 @@ export async function installE2eeTransport(cfg) {
       ...(typeof input === "object" && input?.headers ? headersToPlainObject(input.headers) : {}),
       ...headersToPlainObject(init?.headers),
     };
+    if (active.unlockToken) {
+      reqHeaders["x-e2ee-unlock-token"] = active.unlockToken;
+    }
     const bodySource =
       init?.body !== undefined ? init.body : typeof input === "object" && input?.body ? input.body : null;
     const bodyBytes = method === "GET" || method === "HEAD" ? new Uint8Array(0) : await extractBodyBytes(bodySource);
@@ -489,6 +550,7 @@ class E2eeEventSource {
     const streamId = randomId(8);
     const params = new URLSearchParams(this._query);
     params.set("stream_id", streamId);
+    if (t.unlockToken) params.set("unlock_token", t.unlockToken);
     const url = `${t.relayBase}/api/e2ee/events?${params.toString()}`;
 
     const abort = new AbortController();

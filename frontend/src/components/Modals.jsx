@@ -2,7 +2,7 @@ import CodexOptions from './CodexOptions';
 import React, { useEffect, useRef, useState } from "react";
 import { Icon } from "./Icons";
 import { api, appUrl, engineDisplayName, fmtRelative, getBrandAssets, getCodexEfforts, getEngineEfforts, getEngineModels, getEngineModes, hasKiroSupport } from "../api";
-import { E2EE_GITHUB_PAGES_URL } from "../e2ee";
+import { E2EE_GITHUB_PAGES_URL, setE2eeUnlockToken } from "../e2ee";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useI18n } from "../i18n";
 import { PluginErrorBoundary } from "../plugins";
@@ -1234,8 +1234,11 @@ export function SettingsModal({
   const [e2eeEditOpen, setE2eeEditOpen] = useState(false);
   const [e2eePass1, setE2eePass1] = useState("");
   const [e2eePass2, setE2eePass2] = useState("");
+  const [e2eeAck, setE2eeAck] = useState(false);
   const [e2eeBusy, setE2eeBusy] = useState(false);
   const [e2eeMsg, setE2eeMsg] = useState({ ok: false, text: "" });
+  const [totpSetup, setTotpSetup] = useState(null);
+  const [totpCode, setTotpCode] = useState("");
   const [packBusy, setPackBusy] = useState(false);
   const [packMsg, setPackMsg] = useState({ ok: false, text: "" });
   const packInputRef = useRef(null);
@@ -1258,6 +1261,9 @@ export function SettingsModal({
     setE2eeEditOpen(false);
     setE2eePass1("");
     setE2eePass2("");
+    setE2eeAck(false);
+    setTotpSetup(null);
+    setTotpCode("");
     setE2eeMsg({ ok: false, text: "" });
     api("/api/e2ee/config")
       .then((res) => {
@@ -1404,27 +1410,94 @@ export function SettingsModal({
       setE2eeMsg({ ok: false, text: tr("两次输入的加密口令不一致", "Passphrases do not match") });
       return;
     }
+    if (!e2eeAck) {
+      setE2eeMsg({
+        ok: false,
+        text: tr("请先勾选确认：已记牢此口令且知晓开启后远程只能通过全加密通道连接", "Please check the confirmation box first"),
+      });
+      return;
+    }
     setE2eeBusy(true);
     setE2eeMsg({ ok: false, text: "" });
     try {
       const res = await api("/api/e2ee/config", {
         method: "POST",
-        body: JSON.stringify({ passphrase: e2eePass1, enabled: true }),
+        body: JSON.stringify({ passphrase: e2eePass1, enabled: true, strict: true }),
       });
       setE2eeInfo(res);
       setE2eeCanManage(true);
       setE2eeEditOpen(false);
       setE2eePass1("");
       setE2eePass2("");
+      setE2eeAck(false);
       setE2eeMsg({
         ok: true,
         text: tr(
-          `已开启端到端全加密（当前为兼容模式，密钥指纹 ${res.key_id || ""}）`,
-          `E2EE enabled in compatible mode (Key ID ${res.key_id || ""})`
+          `已开启端到端全加密（强制仅限全加密通道连接，密钥指纹 ${res.key_id || ""}）。请务必牢记口令！`,
+          `Strict E2EE enabled (Key ID ${res.key_id || ""}). Keep your passphrase safe!`
         ),
       });
     } catch (err) {
       setE2eeMsg({ ok: false, text: err?.message || tr("保存失败", "Failed to save") });
+    } finally {
+      setE2eeBusy(false);
+    }
+  };
+
+  const handleBeginTotpSetup = async () => {
+    if (e2eeBusy) return;
+    setE2eeBusy(true);
+    setE2eeMsg({ ok: false, text: "" });
+    try {
+      const res = await api("/api/e2ee/totp/setup", { method: "POST" });
+      setTotpSetup(res);
+      setTotpCode("");
+    } catch (err) {
+      setE2eeMsg({ ok: false, text: err?.message || tr("生成 2FA 密钥失败", "Failed to initialize 2FA") });
+    } finally {
+      setE2eeBusy(false);
+    }
+  };
+
+  const handleConfirmTotpSetup = async (e) => {
+    e?.preventDefault?.();
+    if (e2eeBusy) return;
+    const digits = totpCode.replace(/\D/g, "");
+    if (digits.length !== 6) {
+      setE2eeMsg({ ok: false, text: tr("请输入验证器上的 6 位数字验证码", "Enter the 6-digit code from your authenticator") });
+      return;
+    }
+    setE2eeBusy(true);
+    setE2eeMsg({ ok: false, text: "" });
+    try {
+      const res = await api("/api/e2ee/totp/confirm", {
+        method: "POST",
+        body: JSON.stringify({ code: digits }),
+      });
+      if (res?.unlock_token) setE2eeUnlockToken(res.unlock_token);
+      setE2eeInfo(res);
+      setTotpSetup(null);
+      setTotpCode("");
+      setE2eeMsg({ ok: true, text: tr("已开启 2FA 动态两步验证", "2FA (TOTP) enabled") });
+    } catch (err) {
+      setE2eeMsg({ ok: false, text: err?.message || tr("激活 2FA 失败", "Failed to activate 2FA") });
+    } finally {
+      setE2eeBusy(false);
+    }
+  };
+
+  const handleDisableTotp = async () => {
+    if (e2eeBusy) return;
+    setE2eeBusy(true);
+    setE2eeMsg({ ok: false, text: "" });
+    try {
+      const res = await api("/api/e2ee/totp/disable", { method: "POST" });
+      setE2eeUnlockToken("");
+      setE2eeInfo(res);
+      setTotpSetup(null);
+      setE2eeMsg({ ok: true, text: tr("已关闭 2FA 动态验证", "2FA disabled") });
+    } catch (err) {
+      setE2eeMsg({ ok: false, text: err?.message || tr("关闭 2FA 失败", "Failed to disable 2FA") });
     } finally {
       setE2eeBusy(false);
     }
@@ -1448,6 +1521,37 @@ export function SettingsModal({
       });
     } catch (err) {
       setE2eeMsg({ ok: false, text: err?.message || tr("切换失败", "Toggle failed") });
+    } finally {
+      setE2eeBusy(false);
+    }
+  };
+
+  const handleOpenOrCopyE2eeHandoff = async (mode = "open") => {
+    if (e2eeBusy) return;
+    setE2eeBusy(true);
+    setE2eeMsg({ ok: false, text: "" });
+    try {
+      const res = await api("/api/e2ee/handoff-link", { method: "POST" });
+      const url = String(res?.url || "").trim();
+      if (!url) throw new Error(tr("未生成有效直达链接", "Failed to build handoff URL"));
+      if (mode === "copy") {
+        await navigator.clipboard.writeText(url);
+        setE2eeMsg({
+          ok: true,
+          text: tr(
+            "已复制免密直达链接（不含加密口令）：发到手机打开后只需输加密口令即可进入",
+            "Copied passwordless handoff link (passphrase excluded): open on phone and enter your E2EE passphrase"
+          ),
+        });
+      } else {
+        window.open(url, "_blank", "noopener,noreferrer");
+        setE2eeMsg({
+          ok: true,
+          text: tr("已在新标签页打开 GitHub 全加密前端，输入加密口令即可解锁", "Opened GitHub E2EE frontend; enter your passphrase to unlock"),
+        });
+      }
+    } catch (err) {
+      setE2eeMsg({ ok: false, text: err?.message || tr("生成直达链接失败", "Failed to generate handoff link") });
     } finally {
       setE2eeBusy(false);
     }
@@ -2136,8 +2240,9 @@ export function SettingsModal({
                     {e2eeInfo.enabled ? (
                       <>
                         {e2eeInfo.strict
-                          ? tr("已开启 · 强制全加密（拒收中继明文）", "Enabled · Strict Mode (plaintext relay blocked)")
+                          ? tr("已开启 · 仅允许全加密通道连接", "Enabled · E2EE-Only Mode")
                           : tr("已开启 · 兼容模式（普通入口与全加密并存）", "Enabled · Compatible Mode")}
+                        {e2eeInfo.totp_enabled ? tr(" · 2FA 已开", " · 2FA On") : ""}
                         {e2eeInfo.key_id ? (
                           <>
                             {" · "}
@@ -2147,7 +2252,7 @@ export function SettingsModal({
                         ) : null}
                       </>
                     ) : (
-                      tr("未开启 · 设置自定义口令后，中继仅转发密文，无法查看对话与文件", "Disabled · Set a custom passphrase so your relay only sees ciphertext")
+                      tr("默认关闭 · 主动开启后远程将仅通过公开可信前端加密访问", "Off by default · Once enabled, remote access goes exclusively through the trusted E2EE frontend")
                     )}
                   </div>
                   <div className="muted-sm" style={{ marginTop: 3 }}>
@@ -2156,6 +2261,26 @@ export function SettingsModal({
                       <code>{E2EE_GITHUB_PAGES_URL}</code>
                     </a>
                   </div>
+                  {e2eeInfo.enabled && (
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-primary"
+                        disabled={e2eeBusy}
+                        onClick={() => handleOpenOrCopyE2eeHandoff("open")}
+                      >
+                        <Icon name="link" size={12} /> {tr("一键打开全加密前端（免输中继密码）", "Open E2EE Frontend (No Relay Password)")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        disabled={e2eeBusy}
+                        onClick={() => handleOpenOrCopyE2eeHandoff("copy")}
+                      >
+                        <Icon name="copy" size={12} /> {tr("复制手机直达链接", "Copy Mobile Handoff Link")}
+                      </button>
+                    </div>
+                  )}
                   {!e2eeCanManage && (
                     <div className="muted-sm" style={{ marginTop: 3, color: "var(--amber)" }}>
                       {tr("为防止中继篡改，请在本机 127.0.0.1:3721 或已解锁的 GitHub 全加密前端中修改此配置。", "For security, manage E2EE settings from localhost (127.0.0.1:3721) or the unlocked GitHub E2EE frontend.")}
@@ -2220,8 +2345,23 @@ export function SettingsModal({
 
               {e2eeCanManage && e2eeEditOpen && (
                 <form onSubmit={handleSaveE2eePassphrase} style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 10 }}>
-                  <div className="muted-sm">
-                    {tr("口令仅在本机派生为密钥，绝不发给中继；忘记口令可在本机重新设置。", "Derived locally only; never sent to relay. If forgotten, reset it from localhost.")}
+                  <div
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      border: "1px solid var(--amber-border)",
+                      background: "var(--amber-bg)",
+                      fontSize: 12,
+                      lineHeight: 1.55,
+                    }}
+                  >
+                    <strong><Icon name="alert" size={13} /> {tr("重要提醒（请务必阅读）", "Important Warning")}</strong>
+                    <div style={{ marginTop: 3 }}>
+                      {tr(
+                        "开启端到端全加密后，远程访问只能通过 GitHub 公开可信前端（https://swfly.github.io/Swarmunity/）凭此口令连接；中继和门户均无法查看或找回口令，千万不要忘记！（如确实忘记，只能回到这台电脑本机 127.0.0.1:3721 重新设置）",
+                        "Once enabled, remote access only works via the trusted GitHub Pages frontend with this passphrase. Neither the relay nor portal can recover it—do NOT forget it! (Reset is only possible locally at 127.0.0.1:3721.)"
+                      )}
+                    </div>
                   </div>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                     <input
@@ -2241,15 +2381,100 @@ export function SettingsModal({
                       style={{ flex: 1, minWidth: 180 }}
                     />
                   </div>
+                  <label style={{ display: "flex", alignItems: "flex-start", gap: 8, cursor: "pointer", fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      checked={e2eeAck}
+                      onChange={(e) => setE2eeAck(e.target.checked)}
+                      style={{ marginTop: 2, width: 15, height: 15, flexShrink: 0 }}
+                    />
+                    <span>
+                      {tr(
+                        "我已记牢此加密口令，知晓开启后远程只能通过全加密前端连接，且中继无法找回口令",
+                        "I have memorized this passphrase and understand remote access requires the E2EE frontend and cannot be recovered by the relay"
+                      )}
+                    </span>
+                  </label>
                   <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
                     <button type="button" className="btn btn-xs btn-ghost" onClick={() => setE2eeEditOpen(false)}>
                       {tr("取消", "Cancel")}
                     </button>
-                    <button type="submit" className="btn btn-xs btn-primary" disabled={e2eeBusy}>
-                      {e2eeBusy ? tr("正在派生密钥…", "Deriving key…") : tr("保存并开启全加密", "Save & Enable E2EE")}
+                    <button type="submit" className="btn btn-xs btn-primary" disabled={e2eeBusy || !e2eeAck}>
+                      {e2eeBusy ? tr("正在派生密钥…", "Deriving key…") : tr("确认并开启全加密", "Confirm & Enable E2EE")}
                     </button>
                   </div>
                 </form>
+              )}
+
+              {e2eeCanManage && e2eeInfo.enabled && (
+                <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ flex: 1, minWidth: 160 }}>
+                      <strong style={{ fontSize: 12.5 }}>{tr("可选两步验证（2FA / TOTP）", "Optional 2FA (TOTP Authenticator)")}</strong>
+                      <div className="muted-sm" style={{ marginTop: 2 }}>
+                        {e2eeInfo.totp_enabled
+                          ? tr("已开启：远程解锁除加密口令外，还需输入手机验证器 6 位动态码。", "Enabled: remote unlock also requires a 6-digit authenticator code.")
+                          : tr("未开启：支持 Google Authenticator / 1Password / Apple 密码等通用 6 位动态码。", "Disabled: compatible with Google Authenticator, 1Password, Apple Passwords, etc.")}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                      {e2eeInfo.totp_enabled ? (
+                        <button type="button" className="btn btn-xs btn-ghost" disabled={e2eeBusy} onClick={handleDisableTotp}>
+                          {tr("关闭 2FA", "Disable 2FA")}
+                        </button>
+                      ) : (
+                        <button type="button" className="btn btn-xs btn-ghost" disabled={e2eeBusy} onClick={handleBeginTotpSetup}>
+                          {totpSetup ? tr("重新生成", "Regenerate") : tr("开启 2FA（可选）", "Enable 2FA (Optional)")}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {totpSetup && !e2eeInfo.totp_enabled && (
+                    <form onSubmit={handleConfirmTotpSetup} style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
+                      <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+                        {totpSetup.qr_svg_data_uri && (
+                          <img
+                            src={totpSetup.qr_svg_data_uri}
+                            alt="2FA QR Code"
+                            style={{ width: 132, height: 132, borderRadius: 8, background: "#fff", padding: 4 }}
+                          />
+                        )}
+                        <div style={{ flex: 1, minWidth: 180, display: "flex", flexDirection: "column", gap: 6 }}>
+                          <div className="muted-sm">
+                            {tr("用手机验证器扫描左侧二维码，或手动添加下方密钥：", "Scan the QR code with your authenticator app, or enter this secret manually:")}
+                          </div>
+                          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                            <code style={{ fontSize: 12, wordBreak: "break-all" }}>{totpSetup.secret_b32}</code>
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-ghost"
+                              onClick={() => navigator.clipboard?.writeText(totpSetup.secret_b32)}
+                            >
+                              <Icon name="copy" size={12} />
+                            </button>
+                          </div>
+                          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              maxLength={8}
+                              value={totpCode}
+                              onChange={(e) => setTotpCode(e.target.value)}
+                              placeholder={tr("输入 6 位验证码确认", "Enter 6-digit code")}
+                              style={{ width: 150, fontFamily: "monospace" }}
+                            />
+                            <button type="submit" className="btn btn-xs btn-primary" disabled={e2eeBusy}>
+                              {tr("验证并激活", "Verify & Activate")}
+                            </button>
+                            <button type="button" className="btn btn-xs btn-ghost" onClick={() => setTotpSetup(null)}>
+                              {tr("取消", "Cancel")}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </form>
+                  )}
+                </div>
               )}
             </div>
           )}

@@ -66,6 +66,7 @@ self.addEventListener("message", (event) => {
         _cfg = {
           relayBase: String(data.relayBase).replace(/\/+$/, ""),
           sessionToken: String(data.sessionToken),
+          unlockToken: String(data.unlockToken || ""),
           basePath: String(data.basePath || "/"),
           c2sKey,
           s2cKey,
@@ -82,6 +83,9 @@ async function handleEncryptedSubresource(request, relPath, query) {
   for (const h of ["range", "if-range", "if-none-match", "accept"]) {
     const val = request.headers.get(h);
     if (val) fwdHeaders[h] = val;
+  }
+  if (cfg.unlockToken) {
+    fwdHeaders["x-e2ee-unlock-token"] = cfg.unlockToken;
   }
   const plain = packInnerFrame(
     {

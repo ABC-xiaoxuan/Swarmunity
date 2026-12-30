@@ -46,7 +46,7 @@ from .a2a import A2AManager
 from .agentic import chat_with_zhongling, generate_briefing
 from .assistant_session import AssistantSessionManager, is_assistant_internal_text, UPLOADS_DIR, save_assistant_upload
 from .brand import BrandManager
-from .bridge import load_bridge_config
+from .bridge import load_bridge_config, normalize_relay_ws_url
 from .character_pack import export_character_pack, import_character_pack
 from .config import BASE_DIR, DAEMON_URL, DATA_DIR, DEFAULT_AGENTIC_MODEL, DEFAULT_HOST, DEFAULT_PORT, WEB_DIR
 from .drain import DaemonDrainManager
@@ -184,6 +184,10 @@ class E2EEConfigReq(BaseModel):
     enabled: bool | None = None
     strict: bool | None = None
     disable: bool = False
+
+
+class E2EETotpCodeReq(BaseModel):
+    code: str = Field(min_length=4, max_length=16)
 
 
 class ChatReq(BaseModel):
@@ -4296,6 +4300,101 @@ async def api_e2ee_set_config(body: E2EEConfigReq, request: Request):
     return JSONResponse(st, headers={"Cache-Control": "no-store"})
 
 
+@app.post("/api/e2ee/totp/setup")
+async def api_e2ee_totp_setup(request: Request):
+    _require_local_or_e2ee_verified(request)
+    rc = load_bridge_config()
+    account = str(rc.get("node_id") or "Swarmunity").strip() or "Swarmunity"
+    try:
+        res = await asyncio.to_thread(_get_e2ee_mgr().begin_totp_setup, account)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/e2ee/totp/confirm")
+async def api_e2ee_totp_confirm(body: E2EETotpCodeReq, request: Request):
+    _require_local_or_e2ee_verified(request)
+    try:
+        st = await asyncio.to_thread(_get_e2ee_mgr().confirm_totp_setup, body.code)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    st["can_manage"] = True
+    return JSONResponse(st, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/e2ee/totp/disable")
+async def api_e2ee_totp_disable(request: Request):
+    _require_local_or_e2ee_verified(request)
+    st = await asyncio.to_thread(_get_e2ee_mgr().disable_totp)
+    st["can_manage"] = True
+    return JSONResponse(st, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/e2ee/verify-totp")
+async def api_e2ee_verify_totp(body: E2EETotpCodeReq, request: Request):
+    _require_local_or_e2ee_verified(request)
+    try:
+        tok = await asyncio.to_thread(_get_e2ee_mgr().verify_totp_and_issue_unlock_token, body.code)
+    except PermissionError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    return JSONResponse({"ok": True, "unlock_token": tok}, headers={"Cache-Control": "no-store"})
+
+
+E2EE_TRUSTED_FRONTEND_URL = "https://swfly.github.io/Swarmunity/"
+
+
+@app.post("/api/e2ee/handoff-link")
+async def api_e2ee_handoff_link(request: Request):
+    """Mint a passwordless Relay session token via local tunnel credentials and build a GitHub Pages #hash handoff URL.
+
+    Never includes the user's E2EE passphrase or derived key; the recipient browser still
+    prompts for the local E2EE passphrase and verifies it locally.
+    """
+    rc = load_bridge_config()
+    raw_url = str(rc.get("relay_url") or "").strip()
+    node_id = str(rc.get("node_id") or "").strip()
+    secret = str(rc.get("secret") or "").strip()
+    if not raw_url or not node_id or not secret:
+        raise HTTPException(status_code=400, detail="尚未配置 relay.json，无法生成公网直达链接")
+
+    ws_url = normalize_relay_ws_url(raw_url)
+    relay_http = ws_url.removesuffix("/tunnel/ws").replace("wss://", "https://", 1).replace("ws://", "http://", 1).rstrip("/")
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=10.0) as cli:
+            r = await cli.post(
+                f"{relay_http}/relay/e2ee/session-token",
+                headers={"X-Zhongling-Node-Id": node_id, "X-Zhongling-Tunnel-Secret": secret},
+            )
+        if r.status_code == 404:
+            raise HTTPException(status_code=502, detail="当前公网中继尚未升级到支持全加密直达令牌的版本")
+        if r.status_code >= 400:
+            try:
+                detail = r.json().get("detail") or r.text[:160]
+            except Exception:
+                detail = r.text[:160]
+            raise HTTPException(status_code=r.status_code, detail=f"中继签发登录凭证失败：{detail}")
+        data = r.json()
+        tok = str(data.get("session_token") or "").strip()
+        if not tok:
+            raise HTTPException(status_code=502, detail="中继未返回有效登录凭证")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"连接中继签发登录凭证失败：{exc}") from exc
+
+    frag = f"relay={quote(relay_http, safe='')}&node={quote(node_id, safe='')}&token={quote(tok, safe='')}"
+    return JSONResponse(
+        {
+            "ok": True,
+            "url": f"{E2EE_TRUSTED_FRONTEND_URL}#{frag}",
+            "relay_url": relay_http,
+            "node_id": node_id,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.post("/api/e2ee/rpc")
 async def api_e2ee_rpc(request: Request):
     """Decrypt AES-256-GCM inner HTTP request, dispatch in-process to local UI app, and encrypt response."""
@@ -4333,6 +4432,27 @@ async def api_e2ee_rpc(request: Request):
     fwd_headers["x-swarmunity-e2ee-verified"] = "1"
     fwd_headers.setdefault("accept-encoding", "identity")
 
+    # Enforce optional TOTP 2FA on all encrypted RPC calls except verify-totp / status
+    if mgr.is_totp_enabled() and inner_path not in ("/api/e2ee/verify-totp", "/api/e2ee/status"):
+        utok = fwd_headers.get("x-e2ee-unlock-token", "")
+        if not mgr.is_unlock_token_valid(utok):
+            err_payload = json.dumps(
+                {"detail": "需要 6 位动态验证码 (2FA) 解锁", "totp_required": True},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            enc_err = mgr.encrypt_rpc_response(
+                req_id=req_id,
+                status=401,
+                headers={"content-type": "application/json", "cache-control": "no-store"},
+                body=err_payload,
+            )
+            return Response(
+                content=enc_err,
+                status_code=200,
+                media_type="application/octet-stream",
+                headers={"Cache-Control": "no-store, no-cache", "X-Swarmunity-E2EE": "1"},
+            )
+
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
         base_url="http://e2ee.local",
@@ -4369,12 +4489,22 @@ async def api_e2ee_rpc(request: Request):
 
 
 @app.get("/api/e2ee/events")
-async def api_e2ee_events(request: Request, delta: bool = True, client_id: str = "", stream_id: str = ""):
+async def api_e2ee_events(
+    request: Request,
+    delta: bool = True,
+    client_id: str = "",
+    stream_id: str = "",
+    unlock_token: str = "",
+):
     """Encrypted SSE stream wrapping `sse_multiplex`; every event payload is AES-256-GCM ciphertext."""
     mgr = _get_e2ee_mgr()
     st = mgr.get_public_status()
     if not st.get("enabled"):
         raise HTTPException(status_code=409, detail="本机尚未开启 E2EE 全加密模式")
+    if mgr.is_totp_enabled():
+        utok = str(request.headers.get("x-e2ee-unlock-token") or unlock_token or "").strip()
+        if not mgr.is_unlock_token_valid(utok):
+            raise HTTPException(status_code=401, detail="需要 6 位动态验证码 (2FA) 解锁")
     clean_sid = str(stream_id or "").strip()[:64] or secrets.token_hex(8)
     plain_resp = await sse_multiplex(request, delta=delta, client_id=client_id)
 

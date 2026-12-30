@@ -15,6 +15,7 @@ from zhongling import bridge as bridge_mod, relay as relay_mod, ui_server
 from zhongling.e2ee import (
     E2EEManager,
     E2EE_VERSION,
+    compute_totp,
     decrypt_packet,
     derive_master_key,
     derive_subkeys,
@@ -35,10 +36,11 @@ def test_e2ee_manager_crypto_roundtrip_and_anti_replay(tmp_path: Path):
     with pytest.raises(ValueError):
         mgr.configure(passphrase="short")
 
-    # Configure custom passphrase (defaults to compatible mode: strict=False)
+    # Configure custom passphrase (once opted-in, defaults to strict=True)
     st = mgr.configure(passphrase="my-super-secret-passphrase!", iterations=100_000)
     assert st["enabled"] is True
-    assert st["strict"] is False
+    assert st["strict"] is True
+    assert st["totp_enabled"] is False
     assert len(st["key_id"]) == 16
     assert st["salt_b64"]
 
@@ -100,9 +102,12 @@ def test_e2ee_manager_crypto_roundtrip_and_anti_replay(tmp_path: Path):
 
     # Strict toggle + cache helper
     invalidate_strict_cache()
+    assert is_e2ee_strict_enabled(cfg) is True
+    st2 = mgr.configure(strict=False)
+    assert st2["strict"] is False
     assert is_e2ee_strict_enabled(cfg) is False
-    st2 = mgr.configure(strict=True)
-    assert st2["strict"] is True
+    st2b = mgr.configure(strict=True)
+    assert st2b["strict"] is True
     assert is_e2ee_strict_enabled(cfg) is True
 
     # Disable clears strict
@@ -116,11 +121,11 @@ def test_ui_server_e2ee_rpc_and_bridge_isolation(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(ui_server, "e2ee_mgr", mgr)
     client = TestClient(ui_server.app)
 
-    # Localhost (no X-Swarmunity-Via-Bridge) can configure E2EE
+    # Localhost (no X-Swarmunity-Via-Bridge) can configure E2EE (defaults to strict=True)
     r_cfg = client.post("/api/e2ee/config", json={"passphrase": "local-e2ee-password-99"})
     assert r_cfg.status_code == 200
     st = r_cfg.json()
-    assert st["enabled"] is True and st["strict"] is False
+    assert st["enabled"] is True and st["strict"] is True and st["totp_enabled"] is False
 
     # Plaintext request over bridge CANNOT read or modify /api/e2ee/config!
     assert client.get("/api/e2ee/config", headers={"X-Swarmunity-Via-Bridge": "1"}).status_code == 403
@@ -263,3 +268,83 @@ def test_relay_cors_bearer_auth_and_csrf_protection(tmp_path: Path, monkeypatch)
     )
     assert r_st.status_code == 503
     assert r_st.headers.get("access-control-allow-origin") == gh_origin
+
+    # Passwordless handoff token mint via node tunnel credentials
+    r_bad_mint = client.post(
+        "/relay/e2ee/session-token",
+        headers={"X-Zhongling-Node-Id": "alice", "X-Zhongling-Tunnel-Secret": "wrong"},
+    )
+    assert r_bad_mint.status_code == 401
+
+    r_mint = client.post(
+        "/relay/e2ee/session-token",
+        headers={"X-Zhongling-Node-Id": "alice", "X-Zhongling-Tunnel-Secret": "alice-sec"},
+    )
+    assert r_mint.status_code == 200
+    minted_tok = r_mint.json()["session_token"]
+    assert minted_tok
+    r_st2 = client.get(
+        "/api/e2ee/status",
+        headers={"Origin": gh_origin, "Authorization": f"Bearer {minted_tok}"},
+    )
+    assert r_st2.status_code == 503
+
+
+def test_e2ee_optional_totp_2fa_enforcement(tmp_path: Path, monkeypatch):
+    mgr = E2EEManager(config_file=tmp_path / "e2ee_totp.json")
+    monkeypatch.setattr(ui_server, "e2ee_mgr", mgr)
+    client = TestClient(ui_server.app)
+
+    st = client.post("/api/e2ee/config", json={"passphrase": "totp-test-passphrase!"}).json()
+    salt = base64.b64decode(st["salt_b64"])
+    sub = derive_subkeys(derive_master_key("totp-test-passphrase!", salt, iterations=st["iterations"]))
+
+    # Setup 2FA locally
+    setup = client.post("/api/e2ee/totp/setup").json()
+    secret_b32 = setup["secret_b32"]
+    assert setup["otpauth_uri"].startswith("otpauth://totp/")
+
+    # Wrong code cannot activate 2FA
+    assert client.post("/api/e2ee/totp/confirm", json={"code": "000000"}).status_code == 400
+
+    # Valid code activates 2FA
+    now_code = compute_totp(secret_b32)
+    confirmed = client.post("/api/e2ee/totp/confirm", json={"code": now_code})
+    assert confirmed.status_code == 200
+    assert confirmed.json()["totp_enabled"] is True
+
+    def _rpc(req_id: str, method: str, path: str, body: bytes = b"", headers: dict | None = None):
+        hdrs = dict(headers or {})
+        pkt = encrypt_packet(
+            sub["c2s"],
+            pack_inner_frame({"id": req_id, "ts": int(time.time()), "method": method, "path": path, "query": "", "headers": hdrs}, body),
+            aad=b"swarmunity-e2ee-v1:c2s",
+        )
+        r = client.post("/api/e2ee/rpc", headers={"X-Swarmunity-Via-Bridge": "1", "Content-Type": "application/octet-stream"}, content=pkt)
+        assert r.status_code == 200
+        rhdr, rbody = unpack_inner_frame(decrypt_packet(sub["s2c"], r.content, aad=f"swarmunity-e2ee-v1:s2c:{req_id}".encode()))
+        return rhdr["status"], json.loads(rbody.decode("utf-8"))
+
+    # Without unlock_token, normal encrypted RPC is blocked with inner 401 totp_required!
+    s1, d1 = _rpc("no-tok-1", "GET", "/api/language")
+    assert s1 == 401 and d1["totp_required"] is True
+
+    # Replaying the exact same step code used during confirm is rejected!
+    s_rep, _ = _rpc("verify-rep", "POST", "/api/e2ee/verify-totp", json.dumps({"code": now_code}).encode(), {"content-type": "application/json"})
+    assert s_rep == 401
+
+    # Next time step code succeeds and issues an unlock_token
+    next_code = compute_totp(secret_b32, step_offset=1)
+    s_ok, d_ok = _rpc("verify-ok", "POST", "/api/e2ee/verify-totp", json.dumps({"code": next_code}).encode(), {"content-type": "application/json"})
+    assert s_ok == 200
+    utok = d_ok["unlock_token"]
+    assert utok
+
+    # With unlock_token, encrypted RPC succeeds!
+    s2, d2 = _rpc("with-tok-1", "GET", "/api/language", headers={"x-e2ee-unlock-token": utok})
+    assert s2 == 200 and d2["ok"] is True
+
+    # Disabling 2FA removes the unlock_token requirement
+    assert client.post("/api/e2ee/totp/disable").status_code == 200
+    s3, d3 = _rpc("after-disable", "GET", "/api/language")
+    assert s3 == 200 and d3["ok"] is True

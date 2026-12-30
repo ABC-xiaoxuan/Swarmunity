@@ -41,8 +41,89 @@ E2EE_NONCE_TTL_SEC = 180
 E2EE_MAX_NONCE_CACHE = 8192
 E2EE_HEADER_STRUCT = struct.Struct(">I")
 E2EE_MAX_INNER_HEADER_BYTES = 256 * 1024
+E2EE_TOTP_PERIOD_SEC = 30
+E2EE_TOTP_DIGITS = 6
+E2EE_TOTP_WINDOW = 1
+E2EE_UNLOCK_TOKEN_TTL_SEC = 7 * 86400
+E2EE_TOTP_MAX_FAILS = 5
+E2EE_TOTP_LOCKOUT_SEC = 300
 
 E2EE_CONFIG_FILE = DATA_DIR / "e2ee.json"
+
+
+def generate_totp_secret() -> str:
+    """Generate a 160-bit Base32 TOTP secret (RFC 6238 / Google Authenticator compatible)."""
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def compute_totp(secret_b32: str, *, for_time: float | None = None, step_offset: int = 0) -> str:
+    """Compute a 6-digit RFC 6238 TOTP code using pure Python stdlib HMAC-SHA1."""
+    clean = str(secret_b32 or "").strip().upper().replace(" ", "")
+    if not clean:
+        raise ValueError("缺少 TOTP 密钥")
+    pad = "=" * ((8 - len(clean) % 8) % 8)
+    key = base64.b32decode(clean + pad, casefold=True)
+    ts = time.time() if for_time is None else float(for_time)
+    counter = int(ts // E2EE_TOTP_PERIOD_SEC) + int(step_offset)
+    if counter < 0:
+        counter = 0
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
+    return str(code_int % (10**E2EE_TOTP_DIGITS)).zfill(E2EE_TOTP_DIGITS)
+
+
+def verify_totp_code(
+    secret_b32: str,
+    code: str,
+    *,
+    for_time: float | None = None,
+    last_used_step: int = -1,
+) -> tuple[bool, int]:
+    """Verify a 6-digit TOTP code within ±1 step window and enforce anti-replay step monotonicity."""
+    digits = "".join(ch for ch in str(code or "") if ch.isdigit())
+    if len(digits) != E2EE_TOTP_DIGITS:
+        return False, last_used_step
+    ts = time.time() if for_time is None else float(for_time)
+    base_step = int(ts // E2EE_TOTP_PERIOD_SEC)
+    for offset in range(-E2EE_TOTP_WINDOW, E2EE_TOTP_WINDOW + 1):
+        step = base_step + offset
+        if step <= last_used_step:
+            continue
+        expected = compute_totp(secret_b32, for_time=ts, step_offset=offset)
+        if hmac.compare_digest(digits, expected):
+            return True, step
+    return False, last_used_step
+
+
+def build_otpauth_uri(secret_b32: str, account: str = "Swarmunity", issuer: str = "Swarmunity") -> str:
+    from urllib.parse import quote
+
+    clean_acc = str(account or "Swarmunity").strip()[:64] or "Swarmunity"
+    clean_iss = str(issuer or "Swarmunity").strip()[:48] or "Swarmunity"
+    label = quote(f"{clean_iss}:{clean_acc}", safe=":")
+    return (
+        f"otpauth://totp/{label}"
+        f"?secret={quote(secret_b32, safe='')}"
+        f"&issuer={quote(clean_iss, safe='')}"
+        f"&algorithm=SHA1&digits={E2EE_TOTP_DIGITS}&period={E2EE_TOTP_PERIOD_SEC}"
+    )
+
+
+def render_qr_svg_data_uri(text: str) -> str:
+    """Best-effort local SVG data URI using `segno` if installed; returns empty string if unavailable."""
+    try:
+        import segno  # type: ignore
+        import io
+
+        qr = segno.make(text, error="m")
+        buf = io.BytesIO()
+        qr.save(buf, kind="svg", scale=4, border=2, xmldecl=False)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return f"data:image/svg+xml;base64,{b64}"
+    except Exception:
+        return ""
 
 _STRICT_CACHE_LOCK = threading.Lock()
 _STRICT_CACHE: dict[str, Any] = {"path": "", "mtime": -1.0, "strict": False, "checked_at": 0.0}
@@ -178,6 +259,12 @@ class E2EEManager:
         self._salt_b64: str = ""
         self._master_key: bytes | None = None
         self._subkeys: dict[str, Any] | None = None
+        self._totp_enabled: bool = False
+        self._totp_secret_b32: str = ""
+        self._totp_pending_secret: str = ""
+        self._totp_last_step: int = -1
+        self._totp_fail_times: list[float] = []
+        self._unlock_tokens: dict[str, float] = {}  # sha256(token) -> expires_at_unix
         self._updated_at: str = ""
         self._seen_ids: dict[str, float] = {}
         self._load()
@@ -190,6 +277,11 @@ class E2EEManager:
             self._salt_b64 = ""
             self._master_key = None
             self._subkeys = None
+            self._totp_enabled = False
+            self._totp_secret_b32 = ""
+            self._totp_pending_secret = ""
+            self._totp_last_step = -1
+            self._unlock_tokens = {}
             self._updated_at = ""
             if not self._config_file.is_file():
                 return
@@ -209,12 +301,23 @@ class E2EEManager:
                         self._iterations = max(100_000, min(iters, 2_000_000))
                         self._enabled = bool(raw.get("enabled", False))
                         self._strict = bool(raw.get("strict", False)) if self._enabled else False
+                        totp_sec = str(raw.get("totp_secret_b32") or "").strip().upper()
+                        self._totp_secret_b32 = totp_sec
+                        self._totp_enabled = bool(raw.get("totp_enabled", False)) and bool(totp_sec) and self._enabled
+                        now = time.time()
+                        raw_ut = raw.get("unlock_tokens")
+                        if isinstance(raw_ut, dict):
+                            self._unlock_tokens = {
+                                str(k): float(v) for k, v in raw_ut.items() if isinstance(v, (int, float)) and float(v) > now
+                            }
                         self._updated_at = str(raw.get("updated_at") or "")
             except Exception:
                 pass
 
     def _save_locked(self) -> None:
         self._config_file.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        self._unlock_tokens = {k: v for k, v in self._unlock_tokens.items() if v > now}
         payload = {
             "version": E2EE_VERSION,
             "enabled": self._enabled,
@@ -224,6 +327,9 @@ class E2EEManager:
             "salt_b64": self._salt_b64,
             "master_key_b64": base64.b64encode(self._master_key).decode("ascii") if self._master_key else "",
             "key_id": self._subkeys["key_id"] if self._subkeys else "",
+            "totp_enabled": self._totp_enabled if self._enabled else False,
+            "totp_secret_b32": self._totp_secret_b32 if (self._enabled and self._totp_enabled) else "",
+            "unlock_tokens": self._unlock_tokens if (self._enabled and self._totp_enabled) else {},
             "updated_at": self._updated_at,
         }
         tmp = self._config_file.with_suffix(".tmp")
@@ -238,17 +344,114 @@ class E2EEManager:
     def get_public_status(self) -> dict[str, Any]:
         """Return ONLY non-secret KDF parameters and key fingerprint safe to expose via Relay."""
         with self._lock:
+            active = self._enabled and self._subkeys is not None
             return {
                 "ok": True,
                 "version": E2EE_VERSION,
-                "enabled": self._enabled and self._subkeys is not None,
-                "strict": self._strict if (self._enabled and self._subkeys is not None) else False,
+                "enabled": active,
+                "strict": self._strict if active else False,
+                "totp_enabled": self._totp_enabled if active else False,
                 "kdf": E2EE_KDF,
                 "iterations": self._iterations,
-                "salt_b64": self._salt_b64 if (self._enabled and self._subkeys is not None) else "",
-                "key_id": self._subkeys["key_id"] if (self._enabled and self._subkeys is not None) else "",
+                "salt_b64": self._salt_b64 if active else "",
+                "key_id": self._subkeys["key_id"] if active else "",
                 "updated_at": self._updated_at,
             }
+
+    def is_totp_enabled(self) -> bool:
+        with self._lock:
+            return bool(self._enabled and self._subkeys is not None and self._totp_enabled and self._totp_secret_b32)
+
+    def begin_totp_setup(self, account: str = "Swarmunity") -> dict[str, Any]:
+        with self._lock:
+            if not (self._enabled and self._subkeys is not None):
+                raise ValueError("请先开启端到端全加密再配置 2FA")
+            sec = generate_totp_secret()
+            self._totp_pending_secret = sec
+            uri = build_otpauth_uri(sec, account=account)
+            qr_data_uri = render_qr_svg_data_uri(uri)
+            return {
+                "ok": True,
+                "secret_b32": sec,
+                "otpauth_uri": uri,
+                "qr_svg_data_uri": qr_data_uri,
+            }
+
+    def confirm_totp_setup(self, code: str) -> dict[str, Any]:
+        with self._lock:
+            if not (self._enabled and self._subkeys is not None):
+                raise ValueError("请先开启端到端全加密")
+            sec = self._totp_pending_secret
+            if not sec:
+                raise ValueError("请先点击开启 2FA 生成密钥二维码")
+            ok, step = verify_totp_code(sec, code, last_used_step=-1)
+            if not ok:
+                raise ValueError("6 位动态验证码不正确，请核对验证器时间后重试")
+            self._totp_secret_b32 = sec
+            self._totp_pending_secret = ""
+            self._totp_enabled = True
+            self._totp_last_step = step
+            self._totp_fail_times.clear()
+            self._unlock_tokens.clear()
+            tok = self._mint_unlock_token_locked()
+            self._updated_at = _utc_now_iso()
+            self._save_locked()
+            st = self.get_public_status()
+            st["unlock_token"] = tok
+            return st
+
+    def disable_totp(self) -> dict[str, Any]:
+        with self._lock:
+            self._totp_enabled = False
+            self._totp_secret_b32 = ""
+            self._totp_pending_secret = ""
+            self._totp_last_step = -1
+            self._totp_fail_times.clear()
+            self._unlock_tokens.clear()
+            self._updated_at = _utc_now_iso()
+            self._save_locked()
+            return self.get_public_status()
+
+    def _mint_unlock_token_locked(self) -> str:
+        raw = secrets.token_urlsafe(32)
+        h = hashlib.sha256(raw.encode("ascii")).hexdigest()
+        self._unlock_tokens[h] = time.time() + E2EE_UNLOCK_TOKEN_TTL_SEC
+        if len(self._unlock_tokens) > 32:
+            oldest = sorted(self._unlock_tokens.items(), key=lambda kv: kv[1])[:-32]
+            for k, _ in oldest:
+                self._unlock_tokens.pop(k, None)
+        return raw
+
+    def verify_totp_and_issue_unlock_token(self, code: str) -> str:
+        with self._lock:
+            if not self.is_totp_enabled():
+                return ""
+            now = time.time()
+            cutoff = now - E2EE_TOTP_LOCKOUT_SEC
+            self._totp_fail_times = [t for t in self._totp_fail_times if t >= cutoff]
+            if len(self._totp_fail_times) >= E2EE_TOTP_MAX_FAILS:
+                raise PermissionError("2FA 验证码错误次数过多，请 5 分钟后再试")
+            ok, step = verify_totp_code(self._totp_secret_b32, code, for_time=now, last_used_step=self._totp_last_step)
+            if not ok:
+                self._totp_fail_times.append(now)
+                raise PermissionError("6 位动态验证码不正确或已被使用")
+            self._totp_last_step = step
+            self._totp_fail_times.clear()
+            tok = self._mint_unlock_token_locked()
+            self._save_locked()
+            return tok
+
+    def is_unlock_token_valid(self, token: str) -> bool:
+        clean = str(token or "").strip()
+        if not clean:
+            return False
+        h = hashlib.sha256(clean.encode("ascii", errors="ignore")).hexdigest()
+        now = time.time()
+        with self._lock:
+            if not self.is_totp_enabled():
+                return True
+            exp = self._unlock_tokens.get(h)
+            return bool(exp is not None and exp > now)
 
     def configure(
         self,
@@ -274,10 +477,13 @@ class E2EEManager:
                 self._salt_b64 = base64.b64encode(salt).decode("ascii")
                 self._iterations = iters
                 self._enabled = True if enabled is None else bool(enabled)
-                # Default to compatible mode (strict=False) unless explicitly requested
+                # Once opted-in with a passphrase, default to strict E2EE (only accessible via E2EE channel)
                 if strict is not None:
                     self._strict = bool(strict) if self._enabled else False
+                else:
+                    self._strict = bool(self._enabled)
                 self._seen_ids.clear()
+                self._unlock_tokens.clear()
             else:
                 if enabled is not None:
                     if enabled and self._subkeys is None:
@@ -298,6 +504,10 @@ class E2EEManager:
         with self._lock:
             self._enabled = False
             self._strict = False
+            self._totp_enabled = False
+            self._totp_secret_b32 = ""
+            self._totp_pending_secret = ""
+            self._unlock_tokens.clear()
             self._updated_at = _utc_now_iso()
             self._save_locked()
             return self.get_public_status()

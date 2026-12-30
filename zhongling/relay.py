@@ -3471,6 +3471,14 @@ def relay_chatgroup(body: dict, request: Request):
     return relay_state.chatgroups.execute(actor, body)
 
 
+@app.post("/relay/e2ee/session-token")
+def relay_mint_e2ee_session_token(request: Request):
+    """Mint a Bearer session token for the node's own E2EE handoff link using verified tunnel credentials."""
+    nid = _require_a2a_node(request)
+    token = relay_state.sign_session_token(nid)
+    return {"ok": True, "node_id": nid, "session_token": token, "ttl_sec": relay_state.cookie_ttl_sec}
+
+
 @app.get("/room/{token}")
 async def collab_room_page(token: str, request: Request):
     clean_tok = token.strip().lower()
