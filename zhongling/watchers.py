@@ -35,8 +35,8 @@ _MD_INLINE_FENCE_RE = re.compile(r"(?:`{3,}|~{3,})[A-Za-z0-9_+-]*")
 _MD_HEADING_PREFIX_RE = re.compile(r"^#{1,6}\s+")
 _MD_LIST_PREFIX_RE = re.compile(r"^(?:[-*+•]\s+(?:\[[ xX]\]\s+)?)")
 _MD_BLOCKQUOTE_PREFIX_RE = re.compile(r"^(?:>\s*)+")
-_MD_LINK_RE = re.compile(r"!?\[([^\]]*)\]\((?:[^()\s]|\([^()\s]*\))+(?:\s+\"[^\"]*\")?\)")
-_MD_UNCLOSED_LINK_TAIL_RE = re.compile(r"!?\[([^\]]+)\]\([^)]*$")
+_MD_LINK_RE = re.compile(r"!?\[([^\[\]]*)\]\((?:[^()\s]|\([^()\s]*\))+(?:\s+\"[^\"]*\")?\)")
+_MD_UNCLOSED_LINK_TAIL_RE = re.compile(r"!?\[([^\[\]]+)\]\([^)]*$")
 _CJK_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
 _SPACE_RE = re.compile(r"[ \t]+")
 
@@ -194,7 +194,8 @@ def _format_watcher_preview(raw_preview: str, max_chars: int = 200) -> str:
     if not normalized:
         return ""
     if len(normalized) <= max_chars:
-        return normalized
+        cleaned = _cleanup_unbalanced_markdown(normalized, min_keep=len(normalized))
+        return cleaned or normalized
     if max_chars == 1:
         return "…"
 

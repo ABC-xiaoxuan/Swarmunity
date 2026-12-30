@@ -71,10 +71,16 @@ def test_markdown_inline_code_bold_and_links_never_leave_unclosed_markers() -> N
     assert "file://" not in link_res
     assert link_res.count("[") == link_res.count("]")
 
-    # 4. Upstream already-truncated link / dangling '['
+    # 4. Upstream already-truncated link / dangling '[' / short text with stray marker
     broken_link = "详细进度请见 [后台盯盘改造方案文档](https://github.com/swfly/Swarmunity/pull/999"
     broken_res = _format_watcher_preview(broken_link, max_chars=200)
     assert broken_res == "详细进度请见 后台盯盘改造方案文档"
+
+    short_unclosed = "已修复 `zhongling/watchers.py 与 **摘要清理"
+    short_res = _format_watcher_preview(short_unclosed, max_chars=200)
+    assert short_res.count("`") % 2 == 0
+    assert short_res.count("**") % 2 == 0
+    assert "zhongling/watchers.py" in short_res
 
     dangling_bracket = "已完成全部检查随后继续整理[未闭合的标签名称而且这部分非常长一直超出限制"
     bracket_res = _format_watcher_preview(dangling_bracket, max_chars=22)
