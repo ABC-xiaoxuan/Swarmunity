@@ -3,18 +3,50 @@ import React, { useEffect, useRef, useState } from "react";
 import { Icon } from "./Icons";
 import { api, appUrl, engineDisplayName, fmtRelative, getBrandAssets, getCodexEfforts, getEngineEfforts, getEngineModels, getEngineModes, hasKiroSupport } from "../api";
 import { E2EE_GITHUB_PAGES_URL, setE2eeUnlockToken } from "../e2ee";
+import { EngineSettingsPanel } from "./EngineSettingsPanel";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useI18n } from "../i18n";
 import { PluginErrorBoundary } from "../plugins";
 import { SingleMessage } from "./MessageList";
 
-function resolveEngineDefaultMode(eng, defaultModes) {
+function resolveEngineDefaultMode(eng, defaultModes, engineSettings = null) {
   const key = String(eng || "agy").trim().toLowerCase();
+  const perEng = engineSettings && typeof engineSettings === "object" ? String(engineSettings[key]?.default_mode || "").trim() : "";
+  if (perEng) return perEng;
   const configured = defaultModes && typeof defaultModes === "object" ? String(defaultModes[key] || "").trim() : "";
   if (configured) return configured;
   if (key === "opencode") return "build";
   if (key === "kiro") return "vibe";
   return "auto";
+}
+
+function resolveCodexFastTierId(snapshot, modelId) {
+  if (!modelId) return "";
+  const list = Array.isArray(snapshot?.codex_models) ? snapshot.codex_models : [];
+  const spec = list.find((m) => m && m.id === modelId);
+  const tiers = Array.isArray(spec?.tiers) ? spec.tiers : [];
+  const hit = tiers.find((t) => {
+    const id = String(t?.id || "").toLowerCase();
+    const nm = String(t?.name || "").toLowerCase();
+    return id === "fast" || id === "priority" || nm.includes("fast");
+  });
+  return hit?.id ? String(hit.id) : "";
+}
+
+function resolveEngineDefaults(eng, engineSettings, defaultModes, snapshot) {
+  const key = String(eng || "agy").trim().toLowerCase();
+  const cfg = (engineSettings && typeof engineSettings === "object" ? engineSettings[key] : null) || {};
+  const model = String(cfg.default_model || "").trim();
+  const mode = resolveEngineDefaultMode(key, defaultModes, engineSettings);
+  const effort = String(cfg.default_effort || "").trim();
+  const autoApprove = cfg.default_auto_approve !== false;
+  const cwd = String(cfg.default_cwd || "").trim();
+  let options = {};
+  if (key === "codex" && cfg.default_fast && model) {
+    const tierId = resolveCodexFastTierId(snapshot, model);
+    if (tierId) options = { service_tier: tierId };
+  }
+  return { model, mode, effort, autoApprove, cwd, options };
 }
 
 const _SECOND_LEVEL_TLDS = new Set([
@@ -125,6 +157,7 @@ export function NewSessionModal({
   prefill = null,
   snapshot,
   defaultModes = null,
+  engineSettings = null,
   chatgroupLocalOnly = false,
   contacts = [],
   relayUrl = "",
@@ -145,6 +178,7 @@ export function NewSessionModal({
   const [model, setModel] = useState("");
   const [mode, setMode] = useState("auto");
   const [effort, setEffort] = useState("");
+  const [autoApprove, setAutoApprove] = useState(true);
   const [prompt, setPrompt] = useState("");
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -203,24 +237,38 @@ export function NewSessionModal({
       setTitle(prefill.title || "");
       setProject(prefill.project || "");
       setPrompt(prefill.prompt || "");
-      if (prefill.cwd) setCwd(prefill.cwd);
       const nextEng = prefill.engine || "agy";
+      const defs = resolveEngineDefaults(nextEng, engineSettings, defaultModes, snapshot);
+      setCwd(prefill.cwd || defs.cwd || "");
       setEngine(nextEng);
-      setModel(prefill.model || "");
-      // Preserve source session mode inheritance when prefill.mode is set; otherwise fall back to system default.
-      setMode(prefill.mode || resolveEngineDefaultMode(nextEng, defaultModes));
-      setEffort(prefill.reasoning_effort || "");
+      const nextModel = prefill.model || defs.model || "";
+      setModel(nextModel);
+      // Preserve source session mode inheritance when prefill.mode is set; otherwise fall back to engine/system default.
+      setMode(prefill.mode || defs.mode);
+      setEffort(prefill.reasoning_effort || defs.effort || "");
+      setAutoApprove(defs.autoApprove);
+      setOptions(nextEng === "codex" && !prefill.model ? defs.options : {});
       setShowAdvanced(Boolean(prefill.engine && prefill.engine !== "agy"));
     } else {
+      const avail = ["agy", "codex", "opencode", ...(hasKiroSupport(snapshot) ? ["kiro"] : [])];
+      const nextEng =
+        avail.includes(engine) && engineSettings?.[engine]?.enabled !== false
+          ? engine
+          : avail.find((id) => engineSettings?.[id]?.enabled !== false) || avail[0] || "agy";
+      const defs = resolveEngineDefaults(nextEng, engineSettings, defaultModes, snapshot);
       setTitle("");
       setProject("");
       setPrompt("");
-      setModel("");
-      setMode(resolveEngineDefaultMode(engine, defaultModes));
-      setEffort("");
+      setEngine(nextEng);
+      setModel(defs.model);
+      setMode(defs.mode);
+      setEffort(defs.effort);
+      setAutoApprove(defs.autoApprove);
+      setOptions(defs.options);
+      setCwd(defs.cwd);
       setShowAdvanced(false);
     }
-  }, [open, initialTab, prefill, defaultModes]);
+  }, [open, initialTab, prefill, defaultModes, engineSettings]);
 
   useEffect(() => {
     if (open && tab === "adopt") {
@@ -309,7 +357,7 @@ export function NewSessionModal({
           mode,
           reasoning_effort: newEfforts.some((ef) => ef.id === effort) ? effort : null,
           prompt: cleanPrompt || null,
-          auto_approve: true,
+          auto_approve: autoApprove,
         }),
       });
       setTitle("");
@@ -668,60 +716,41 @@ export function NewSessionModal({
               <div className="new-adv-panel">
                 <label className="field-label">{tr("AI 引擎", "AI Engine")}</label>
                 <div className="engine-switch-row">
-                  <button
-                    type="button"
-                    className={`engine-opt ${engine === "agy" ? "active" : ""}`}
-                    onClick={() => {
-                      setEngine("agy");
-                      setModel("");
-                      setOptions({});
-                      setMode(resolveEngineDefaultMode("agy", defaultModes));
-                      setEffort("");
-                    }}
-                  >
-                    <Icon name="swarm" size={14} /> agy
-                  </button>
-                  <button
-                    type="button"
-                    className={`engine-opt ${engine === "codex" ? "active" : ""}`}
-                    onClick={() => {
-                      setEngine("codex");
-                      setModel("");
-                      setOptions({});
-                      setMode(resolveEngineDefaultMode("codex", defaultModes));
-                      setEffort("");
-                    }}
-                  >
-                    <Icon name="bolt" size={14} /> Codex
-                  </button>
-                  <button
-                    type="button"
-                    className={`engine-opt ${engine === "opencode" ? "active" : ""}`}
-                    onClick={() => {
-                      setEngine("opencode");
-                      setModel("");
-                      setOptions({});
-                      setMode(resolveEngineDefaultMode("opencode", defaultModes));
-                      setEffort("");
-                    }}
-                  >
-                    <Icon name="plug" size={14} /> OpenCode
-                  </button>
-                  {hasKiroSupport(snapshot) && (
-                    <button
-                      type="button"
-                      className={`engine-opt ${engine === "kiro" ? "active" : ""}`}
-                      onClick={() => {
-                        setEngine("kiro");
-                        setModel("");
-                        setOptions({});
-                        setMode(resolveEngineDefaultMode("kiro", defaultModes));
-                        setEffort("");
-                      }}
-                    >
-                      <Icon name="ghost" size={14} /> Kiro
-                    </button>
-                  )}
+                  {(() => {
+                    const allEngs = [
+                      { id: "agy", icon: "swarm", label: "agy" },
+                      { id: "codex", icon: "bolt", label: "Codex" },
+                      { id: "opencode", icon: "plug", label: "OpenCode" },
+                      ...(hasKiroSupport(snapshot) ? [{ id: "kiro", icon: "ghost", label: "Kiro" }] : []),
+                    ];
+                    const filtered = allEngs.filter(
+                      (item) => engineSettings?.[item.id]?.enabled !== false || item.id === engine || item.id === prefill?.engine
+                    );
+                    const list = filtered.length > 0 ? filtered : allEngs;
+                    const switchEngine = (nextEng) => {
+                      const prevDefaultCwd = String(engineSettings?.[engine]?.default_cwd || "").trim();
+                      const defs = resolveEngineDefaults(nextEng, engineSettings, defaultModes, snapshot);
+                      setEngine(nextEng);
+                      setModel(defs.model);
+                      setOptions(defs.options);
+                      setMode(defs.mode);
+                      setEffort(defs.effort);
+                      setAutoApprove(defs.autoApprove);
+                      if (!prefill?.cwd && (!cwd.trim() || cwd.trim() === prevDefaultCwd)) {
+                        setCwd(defs.cwd);
+                      }
+                    };
+                    return list.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={`engine-opt ${engine === item.id ? "active" : ""}`}
+                        onClick={() => switchEngine(item.id)}
+                      >
+                        <Icon name={item.icon} size={14} /> {item.label}
+                      </button>
+                    ));
+                  })()}
                 </div>
 
                 <div className="two-col">
@@ -805,6 +834,17 @@ export function NewSessionModal({
                     placeholder={tr("默认按文件夹归类", "Auto-grouped by folder")}
                   />
                 </div>
+
+                <label className="eng-toggle-row" style={{ marginTop: 2 }}>
+                  <input
+                    type="checkbox"
+                    checked={autoApprove}
+                    onChange={(e) => setAutoApprove(e.target.checked)}
+                  />
+                  <span style={{ fontSize: 12.5 }}>
+                    {tr("自动审批工具调用（关闭后每次写文件/跑命令需确认）", "Auto-approve tool calls (prompt before writes/commands when off)")}
+                  </span>
+                </label>
               </div>
             )}
 
@@ -1195,12 +1235,18 @@ export function ManualTaskModal({ open, onClose, onCreated, toast }) {
 
 export function SettingsModal({
   open,
+  initialTab = "general",
   onClose,
   snapshot,
   agenticModel,
   onChangeAgenticModel,
   defaultModes = null,
   onChangeDefaultMode,
+  engineSettings = null,
+  engineDiagnostics = null,
+  engineSettingsLoading = false,
+  onRefreshEngineSettings,
+  onUpdateEngineSettings,
   assistantEngineCfg,
   onChangeAssistantEngine,
   opencodeModels = [],
@@ -1226,10 +1272,12 @@ export function SettingsModal({
   onPackApplied,
 }) {
   const { lang, langMode, setLangMode, tr } = useI18n();
+  const [activeTab, setActiveTab] = useState(initialTab || "general");
   const [otaInfo, setOtaInfo] = useState(null);
   const [otaBusy, setOtaBusy] = useState(false);
   const [otaMsg, setOtaMsg] = useState("");
   const [e2eeInfo, setE2eeInfo] = useState(null);
+  const [e2eeUnavailable, setE2eeUnavailable] = useState(false);
   const [e2eeCanManage, setE2eeCanManage] = useState(false);
   const [e2eeEditOpen, setE2eeEditOpen] = useState(false);
   const [e2eePass1, setE2eePass1] = useState("");
@@ -1257,7 +1305,9 @@ export function SettingsModal({
   useEffect(() => {
     if (!open) return;
     let alive = true;
+    setActiveTab(initialTab || "general");
     setOtaMsg("");
+    setE2eeUnavailable(false);
     setE2eeEditOpen(false);
     setE2eePass1("");
     setE2eePass2("");
@@ -1265,10 +1315,12 @@ export function SettingsModal({
     setTotpSetup(null);
     setTotpCode("");
     setE2eeMsg({ ok: false, text: "" });
+    onRefreshEngineSettings?.(false);
     api("/api/e2ee/config")
       .then((res) => {
         if (alive && res) {
           setE2eeInfo(res);
+          setE2eeUnavailable(false);
           setE2eeCanManage(Boolean(res.can_manage));
         }
       })
@@ -1277,10 +1329,13 @@ export function SettingsModal({
           .then((res) => {
             if (alive && res) {
               setE2eeInfo(res);
+              setE2eeUnavailable(false);
               setE2eeCanManage(false);
             }
           })
-          .catch(() => {});
+          .catch(() => {
+            if (alive) setE2eeUnavailable(true);
+          });
       });
     setPackMsg({ ok: false, text: "" });
     setPluginMsg({ ok: false, text: "" });
@@ -1734,7 +1789,7 @@ export function SettingsModal({
   const availEng = assistantEngineCfg?.available_engines || {};
   return (
     <div className="modal-backdrop" {...settingsBackdrop}>
-      <div className="modal">
+      <div className="modal modal-settings">
         <div className="modal-head">
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
             <h3><Icon name="settings" size={13} /> {tr(`${brand.name}设置`, ` ${brand.name} Settings`)}</h3>
@@ -1744,7 +1799,55 @@ export function SettingsModal({
             <Icon name="close" size={15} />
           </button>
         </div>
+
+        <div className="settings-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "general"}
+            className={`settings-tab-btn ${activeTab === "general" ? "is-active" : ""}`}
+            onClick={() => setActiveTab("general")}
+          >
+            <Icon name="settings" size={13} />
+            <span>{tr("常规", "General")}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "engines"}
+            className={`settings-tab-btn ${activeTab === "engines" ? "is-active" : ""}`}
+            onClick={() => setActiveTab("engines")}
+          >
+            <Icon name="bolt" size={13} />
+            <span>{tr("底层引擎", "Engines")}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "security"}
+            className={`settings-tab-btn ${activeTab === "security" ? "is-active" : ""}`}
+            onClick={() => setActiveTab("security")}
+          >
+            <Icon name="shield" size={13} />
+            <span>{tr("安全与加密", "Security")}</span>
+            {e2eeInfo?.enabled && <span className="settings-tab-dot is-jade" />}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "system"}
+            className={`settings-tab-btn ${activeTab === "system" ? "is-active" : ""}`}
+            onClick={() => setActiveTab("system")}
+          >
+            <Icon name="package" size={13} />
+            <span>{tr("扩展与维护", "System")}</span>
+            {(otaInfo?.update_available || drainArmed) && <span className="settings-tab-dot is-amber" />}
+          </button>
+        </div>
+
         <div className="modal-body">
+          {activeTab === "general" && (
+            <>
           <div className="card-block subtle" style={{ marginBottom: 4 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 4 }}>
               <span style={{ fontWeight: 600, fontSize: 13 }}><Icon name="network" size={14} /> {tr("系统语言 / Language", "System Language")}</span>
@@ -1935,37 +2038,21 @@ export function SettingsModal({
           </p>
 
           <div className="card-block subtle" style={{ marginTop: 8 }}>
-            <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>
-              <Icon name="key" size={14} /> {tr("新建会话默认权限", "Default Permission Modes")}
-            </div>
-            <div style={{ fontSize: 11.5, color: "var(--muted)", marginBottom: 8 }}>
-              {tr(
-                "仅作用于全新创建的会话；「在此目录新建」仍优先继承原会话权限。",
-                "Applies to newly created sessions; 'New in this directory' still inherits the source session's mode."
-              )}
-            </div>
-            <div className="two-col" style={{ gap: 8 }}>
-              {["agy", "codex", "opencode", ...(hasKiroSupport(snapshot) ? ["kiro"] : [])].map((engKey) => {
-                const engModes = getEngineModes(snapshot, engKey);
-                const curVal = resolveEngineDefaultMode(engKey, defaultModes);
-                return (
-                  <div key={engKey}>
-                    <label className="field-label" style={{ marginBottom: 3 }}>
-                      {engineDisplayName(engKey)}
-                    </label>
-                    <select
-                      value={curVal}
-                      onChange={(e) => onChangeDefaultMode?.(engKey, e.target.value)}
-                    >
-                      {engModes.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                );
-              })}
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ flex: 1, minWidth: 180 }}>
+                <strong style={{ fontSize: 13 }}>
+                  <Icon name="bolt" size={14} /> {tr("底层引擎参数与诊断", "Engine Defaults & Diagnostics")}
+                </strong>
+                <div className="muted-sm" style={{ marginTop: 2 }}>
+                  {tr(
+                    "按 agy / Codex / OpenCode / Kiro 分别配置默认模型、权限模式、推理强度、Fast、自动审批与工作目录",
+                    "Configure per-engine defaults (model, mode, effort, Fast tier, auto-approve, working directory) and CLI health"
+                  )}
+                </div>
+              </div>
+              <button type="button" className="btn btn-xs btn-ghost" onClick={() => setActiveTab("engines")}>
+                {tr("管理引擎 →", "Manage Engines →")}
+              </button>
             </div>
           </div>
 
@@ -2026,164 +2113,6 @@ export function SettingsModal({
           </div>
 
           <div className="card-block subtle" style={{ marginTop: 4 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-              <div style={{ flex: 1, minWidth: 180 }}>
-                <strong><Icon name="plug" size={14} /> {tr("社区插件（.swarmplugin.zip）", " Community Plugins (.swarmplugin.zip)")}</strong>
-                <div className="muted-sm" style={{ marginTop: 2 }}>
-                  {tr("按需安装趣味扩展与小工具，存放于私有 ", "Install optional extensions in private ")}
-                  <code>data/plugins/</code>
-                  {tr("，OTA 升级不覆盖、不污染主内核", " — survives OTA updates cleanly")}
-                  {pluginsState?.safeMode
-                    ? tr(" · 当前处于 ?safe=1 安全模式（已临时停用前端插件）", " · Safe mode (?safe=1) active — UI plugins paused")
-                    : ""}
-                </div>
-              </div>
-              <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
-                <input
-                  ref={pluginInputRef}
-                  type="file"
-                  accept=".zip,.swarmplugin.zip"
-                  style={{ display: "none" }}
-                  onChange={handleImportPlugin}
-                />
-                <button
-                  type="button"
-                  className="btn btn-xs btn-ghost"
-                  disabled={pluginBusy}
-                  onClick={handleReloadPlugins}
-                  title={tr("重新扫描 data/plugins/ 目录", "Rescan data/plugins/ directory")}
-                >
-                  {tr("↻ 扫描", "↻ Scan")}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-xs btn-primary"
-                  disabled={pluginBusy}
-                  onClick={() => pluginInputRef.current?.click()}
-                >
-                  {pluginBusy ? tr("处理中…", "Working…") : <><Icon name="package" size={13} /> {tr("导入插件", " Import Plugin")}</>}
-                </button>
-              </div>
-            </div>
-
-            {Array.isArray(pluginsState?.plugins) && pluginsState.plugins.length > 0 ? (
-              <div className="plugin-list">
-                {pluginsState.plugins.map((plg) => {
-                  const loadedEntry = pluginsState?.loadedMap?.[plg.id];
-                  const SettingsComp =
-                    plg.enabled && typeof loadedEntry?.mod?.SettingsPanel === "function"
-                      ? loadedEntry.mod.SettingsPanel
-                      : null;
-                  const errTxt =
-                    plg.manifest_error ||
-                    plg.backend_error ||
-                    pluginsState?.runtimeErrors?.[plg.id] ||
-                    "";
-                  return (
-                    <div key={plg.id} className={`plugin-card ${plg.enabled ? "is-on" : ""}`}>
-                      <div className="plugin-card-head">
-                        <div className="plugin-card-meta">
-                          <div className="plugin-card-title">
-                            <strong>{plg.name || plg.id}</strong>
-                            <span className="plugin-ver">v{plg.version}</span>
-                            {plg.author && <span className="muted-sm">by {plg.author}</span>}
-                            {plg.has_backend && (
-                              <span className={`plugin-tag ${plg.backend_loaded ? "ok" : ""}`}>
-                                API{plg.backend_loaded ? <> <Icon name="check" size={11} /></> : ""}
-                              </span>
-                            )}
-                            {plg.ui_target === "desktop_only" && (
-                              <span
-                                className="plugin-tag"
-                                title={tr("该插件仅适配桌面端宽屏界面", "Desktop-only UI plugin")}
-                              >
-                                {tr("仅桌面端", "Desktop Only")}
-                              </span>
-                            )}
-                          </div>
-                          {plg.description && (
-                            <div className="muted-sm" style={{ marginTop: 2 }}>
-                              {plg.description}
-                            </div>
-                          )}
-                          {errTxt && (
-                            <div className="muted-sm" style={{ marginTop: 3, color: "var(--red, #f87171)" }}>
-                              <Icon name="alert" size={14} /> {errTxt}
-                            </div>
-                          )}
-                        </div>
-                        <div className="plugin-card-actions">
-                          <button
-                            type="button"
-                            className={`a2a-expect-pill ${plg.enabled ? "is-on" : ""}`}
-                            disabled={pluginBusy || Boolean(plg.manifest_error)}
-                            onClick={() => handleTogglePlugin(plg)}
-                          >
-                            {plg.enabled ? tr("已启用", "Enabled") : tr("已停用", "Disabled")}
-                          </button>
-                          <a
-                            href={appUrl(`/api/plugins/${encodeURIComponent(plg.id)}/export`)}
-                            className="btn btn-xs btn-ghost"
-                            style={{ textDecoration: "none" }}
-                            title={tr("导出为 .swarmplugin.zip 分享", "Export as .swarmplugin.zip to share")}
-                          >
-                            {tr("导出", "Export")}
-                          </a>
-                          <button
-                            type="button"
-                            className="btn btn-xs btn-ghost"
-                            disabled={pluginBusy}
-                            onClick={() => handleUninstallPlugin(plg)}
-                          >
-                            {tr("卸载", "Uninstall")}
-                          </button>
-                        </div>
-                      </div>
-                      {SettingsComp && (
-                        <div className="plugin-settings-slot">
-                          <PluginErrorBoundary
-                            pluginId={plg.id}
-                            resetKey={loadedEntry.versionKey}
-                            fallback={null}
-                            onError={pluginsState.reportPluginError}
-                          >
-                            <SettingsComp
-                              {...(pluginsState.sharedProps || {})}
-                              sdk={loadedEntry.sdk}
-                              plugin={plg}
-                            />
-                          </PluginErrorBoundary>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="muted-sm" style={{ marginTop: 8 }}>
-                {tr("暂未安装插件。朋友打包好的 ", "No plugins installed yet. Import any ")}
-                <code>.swarmplugin.zip</code>
-                {tr(" 可直接点右上角导入，开发规范见 ", " above, or see ")}
-                <code>docs/PLUGIN_GUIDE.md</code>
-                {tr("。", ".")}
-              </div>
-            )}
-
-            {pluginMsg.text && (
-              <div
-                className="muted-sm"
-                style={{
-                  marginTop: 6,
-                  color: pluginMsg.ok ? "var(--green, #4ade80)" : "var(--red, #f87171)",
-                }}
-              >
-                <Icon name={pluginMsg.ok ? "check" : "alert"} size={13} /> 
-                {pluginMsg.text}
-              </div>
-            )}
-          </div>
-
-          <div className="card-block subtle" style={{ marginTop: 4 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <span><Icon name="brain" size={14} /> {tr("个人思维镜像与静默预测", " Mind Mirror & Silent Predictions")}</span>
               <button type="button" className="btn btn-xs btn-accent" onClick={onOpenStyleMirror}>
@@ -2191,48 +2120,27 @@ export function SettingsModal({
               </button>
             </div>
           </div>
+            </>
+          )}
 
-          <div className="card-block subtle" style={{ marginTop: 4 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <div>
-                <strong><Icon name="clock" size={14} /> {tr("跑完自动重启底层（3722）", " Graceful Daemon Restart (3722)")}</strong>
-                <div className="muted-sm" style={{ marginTop: 2 }}>
-                  {drainRestarting
-                    ? tr("正在无感重启 3722 Daemon…", "Restarting 3722 Daemon gracefully…")
-                    : drainArmed
-                    ? tr(
-                        `已预约 · 当前 ${drainState?.busy_count || 0} 个任务运行中${drainState?.queued_count ? `，${drainState.queued_count} 条排队` : ""}，全员空闲 12 秒后自动重启`,
-                        `Armed · ${drainState?.busy_count || 0} running${drainState?.queued_count ? `, ${drainState.queued_count} queued` : ""}; will restart 12s after all idle`
-                      )
-                    : tr(
-                        "不打断当前在跑的长任务，等所有任务与排队自然结束后自动重启生效（支持手机远程预约）",
-                        "Waits for all running & queued tasks to finish before restarting cleanly (works remotely too)"
-                      )}
-                </div>
-                {drainState?.last_result && !drainArmed && !drainRestarting && (
-                  <div className="muted-sm" style={{ marginTop: 3, color: "var(--green, #4ade80)" }}>
-                    <Icon name="check" size={14} /> {drainState.last_result}
-                  </div>
-                )}
-                {drainState?.last_error && (
-                  <div className="muted-sm" style={{ marginTop: 3, color: "var(--red, #f87171)" }}>
-                    <Icon name="alert" size={14} /> {drainState.last_error}
-                  </div>
-                )}
-              </div>
-              <button
-                type="button"
-                className={`btn btn-xs ${drainArmed ? "btn-danger" : "btn-primary"}`}
-                disabled={drainRestarting}
-                onClick={() => (drainArmed ? onCancelDrain?.() : onArmDrain?.())}
-              >
-                {drainRestarting ? tr("重启中…", "Restarting…") : drainArmed ? tr("取消预约", "Cancel") : tr("预约重启", "Schedule Restart")}
-              </button>
-            </div>
-          </div>
+          {activeTab === "engines" && (
+            <EngineSettingsPanel
+              snapshot={snapshot}
+              engineSettings={engineSettings}
+              diagnostics={engineDiagnostics}
+              loading={engineSettingsLoading}
+              opencodeModels={opencodeModels}
+              opencodeModelsLoading={opencodeModelsLoading}
+              onRefreshOpenCodeModels={onRefreshOpenCodeModels}
+              onRefreshProbe={onRefreshEngineSettings}
+              onUpdateEngine={onUpdateEngineSettings}
+            />
+          )}
 
-          {e2eeInfo && (
-            <div className="card-block subtle" style={{ marginTop: 4 }}>
+          {activeTab === "security" && (
+            <>
+          {e2eeInfo ? (
+            <div className="card-block subtle" style={{ marginTop: 0 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                 <div style={{ flex: 1, minWidth: 180 }}>
                   <strong><Icon name="shield" size={14} /> {tr("端到端全加密（E2EE）", " End-to-End Encryption (E2EE)")}</strong>
@@ -2477,62 +2385,25 @@ export function SettingsModal({
                 </div>
               )}
             </div>
-          )}
-
-          {otaInfo && (
-            <div className="card-block subtle" style={{ marginTop: 4 }}>
+          ) : (
+            <div className="card-block subtle" style={{ marginTop: 0 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                 <div style={{ flex: 1, minWidth: 180 }}>
-                  <strong><Icon name="package" size={14} /> {tr("公网代码包热更新", " OTA Code Updates")}</strong>
-                  <div className="muted-sm" style={{ marginTop: 2 }}>
-                    {tr("当前版本：", "Current: ")}
-                    <code>{otaInfo?.current?.version || tr("本地开发版", "local dev")}</code>
-                    {otaInfo?.remote?.version ? (
-                      <>
-                        {tr(" · 公网最新：", " · Latest: ")}
-                        <code>{otaInfo.remote.version}</code>
-                      </>
-                    ) : null}
-                    {otaInfo?.auto_update ? tr(" · 空闲自动更新已开", " · Auto-update on idle") : ""}
+                  <strong><Icon name="shield" size={14} /> {tr("端到端全加密（E2EE）", " End-to-End Encryption (E2EE)")}</strong>
+                  <div className="muted-sm" style={{ marginTop: 3 }}>
+                    {e2eeUnavailable
+                      ? tr(
+                          "当前后台服务（3721）尚未加载端到端加密接口，点击右侧「重新加载」刷新界面服务后即可配置。",
+                          "The UI backend (3721) hasn't loaded the E2EE endpoints yet. Click Reload UI to refresh it."
+                        )
+                      : tr("正在读取端到端加密状态…", "Loading E2EE status…")}
                   </div>
-                  {otaInfo?.remote?.notes && (
-                    <div className="muted-sm" style={{ marginTop: 2 }}>
-                      {tr("更新说明：", "Release notes: ")}
-                      {otaInfo.remote.notes}
-                    </div>
-                  )}
-                  {(otaMsg || otaInfo?.last_result || otaInfo?.last_error) && (
-                    <div
-                      className="muted-sm"
-                      style={{
-                        marginTop: 3,
-                        color: otaInfo?.last_error ? "var(--red, #f87171)" : "var(--green, #4ade80)",
-                      }}
-                    >
-                      {otaMsg || otaInfo?.last_error || otaInfo?.last_result}
-                    </div>
-                  )}
                 </div>
-                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    disabled={otaBusy || !otaInfo?.configured}
-                    onClick={handleCheckUpdate}
-                  >
-                    {otaBusy ? tr("处理中…", "Working…") : tr("检查更新", "Check Updates")}
+                {e2eeUnavailable && onReloadUi && (
+                  <button type="button" className="btn btn-xs btn-primary" onClick={onReloadUi}>
+                    <Icon name="refresh" size={13} /> {tr("重新加载", "Reload UI")}
                   </button>
-                  {otaInfo?.update_available && (
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-primary"
-                      disabled={otaBusy}
-                      onClick={handleApplyUpdate}
-                    >
-                      <Icon name="download" size={13} /> {tr("立即更新", " Update Now")}
-                    </button>
-                  )}
-                </div>
+                )}
               </div>
             </div>
           )}
@@ -2647,6 +2518,265 @@ export function SettingsModal({
               )}
             </div>
           )}
+            </>
+          )}
+
+          {activeTab === "system" && (
+            <>
+          <div className="card-block subtle" style={{ marginTop: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ flex: 1, minWidth: 180 }}>
+                <strong><Icon name="plug" size={14} /> {tr("社区插件（.swarmplugin.zip）", " Community Plugins (.swarmplugin.zip)")}</strong>
+                <div className="muted-sm" style={{ marginTop: 2 }}>
+                  {tr("按需安装趣味扩展与小工具，存放于私有 ", "Install optional extensions in private ")}
+                  <code>data/plugins/</code>
+                  {tr("，OTA 升级不覆盖、不污染主内核", " — survives OTA updates cleanly")}
+                  {pluginsState?.safeMode
+                    ? tr(" · 当前处于 ?safe=1 安全模式（已临时停用前端插件）", " · Safe mode (?safe=1) active — UI plugins paused")
+                    : ""}
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
+                <input
+                  ref={pluginInputRef}
+                  type="file"
+                  accept=".zip,.swarmplugin.zip"
+                  style={{ display: "none" }}
+                  onChange={handleImportPlugin}
+                />
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  disabled={pluginBusy}
+                  onClick={handleReloadPlugins}
+                  title={tr("重新扫描 data/plugins/ 目录", "Rescan data/plugins/ directory")}
+                >
+                  {tr("↻ 扫描", "↻ Scan")}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-primary"
+                  disabled={pluginBusy}
+                  onClick={() => pluginInputRef.current?.click()}
+                >
+                  {pluginBusy ? tr("处理中…", "Working…") : <><Icon name="package" size={13} /> {tr("导入插件", " Import Plugin")}</>}
+                </button>
+              </div>
+            </div>
+
+            {Array.isArray(pluginsState?.plugins) && pluginsState.plugins.length > 0 ? (
+              <div className="plugin-list">
+                {pluginsState.plugins.map((plg) => {
+                  const loadedEntry = pluginsState?.loadedMap?.[plg.id];
+                  const SettingsComp =
+                    plg.enabled && typeof loadedEntry?.mod?.SettingsPanel === "function"
+                      ? loadedEntry.mod.SettingsPanel
+                      : null;
+                  const errTxt =
+                    plg.manifest_error ||
+                    plg.backend_error ||
+                    pluginsState?.runtimeErrors?.[plg.id] ||
+                    "";
+                  return (
+                    <div key={plg.id} className={`plugin-card ${plg.enabled ? "is-on" : ""}`}>
+                      <div className="plugin-card-head">
+                        <div className="plugin-card-meta">
+                          <div className="plugin-card-title">
+                            <strong>{plg.name || plg.id}</strong>
+                            <span className="plugin-ver">v{plg.version}</span>
+                            {plg.author && <span className="muted-sm">by {plg.author}</span>}
+                            {plg.has_backend && (
+                              <span className={`plugin-tag ${plg.backend_loaded ? "ok" : ""}`}>
+                                API{plg.backend_loaded ? <> <Icon name="check" size={11} /></> : ""}
+                              </span>
+                            )}
+                            {plg.ui_target === "desktop_only" && (
+                              <span
+                                className="plugin-tag"
+                                title={tr("该插件仅适配桌面端宽屏界面", "Desktop-only UI plugin")}
+                              >
+                                {tr("仅桌面端", "Desktop Only")}
+                              </span>
+                            )}
+                          </div>
+                          {plg.description && (
+                            <div className="muted-sm" style={{ marginTop: 2 }}>
+                              {plg.description}
+                            </div>
+                          )}
+                          {errTxt && (
+                            <div className="muted-sm" style={{ marginTop: 3, color: "var(--red, #f87171)" }}>
+                              <Icon name="alert" size={14} /> {errTxt}
+                            </div>
+                          )}
+                        </div>
+                        <div className="plugin-card-actions">
+                          <button
+                            type="button"
+                            className={`a2a-expect-pill ${plg.enabled ? "is-on" : ""}`}
+                            disabled={pluginBusy || Boolean(plg.manifest_error)}
+                            onClick={() => handleTogglePlugin(plg)}
+                          >
+                            {plg.enabled ? tr("已启用", "Enabled") : tr("已停用", "Disabled")}
+                          </button>
+                          <a
+                            href={appUrl(`/api/plugins/${encodeURIComponent(plg.id)}/export`)}
+                            className="btn btn-xs btn-ghost"
+                            style={{ textDecoration: "none" }}
+                            title={tr("导出为 .swarmplugin.zip 分享", "Export as .swarmplugin.zip to share")}
+                          >
+                            {tr("导出", "Export")}
+                          </a>
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-ghost"
+                            disabled={pluginBusy}
+                            onClick={() => handleUninstallPlugin(plg)}
+                          >
+                            {tr("卸载", "Uninstall")}
+                          </button>
+                        </div>
+                      </div>
+                      {SettingsComp && (
+                        <div className="plugin-settings-slot">
+                          <PluginErrorBoundary
+                            pluginId={plg.id}
+                            resetKey={loadedEntry.versionKey}
+                            fallback={null}
+                            onError={pluginsState.reportPluginError}
+                          >
+                            <SettingsComp
+                              {...(pluginsState.sharedProps || {})}
+                              sdk={loadedEntry.sdk}
+                              plugin={plg}
+                            />
+                          </PluginErrorBoundary>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="muted-sm" style={{ marginTop: 8 }}>
+                {tr("暂未安装插件。朋友打包好的 ", "No plugins installed yet. Import any ")}
+                <code>.swarmplugin.zip</code>
+                {tr(" 可直接点右上角导入，开发规范见 ", " above, or see ")}
+                <code>docs/PLUGIN_GUIDE.md</code>
+                {tr("。", ".")}
+              </div>
+            )}
+
+            {pluginMsg.text && (
+              <div
+                className="muted-sm"
+                style={{
+                  marginTop: 6,
+                  color: pluginMsg.ok ? "var(--green, #4ade80)" : "var(--red, #f87171)",
+                }}
+              >
+                <Icon name={pluginMsg.ok ? "check" : "alert"} size={13} /> 
+                {pluginMsg.text}
+              </div>
+            )}
+          </div>
+
+          {otaInfo && (
+            <div className="card-block subtle" style={{ marginTop: 4 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <div style={{ flex: 1, minWidth: 180 }}>
+                  <strong><Icon name="package" size={14} /> {tr("公网代码包热更新", " OTA Code Updates")}</strong>
+                  <div className="muted-sm" style={{ marginTop: 2 }}>
+                    {tr("当前版本：", "Current: ")}
+                    <code>{otaInfo?.current?.version || tr("本地开发版", "local dev")}</code>
+                    {otaInfo?.remote?.version ? (
+                      <>
+                        {tr(" · 公网最新：", " · Latest: ")}
+                        <code>{otaInfo.remote.version}</code>
+                      </>
+                    ) : null}
+                    {otaInfo?.auto_update ? tr(" · 空闲自动更新已开", " · Auto-update on idle") : ""}
+                  </div>
+                  {otaInfo?.remote?.notes && (
+                    <div className="muted-sm" style={{ marginTop: 2 }}>
+                      {tr("更新说明：", "Release notes: ")}
+                      {otaInfo.remote.notes}
+                    </div>
+                  )}
+                  {(otaMsg || otaInfo?.last_result || otaInfo?.last_error) && (
+                    <div
+                      className="muted-sm"
+                      style={{
+                        marginTop: 3,
+                        color: otaInfo?.last_error ? "var(--red, #f87171)" : "var(--green, #4ade80)",
+                      }}
+                    >
+                      {otaMsg || otaInfo?.last_error || otaInfo?.last_result}
+                    </div>
+                  )}
+                </div>
+                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost"
+                    disabled={otaBusy || !otaInfo?.configured}
+                    onClick={handleCheckUpdate}
+                  >
+                    {otaBusy ? tr("处理中…", "Working…") : tr("检查更新", "Check Updates")}
+                  </button>
+                  {otaInfo?.update_available && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-primary"
+                      disabled={otaBusy}
+                      onClick={handleApplyUpdate}
+                    >
+                      <Icon name="download" size={13} /> {tr("立即更新", " Update Now")}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="card-block subtle" style={{ marginTop: 4 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <div>
+                <strong><Icon name="clock" size={14} /> {tr("跑完自动重启底层（3722）", " Graceful Daemon Restart (3722)")}</strong>
+                <div className="muted-sm" style={{ marginTop: 2 }}>
+                  {drainRestarting
+                    ? tr("正在无感重启 3722 Daemon…", "Restarting 3722 Daemon gracefully…")
+                    : drainArmed
+                    ? tr(
+                        `已预约 · 当前 ${drainState?.busy_count || 0} 个任务运行中${drainState?.queued_count ? `，${drainState.queued_count} 条排队` : ""}，全员空闲 12 秒后自动重启`,
+                        `Armed · ${drainState?.busy_count || 0} running${drainState?.queued_count ? `, ${drainState.queued_count} queued` : ""}; will restart 12s after all idle`
+                      )
+                    : tr(
+                        "不打断当前在跑的长任务，等所有任务与排队自然结束后自动重启生效（支持手机远程预约）",
+                        "Waits for all running & queued tasks to finish before restarting cleanly (works remotely too)"
+                      )}
+                </div>
+                {drainState?.last_result && !drainArmed && !drainRestarting && (
+                  <div className="muted-sm" style={{ marginTop: 3, color: "var(--green, #4ade80)" }}>
+                    <Icon name="check" size={14} /> {drainState.last_result}
+                  </div>
+                )}
+                {drainState?.last_error && (
+                  <div className="muted-sm" style={{ marginTop: 3, color: "var(--red, #f87171)" }}>
+                    <Icon name="alert" size={14} /> {drainState.last_error}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                className={`btn btn-xs ${drainArmed ? "btn-danger" : "btn-primary"}`}
+                disabled={drainRestarting}
+                onClick={() => (drainArmed ? onCancelDrain?.() : onArmDrain?.())}
+              >
+                {drainRestarting ? tr("重启中…", "Restarting…") : drainArmed ? tr("取消预约", "Cancel") : tr("预约重启", "Schedule Restart")}
+              </button>
+            </div>
+          </div>
 
           <div className="card-block subtle" style={{ marginTop: 4 }}>
             <div>
@@ -2672,12 +2802,14 @@ export function SettingsModal({
               </div>
             )}
           </div>
+            </>
+          )}
+        </div>
 
-          <div className="modal-actions">
-            <button type="button" className="btn btn-primary" onClick={onClose}>
-              {tr("完成", "Done")}
-            </button>
-          </div>
+        <div className="modal-settings-foot">
+          <button type="button" className="btn btn-primary" onClick={onClose}>
+            {tr("完成", "Done")}
+          </button>
         </div>
       </div>
     </div>

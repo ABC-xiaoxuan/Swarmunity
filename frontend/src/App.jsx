@@ -214,6 +214,9 @@ export default function App() {
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [agenticModel, setAgenticModel] = useState("");
   const [defaultModes, setDefaultModes] = useState({});
+  const [engineSettings, setEngineSettings] = useState(null);
+  const [engineDiagnostics, setEngineDiagnostics] = useState(null);
+  const [engineSettingsLoading, setEngineSettingsLoading] = useState(false);
   const [reloadingUi, setReloadingUi] = useState(false);
 
   const [selectedWorkId, setSelectedWorkId] = useState(null);
@@ -875,6 +878,14 @@ export default function App() {
           if (!cancelled && dr) {
             setDrainState(dr);
             prevDrainActiveRef.current = Boolean(dr.armed || dr.phase === "restarting");
+          }
+        })
+        .catch(() => {});
+      api("/api/engines/settings?probe=0")
+        .then((es) => {
+          if (!cancelled && es && typeof es === "object") {
+            if (es.engines) setEngineSettings(es.engines);
+            if (es.diagnostics) setEngineDiagnostics(es.diagnostics);
           }
         })
         .catch(() => {});
@@ -2332,6 +2343,52 @@ export default function App() {
     }
   };
 
+  const refreshEngineSettings = useCallback(async (forceProbe = false) => {
+    setEngineSettingsLoading(true);
+    try {
+      const res = await api(`/api/engines/settings?probe=${forceProbe ? "1" : "0"}`);
+      if (res && typeof res === "object") {
+        if (res.engines) setEngineSettings(res.engines);
+        if (res.diagnostics) setEngineDiagnostics(res.diagnostics);
+      }
+      return res;
+    } catch (_) {
+      return null;
+    } finally {
+      setEngineSettingsLoading(false);
+    }
+  }, []);
+
+  const handleUpdateEngineSettings = useCallback(
+    async (eng, patch) => {
+      const cleanEng = String(eng || "").trim().toLowerCase();
+      if (!cleanEng || !patch || typeof patch !== "object") return false;
+      setEngineSettings((prev) => ({
+        ...(prev || {}),
+        [cleanEng]: {
+          ...(prev?.[cleanEng] || {}),
+          ...patch,
+        },
+      }));
+      if (typeof patch.default_mode === "string" && patch.default_mode.trim()) {
+        setDefaultModes((prev) => ({ ...(prev || {}), [cleanEng]: patch.default_mode.trim() }));
+      }
+      try {
+        const res = await api("/api/engines/settings", {
+          method: "PATCH",
+          body: JSON.stringify({ [cleanEng]: patch }),
+        });
+        if (res?.engines) setEngineSettings(res.engines);
+        return true;
+      } catch (err) {
+        toast(`保存引擎配置失败: ${err.message}`, "warn");
+        refreshEngineSettings(false);
+        return false;
+      }
+    },
+    [refreshEngineSettings, toast]
+  );
+
   const handleChangeDefaultMode = async (eng, modeVal) => {
     const cleanEng = String(eng || "").trim().toLowerCase();
     if (!cleanEng) return;
@@ -3142,6 +3199,7 @@ export default function App() {
         prefill={newModal.prefill}
         snapshot={snapshot}
         defaultModes={defaultModes}
+        engineSettings={engineSettings}
         chatgroupLocalOnly={chatgroupLocalOnly}
         contacts={a2aState?.contacts || []}
         relayUrl={a2aState?.relay_url || ""}
@@ -3209,6 +3267,11 @@ export default function App() {
         onChangeAgenticModel={handleChangeAgenticModel}
         defaultModes={defaultModes}
         onChangeDefaultMode={handleChangeDefaultMode}
+        engineSettings={engineSettings}
+        engineDiagnostics={engineDiagnostics}
+        engineSettingsLoading={engineSettingsLoading}
+        onRefreshEngineSettings={refreshEngineSettings}
+        onUpdateEngineSettings={handleUpdateEngineSettings}
         assistantEngineCfg={assistantEngineCfg}
         onChangeAssistantEngine={handleChangeAssistantEngine}
         opencodeModels={mergedOpenCodeModels}

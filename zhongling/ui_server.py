@@ -79,6 +79,7 @@ import posixpath
 from .a2a_proto import format_address, normalize_node_address, normalize_node_address_list, to_apex_domain
 from .collab import CollabManager
 from .e2ee import E2EEManager
+from .engine_settings import EngineSettingsManager
 from .chatgroup_node import ChatgroupNode
 from .group_assistant import GroupAssistant
 from .persona import PersonaManager
@@ -864,6 +865,7 @@ def _adjust_dashboard_clients(delta: int) -> int:
 
 
 e2ee_mgr: E2EEManager | None = None
+engine_settings_mgr: EngineSettingsManager | None = None
 
 
 def _get_e2ee_mgr() -> E2EEManager:
@@ -873,11 +875,19 @@ def _get_e2ee_mgr() -> E2EEManager:
     return e2ee_mgr
 
 
+def _get_engine_settings_mgr() -> EngineSettingsManager:
+    global engine_settings_mgr
+    if engine_settings_mgr is None:
+        engine_settings_mgr = EngineSettingsManager()
+    return engine_settings_mgr
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global http_client, style_mgr, memory_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, routine_mgr, brand_mgr, a2a_mgr, handoff_mgr, plugin_mgr, collab_mgr, node_updater, e2ee_mgr
+    global http_client, style_mgr, memory_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, routine_mgr, brand_mgr, a2a_mgr, handoff_mgr, plugin_mgr, collab_mgr, node_updater, e2ee_mgr, engine_settings_mgr
     http_client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0), trust_env=False)
     e2ee_mgr = E2EEManager()
+    engine_settings_mgr = EngineSettingsManager()
     handoff_mgr = HandoffManager(_get_daemon_url)
     plugin_mgr = PluginManager(
         daemon_url_getter=_get_daemon_url,
@@ -4264,6 +4274,41 @@ def _normalize_e2ee_inner_path(raw_path: str) -> str:
     if norm in ("/api/e2ee/rpc", "/api/e2ee/events") or norm.startswith("/api/e2ee/rpc/") or norm.startswith("/api/e2ee/events/"):
         raise ValueError("不允许递归调用 E2EE 通道")
     return norm
+
+
+@app.get("/api/engines/settings")
+async def api_get_engine_settings(probe: bool = False):
+    mgr = _get_engine_settings_mgr()
+    snap: dict[str, Any] = {}
+    if http_client is not None:
+        try:
+            sr = await http_client.get(f"{_get_daemon_url()}/api/snapshot", timeout=5.0)
+            if sr.status_code == 200:
+                snap = sr.json()
+        except Exception:
+            snap = {}
+    st = mgr.get_settings()
+    diag = await asyncio.to_thread(mgr.get_diagnostics, snapshot=snap, force_probe=bool(probe))
+    return {"ok": True, **st, "diagnostics": diag}
+
+
+@app.patch("/api/engines/settings")
+async def api_patch_engine_settings(body: dict[str, Any]):
+    mgr = _get_engine_settings_mgr()
+    try:
+        st, changed_modes = await asyncio.to_thread(mgr.update_settings, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if changed_modes and http_client is not None:
+        try:
+            await http_client.patch(
+                f"{_get_daemon_url()}/api/preferences",
+                json={"default_modes": changed_modes},
+                timeout=5.0,
+            )
+        except Exception:
+            pass
+    return {"ok": True, **st}
 
 
 @app.get("/api/e2ee/status")
