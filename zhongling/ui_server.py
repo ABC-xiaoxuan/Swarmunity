@@ -3627,16 +3627,27 @@ async def api_media_raw(
 
 @app.api_route("/api/media/site/{token}/{rel_path:path}", methods=["GET", "HEAD"])
 async def api_media_site(request: Request, token: str, rel_path: str):
+    preview_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, no-store",
+        "Content-Security-Policy": (
+            "sandbox allow-same-origin; default-src 'self'; script-src 'none'; "
+            "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+            "font-src 'self' data:; connect-src 'none'; object-src 'none'; "
+            "form-action 'none'; base-uri 'none'; frame-ancestors 'self'"
+        ),
+        "X-Content-Type-Options": "nosniff",
+    }
     try:
         target = await asyncio.to_thread(resolve_site_asset, token, rel_path)
         range_hdr = request.headers.get("range")
         head_only = request.method == "HEAD"
         if not range_hdr and not head_only and target.is_file() and target.stat().st_size > 16 * 1024 * 1024:
-            return FileResponse(str(target), headers={"Accept-Ranges": "bytes", "Cache-Control": "no-store"})
+            return FileResponse(str(target), headers=preview_headers)
         status_code, data, mime, headers = await asyncio.to_thread(
             read_raw_media_range, str(target), range_hdr, head_only
         )
-        headers["Cache-Control"] = "no-store"
+        headers.update(preview_headers)
         return Response(content=data, status_code=status_code, media_type=mime, headers=headers)
     except RangeNotSatisfiableError as exc:
         return Response(
