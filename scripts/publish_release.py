@@ -31,6 +31,26 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 
+RELAY_SYNC_FILES = (
+    "zhongling/__init__.py",
+    "zhongling/config.py",
+    "zhongling/a2a_proto.py",
+    "zhongling/http_compress.py",
+    "zhongling/tunnel_proto.py",
+    "zhongling/relay_mesh.py",
+    "zhongling/transfer_guard.py",
+    "zhongling/chatgroup_common.py",
+    "zhongling/chatgroup_media.py",
+    "zhongling/chatgroup_policy.py",
+    "zhongling/chatgroup_patrol.py",
+    "zhongling/chatgroup_projects.py",
+    "zhongling/chatgroup.py",
+    "zhongling/relay.py",
+    "web/login.html",
+    "web/collab_room.html",
+    "web/relay_admin.html",
+)
+
 
 def _load_publish_config() -> dict:
     p = ROOT / "publish.local.json"
@@ -259,19 +279,8 @@ def _sync_relay_files_only(
         proxy_key=proxy_key,
         strict_host_key=strict_host_key,
     )
-    relay_files = (
-        "zhongling/chatgroup_common.py",
-        "zhongling/chatgroup_media.py",
-        "zhongling/chatgroup_policy.py",
-        "zhongling/chatgroup_patrol.py",
-        "zhongling/chatgroup_projects.py",
-        "zhongling/chatgroup.py",
-        "web/login.html",
-        "web/collab_room.html",
-        "web/relay_admin.html",
-        "zhongling/relay.py",
-    )
-    print(f"  🔧 正在同步中继服务文件到 {label}...")
+    relay_files = RELAY_SYNC_FILES
+    print(f"  🔧 正在同步中继服务文件 ({len(relay_files)} 个) 到 {label}...")
     r2 = subprocess.run(
         ["scp", *ssh_opts, "-P", str(port), *(str(ROOT / p) for p in relay_files), f"{user}@{host}:/tmp/"],
         capture_output=True,
@@ -287,7 +296,9 @@ def _sync_relay_files_only(
         cmd_lines.append(f"if id zhongling >/dev/null 2>&1; then sudo chown zhongling:zhongling /opt/zhongling/{rel}; fi")
         cmd_lines.append(f"rm -f /tmp/{fname}")
     cmd_lines.append(f"if id zhongling >/dev/null 2>&1; then sudo chown -R zhongling:zhongling {releases_dir}; fi")
+    cmd_lines.append("python3 -m py_compile /opt/zhongling/zhongling/relay.py /opt/zhongling/zhongling/a2a_proto.py /opt/zhongling/zhongling/transfer_guard.py /opt/zhongling/zhongling/chatgroup.py")
     cmd_lines.append("sudo systemctl restart zhongling-relay")
+    cmd_lines.append("sleep 1 && sudo systemctl is-active zhongling-relay")
     r3 = subprocess.run(
         ["ssh", *ssh_opts, "-p", str(port), f"{user}@{host}", "tr -d '\\r' | bash -s"],
         input="\n".join(cmd_lines) + "\n",
@@ -296,6 +307,7 @@ def _sync_relay_files_only(
     )
     if r3.returncode != 0:
         raise RuntimeError(f"[{label}] 远端同步中继失败：{r3.stderr or r3.stdout}")
+    print(f"  ✅ [{label}] 中继代码已同步并重启 ({r3.stdout.strip() or 'active'})")
 
 
 def _build_ssh_opts(
@@ -374,19 +386,8 @@ def _upload_to_vps(
 
         extra_relay_cmd = ""
         if also_sync_relay:
-            # Keep the relay, its room ledger, login/admin/collab pages in sync.
-            relay_files = (
-                "zhongling/chatgroup_common.py",
-                "zhongling/chatgroup_media.py",
-                "zhongling/chatgroup_policy.py",
-                "zhongling/chatgroup_patrol.py",
-                "zhongling/chatgroup_projects.py",
-                "zhongling/chatgroup.py",
-                "web/login.html",
-                "web/collab_room.html",
-                "web/relay_admin.html",
-                "zhongling/relay.py",
-            )
+            # Keep the relay, its room ledger, protocol helpers, and login/admin/collab pages in sync.
+            relay_files = RELAY_SYNC_FILES
             r2 = subprocess.run(
                 ["scp", *ssh_opts, "-P", str(port), *(str(ROOT / p) for p in relay_files), f"{user}@{host}:/tmp/"],
                 capture_output=True,
@@ -522,13 +523,6 @@ def main() -> None:
     tar_bytes, manifest = _pack_bundle(ver, args.notes.strip())
 
     if use_portal:
-        _publish_to_portal(
-            tar_bytes,
-            manifest,
-            portal_url=args.portal_url.strip(),
-            portal_token=args.portal_token.strip(),
-            sync_relays=not args.no_sync_relays,
-        )
         if args.sync_relay:
             for t in targets:
                 _sync_relay_files_only(
@@ -543,6 +537,13 @@ def main() -> None:
                     proxy_key=t["proxy_key"],
                     strict_host_key=t["strict_host_key"],
                 )
+        _publish_to_portal(
+            tar_bytes,
+            manifest,
+            portal_url=args.portal_url.strip(),
+            portal_token=args.portal_token.strip(),
+            sync_relays=not args.no_sync_relays,
+        )
         dest_desc = f"portal:{args.portal_url.strip().rstrip('/')}"
     else:
         for t in targets:
