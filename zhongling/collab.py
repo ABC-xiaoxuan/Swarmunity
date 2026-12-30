@@ -507,7 +507,7 @@ class CollabManager:
         except Exception:
             return False
 
-    def fetch_external_room_state(self, token: str, limit: int = 120) -> tuple[int, dict[str, Any]]:
+    def fetch_external_room_state(self, token: str, limit: int = 120, relay_hint: str = "") -> tuple[int, dict[str, Any]]:
         clean_tok = str(token or "").strip().lower()
         rc = _load_local_relay_config(self._relay_cfg_path)
         relay_url = rc.get("relay_url") or ""
@@ -515,11 +515,15 @@ class CollabManager:
         secret = rc.get("tunnel_secret") or ""
         if not relay_url or not node_id or not secret:
             return 503, {"detail": "未配置 relay.json，无法在本地读取外部协作房间"}
+        params: dict[str, Any] = {"limit": max(10, min(int(limit or 120), 200))}
+        clean_hint = str(relay_hint or "").strip().lower()
+        if clean_hint:
+            params["relay"] = clean_hint
         try:
             with httpx.Client(trust_env=False, timeout=20.0) as client:
                 r = client.get(
                     f"{relay_url}/api/room/{clean_tok}/state",
-                    params={"limit": max(10, min(int(limit or 120), 200))},
+                    params=params,
                     headers={
                         "X-Zhongling-Node-Id": node_id,
                         "X-Zhongling-Tunnel-Secret": secret,
@@ -533,7 +537,13 @@ class CollabManager:
         except Exception as exc:
             return 503, {"detail": f"连接中继失败：{exc}"}
 
-    def send_external_room_message(self, token: str, prompt: str, sender: str = "") -> tuple[int, dict[str, Any]]:
+    def send_external_room_message(
+        self,
+        token: str,
+        prompt: str,
+        sender: str = "",
+        relay_hint: str = "",
+    ) -> tuple[int, dict[str, Any]]:
         clean_tok = str(token or "").strip().lower()
         rc = _load_local_relay_config(self._relay_cfg_path)
         relay_url = rc.get("relay_url") or ""
@@ -541,10 +551,15 @@ class CollabManager:
         secret = rc.get("tunnel_secret") or ""
         if not relay_url or not node_id or not secret:
             return 503, {"detail": "未配置 relay.json，无法在本地发送到外部协作房间"}
+        params: dict[str, Any] = {}
+        clean_hint = str(relay_hint or "").strip().lower()
+        if clean_hint:
+            params["relay"] = clean_hint
         try:
             with httpx.Client(trust_env=False, timeout=30.0) as client:
                 r = client.post(
                     f"{relay_url}/api/room/{clean_tok}/send",
+                    params=params or None,
                     headers={
                         "X-Zhongling-Node-Id": node_id,
                         "X-Zhongling-Tunnel-Secret": secret,

@@ -75,7 +75,7 @@ from .media_viewer import (
     resolve_site_asset,
 )
 from .models import ChatMessage, DashboardSnapshot, ManagedRecord, ManagedWorkSnapshot
-from .a2a_proto import normalize_node_address, normalize_node_address_list
+from .a2a_proto import format_address, normalize_node_address, normalize_node_address_list, to_apex_domain
 from .collab import CollabManager
 from .chatgroup_node import ChatgroupNode
 from .group_assistant import GroupAssistant
@@ -154,6 +154,9 @@ class CollabModeReq(BaseModel):
     host_name: str = ""
     allowed_nodes: list[str] | None = None
     is_public: bool = False
+    notify_via_a2a: bool = False
+    notify_targets: list[str] = Field(default_factory=list)
+    notify_note: str = Field(default="", max_length=300)
 
 
 class AssistantGuestRoomReq(BaseModel):
@@ -162,6 +165,9 @@ class AssistantGuestRoomReq(BaseModel):
     guest_intro: str = Field(default="", max_length=500)
     is_public: bool = True
     allowed_nodes: list[str] = Field(default_factory=list)
+    notify_via_a2a: bool = False
+    notify_targets: list[str] = Field(default_factory=list)
+    notify_note: str = Field(default="", max_length=300)
 
 
 class CollabRoomSendReq(BaseModel):
@@ -1665,27 +1671,101 @@ async def ui_remove_joined_collab(token: str):
 
 
 @app.get("/api/room/{token}/state")
-async def ui_proxy_external_room_state(token: str, limit: int = 120):
+async def ui_proxy_external_room_state(token: str, limit: int = 120, relay: str = ""):
     """Allow local Desktop/Mobile UI (127.0.0.1:3721) to open joined external collab rooms in-drawer via relay."""
     if collab_mgr is None:
         raise HTTPException(status_code=503, detail="协作模块未就绪")
-    status_code, data = await asyncio.to_thread(collab_mgr.fetch_external_room_state, token, limit)
+    status_code, data = await asyncio.to_thread(collab_mgr.fetch_external_room_state, token, limit, relay)
     if status_code >= 400:
         raise HTTPException(status_code=status_code, detail=data.get("detail") or f"HTTP {status_code}")
     return data
 
 
 @app.post("/api/room/{token}/send")
-async def ui_proxy_external_room_send(token: str, body: CollabRoomSendReq):
+async def ui_proxy_external_room_send(token: str, body: CollabRoomSendReq, relay: str = ""):
     """Allow local Desktop/Mobile UI (127.0.0.1:3721) to send messages to joined external collab rooms via relay."""
     if collab_mgr is None:
         raise HTTPException(status_code=503, detail="协作模块未就绪")
     status_code, data = await asyncio.to_thread(
-        collab_mgr.send_external_room_message, token, body.prompt, body.sender
+        collab_mgr.send_external_room_message, token, body.prompt, body.sender, relay
     )
     if status_code >= 400:
         raise HTTPException(status_code=status_code, detail=data.get("detail") or f"HTTP {status_code}")
     return data
+
+
+def _send_collab_a2a_invites(
+    *,
+    collab_rec: dict[str, Any],
+    room_title: str,
+    targets: list[str],
+    note: str = "",
+) -> dict[str, Any]:
+    """Send best-effort A2A invite notifications carrying structured collab_room metadata for in-drawer opening."""
+    result: dict[str, Any] = {"sent": [], "failed": []}
+    if a2a_mgr is None:
+        return result
+    token = str(collab_rec.get("room_token") or "").strip().lower()
+    if not token:
+        return result
+    clean_targets = normalize_node_address_list(targets, limit=64) if targets else []
+    if not clean_targets:
+        return result
+
+    rc = load_bridge_config()
+    self_raw = str(rc.get("node_id") or "").strip()
+    relay_url = str(rc.get("relay_url") or "").strip()
+    self_domain = to_apex_domain(urlparse(relay_url).hostname or "") if relay_url else ""
+    self_addr = format_address(self_raw, self_domain) if (self_raw and self_domain) else ""
+
+    share_url = str(collab_rec.get("share_url") or "").strip()
+    host_name = str(collab_rec.get("host_name") or self_raw or "").strip()
+    guest_mirror = bool(collab_rec.get("guest_mirror", False))
+    assistant_name = str(collab_rec.get("assistant_name") or "").strip()
+    clean_title = (room_title or "").strip()[:100] or ("助理会客厅" if guest_mirror else "协作 Session")
+    clean_note = str(note or "").strip()[:300]
+
+    collab_meta: dict[str, Any] = {
+        "token": token,
+        "title": clean_title,
+        "share_url": share_url,
+        "host_name": host_name,
+        "host_node": self_addr,
+        "host_relay": self_domain,
+        "guest_mirror": guest_mirror,
+        "assistant_name": assistant_name,
+    }
+    if guest_mirror:
+        summary_tpl = f"{{sender}}邀请{{recipient}}进入「{clean_title}」聊天"
+    else:
+        summary_tpl = f"{{sender}}邀请{{recipient}}加入协作对话「{clean_title}」"
+
+    body_lines = [
+        f"邀请你加入{'助理会客厅' if guest_mirror else '协作对话'}：**{clean_title}**",
+    ]
+    if clean_note:
+        body_lines.append(f"\n附言：{clean_note}")
+    if share_url:
+        body_lines.append(f"\n协作入口：{share_url}")
+    body_text = "\n".join(body_lines)
+
+    for addr in clean_targets:
+        if self_addr and addr.lower() == self_addr.lower():
+            continue
+        try:
+            a2a_mgr.send_message(
+                to=addr,
+                summary_tpl=summary_tpl,
+                body=body_text,
+                kind="notify",
+                expect_reply=False,
+                meta={"collab_room": collab_meta},
+                source="user",
+            )
+            result["sent"].append(addr)
+        except Exception as exc:
+            result["failed"].append({"to": addr, "error": str(exc)[:160]})
+    return result
 
 
 @app.post("/api/managed/{work_id}/collab")
@@ -1760,7 +1840,21 @@ async def _set_session_collab_mode(work_id: str, body: CollabModeReq):
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"ok": True, "collab": rec}
+
+    notifications: dict[str, Any] = {"sent": [], "failed": []}
+    if body.mode == "collab" and body.notify_via_a2a:
+        try:
+            raw_targets = body.notify_targets if body.notify_targets else list(rec.get("allowed_nodes") or [])
+            notifications = await asyncio.to_thread(
+                _send_collab_a2a_invites,
+                collab_rec=rec,
+                room_title=title,
+                targets=raw_targets,
+                note=body.notify_note,
+            )
+        except Exception as exc:
+            notifications = {"sent": [], "failed": [{"to": "*", "error": str(exc)[:160]}]}
+    return {"ok": True, "collab": rec, "notifications": notifications}
 
 
 async def _enforce_guest_mirror_permission(work_id: str, pending: dict[str, Any]) -> None:
@@ -1925,6 +2019,19 @@ async def ui_create_assistant_guest_room(body: AssistantGuestRoomReq):
         after_msg_id=after_msg_id,
         after_msg_count=after_msg_count,
     )
+    notifications: dict[str, Any] = {"sent": [], "failed": []}
+    if body.notify_via_a2a:
+        try:
+            raw_targets = body.notify_targets if body.notify_targets else list(collab_rec.get("allowed_nodes") or [])
+            notifications = await asyncio.to_thread(
+                _send_collab_a2a_invites,
+                collab_rec=collab_rec,
+                room_title=clean_title,
+                targets=raw_targets,
+                note=body.notify_note,
+            )
+        except Exception as exc:
+            notifications = {"sent": [], "failed": [{"to": "*", "error": str(exc)[:160]}]}
     return {
         "ok": True,
         "work_id": new_work_id,
@@ -1932,6 +2039,7 @@ async def ui_create_assistant_guest_room(body: AssistantGuestRoomReq):
         "assistant_name": assistant_name,
         "record": fork_rec,
         "collab": collab_rec,
+        "notifications": notifications,
     }
 
 

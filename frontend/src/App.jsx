@@ -1546,6 +1546,16 @@ export default function App() {
     };
   }, [bootReady, a2aOpen, refreshA2A]);
 
+  useEffect(() => {
+    const needContacts =
+      Boolean(collabModalItem) ||
+      assistantGuestOpen ||
+      (newModal.open && newModal.tab === "group");
+    if (needContacts && !Array.isArray(a2aState?.contacts)) {
+      refreshA2A(false, true);
+    }
+  }, [collabModalItem, assistantGuestOpen, newModal.open, newModal.tab, a2aState?.contacts, refreshA2A]);
+
   const loadChatHistory = async () => {
     refreshWatchers();
     try {
@@ -3038,6 +3048,9 @@ export default function App() {
       <AssistantGuestModal
         open={assistantGuestOpen}
         assistantName={brandConfig?.name || ""}
+        contacts={a2aState?.contacts || []}
+        relayUrl={a2aState?.relay_url || ""}
+        a2aConfigured={Boolean(a2aState?.configured)}
         onClose={() => setAssistantGuestOpen(false)}
         onCopyText={handleCopyText}
         onCreated={(res) => {
@@ -3046,12 +3059,23 @@ export default function App() {
           if (wid && rec?.mode === "collab") {
             setCollabMap((prev) => ({ ...prev, [wid]: rec }));
           }
+          const sentCnt = res?.notifications?.sent?.length || 0;
+          const failCnt = res?.notifications?.failed?.length || 0;
+          const notifSuffix =
+            sentCnt > 0 && failCnt > 0
+              ? `；已通知 ${sentCnt} 人（${failCnt} 人发送失败）`
+              : sentCnt > 0
+              ? `；已发送站内信通知 ${sentCnt} 位联系人`
+              : failCnt > 0
+              ? `；但站内信通知发送失败（${failCnt} 人）`
+              : "";
           toast(
-            rec?.share_url
+            (rec?.share_url
               ? "助理会客厅已开启（只读记忆镜像），可复制链接分享给朋友"
-              : "助理会客厅已创建（只读记忆镜像）",
-            "ok"
+              : "助理会客厅已创建（只读记忆镜像）") + notifSuffix,
+            failCnt > 0 && sentCnt === 0 ? "warn" : "ok"
           );
+          if (sentCnt > 0) refreshA2A(true, a2aOpen);
         }}
         onOpenWork={(wid) => {
           if (!wid) return;
@@ -3064,6 +3088,9 @@ export default function App() {
         open={Boolean(collabModalItem)}
         item={collabModalItem}
         collabInfo={collabModalItem ? collabMap[collabModalItem.work_id] || null : null}
+        contacts={a2aState?.contacts || []}
+        relayUrl={a2aState?.relay_url || ""}
+        a2aConfigured={Boolean(a2aState?.configured)}
         onClose={() => setCollabModalItem(null)}
         onCopyText={handleCopyText}
         onSave={async (item, payload) => {
@@ -3083,9 +3110,23 @@ export default function App() {
               await fetchSessionMessages(item.work_id);
             }
             if (rec?.mode === "collab") {
- toast(rec.share_url ? "已转换为协作 Session，可复制链接邀请好友": "已转换为协作 Session", "ok");
+              const sentCnt = res?.notifications?.sent?.length || 0;
+              const failCnt = res?.notifications?.failed?.length || 0;
+              const notifSuffix =
+                sentCnt > 0 && failCnt > 0
+                  ? `；已发站内信通知 ${sentCnt} 人（${failCnt} 人失败）`
+                  : sentCnt > 0
+                  ? `；已发站内信通知 ${sentCnt} 位联系人`
+                  : failCnt > 0
+                  ? `；但站内信通知发送失败（${failCnt} 人）`
+                  : "";
+              toast(
+                (rec.share_url ? "已转换为协作 Session，可复制链接邀请好友" : "已转换为协作 Session") + notifSuffix,
+                failCnt > 0 && sentCnt === 0 ? "warn" : "ok"
+              );
+              if (sentCnt > 0) refreshA2A(true, a2aOpen);
             } else {
- toast("已转换回普通 Session（原协作链接已失效）", "ok");
+              toast("已转换回普通 Session（原协作链接已失效）", "ok");
               setCollabModalItem(null);
             }
           } catch (err) {
@@ -3101,6 +3142,8 @@ export default function App() {
         snapshot={snapshot}
         defaultModes={defaultModes}
         chatgroupLocalOnly={chatgroupLocalOnly}
+        contacts={a2aState?.contacts || []}
+        relayUrl={a2aState?.relay_url || ""}
         onClose={() => setNewModal({ open: false, tab: "fresh", prefill: null })}
         onCreated={async (wid) => {
           const onAfterCreate = newModal.prefill?.onAfterCreate;
@@ -3272,6 +3315,36 @@ export default function App() {
               } else {
                 openChat();
               }
+            }}
+            onOpenCollabRoom={(room) => {
+              const tok = String(room?.token || "").trim().toLowerCase();
+              if (!tok) return;
+              setA2AOpen(false);
+              setA2AInitialThreadId("");
+              const ownEntry = Object.entries(collabMap || {}).find(
+                ([, c]) => c && c.mode === "collab" && String(c.room_token || "").toLowerCase() === tok
+              );
+              if (ownEntry) {
+                handleSelectWork(ownEntry[0]);
+                return;
+              }
+              setSelectedWorkId(null);
+              setSessionDetail(null);
+              setChatOpen(false);
+              setActiveExternalCollab({
+                token: tok,
+                title: room.title || "",
+                host_node_id: room.host_node || "",
+                host_relay_id: room.host_relay || "",
+                guest_mirror: Boolean(room.guest_mirror),
+                assistant_name: room.assistant_name || "",
+              });
+              api("/api/collab/sessions?refresh=1")
+                .then((cm) => {
+                  if (cm?.sessions && typeof cm.sessions === "object") setCollabMap(cm.sessions);
+                  if (Array.isArray(cm?.joined)) setJoinedCollabRooms(cm.joined);
+                })
+                .catch(() => {});
             }}
             toast={toast}
           />

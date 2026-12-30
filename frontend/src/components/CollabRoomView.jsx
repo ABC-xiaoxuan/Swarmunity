@@ -88,6 +88,10 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
       .catch(() => {});
   }, [onBack]);
 
+  const relayHint = String(initialRoom?.host_relay_id || initialRoom?.host_relay || "").trim();
+  const relayQuerySuffix = relayHint ? `&relay=${encodeURIComponent(relayHint)}` : "";
+  const relaySendQuery = relayHint ? `?relay=${encodeURIComponent(relayHint)}` : "";
+
   useEffect(() => {
     let effectCancelled = false;
     let inFlight = false;
@@ -106,7 +110,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
       inFlight = true;
       clearTimeout(pollTimerRef.current);
       try {
-        const res = await fetch(appUrl(`/api/room/${encodeURIComponent(token)}/state?limit=120`), {
+        const res = await fetch(appUrl(`/api/room/${encodeURIComponent(token)}/state?limit=120${relayQuerySuffix}`), {
           cache: "no-store",
         });
         if (effectCancelled || !mountedRef.current) return;
@@ -178,7 +182,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
       clearTimeout(pollTimerRef.current);
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [token]);
+  }, [token, relayQuerySuffix]);
 
   const title = data?.title || initialRoom?.title || token || tr("协作 Session", "Collab Session");
   const hostLabel = data?.host_name || data?.host_node || initialRoom?.host_node_id || "";
@@ -253,7 +257,7 @@ export default function CollabRoomView({ token, initialRoom = null, onBack = nul
     });
     setScrollBottomTick((n) => n + 1);
     try {
-      const res = await fetch(appUrl(`/api/room/${encodeURIComponent(token)}/send`), {
+      const res = await fetch(appUrl(`/api/room/${encodeURIComponent(token)}/send${relaySendQuery}`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ prompt: text, sender: effectiveSpeaker }),

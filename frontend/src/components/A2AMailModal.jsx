@@ -178,13 +178,44 @@ function hasExpandableRawBody(summary, body) {
   return true;
 }
 
-/** Block .md-local-link clicks inside external peer mail so peer machine paths never call /api/fs/open. */
-function handleExternalMailClick(e) {
-  const link = e.target?.closest?.("a.md-local-link");
-  if (link) {
-    e.preventDefault();
-    e.stopPropagation();
+const COLLAB_ROOM_URL_RE = /(?:https?:\/\/[^\s)\]>'"]+)?\/room\/(rm_[a-f0-9]{12,40})(?:\?relay=([A-Za-z0-9._-]+))?/i;
+
+function extractCollabRoomFromMessage(m, bodyText, summaryText) {
+  const raw = m?.collab_room || m?.envelope?.meta?.collab_room;
+  if (raw && typeof raw === "object" && /^rm_[a-f0-9]{12,40}$/i.test(String(raw.token || "").trim())) {
+    return {
+      token: String(raw.token).trim().toLowerCase(),
+      title: String(raw.title || "").trim(),
+      share_url: String(raw.share_url || "").trim(),
+      host_name: String(raw.host_name || "").trim(),
+      host_node: formatDisplayAddress(raw.host_node || m?.envelope?.from || ""),
+      host_relay: String(raw.host_relay || "").trim().toLowerCase(),
+      guest_mirror: Boolean(raw.guest_mirror),
+      assistant_name: String(raw.assistant_name || "").trim(),
+    };
   }
+  for (const txt of [bodyText, summaryText]) {
+    const match = COLLAB_ROOM_URL_RE.exec(String(txt || ""));
+    if (match) {
+      const tok = match[1].toLowerCase();
+      let relayHint = String(match[2] || "").trim().toLowerCase();
+      const matchedUrl = match[0];
+      if (!relayHint && /^https?:\/\//i.test(matchedUrl)) {
+        relayHint = getRelayApexDomain(matchedUrl);
+      }
+      return {
+        token: tok,
+        title: "",
+        share_url: /^https?:\/\//i.test(matchedUrl) ? matchedUrl : "",
+        host_name: "",
+        host_node: formatDisplayAddress(m?.envelope?.from || ""),
+        host_relay: relayHint,
+        guest_mirror: false,
+        assistant_name: "",
+      };
+    }
+  }
+  return null;
 }
 
 export function A2AMailModal({
@@ -194,6 +225,7 @@ export function A2AMailModal({
   a2aState,
   onRefreshA2A,
   onHandoffToAssistant,
+  onOpenCollabRoom,
   browserNotifPerm = "unsupported",
   browserNotifEnabled = true,
   onRequestBrowserNotif,
@@ -263,6 +295,34 @@ export function A2AMailModal({
   const [aliasDrafts, setAliasDrafts] = useState({});
   const [editingHeaderAlias, setEditingHeaderAlias] = useState(false);
   const [headerAliasDraft, setHeaderAliasDraft] = useState("");
+  const handleMailAreaClick = (e) => {
+    const localLink = e.target?.closest?.("a.md-local-link");
+    if (localLink) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    const anchor = e.target?.closest?.("a[href]");
+    if (anchor && onOpenCollabRoom) {
+      const href = anchor.getAttribute("href") || "";
+      const m = COLLAB_ROOM_URL_RE.exec(href);
+      if (m) {
+        e.preventDefault();
+        e.stopPropagation();
+        let relayHint = String(m[2] || "").trim().toLowerCase();
+        if (!relayHint && /^https?:\/\//i.test(href)) {
+          relayHint = getRelayApexDomain(href);
+        }
+        onOpenCollabRoom({
+          token: m[1].toLowerCase(),
+          title: "",
+          host_node: formatDisplayAddress(activeThread?.peer_address || ""),
+          host_relay: relayHint,
+        });
+      }
+    }
+  };
+
   const backdropHandlers = useBackdropClose(onClose);
 
   const threads = a2aState?.threads || [];
@@ -971,7 +1031,7 @@ export function A2AMailModal({
           )}
         </div>
 
-        <div className="a2a-msg-scroll" ref={msgScrollRef} onClick={handleExternalMailClick}>
+        <div className="a2a-msg-scroll" ref={msgScrollRef} onClick={handleMailAreaClick}>
           {loadingThreadId === activeThread.thread_id && !(activeThread.messages || []).length && (
             <div className="a2a-sub-hint" style={{ padding: "24px 0", textAlign: "center" }}>
               {tr("正在加载对话内容…", "Loading conversation…")}
@@ -1001,6 +1061,7 @@ export function A2AMailModal({
             const kindEntry = KIND_LABELS[env.kind];
             const statusEntry = env.meta?.status ? STATUS_BADGE_LABELS[env.meta.status] : null;
             const statusLabel = statusEntry ? tr(statusEntry.zh, statusEntry.en) : "";
+            const collabRoom = extractCollabRoomFromMessage(m, bodyText, summaryText);
 
             return (
               <div key={m.id} className={`a2a-msg-card ${isOut ? "is-out" : "is-in"}`}>
@@ -1025,6 +1086,39 @@ export function A2AMailModal({
                 </div>
 
                 <div className="a2a-msg-brief">{summaryText}</div>
+
+                {collabRoom && onOpenCollabRoom && (
+                  <div className="a2a-collab-card">
+                    <div className="a2a-collab-card-info">
+                      <div className="a2a-collab-card-title">
+                        <Icon name="users" size={14} />
+                        <span>
+                          {collabRoom.title ||
+                            (collabRoom.guest_mirror
+                              ? tr(`${collabRoom.assistant_name || "助理"}的会客厅`, `${collabRoom.assistant_name || "Assistant"}'s Lounge`)
+                              : tr("协作 Session 对话", "Collab Session"))}
+                        </span>
+                        {collabRoom.guest_mirror && (
+                          <span className="tag-chip">{tr("会客厅", "Lounge")}</span>
+                        )}
+                      </div>
+                      {(collabRoom.host_name || collabRoom.host_node) && (
+                        <div className="a2a-collab-card-sub">
+                          {tr("房主：", "Host: ")}
+                          {collabRoom.host_name || shortPeerName(collabRoom.host_node)}
+                          {collabRoom.host_node ? ` · ${collabRoom.host_node}` : ""}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-primary a2a-collab-open-btn"
+                      onClick={() => onOpenCollabRoom(collabRoom)}
+                    >
+                      {tr("打开对话抽屉", "Open Drawer")} →
+                    </button>
+                  </div>
+                )}
 
                 {renderAttachmentStrip(m.attachments)}
 

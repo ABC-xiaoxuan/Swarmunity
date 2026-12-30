@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import mimetypes
+import re
 import threading
 import time
 import uuid
@@ -58,6 +59,54 @@ MAX_STORED_MESSAGES = 500
 THREAD_AUTO_REPLY_COOLDOWN_SEC = 5.0
 OUTBOUND_PEER_BURST_WINDOW_SEC = 60.0
 OUTBOUND_PEER_BURST_MAX = 3
+_COLLAB_TOKEN_RE = re.compile(r"^rm_[a-f0-9]{12,40}$")
+_COLLAB_URL_RE = re.compile(
+    r"(https?://[^\s)\]>\"']+)?/room/(rm_[a-f0-9]{12,40})(?:\?relay=([A-Za-z0-9._-]+))?",
+    re.IGNORECASE,
+)
+
+
+def _extract_collab_room_info(env: dict[str, Any], msum: str, mbody: str) -> dict[str, Any] | None:
+    """Extract validated collab room metadata from envelope.meta.collab_room or fallback /room/rm_... link."""
+    env_meta = env.get("meta") if isinstance(env.get("meta"), dict) else {}
+    raw_cr = env_meta.get("collab_room")
+    if isinstance(raw_cr, dict):
+        tok = str(raw_cr.get("token") or "").strip().lower()
+        if _COLLAB_TOKEN_RE.fullmatch(tok):
+            return {
+                "token": tok,
+                "title": str(raw_cr.get("title") or "").strip()[:120],
+                "share_url": str(raw_cr.get("share_url") or "").strip()[:400],
+                "host_name": str(raw_cr.get("host_name") or "").strip()[:48],
+                "host_node": format_apex_address(str(raw_cr.get("host_node") or env.get("from") or ""))
+                or str(raw_cr.get("host_node") or "").strip()[:120],
+                "host_relay": str(raw_cr.get("host_relay") or "").strip().lower()[:128],
+                "guest_mirror": bool(raw_cr.get("guest_mirror", False)),
+                "assistant_name": str(raw_cr.get("assistant_name") or "").strip()[:48],
+            }
+    for text in (mbody, msum):
+        m = _COLLAB_URL_RE.search(str(text or ""))
+        if m:
+            tok = m.group(2).lower()
+            host_relay = str(m.group(3) or "").strip().lower()
+            full_url = m.group(0) if m.group(1) else ""
+            if not host_relay and full_url:
+                try:
+                    host_relay = to_apex_domain(urlparse(full_url).hostname or "")
+                except Exception:
+                    host_relay = ""
+            from_addr = format_apex_address(str(env.get("from") or ""))
+            return {
+                "token": tok,
+                "title": "",
+                "share_url": full_url,
+                "host_name": "",
+                "host_node": from_addr,
+                "host_relay": host_relay,
+                "guest_mirror": False,
+                "assistant_name": "",
+            }
+    return None
 
 A2A_REPLY_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -1694,6 +1743,9 @@ class A2AManager:
         else:
             item_copy["auto_hops"] = 0
         item_copy["attachments"] = self._enrich_attachments(str(m.get("id") or ""), env)
+        collab_room = _extract_collab_room_info(env, msum, mbody)
+        if collab_room:
+            item_copy["collab_room"] = collab_room
         return item_copy
 
     def get_thread(self, thread_id: str, limit: int = 100) -> dict[str, Any]:

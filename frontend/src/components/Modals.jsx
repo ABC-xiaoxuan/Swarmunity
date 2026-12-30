@@ -16,6 +16,108 @@ function resolveEngineDefaultMode(eng, defaultModes) {
   return "auto";
 }
 
+const _SECOND_LEVEL_TLDS = new Set([
+  "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+  "co.uk", "org.uk", "ac.uk", "co.jp", "ne.jp", "or.jp",
+  "com.hk", "com.tw", "com.au", "com.sg",
+]);
+
+function _toApexDomain(host) {
+  const clean = String(host || "").trim().toLowerCase().replace(/:\d+$/, "");
+  if (!clean) return "";
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(clean) || clean.includes(":") || !clean.includes(".")) return clean;
+  const parts = clean.split(".").filter(Boolean);
+  if (parts.length <= 2) return clean;
+  const last2 = parts.slice(-2).join(".");
+  if (_SECOND_LEVEL_TLDS.has(last2) && parts.length >= 3) return parts.slice(-3).join(".");
+  return last2;
+}
+
+function _relayApexDomain(relayUrl) {
+  const raw = String(relayUrl || "").trim();
+  if (!raw) return "";
+  try {
+    return _toApexDomain(new URL(raw).hostname);
+  } catch (_) {
+    return _toApexDomain(raw);
+  }
+}
+
+function _contactCanonicalAddress(contact, relayUrl) {
+  const raw = String(contact?.address || contact?.node_id || "").trim();
+  if (!raw) return "";
+  const at = raw.indexOf("@");
+  if (at > 0) {
+    const node = raw.slice(0, at).trim();
+    const host = _toApexDomain(raw.slice(at + 1));
+    return node && host ? `${node}@${host}` : "";
+  }
+  const host = _relayApexDomain(relayUrl);
+  return host ? `${raw}@${host}` : "";
+}
+
+function _parseAddressList(text) {
+  return [...new Set(
+    String(text || "")
+      .replace(/，/g, ",")
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+  )];
+}
+
+function _toggleAddressInText(text, addr) {
+  const list = _parseAddressList(text);
+  const lc = addr.toLowerCase();
+  const exists = list.some((x) => x.toLowerCase() === lc);
+  const next = exists ? list.filter((x) => x.toLowerCase() !== lc) : [...list, addr];
+  return next.join(", ");
+}
+
+function ContactPickerChips({ contacts = [], relayUrl = "", selected = [], onToggle, label = "" }) {
+  const { tr } = useI18n();
+  const items = [];
+  const seen = new Set();
+  for (const c of contacts || []) {
+    if (!c || c.reply_mode === "blocked") continue;
+    const addr = _contactCanonicalAddress(c, relayUrl);
+    if (!addr) continue;
+    const key = addr.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const shortName = addr.split("@")[0];
+    const display = String(c.alias || "").trim() || shortName;
+    items.push({ addr, key, display, shortName, asst: String(c.assistant_name || "").trim() });
+  }
+  if (items.length === 0) return null;
+  const selectedSet = new Set((selected || []).map((s) => String(s || "").trim().toLowerCase()));
+  return (
+    <div className="contact-picker-wrap">
+      <div className="contact-picker-label">
+        {label || tr("快捷选择已知联系人", "Quick-pick known contacts")}
+      </div>
+      <div className="contact-picker-chips">
+        {items.map((it) => {
+          const isOn = selectedSet.has(it.key);
+          return (
+            <button
+              key={it.key}
+              type="button"
+              className={`contact-chip ${isOn ? "is-selected" : ""}`}
+              onClick={() => onToggle?.(it.addr)}
+              title={it.asst ? `${it.display} (${it.asst}) · ${it.addr}` : `${it.display} · ${it.addr}`}
+            >
+              {isOn && <Icon name="check" size={12} />}
+              <span>{it.display}</span>
+              {it.display !== it.shortName && <span className="contact-chip-sub">@{it.shortName}</span>}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export function NewSessionModal({
   open,
   initialTab = "fresh",
@@ -23,6 +125,8 @@ export function NewSessionModal({
   snapshot,
   defaultModes = null,
   chatgroupLocalOnly = false,
+  contacts = [],
+  relayUrl = "",
   onClose,
   onCreated,
   onOpenExisting,
@@ -754,6 +858,12 @@ export function NewSessionModal({
               {!chatgroupLocalOnly && (
                 <>
                   <label className="field-label">{tr("允许加入的节点（可选，节点@域名，逗号分隔）", "Allowed Nodes (Optional, node@domain, comma-separated)")}</label>
+                  <ContactPickerChips
+                    contacts={contacts}
+                    relayUrl={relayUrl}
+                    selected={_parseAddressList(groupAllowed)}
+                    onToggle={(addr) => setGroupAllowed((prev) => _toggleAddressInText(prev, addr))}
+                  />
                   <input
                     type="text"
                     value={groupAllowed}
@@ -2426,11 +2536,24 @@ export function HandoffModal({
   );
 }
 
-export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyText }) {
+export function CollabModal({
+  open,
+  item,
+  collabInfo,
+  contacts = [],
+  relayUrl = "",
+  a2aConfigured = false,
+  onClose,
+  onSave,
+  onCopyText,
+}) {
   const { tr } = useI18n();
   const [hostName, setHostName] = useState("");
   const [allowedText, setAllowedText] = useState("");
   const [isPublic, setIsPublic] = useState(false);
+  const [notifyViaA2A, setNotifyViaA2A] = useState(false);
+  const [publicNotifyText, setPublicNotifyText] = useState("");
+  const [notifyNote, setNotifyNote] = useState("");
   const [busy, setBusy] = useState(false);
   const backdrop = useBackdropClose(onClose);
 
@@ -2441,27 +2564,32 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
     setHostName(collabInfo?.host_name || "");
     setAllowedText(Array.isArray(collabInfo?.allowed_nodes) ? collabInfo.allowed_nodes.join(", ") : "");
     setIsPublic(Boolean(collabInfo?.is_public));
+    setNotifyViaA2A(false);
+    setPublicNotifyText("");
+    setNotifyNote("");
     setBusy(false);
   }, [open, item?.work_id, collabInfo?.mode, collabInfo?.host_name, collabInfo?.is_public]);
 
   if (!open || !item) return null;
 
-  const parseAllowed = () =>
-    allowedText
-      .replace(/，/g, ",")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+  const parseAllowed = () => _parseAddressList(allowedText);
+  const allowedList = parseAllowed();
+  const publicNotifyList = _parseAddressList(publicNotifyText);
+  const effectiveNotifyTargets = isPublic ? publicNotifyList : allowedList;
 
   async function submitMode(targetMode) {
     if (busy) return;
     setBusy(true);
     try {
+      const wantNotify = targetMode === "collab" && Boolean(notifyViaA2A) && effectiveNotifyTargets.length > 0;
       await onSave(item, {
         mode: targetMode,
         host_name: hostName.trim(),
-        allowed_nodes: parseAllowed(),
+        allowed_nodes: allowedList,
         is_public: targetMode === "collab" ? Boolean(isPublic) : false,
+        notify_via_a2a: wantNotify,
+        notify_targets: wantNotify ? effectiveNotifyTargets : [],
+        notify_note: wantNotify ? notifyNote.trim() : "",
       });
     } finally {
       setBusy(false);
@@ -2579,16 +2707,74 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
           </label>
 
           {!isPublic && (
-            <div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <label className="field-label">
                 {tr("允许加入的节点地址（必填，节点@域名，逗号分隔）", "Allowed Node Addresses (Required, node@domain, comma-separated)")}
               </label>
+              <ContactPickerChips
+                contacts={contacts}
+                relayUrl={relayUrl}
+                selected={allowedList}
+                onToggle={(addr) => setAllowedText((prev) => _toggleAddressInText(prev, addr))}
+              />
               <input
                 type="text"
                 value={allowedText}
                 onChange={(e) => setAllowedText(e.target.value)}
                 placeholder={tr("如 alice@example.com, bob@lab.org（逗号分隔）", "e.g., alice@example.com, bob@lab.org")}
               />
+            </div>
+          )}
+
+          {a2aConfigured && (
+            <div className="card-block subtle" style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: 12.5 }}>
+              <label style={{ display: "flex", alignItems: "flex-start", gap: 8, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={notifyViaA2A}
+                  onChange={(e) => setNotifyViaA2A(e.target.checked)}
+                  style={{ marginTop: 2, width: 15, height: 15, flexShrink: 0 }}
+                />
+                <div>
+                  <div style={{ fontWeight: 600 }}>
+                    {isPublic
+                      ? tr("同时发送站内信通知指定联系人", "Also notify selected contacts via A2A mail")
+                      : tr("发送站内信通知以上联系人", "Notify allowed contacts via A2A mail")}
+                  </div>
+                  <div className="muted-sm" style={{ marginTop: 2 }}>
+                    {tr(
+                      "对方收到站内信后，无需跳新页面，点击即可在抽屉中直接进入本对话。",
+                      "Recipients can open this collab conversation directly in a slide-over drawer from A2A mail."
+                    )}
+                  </div>
+                </div>
+              </label>
+              {notifyViaA2A && isPublic && (
+                <>
+                  <ContactPickerChips
+                    contacts={contacts}
+                    relayUrl={relayUrl}
+                    selected={publicNotifyList}
+                    onToggle={(addr) => setPublicNotifyText((prev) => _toggleAddressInText(prev, addr))}
+                    label={tr("选择要通知的联系人", "Choose contacts to notify")}
+                  />
+                  <input
+                    type="text"
+                    value={publicNotifyText}
+                    onChange={(e) => setPublicNotifyText(e.target.value)}
+                    placeholder={tr("输入要通知的节点@域名（逗号分隔）", "Enter node@domain to notify (comma-separated)")}
+                  />
+                </>
+              )}
+              {notifyViaA2A && (
+                <input
+                  type="text"
+                  value={notifyNote}
+                  onChange={(e) => setNotifyNote(e.target.value)}
+                  maxLength={300}
+                  placeholder={tr("附言（可选），如：一起来看下这个方案", "Optional note, e.g., Come take a look at this")}
+                />
+              )}
             </div>
           )}
 
@@ -2630,7 +2816,17 @@ export function CollabModal({ open, item, collabInfo, onClose, onSave, onCopyTex
   );
 }
 
-export function AssistantGuestModal({ open, assistantName, onClose, onCreated, onOpenWork, onCopyText }) {
+export function AssistantGuestModal({
+  open,
+  assistantName,
+  contacts = [],
+  relayUrl = "",
+  a2aConfigured = false,
+  onClose,
+  onCreated,
+  onOpenWork,
+  onCopyText,
+}) {
   const { tr } = useI18n();
   const asst = assistantName && assistantName !== "Swarmunity" ? assistantName : tr("助理", "Assistant");
   const [title, setTitle] = useState("");
@@ -2638,6 +2834,9 @@ export function AssistantGuestModal({ open, assistantName, onClose, onCreated, o
   const [guestIntro, setGuestIntro] = useState("");
   const [isPublic, setIsPublic] = useState(true);
   const [allowedText, setAllowedText] = useState("");
+  const [notifyViaA2A, setNotifyViaA2A] = useState(false);
+  const [publicNotifyText, setPublicNotifyText] = useState("");
+  const [notifyNote, setNotifyNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [errMsg, setErrMsg] = useState("");
   const [createdResult, setCreatedResult] = useState(null);
@@ -2650,6 +2849,9 @@ export function AssistantGuestModal({ open, assistantName, onClose, onCreated, o
     setGuestIntro("");
     setIsPublic(true);
     setAllowedText("");
+    setNotifyViaA2A(false);
+    setPublicNotifyText("");
+    setNotifyNote("");
     setBusy(false);
     setErrMsg("");
     setCreatedResult(null);
@@ -2657,17 +2859,14 @@ export function AssistantGuestModal({ open, assistantName, onClose, onCreated, o
 
   if (!open) return null;
 
-  const parseAllowed = () =>
-    allowedText
-      .replace(/，/g, ",")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+  const allowedList = _parseAddressList(allowedText);
+  const publicNotifyList = _parseAddressList(publicNotifyText);
+  const effectiveNotifyTargets = isPublic ? publicNotifyList : allowedList;
 
   async function handleCreate(e) {
     e?.preventDefault?.();
     if (busy) return;
-    const allowed = parseAllowed();
+    const allowed = allowedList;
     if (!isPublic && allowed.length === 0) {
       setErrMsg(tr("请勾选「公开房间」或填写允许加入的节点地址（节点@域名）", "Check Public Room or enter allowed node@domain addresses"));
       return;
@@ -2675,6 +2874,7 @@ export function AssistantGuestModal({ open, assistantName, onClose, onCreated, o
     setBusy(true);
     setErrMsg("");
     try {
+      const wantNotify = Boolean(notifyViaA2A) && effectiveNotifyTargets.length > 0;
       const res = await api("/api/assistant/guest-room", {
         method: "POST",
         body: JSON.stringify({
@@ -2683,6 +2883,9 @@ export function AssistantGuestModal({ open, assistantName, onClose, onCreated, o
           guest_intro: guestIntro.trim(),
           is_public: isPublic,
           allowed_nodes: allowed,
+          notify_via_a2a: wantNotify,
+          notify_targets: wantNotify ? effectiveNotifyTargets : [],
+          notify_note: wantNotify ? notifyNote.trim() : "",
         }),
       });
       setCreatedResult(res);
@@ -2825,14 +3028,69 @@ export function AssistantGuestModal({ open, assistantName, onClose, onCreated, o
               </label>
 
               {!isPublic && (
-                <div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                   <label className="field-label">{tr("允许加入的节点地址（节点@域名，逗号分隔）", "Allowed Node Addresses (node@domain, comma-separated)")}</label>
+                  <ContactPickerChips
+                    contacts={contacts}
+                    relayUrl={relayUrl}
+                    selected={allowedList}
+                    onToggle={(addr) => setAllowedText((prev) => _toggleAddressInText(prev, addr))}
+                  />
                   <input
                     type="text"
                     value={allowedText}
                     onChange={(e) => setAllowedText(e.target.value)}
                     placeholder={tr("如 alice@example.com, bob@lab.org", "e.g., alice@example.com, bob@lab.org")}
                   />
+                </div>
+              )}
+
+              {a2aConfigured && (
+                <div className="card-block subtle" style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: 12.5 }}>
+                  <label style={{ display: "flex", alignItems: "flex-start", gap: 8, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={notifyViaA2A}
+                      onChange={(e) => setNotifyViaA2A(e.target.checked)}
+                      style={{ marginTop: 2, width: 15, height: 15, flexShrink: 0 }}
+                    />
+                    <div>
+                      <div style={{ fontWeight: 600 }}>
+                        {isPublic
+                          ? tr("同时发送站内信通知指定联系人", "Also notify selected contacts via A2A mail")
+                          : tr("发送站内信通知以上联系人", "Notify allowed contacts via A2A mail")}
+                      </div>
+                      <div className="muted-sm" style={{ marginTop: 2 }}>
+                        {tr("对方可在站内信中直接抽屉打开会客厅。", "Recipients can open this lounge directly in a drawer from A2A mail.")}
+                      </div>
+                    </div>
+                  </label>
+                  {notifyViaA2A && isPublic && (
+                    <>
+                      <ContactPickerChips
+                        contacts={contacts}
+                        relayUrl={relayUrl}
+                        selected={publicNotifyList}
+                        onToggle={(addr) => setPublicNotifyText((prev) => _toggleAddressInText(prev, addr))}
+                        label={tr("选择要通知的联系人", "Choose contacts to notify")}
+                      />
+                      <input
+                        type="text"
+                        value={publicNotifyText}
+                        onChange={(e) => setPublicNotifyText(e.target.value)}
+                        placeholder={tr("输入要通知的节点@域名（逗号分隔）", "Enter node@domain to notify (comma-separated)")}
+                      />
+                    </>
+                  )}
+                  {notifyViaA2A && (
+                    <input
+                      type="text"
+                      value={notifyNote}
+                      onChange={(e) => setNotifyNote(e.target.value)}
+                      maxLength={300}
+                      placeholder={tr("附言（可选）", "Optional note")}
+                    />
+                  )}
                 </div>
               )}
 
