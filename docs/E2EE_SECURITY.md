@@ -12,7 +12,7 @@ The token is not a `zl_relay_session` cookie and cannot authorize other Relay en
 
 For rollout, deploy Relay verification support before deploying Portal/Gateway signers. An older Relay rejects the new token format, so new handoffs cannot authenticate until its verifier is upgraded. Bearers issued by the previous implementation remain valid as general session tokens until their original expiry, unless existing password-update revocation invalidates them; this change does not provide a central revocation list for those legacy tokens.
 
-E2EE RPC request IDs are retained for the full replay window. The bounded replay cache removes only expired entries. If it remains full after expired entries are removed, new request IDs are rejected until capacity becomes available. It must not evict still-valid IDs to make room, because doing so would permit captured ciphertext to be replayed.
+E2EE RPC request IDs are retained in a local SQLite replay cache (`e2ee.replay.sqlite3`) for the full replay window, including across UI process restarts. The cache stores only the derived key id, request id, and receipt timestamp; it is created with restrictive local file permissions. Expired entries are removed. If the cache remains full after expired entries are removed, new request IDs are rejected until capacity becomes available. It must not evict still-valid IDs to make room, because doing so would permit captured ciphertext to be replayed.
 
 The relay proxy and local UI BFF enforce the 32 MiB E2EE RPC body cap while streaming input. A declared oversized `Content-Length` is rejected before reading, and chunked or inaccurate-length streams stop as soon as the cap is crossed.
 

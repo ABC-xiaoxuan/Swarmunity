@@ -65,7 +65,7 @@
    - `agy` 长期会话直接批量读取大 PDF / 视频 / 多张图片会让 `brain/<id>/.tempmediaStorage/` 迅速膨胀（即使 `.db` 仅十几 MB），导致每步工具调用反复重传活跃媒体并易撞 `EOF`。批量阅览大 PDF / 视频 / 渲染图时优先派临时 `invoke_subagent` 隔离提取文字结论；可用 `python -m zhongling.ctl bloated` 体检，`.tempmediaStorage ≥ 30 MB` 或 `.db ≥ 50 MB` 时走标准 Handoff 交接开新。
 7. **中继可信代理边界**：中继只对 `ZHONGLING_TRUSTED_PROXY_IPS` 中配置的直接代理接受 `X-Real-IP` / `X-Forwarded-For`，默认仅回环地址。公网直连必须以 TCP peer 限流；`/tunnel/ws` 对带 Origin 的浏览器握手校验同 Host，原生 bridge 可以不带 Origin。
 8. **HTML 媒体预览必须隔离**：本地 HTML 报告及其相对资源只能通过高熵 LRU token 读取；响应必须使用不带 `allow-same-origin` 的隔离 sandbox CSP，阻断网络连接、表单提交与对象嵌入，防止预览内容获得 `3721` 同源权限。
-9. **E2EE handoff 与防重放**：GitHub Pages handoff 只使用 15 分钟 relay `e2ee1` bearer，限定 E2EE status/RPC/events，且 password update 后立即吊销；绝不复用 7 天通用 Relay session。请求 ID 防重放缓存不得提前淘汰 TTL 内的 ID；缓存满时先拒绝新请求并在过期项清理后恢复。Relay 与本地 BFF 必须在流式读取时执行 32 MiB E2EE RPC 上限。细节见 `docs/E2EE_SECURITY.md`。
+9. **E2EE handoff 与防重放**：GitHub Pages handoff 只使用 15 分钟 relay `e2ee1` bearer，限定 E2EE status/RPC/events，且 password update 后立即吊销；绝不复用 7 天通用 Relay session。请求 ID 防重放缓存必须跨进程重启持久保留完整 TTL，不得提前淘汰 TTL 内的 ID；容量满时拒绝新请求并在过期项清理后恢复。Relay 与本地 BFF 必须在流式读取时执行 32 MiB E2EE RPC 上限。细节见 `docs/E2EE_SECURITY.md`。
 
 ---
 

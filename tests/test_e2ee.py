@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import time
 from pathlib import Path
 
@@ -119,7 +120,8 @@ def test_e2ee_manager_crypto_roundtrip_and_anti_replay(tmp_path: Path):
 
 
 def test_e2ee_replay_cache_never_evicts_live_request_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    mgr = E2EEManager(config_file=tmp_path / "e2ee-replay-capacity.json")
+    config_file = tmp_path / "e2ee-replay-capacity.json"
+    mgr = E2EEManager(config_file=config_file)
     status = mgr.configure(passphrase="capacity-test-passphrase", iterations=100_000)
     salt = base64.b64decode(status["salt_b64"])
     c2s_key = derive_subkeys(
@@ -138,12 +140,16 @@ def test_e2ee_replay_cache_never_evicts_live_request_ids(tmp_path: Path, monkeyp
     third = packet("capacity-third")
     mgr.decrypt_rpc_request(first)
     mgr.decrypt_rpc_request(second)
+    restarted_mgr = E2EEManager(config_file=config_file)
 
     # At capacity, fail closed instead of evicting an unexpired ID and reopening replay.
     with pytest.raises(PermissionError, match="replay cache is full"):
-        mgr.decrypt_rpc_request(third)
+        restarted_mgr.decrypt_rpc_request(third)
     with pytest.raises(PermissionError):
-        mgr.decrypt_rpc_request(first)
+        restarted_mgr.decrypt_rpc_request(first)
+    replay_db = config_file.with_suffix(".replay.sqlite3")
+    if os.name == "posix":
+        assert replay_db.stat().st_mode & 0o777 == 0o600
 
 
 def test_e2ee_rpc_body_limits_stop_streaming_at_configured_cap(monkeypatch: pytest.MonkeyPatch):
