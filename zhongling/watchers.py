@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import threading
 import time
 import uuid
@@ -27,6 +28,189 @@ WATCHERS_FILE = DATA_DIR / "watchers.json"
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+_MD_CODE_FENCE_LINE_RE = re.compile(r"^\s*(?:`{3,}|~{3,})[^\n]*$")
+_MD_INLINE_FENCE_RE = re.compile(r"(?:`{3,}|~{3,})[A-Za-z0-9_+-]*")
+_MD_HEADING_PREFIX_RE = re.compile(r"^#{1,6}\s+")
+_MD_LIST_PREFIX_RE = re.compile(r"^(?:[-*+•]\s+(?:\[[ xX]\]\s+)?)")
+_MD_BLOCKQUOTE_PREFIX_RE = re.compile(r"^(?:>\s*)+")
+_MD_LINK_RE = re.compile(r"!?\[([^\]]*)\]\((?:[^()\s]|\([^()\s]*\))+(?:\s+\"[^\"]*\")?\)")
+_MD_UNCLOSED_LINK_TAIL_RE = re.compile(r"!?\[([^\]]+)\]\([^)]*$")
+_CJK_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
+_SPACE_RE = re.compile(r"[ \t]+")
+
+_TRAILING_DANGLING_CHARS = " \t\n.,;:，、：；。…-–—([{（【「《\"'“‘/|\\"
+
+
+def _is_horizontal_rule(line: str) -> bool:
+    compact = line.replace(" ", "").replace("\t", "")
+    return len(compact) >= 3 and len(set(compact)) == 1 and compact[0] in "-*_"
+
+
+def _normalize_watcher_preview(raw_preview: str) -> str:
+    """Collapse multi-line Markdown previews into a compact, readable single line."""
+    raw = str(raw_preview or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return ""
+
+    in_fence = False
+    items: list[tuple[str, bool]] = []
+    for line in raw.split("\n"):
+        stripped = line.strip()
+        if _MD_CODE_FENCE_LINE_RE.match(stripped):
+            in_fence = not in_fence
+            continue
+        if not stripped:
+            continue
+        if not in_fence and _is_horizontal_rule(stripped):
+            continue
+
+        structured = False
+        if not in_fence:
+            stripped = _MD_BLOCKQUOTE_PREFIX_RE.sub("", stripped).strip()
+            if _MD_HEADING_PREFIX_RE.match(stripped):
+                stripped = _MD_HEADING_PREFIX_RE.sub("", stripped).strip()
+                structured = True
+            elif _MD_LIST_PREFIX_RE.match(stripped):
+                stripped = _MD_LIST_PREFIX_RE.sub("", stripped).strip()
+                structured = True
+
+        stripped = _MD_INLINE_FENCE_RE.sub("", stripped)
+        stripped = _MD_LINK_RE.sub(r"\1", stripped)
+        stripped = _MD_UNCLOSED_LINK_TAIL_RE.sub(r"\1", stripped)
+        stripped = _SPACE_RE.sub(" ", stripped).strip()
+        if stripped:
+            items.append((stripped, structured))
+
+    if not items:
+        return ""
+
+    parts = [items[0][0]]
+    prev_text, prev_structured = items[0]
+    for cur_text, cur_structured in items[1:]:
+        last_ch = prev_text[-1]
+        if last_ch in "。！？；：，、":
+            sep = ""
+        elif last_ch in ".!?;:,":
+            sep = " "
+        elif prev_structured or cur_structured:
+            use_cjk = bool(_CJK_RE.search(prev_text) or _CJK_RE.search(cur_text))
+            sep = "；" if use_cjk else "; "
+        else:
+            sep = " "
+        parts.append(sep + cur_text)
+        prev_text, prev_structured = cur_text, cur_structured
+
+    return "".join(parts).strip()
+
+
+def _find_preview_cut_index(text: str, budget: int) -> int:
+    """Choose a natural truncation index within [60%, 100%] of budget when possible."""
+    min_cut = max(1, int(budget * 0.6))
+
+    # 1. Prefer sentence-ending punctuation (avoiding dots inside filenames/versions).
+    for i in range(budget - 1, min_cut - 2, -1):
+        ch = text[i]
+        if ch in "。！？；":
+            return i + 1
+        if ch in ".!?;":
+            next_ch = text[i + 1] if i + 1 < len(text) else ""
+            if not next_ch or next_ch.isspace() or next_ch in "\"'\u201d\u2019)）】》」" or bool(_CJK_RE.match(next_ch)):
+                return i + 1
+
+    # 2. Fall back to clause punctuation or closing brackets/quotes.
+    for i in range(budget - 1, min_cut - 2, -1):
+        ch = text[i]
+        if ch in "，、：）)】》」":
+            return i + 1
+        if ch in ",:":
+            next_ch = text[i + 1] if i + 1 < len(text) else ""
+            if not next_ch or next_ch.isspace() or bool(_CJK_RE.match(next_ch)):
+                return i + 1
+
+    # 3. Fall back to whitespace boundary (prevents splitting English words).
+    if budget < len(text) and (text[budget].isspace() or text[budget] in "。！？；，、：.,!?;:"):
+        return budget
+    for i in range(budget - 1, min_cut - 1, -1):
+        if text[i].isspace():
+            return i
+
+    # 4. Safe fallback for ultra-long unbroken strings.
+    return budget
+
+
+def _cleanup_unbalanced_markdown(text: str, min_keep: int) -> str:
+    """Remove dangling/unclosed inline Markdown tokens left behind by truncation."""
+    s = text.rstrip()
+    if not s:
+        return ""
+
+    # Incomplete Markdown link tails like "[label](https://..." or "](..."
+    s = _MD_UNCLOSED_LINK_TAIL_RE.sub(r"\1", s)
+    s = re.sub(r"\]\([^)]*$", "", s)
+
+    # Unclosed inline code backtick (`)
+    if s.count("`") % 2 == 1:
+        idx = s.rfind("`")
+        if idx >= min_keep:
+            s = s[:idx].rstrip()
+        else:
+            s = (s[:idx] + s[idx + 1 :]).rstrip()
+
+    # Half-cut closing double markers at the very end (e.g. "**bold*" or "~~strike~")
+    if s.endswith("*") and not s.endswith("**") and s.count("**") % 2 == 1:
+        s = s[:-1].rstrip()
+    if s.endswith("~") and not s.endswith("~~") and s.count("~~") % 2 == 1:
+        s = s[:-1].rstrip()
+    if s.endswith("_") and not s.endswith("__") and s.count("__") % 2 == 1:
+        s = s[:-1].rstrip()
+
+    # Unclosed paired markers (** / __ / ~~)
+    for marker in ("**", "__", "~~"):
+        if s.count(marker) % 2 == 1:
+            idx = s.rfind(marker)
+            s = (s[:idx] + s[idx + len(marker) :]).rstrip()
+
+    # Unclosed '[' (or image prefix '![')
+    while s.count("[") > s.count("]"):
+        idx = s.rfind("[")
+        if idx == -1:
+            break
+        start = idx - 1 if idx > 0 and s[idx - 1] == "!" else idx
+        if start >= min_keep:
+            s = s[:start].rstrip()
+        else:
+            s = (s[:start] + s[idx + 1 :]).rstrip()
+
+    return s
+
+
+def _format_watcher_preview(raw_preview: str, max_chars: int = 200) -> str:
+    """Normalize and gracefully truncate a watcher's latest agent preview."""
+    if max_chars <= 0:
+        return ""
+    normalized = _normalize_watcher_preview(raw_preview)
+    if not normalized:
+        return ""
+    if len(normalized) <= max_chars:
+        return normalized
+    if max_chars == 1:
+        return "…"
+
+    budget = max_chars - 1
+    cut = _find_preview_cut_index(normalized, budget)
+    candidate = normalized[:cut]
+    min_keep = max(1, int(budget * 0.4))
+    candidate = _cleanup_unbalanced_markdown(candidate, min_keep=min_keep)
+    candidate = candidate.rstrip(_TRAILING_DANGLING_CHARS)
+    # Re-check once in case stripping trailing chars exposed a stray marker.
+    candidate = _cleanup_unbalanced_markdown(candidate, min_keep=min_keep)
+    candidate = candidate.rstrip(_TRAILING_DANGLING_CHARS)
+
+    if not candidate:
+        candidate = normalized[:budget].rstrip() or normalized[:budget]
+    return f"{candidate}…"
 
 
 class WatcherManager:
@@ -213,7 +397,7 @@ class WatcherManager:
         tgt_title = str(w.get("target_title") or tgt_id[:8])
         prompt = str(w.get("prompt") or "").strip()
         src_item = by_id.get(str(w.get("source_work_id") or "")) or {}
-        src_preview = str(src_item.get("last_agent_preview") or "").strip()[:160]
+        src_preview = _format_watcher_preview(str(src_item.get("last_agent_preview") or ""))
         src_state = str(src_item.get("state") or "waiting_input")
 
         en = is_english()
