@@ -207,6 +207,7 @@ class _RelayState:
         self._config_lock = threading.Lock()
         self.cookie_secret: bytes = b""
         self.cookie_ttl_sec: int = 7 * 24 * 3600
+        self.e2ee_handoff_ttl_sec: int = 15 * 60
         self.failed_logins: dict[str, list[float]] = {}
         self.failed_node_logins: dict[str, list[float]] = {}
         self.failed_tunnel_pairs: dict[tuple[str, str], list[float]] = {}
@@ -884,6 +885,43 @@ class _RelayState:
         sig = hmac.new(self.cookie_secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
         raw = f"{payload}|{sig}".encode("utf-8")
         return base64.urlsafe_b64encode(raw).decode("ascii")
+
+    def sign_e2ee_handoff_token(self, node_id: str, issued_at: int | None = None) -> str:
+        """Mint a short-lived bearer token restricted to the E2EE transport endpoints."""
+        base_ts = int(issued_at) if issued_at is not None else int(time.time())
+        cred = self.nodes.get(node_id)
+        if cred is not None and cred.password_updated_at > 0 and base_ts <= cred.password_updated_at:
+            base_ts = cred.password_updated_at + 1
+        exp = base_ts + self.e2ee_handoff_ttl_sec
+        payload = f"e2ee1|{node_id}|{exp}"
+        sig = hmac.new(self.cookie_secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        return base64.urlsafe_b64encode(f"{payload}|{sig}".encode("utf-8")).decode("ascii")
+
+    def verify_e2ee_handoff_token(self, token: str | None) -> str | None:
+        if not token:
+            return None
+        try:
+            decoded = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
+            version, node_id, exp_s, sig = decoded.split("|", 3)
+            exp = int(exp_s)
+            if version != "e2ee1" or exp < int(time.time()):
+                return None
+            cred = self.nodes.get(node_id)
+            if cred is None:
+                return None
+            expected = hmac.new(
+                self.cookie_secret,
+                f"{version}|{node_id}|{exp}".encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            if not hmac.compare_digest(expected, sig):
+                return None
+            issued_at = exp - self.e2ee_handoff_ttl_sec
+            if cred.password_updated_at > 0 and issued_at < cred.password_updated_at:
+                return None
+            return node_id
+        except Exception:
+            return None
 
     def verify_session_token(self, token: str | None) -> str | None:
         if not token:
@@ -2074,7 +2112,16 @@ async def _security_and_cache_middleware(request: Request, call_next):
 def _get_authed_node(request: Request) -> str | None:
     auth = str(request.headers.get("authorization") or "").strip()
     if len(auth) > 7 and auth[:7].lower() == "bearer ":
-        return relay_state.verify_session_token(auth[7:].strip())
+        bearer = auth[7:].strip()
+        scoped_node = relay_state.verify_e2ee_handoff_token(bearer)
+        if scoped_node:
+            allowed = {
+                ("GET", "/api/e2ee/status"),
+                ("POST", "/api/e2ee/rpc"),
+                ("GET", "/api/e2ee/events"),
+            }
+            return scoped_node if (request.method.upper(), request.url.path) in allowed else None
+        return relay_state.verify_session_token(bearer)
     if _is_cross_origin_request(request):
         return None
     token = request.cookies.get(COOKIE_NAME)
@@ -3545,8 +3592,8 @@ def relay_chatgroup(body: dict, request: Request):
 def relay_mint_e2ee_session_token(request: Request):
     """Mint a Bearer session token for the node's own E2EE handoff link using verified tunnel credentials."""
     nid = _require_a2a_node(request)
-    token = relay_state.sign_session_token(nid)
-    return {"ok": True, "node_id": nid, "session_token": token, "ttl_sec": relay_state.cookie_ttl_sec}
+    token = relay_state.sign_e2ee_handoff_token(nid)
+    return {"ok": True, "node_id": nid, "session_token": token, "ttl_sec": relay_state.e2ee_handoff_ttl_sec}
 
 
 def _resolve_public_relay_url(request: Request) -> str:
@@ -3576,7 +3623,7 @@ def relay_browser_e2ee_handoff(request: Request):
     relay_http = _resolve_public_relay_url(request)
     if not relay_http:
         raise HTTPException(status_code=500, detail="无法确定当前中继公网地址")
-    token = relay_state.sign_session_token(nid)
+    token = relay_state.sign_e2ee_handoff_token(nid)
     frontend_url = (
         os.environ.get("SWARMUNITY_E2EE_FRONTEND_URL", "https://swfly.github.io/Swarmunity/").strip()
         or "https://swfly.github.io/Swarmunity/"

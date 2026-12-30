@@ -525,12 +525,11 @@ class E2EEManager:
                 stale = [k for k, v in self._seen_ids.items() if v < cutoff]
                 for k in stale:
                     self._seen_ids.pop(k, None)
-                if len(self._seen_ids) >= E2EE_MAX_NONCE_CACHE:
-                    for k in list(self._seen_ids.keys())[: E2EE_MAX_NONCE_CACHE // 2]:
-                        self._seen_ids.pop(k, None)
             prev = self._seen_ids.get(clean_id)
             if prev is not None and prev >= cutoff:
                 raise PermissionError("检测到重放的 E2EE 请求，已拦截")
+            if len(self._seen_ids) >= E2EE_MAX_NONCE_CACHE:
+                raise PermissionError("E2EE replay cache is full; retry after the replay window expires")
             self._seen_ids[clean_id] = now
 
     def decrypt_rpc_request(self, packet: bytes) -> tuple[dict[str, Any], bytes]:
