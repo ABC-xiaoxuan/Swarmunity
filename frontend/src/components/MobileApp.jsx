@@ -32,6 +32,7 @@ import { AssistantChatComposer, AssistantChatTimeline, WatchersStrip } from "./A
 import { MessageList } from "./MessageList";
 import { ActivityText } from "./ActivityText";
 import { PredictionBar } from "./PredictionBar";
+import { CodexGoalBar } from "./CodexGoalBar";
 import { SessionMemoryPanel } from "./SessionMemoryPanel";
 import { formatUsagePillText, formatUsagePillTitle } from "./UsageModal";
 
@@ -1101,6 +1102,15 @@ export function MobileApp({
             </div>
             {recapOpen && sessionDetail.recap_paragraph && <div className="m-recap-body">{sessionDetail.recap_paragraph}</div>}
           </div>
+        )}
+
+        {/* Codex Goal Mode Strip (Mobile) */}
+        {selectedItem.source_type === "codex" && (
+          <CodexGoalBar
+            workId={selectedItem.work_id}
+            goal={w?.goal || null}
+            compact={true}
+          />
         )}
 
         {/* Interactive Permission Prompt or Codex User-Input Choice Card */}

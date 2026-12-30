@@ -101,6 +101,7 @@ class SwarmWorkerState(BaseModel):
     last_error: str | None = None
     live_plan: list[dict[str, Any]] = Field(default_factory=list)
     pending_permission: dict[str, Any] | None = None
+    goal: dict[str, Any] | None = None
     # Active in-flight turn (rendered live in the chat timeline)
     streaming_message: ChatMessage | None = None
 

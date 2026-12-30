@@ -132,6 +132,13 @@ class SendPromptReq(BaseModel):
     auto_approve: bool | None = None
 
 
+class CodexGoalSetReq(BaseModel):
+    objective: str | None = None
+    status: str | None = None
+    token_budget: int | None = None
+    clear_token_budget: bool = False
+
+
 class MemoryPatchReq(BaseModel):
     service_tier: str | None = None
     title: str | None = None
@@ -1391,11 +1398,80 @@ async def wake_managed(work_id: str):
 @app.post("/api/managed/{work_id}/cancel")
 async def cancel_managed(work_id: str):
     backend = daemon_runtime.backend_for(work_id)
-    ok = await asyncio.to_thread(backend.interrupt if backend is daemon_runtime.codex else backend.cancel_worker, work_id)
+    ok = await asyncio.to_thread(
+        backend.interrupt if isinstance(backend, CodexSwarmBackend) else backend.cancel_worker,
+        work_id,
+    )
     if not ok:
         raise HTTPException(status_code=404, detail="当前没有运行中的轮次")
     daemon_runtime.broadcast_now()
     return {"cancelled": True}
+
+
+@app.get("/api/managed/{work_id}/goal")
+async def get_managed_goal(work_id: str):
+    rec = daemon_runtime.store.get(work_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="未找到该托管项")
+    if rec.source_type != "codex":
+        raise HTTPException(status_code=400, detail="仅 Codex 会话支持 Goal 目标模式")
+    backend = daemon_runtime.backend_for(work_id)
+    if not isinstance(backend, CodexSwarmBackend):
+        raise HTTPException(status_code=400, detail="仅 Codex 会话支持 Goal 目标模式")
+    try:
+        goal = await asyncio.to_thread(backend.get_goal, work_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {"ok": True, "goal": goal}
+
+
+@app.post("/api/managed/{work_id}/goal")
+async def set_managed_goal(work_id: str, body: CodexGoalSetReq):
+    rec = daemon_runtime.store.get(work_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="未找到该托管项")
+    if rec.source_type != "codex":
+        raise HTTPException(status_code=400, detail="仅 Codex 会话支持 Goal 目标模式")
+    backend = daemon_runtime.backend_for(work_id)
+    if not isinstance(backend, CodexSwarmBackend):
+        raise HTTPException(status_code=400, detail="仅 Codex 会话支持 Goal 目标模式")
+    try:
+        goal = await asyncio.to_thread(
+            backend.set_goal,
+            work_id,
+            objective=body.objective,
+            status=body.status,
+            token_budget=body.token_budget,
+            clear_token_budget=body.clear_token_budget,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    daemon_runtime.broadcast_now()
+    return {"ok": True, "goal": goal}
+
+
+@app.delete("/api/managed/{work_id}/goal")
+async def clear_managed_goal(work_id: str):
+    rec = daemon_runtime.store.get(work_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="未找到该托管项")
+    if rec.source_type != "codex":
+        raise HTTPException(status_code=400, detail="仅 Codex 会话支持 Goal 目标模式")
+    backend = daemon_runtime.backend_for(work_id)
+    if not isinstance(backend, CodexSwarmBackend):
+        raise HTTPException(status_code=400, detail="仅 Codex 会话支持 Goal 目标模式")
+    try:
+        await asyncio.to_thread(backend.clear_goal, work_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    daemon_runtime.broadcast_now()
+    return {"ok": True, "goal": None}
 
 
 @app.post("/api/managed/{work_id}/hibernate")

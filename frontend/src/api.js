@@ -184,7 +184,15 @@ export async function api(url, options = {}) {
     let e2eeReq = res.status === 426;
     try {
       const err = await res.json();
-      if (err.detail) msg = err.detail;
+      if (err.detail) {
+        if (typeof err.detail === "string") {
+          msg = err.detail;
+        } else if (Array.isArray(err.detail)) {
+          msg = err.detail.map((d) => (typeof d === "string" ? d : d?.msg || JSON.stringify(d))).join("; ");
+        } else {
+          msg = JSON.stringify(err.detail);
+        }
+      }
       if (err.e2ee_required) e2eeReq = true;
     } catch (_) {}
     if (e2eeReq && typeof window !== "undefined") {
@@ -244,7 +252,15 @@ export async function apiConditional(url, etagRef) {
     let e2eeReq = res.status === 426;
     try {
       const err = await res.json();
-      if (err.detail) msg = err.detail;
+      if (err.detail) {
+        if (typeof err.detail === "string") {
+          msg = err.detail;
+        } else if (Array.isArray(err.detail)) {
+          msg = err.detail.map((d) => (typeof d === "string" ? d : d?.msg || JSON.stringify(d))).join("; ");
+        } else {
+          msg = JSON.stringify(err.detail);
+        }
+      }
       if (err.e2ee_required) e2eeReq = true;
     } catch (_) {}
     if (e2eeReq && typeof window !== "undefined") {

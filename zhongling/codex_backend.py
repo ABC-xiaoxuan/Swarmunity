@@ -390,6 +390,48 @@ def _turns_to_messages(turns: list[dict[str, Any]], limit: int = 80) -> list[Cha
     return messages[-limit:]
 
 
+VALID_CODEX_GOAL_STATUSES: set[str] = {
+    "active",
+    "paused",
+    "blocked",
+    "usageLimited",
+    "budgetLimited",
+    "complete",
+}
+
+
+def _normalize_thread_goal(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    objective = str(raw.get("objective") or "").strip()
+    status = str(raw.get("status") or "").strip() or "active"
+    if not objective and status not in VALID_CODEX_GOAL_STATUSES:
+        return None
+    budget_raw = raw.get("tokenBudget", raw.get("token_budget"))
+    token_budget: int | None = None
+    if budget_raw is not None and str(budget_raw).strip() != "":
+        try:
+            bval = int(budget_raw)
+            if bval > 0:
+                token_budget = bval
+        except Exception:
+            token_budget = None
+    def _safe_int(val: Any) -> int:
+        try:
+            return max(0, int(val or 0))
+        except Exception:
+            return 0
+    return {
+        "objective": objective,
+        "status": status,
+        "token_budget": token_budget,
+        "tokens_used": _safe_int(raw.get("tokensUsed", raw.get("tokens_used"))),
+        "time_used_seconds": _safe_int(raw.get("timeUsedSeconds", raw.get("time_used_seconds"))),
+        "created_at": _safe_int(raw.get("createdAt", raw.get("created_at"))),
+        "updated_at": _safe_int(raw.get("updatedAt", raw.get("updated_at"))),
+    }
+
+
 class _CodexWorkerRuntime:
     def __init__(self, thread_id: str, cwd: str, rec: ManagedRecord) -> None:
         self.session_id = thread_id
@@ -409,6 +451,7 @@ class _CodexWorkerRuntime:
         self.used_tokens: int = 0
         self.context_size: int = 0
         self.pending_permission: dict[str, Any] | None = None
+        self.goal: dict[str, Any] | None = None
         self.active_turn_id: str | None = None
         self.group_turn: GroupTurn | None = None
         self.messages: list[ChatMessage] = []
@@ -439,6 +482,7 @@ class _CodexWorkerRuntime:
             used_tokens=self.used_tokens,
             context_size=self.context_size,
             pending_permission=self.pending_permission,
+            goal=dict(self.goal) if self.goal else None,
             streaming_message=self.streaming_message.model_copy(deep=True) if self.streaming_message else None,
             # Full capabilities appear once in DashboardSnapshot.codex_models.
             available_models=[
@@ -960,6 +1004,10 @@ class CodexSwarmBackend:
             if isinstance(th, dict):
                 tid = str(th.get("id") or "")
         if not tid:
+            goal_obj = params.get("goal")
+            if isinstance(goal_obj, dict):
+                tid = str(goal_obj.get("threadId") or "")
+        if not tid:
             return
 
         should_force = False
@@ -1007,6 +1055,14 @@ class CodexSwarmBackend:
                 ctx_w = tu.get("modelContextWindow")
                 if ctx_w:
                     w.context_size = int(ctx_w)
+
+            elif method == "thread/goal/updated":
+                w.goal = _normalize_thread_goal(params.get("goal"))
+                should_force = True
+
+            elif method == "thread/goal/cleared":
+                w.goal = None
+                should_force = True
 
             elif method == "turn/started":
                 turn = params.get("turn") or {}
@@ -1495,6 +1551,7 @@ class CodexSwarmBackend:
         with self._lock:
             self._workers[session_id] = w
 
+        self._refresh_worker_goal_quiet(session_id)
         self._store.log_journal(f"[Codex] 接管历史会话 {session_id[:8]} ({run_cwd})")
         self._notify(force=True)
         return self._store.get(session_id) or rec
@@ -1607,7 +1664,80 @@ class CodexSwarmBackend:
                 w.history_loaded = True
             if res.get("model") and not w.model:
                 w.model = str(res["model"])
+        self._refresh_worker_goal_quiet(session_id)
         return w
+
+    def _refresh_worker_goal_quiet(self, session_id: str) -> dict[str, Any] | None:
+        """Best-effort sync of Codex thread goal (silently no-op on older Codex versions)."""
+        try:
+            res = self._rpc_call("thread/goal/get", {"threadId": session_id}, timeout=8.0)
+        except Exception:
+            return None
+        goal = _normalize_thread_goal(res.get("goal") if isinstance(res, dict) else None)
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is not None:
+                w.goal = goal
+        return goal
+
+    def get_goal(self, session_id: str) -> dict[str, Any] | None:
+        self._ensure_worker_connected(session_id)
+        res = self._rpc_call("thread/goal/get", {"threadId": session_id}, timeout=12.0)
+        goal = _normalize_thread_goal(res.get("goal") if isinstance(res, dict) else None)
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is not None:
+                w.goal = goal
+        self._notify(force=True)
+        return goal
+
+    def set_goal(
+        self,
+        session_id: str,
+        *,
+        objective: str | None = None,
+        status: str | None = None,
+        token_budget: int | None = None,
+        clear_token_budget: bool = False,
+    ) -> dict[str, Any] | None:
+        self._ensure_worker_connected(session_id)
+        params: dict[str, Any] = {"threadId": session_id, "origin": "user"}
+        if objective is not None:
+            clean_obj = objective.strip()
+            if not clean_obj:
+                raise ValueError("Goal 目标描述不能为空")
+            params["objective"] = clean_obj
+        if status is not None:
+            clean_status = status.strip()
+            if clean_status not in VALID_CODEX_GOAL_STATUSES:
+                raise ValueError(f"不支持的 Goal 状态：{clean_status}")
+            params["status"] = clean_status
+        if clear_token_budget:
+            params["tokenBudget"] = None
+        elif token_budget is not None:
+            bval = int(token_budget)
+            if bval <= 0:
+                raise ValueError("Token 预算必须是正整数")
+            params["tokenBudget"] = bval
+        if len(params) <= 2:
+            raise ValueError("请提供要设置的 Goal 目标、状态或 Token 预算")
+        res = self._rpc_call("thread/goal/set", params, timeout=15.0)
+        goal = _normalize_thread_goal(res.get("goal") if isinstance(res, dict) else None)
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is not None:
+                w.goal = goal
+        self._notify(force=True)
+        return goal
+
+    def clear_goal(self, session_id: str) -> None:
+        self._ensure_worker_connected(session_id)
+        self._rpc_call("thread/goal/clear", {"threadId": session_id, "origin": "user"}, timeout=15.0)
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is not None:
+                w.goal = None
+        self._notify(force=True)
 
     def wake_worker(self, session_id: str) -> SwarmWorkerState:
         with self._lock:

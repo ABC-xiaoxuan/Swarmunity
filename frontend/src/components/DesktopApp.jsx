@@ -33,6 +33,7 @@ import { AssistantChatComposer, AssistantChatTimeline, WatchersStrip } from "./A
 import { MessageList } from "./MessageList";
 import { ActivityText } from "./ActivityText";
 import { PredictionBar } from "./PredictionBar";
+import { CodexGoalBar } from "./CodexGoalBar";
 import { SessionMemoryPanel } from "./SessionMemoryPanel";
 
 const CollabRoomView = React.lazy(() => import("./CollabRoomView"));
@@ -1055,6 +1056,7 @@ export function DesktopApp({
   // Session Drawer local UI state (typing state isolated inside DesktopSessionComposer)
   const [drawerTab, setDrawerTab] = useState("session");
   const [recapOpen, setRecapOpen] = useState(false);
+  const [goalEditorOpen, setGoalEditorOpen] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
   const [drawerMenuOpen, setDrawerMenuOpen] = useState(false);
   const drawerMenuRef = useRef(null);
@@ -1124,6 +1126,7 @@ export function DesktopApp({
   useEffect(() => {
     setDrawerTab("session");
     setRecapOpen(false);
+    setGoalEditorOpen(false);
     setConfirmDel(false);
     setDrawerMenuOpen(false);
     sessionDraftRef.current = {
@@ -2134,6 +2137,20 @@ export function DesktopApp({
             <button type="button" className={`dtab ${drawerTab === "memory" ? "active" : ""}`} onClick={() => setDrawerTab("memory")}>
               <Icon name="brain" size={14} /> {tr("记忆 & 草稿箱", "Memory & Drafts")}
             </button>
+            {selectedItem.source_type === "codex" && (
+              <button
+                type="button"
+                className={`dtab dtab-goal ${w?.goal ? "has-goal" : ""}`}
+                onClick={() => {
+                  setDrawerTab("session");
+                  setGoalEditorOpen((v) => !v);
+                }}
+                title={tr("Codex Goal 目标长跑模式", "Codex Goal Mode")}
+              >
+                <span className={`goal-dot ${w?.goal?.status === "active" ? "is-active" : w?.goal ? "is-paused" : ""}`} />
+                {w?.goal ? tr("Goal 目标", "Goal") : tr("+ Goal", "+ Goal")}
+              </button>
+            )}
           </div>
 
           {drawerTab === "session" ? (
@@ -2169,6 +2186,16 @@ export function DesktopApp({
                     )}
                   </div>
                 </div>
+              )}
+
+              {/* Codex Goal Mode Bar */}
+              {selectedItem.source_type === "codex" && (
+                <CodexGoalBar
+                  workId={selectedItem.work_id}
+                  goal={w?.goal || null}
+                  editorOpen={goalEditorOpen}
+                  onCloseEditor={() => setGoalEditorOpen(false)}
+                />
               )}
 
               {/* Permission Approval Prompt or Codex User-Input Choice Card */}

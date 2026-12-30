@@ -9209,3 +9209,164 @@ textarea[rows="1"]::placeholder,
   border: 1px solid var(--border-strong);
   background: var(--bg-card);
 }
+
+/* Codex Goal Mode Bar */
+.dtab-goal {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.dtab-goal.has-goal {
+  color: var(--indigo);
+}
+.goal-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  flex-shrink: 0;
+}
+.goal-dot.is-active {
+  background: var(--green, #22c55e);
+  box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.22);
+}
+.goal-dot.is-paused {
+  background: var(--amber, #f59e0b);
+}
+.codex-goal-wrap {
+  padding: 8px 20px 0;
+}
+.codex-goal-wrap.is-compact {
+  padding: 6px 12px 0;
+}
+.codex-goal-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  font-size: 12.5px;
+}
+.codex-goal-badge,
+.codex-goal-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--indigo-bg);
+  color: var(--indigo);
+  border: 1px solid var(--indigo-border);
+  white-space: nowrap;
+}
+.codex-goal-badge.is-active {
+  background: rgba(34, 197, 94, 0.12);
+  color: var(--green, #16a34a);
+  border-color: rgba(34, 197, 94, 0.35);
+}
+.codex-goal-badge.is-paused {
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--amber, #d97706);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+.codex-goal-badge.is-warn {
+  background: rgba(239, 68, 68, 0.12);
+  color: var(--red, #dc2626);
+  border-color: rgba(239, 68, 68, 0.35);
+}
+.codex-goal-badge.is-done {
+  background: rgba(59, 130, 246, 0.12);
+  color: #2563eb;
+  border-color: rgba(59, 130, 246, 0.35);
+}
+.codex-goal-obj {
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.codex-goal-stats {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.codex-goal-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.codex-goal-trigger-inline {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+.codex-goal-trigger-inline:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.codex-goal-muted {
+  color: var(--text-muted);
+}
+.codex-goal-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--indigo-border);
+  background: var(--bg-card);
+}
+.codex-goal-editor-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.codex-goal-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input, var(--bg));
+  color: var(--text);
+  font-size: 12.5px;
+}
+.codex-goal-editor-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.codex-goal-budget-input {
+  width: 210px;
+  max-width: 100%;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-input, var(--bg));
+  color: var(--text);
+  font-size: 12px;
+}
+.codex-goal-err {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--red, #dc2626);
+}
