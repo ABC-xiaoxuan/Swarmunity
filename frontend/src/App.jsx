@@ -27,7 +27,7 @@ import { RoutinesModal } from "./components/RoutinesModal";
 import { ResultViewerModal } from "./components/ResultViewerModal";
 import { UsageModal } from "./components/UsageModal";
 import { CUSTOM_UI_SDK, CustomUiErrorBanner, CustomUiErrorBoundary, useCustomUi } from "./customUi";
-import { createAppEventSource } from "./e2ee";
+import { E2EE_GITHUB_PAGES_URL, createAppEventSource, isTrustedE2eeShell } from "./e2ee";
 import { applyRemoteLangMode, getBrowserLang, setLangSyncHandler, useI18n } from "./i18n";
 import {
   PluginErrorBoundary,
@@ -182,6 +182,8 @@ export default function App() {
   const [snapshot, setSnapshot] = useState(() => loadCachedSnapshot());
   const [connected, setConnected] = useState(false);
   const [remoteMode, setRemoteMode] = useState(false);
+  const [e2eeBlocked, setE2eeBlocked] = useState(null);
+  const e2eeBlockedRef = useRef(false);
   const [healthInfo, setHealthInfo] = useState(null);
   const [syncText, setSyncText] = useState(() =>
     snapshot ? tr("同步最新状态…", "Syncing latest…") : tr("连接中…", "Connecting…")
@@ -448,6 +450,69 @@ export default function App() {
     setA2AInitialThreadId(String(threadId || ""));
     setA2AOpen(true);
   }, []);
+
+  const triggerE2eeBlocked = useCallback((detailText = "") => {
+    if (isTrustedE2eeShell()) return;
+    if (e2eeBlockedRef.current) return;
+    e2eeBlockedRef.current = true;
+    clearCachedSnapshot();
+    setSnapshot(null);
+    setConnected(false);
+    setE2eeBlocked({
+      detail:
+        String(detailText || "").trim() ||
+        tr("本机已开启强制全加密模式，请通过 GitHub 公开可信前端加密访问", "Strict E2EE is enabled on this host"),
+      handoffUrl: "",
+      nodeId: "",
+      relayUrl: "",
+      loading: true,
+      error: "",
+    });
+    fetch(appUrl("/api/e2ee/handoff"), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.url) {
+          throw new Error(data?.detail || `HTTP ${res.status}`);
+        }
+        setE2eeBlocked((prev) =>
+          prev
+            ? {
+                ...prev,
+                handoffUrl: String(data.url),
+                nodeId: String(data.node_id || ""),
+                relayUrl: String(data.relay_url || ""),
+                loading: false,
+                error: "",
+              }
+            : prev
+        );
+      })
+      .catch((err) => {
+        setE2eeBlocked((prev) =>
+          prev
+            ? {
+                ...prev,
+                handoffUrl: "",
+                loading: false,
+                error: String(err?.message || ""),
+              }
+            : prev
+        );
+      });
+  }, [tr]);
+
+  useEffect(() => {
+    if (isTrustedE2eeShell()) return;
+    const onE2eeReq = (ev) => {
+      triggerE2eeBlocked(ev?.detail?.detail || "");
+    };
+    window.addEventListener("swarmunity:e2ee-required", onE2eeReq);
+    return () => window.removeEventListener("swarmunity:e2ee-required", onE2eeReq);
+  }, [triggerE2eeBlocked]);
 
   const handleToggleBrowserNotif = useCallback(async () => {
     const cur = getBrowserNotificationPermission();
@@ -839,7 +904,11 @@ export default function App() {
         }
       } catch (err) {
         setBootReady(true);
-        if (!cancelled) toast(`初始化失败: ${err.message}`, "warn");
+        if (err?.status === 426 || err?.e2eeRequired) {
+          triggerE2eeBlocked(err.message);
+        } else if (!cancelled) {
+          toast(`初始化失败: ${err.message}`, "warn");
+        }
       } finally {
         clearTimeout(bootFallbackTimer);
       }
@@ -938,6 +1007,14 @@ export default function App() {
             setSyncText(st.remote_offline ? `家里主机（${st.node_id || ""}）离线，等待重连…` : "底层 Daemon 连接断开，重连中…");
           }
         } catch (_) {}
+      });
+      es.addEventListener("e2ee_required", (ev) => {
+        try {
+          const st = JSON.parse(ev.data || "{}");
+          triggerE2eeBlocked(st?.detail || "");
+        } catch (_) {
+          triggerE2eeBlocked("");
+        }
       });
       es.onerror = () => setConnected(false);
       return () => {
@@ -2994,6 +3071,82 @@ export default function App() {
           ))}
         </div>
       </>
+    );
+  }
+
+  if (e2eeBlocked) {
+    const targetUrl = e2eeBlocked.handoffUrl || E2EE_GITHUB_PAGES_URL;
+    return (
+      <div className="e2ee-gate-screen">
+        <div className="e2ee-gate-card">
+          <div className="e2ee-gate-head">
+            <div className="e2ee-gate-badge">
+              <Icon name="shield" size={14} />
+              <span>{tr("本机已开启强制端到端全加密 (Strict E2EE)", "Strict End-to-End Encryption Active")}</span>
+            </div>
+            <h1>{tr("需要前往全加密前端", "Continue in Trusted E2EE Frontend")}</h1>
+            <p className="muted-sm">
+              {tr(
+                "明文入口已由你的本机主动拦截，聊天记录与操作不会经过中继明文传输。你已完成当前门户/中继登录，点下方按钮将免密带入登录凭证跳转到公开可信的 GitHub 前端，仅需输入本机加密口令即可进入。",
+                "Plaintext relay access is blocked by your local PC. Since you are already signed in here, click below to hand off your session to the verifiable GitHub Pages frontend—only your local E2EE passphrase is required."
+              )}
+            </p>
+          </div>
+
+          {e2eeBlocked.nodeId && (
+            <div className="card-block subtle" style={{ fontSize: 12.5 }}>
+              {tr("节点：", "Node: ")}<code>{e2eeBlocked.nodeId}</code>
+              {e2eeBlocked.relayUrl ? (
+                <>
+                  {" · "}
+                  {tr("中继：", "Relay: ")}<code>{e2eeBlocked.relayUrl}</code>
+                </>
+              ) : null}
+            </div>
+          )}
+
+          {e2eeBlocked.error && (
+            <div className="e2ee-gate-err">
+              <Icon name="alert" size={14} />{" "}
+              <span>
+                {tr(
+                  `当前中继暂未返回免密直达凭证（${e2eeBlocked.error}），可点下方按钮手动打开全加密前端，或在本机 127.0.0.1:3721 复制直达链接。`,
+                  `Passwordless handoff unavailable (${e2eeBlocked.error}). You can still open the GitHub E2EE frontend below or copy a handoff link from 127.0.0.1:3721.`
+                )}
+              </span>
+            </div>
+          )}
+
+          <button
+            type="button"
+            className="btn btn-primary e2ee-submit-btn"
+            disabled={e2eeBlocked.loading}
+            onClick={() => {
+              window.location.href = targetUrl;
+            }}
+          >
+            <Icon name="shield" size={14} />{" "}
+            {e2eeBlocked.loading
+              ? tr("正在准备免密直达凭证…", "Preparing passwordless handoff…")
+              : e2eeBlocked.handoffUrl
+              ? tr("一键免密前往 GitHub 全加密前端", "Open Trusted GitHub E2EE Frontend (Passwordless)")
+              : tr("前往 GitHub 全加密前端", "Open GitHub E2EE Frontend")}
+          </button>
+
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              onClick={() => window.location.reload()}
+            >
+              <Icon name="refresh" size={13} /> {tr("重新检测", "Retry")}
+            </button>
+            <button type="button" className="btn btn-xs btn-ghost" onClick={handleLogout}>
+              <Icon name="logout" size={13} /> {tr("退出登录", "Sign Out")}
+            </button>
+          </div>
+        </div>
+      </div>
     );
   }
 

@@ -3479,6 +3479,51 @@ def relay_mint_e2ee_session_token(request: Request):
     return {"ok": True, "node_id": nid, "session_token": token, "ttl_sec": relay_state.cookie_ttl_sec}
 
 
+def _resolve_public_relay_url(request: Request) -> str:
+    mesh_url = str(getattr(relay_state.mesh, "self_url", "") or os.environ.get("ZHONGLING_MESH_URL", "")).strip().rstrip("/")
+    if mesh_url.startswith(("https://", "http://")):
+        return mesh_url
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() or request.url.scheme or "https"
+    host = (
+        request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+        or request.headers.get("host", "").strip()
+        or request.url.netloc
+    )
+    prefix = _url_prefix(request)
+    if not host:
+        return ""
+    return f"{proto}://{host}{prefix}".rstrip("/")
+
+
+@app.post("/api/e2ee/handoff")
+def relay_browser_e2ee_handoff(request: Request):
+    """For an already-authenticated browser session on the relay/gateway, mint a passwordless E2EE handoff link.
+
+    Allows Portal / v.smucloud.com users whose node has enabled Strict E2EE to jump straight to the
+    public verifiable GitHub Pages frontend without needing a Relay access password.
+    """
+    nid = _require_authed_node(request)
+    relay_http = _resolve_public_relay_url(request)
+    if not relay_http:
+        raise HTTPException(status_code=500, detail="无法确定当前中继公网地址")
+    token = relay_state.sign_session_token(nid)
+    frontend_url = (
+        os.environ.get("SWARMUNITY_E2EE_FRONTEND_URL", "https://swfly.github.io/Swarmunity/").strip()
+        or "https://swfly.github.io/Swarmunity/"
+    )
+    frag = f"relay={quote(relay_http, safe='')}&node={quote(nid, safe='')}&token={quote(token, safe='')}"
+    return JSONResponse(
+        {
+            "ok": True,
+            "node_id": nid,
+            "relay_url": relay_http,
+            "session_token": token,
+            "url": f"{frontend_url}#{frag}",
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/room/{token}")
 async def collab_room_page(token: str, request: Request):
     clean_tok = token.strip().lower()

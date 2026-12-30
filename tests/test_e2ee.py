@@ -263,6 +263,22 @@ def test_relay_cors_bearer_auth_and_csrf_protection(tmp_path: Path, monkeypatch)
     )
     assert r_plain.status_code == 403
 
+    # Authenticated browser handoff endpoint (same-origin cookie -> passwordless GitHub Pages URL)
+    r_unauth = TestClient(relay_mod.app).post("/api/e2ee/handoff")
+    assert r_unauth.status_code == 401
+    r_handoff = TestClient(relay_mod.app).post(
+        "/api/e2ee/handoff",
+        cookies={"zl_relay_session": tok},
+        headers={"Host": "r1.example.com", "X-Forwarded-Proto": "https"},
+    )
+    assert r_handoff.status_code == 200
+    hd = r_handoff.json()
+    assert hd["ok"] is True
+    assert hd["node_id"] == "alice"
+    assert hd["relay_url"] == "https://r1.example.com"
+    assert hd["session_token"]
+    assert hd["url"].startswith("https://swfly.github.io/Swarmunity/#relay=https%3A%2F%2Fr1.example.com&node=alice&token=")
+
     # Cross-origin GET /api/e2ee/status with valid Bearer authenticates cleanly (503 since tunnel offline, NOT 401/403!)
     r_st = client.get(
         "/api/e2ee/status",

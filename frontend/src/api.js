@@ -181,12 +181,21 @@ export async function api(url, options = {}) {
   }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
+    let e2eeReq = res.status === 426;
     try {
       const err = await res.json();
       if (err.detail) msg = err.detail;
+      if (err.e2ee_required) e2eeReq = true;
     } catch (_) {}
+    if (e2eeReq && typeof window !== "undefined") {
+      clearCachedSnapshot();
+      try {
+        window.dispatchEvent(new CustomEvent("swarmunity:e2ee-required", { detail: { detail: msg } }));
+      } catch (_) {}
+    }
     const error = new Error(msg);
     error.status = res.status;
+    if (e2eeReq) error.e2eeRequired = true;
     throw error;
   }
   return res.json();
@@ -213,14 +222,40 @@ export async function apiConditional(url, etagRef) {
   if (res.status === 304) {
     return { notModified: true, data: null };
   }
+  if (res.status === 426) {
+    let msg = tr("本机已开启强制全加密模式，请通过 GitHub 公开可信前端加密访问", "Strict E2EE is enabled on this host");
+    try {
+      const err = await res.json();
+      if (err?.detail) msg = err.detail;
+    } catch (_) {}
+    clearCachedSnapshot();
+    if (typeof window !== "undefined") {
+      try {
+        window.dispatchEvent(new CustomEvent("swarmunity:e2ee-required", { detail: { detail: msg } }));
+      } catch (_) {}
+    }
+    const error = new Error(msg);
+    error.status = 426;
+    error.e2eeRequired = true;
+    throw error;
+  }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
+    let e2eeReq = res.status === 426;
     try {
       const err = await res.json();
       if (err.detail) msg = err.detail;
+      if (err.e2ee_required) e2eeReq = true;
     } catch (_) {}
+    if (e2eeReq && typeof window !== "undefined") {
+      clearCachedSnapshot();
+      try {
+        window.dispatchEvent(new CustomEvent("swarmunity:e2ee-required", { detail: { detail: msg } }));
+      } catch (_) {}
+    }
     const error = new Error(msg);
     error.status = res.status;
+    if (e2eeReq) error.e2eeRequired = true;
     throw error;
   }
   const nextEtag = res.headers.get("etag");
