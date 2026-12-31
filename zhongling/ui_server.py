@@ -59,6 +59,7 @@ from .handoff import (
     attach_session_sizes,
 )
 from .http_compress import SafeGZipMiddleware
+from .pwa_assets import build_pwa_redirect, normalize_url_prefix, serve_pwa_asset
 from .media_viewer import (
     RangeNotSatisfiableError,
     classify_path,
@@ -1011,6 +1012,8 @@ app.add_middleware(SafeGZipMiddleware, min_size=1024, compresslevel=5)
 async def _no_cache_frontend(request: Request, call_next):
     resp = await call_next(request)
     p = request.url.path
+    if p == "/pwa" or p.startswith("/pwa/"):
+        return resp
     if p == "/" or p.endswith((".js", ".css", ".html")):
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
         resp.headers["Pragma"] = "no-cache"
@@ -1038,6 +1041,25 @@ def _resolve_scoped_asset(base_dir: Path, rel_path: str) -> Path:
 
 if WEB_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+
+@app.api_route("/pwa", methods=["GET", "HEAD"])
+async def pwa_root_redirect(request: Request):
+    prefix = normalize_url_prefix(request.headers.get("x-forwarded-prefix", ""))
+    return build_pwa_redirect(url_prefix=prefix)
+
+
+@app.api_route("/pwa/{rel_path:path}", methods=["GET", "HEAD"])
+async def pwa_public_asset(rel_path: str, request: Request):
+    prefix = normalize_url_prefix(request.headers.get("x-forwarded-prefix", ""))
+    host_label = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+    return serve_pwa_asset(
+        rel_path,
+        url_prefix=prefix,
+        host_label=host_label,
+        description="Swarmunity 多 Agent 工作台（同域全屏体验）",
+        head_only=(request.method == "HEAD"),
+    )
 
 
 @app.get("/")

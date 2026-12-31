@@ -6,6 +6,7 @@ on:
     paths:
       - "frontend/**"
       - "web/assets/**"
+      - "web/pwa/icons/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -44,10 +45,15 @@ jobs:
           VITE_PAGES_OUT_DIR: "../gh-pages-dist"
         run: npm run build
 
-      - name: Bundle default SVG assets and .nojekyll
+      - name: Bundle default SVG assets, verify PWA assets, and add .nojekyll
         run: |
           mkdir -p gh-pages-dist/static/assets
           cp -r web/assets/* gh-pages-dist/static/assets/ || true
+          test -f gh-pages-dist/manifest.webmanifest
+          test -f gh-pages-dist/icons/icon-192.png
+          test -f gh-pages-dist/icons/icon-512.png
+          test -f gh-pages-dist/icons/apple-touch-icon.png
+          test -f gh-pages-dist/icons/maskable-512.png
           touch gh-pages-dist/.nojekyll
 
       - name: Upload Pages artifact

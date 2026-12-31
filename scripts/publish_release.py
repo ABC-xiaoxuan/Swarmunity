@@ -45,6 +45,7 @@ RELAY_SYNC_FILES = (
     "zhongling/relay_mesh.py",
     "zhongling/transfer_guard.py",
     "zhongling/ota_signing.py",
+    "zhongling/pwa_assets.py",
     "zhongling/chatgroup_common.py",
     "zhongling/chatgroup_media.py",
     "zhongling/chatgroup_policy.py",
@@ -55,6 +56,14 @@ RELAY_SYNC_FILES = (
     "web/login.html",
     "web/collab_room.html",
     "web/relay_admin.html",
+    "web/pwa/app.css",
+    "web/pwa/app.js",
+    "web/pwa/register.js",
+    "web/pwa/sw.js",
+    "web/pwa/icons/icon-192.png",
+    "web/pwa/icons/icon-512.png",
+    "web/pwa/icons/apple-touch-icon.png",
+    "web/pwa/icons/maskable-512.png",
 )
 
 
@@ -318,11 +327,12 @@ def _sync_relay_files_only(
     cmd_lines = ["set -e", f"sudo mkdir -p {releases_dir}", f"sudo chmod 755 {releases_dir}"]
     for rel in relay_files:
         fname = Path(rel).name
-        cmd_lines.append(f"sudo install -m 644 /tmp/{fname} /opt/zhongling/{rel}")
+        cmd_lines.append(f"sudo install -D -m 644 /tmp/{fname} /opt/zhongling/{rel}")
         cmd_lines.append(f"if id zhongling >/dev/null 2>&1; then sudo chown zhongling:zhongling /opt/zhongling/{rel}; fi")
         cmd_lines.append(f"rm -f /tmp/{fname}")
+    cmd_lines.append("if id zhongling >/dev/null 2>&1; then sudo chown -R zhongling:zhongling /opt/zhongling/web/pwa; fi")
     cmd_lines.append(f"if id zhongling >/dev/null 2>&1; then sudo chown -R zhongling:zhongling {releases_dir}; fi")
-    cmd_lines.append("python3 -m py_compile /opt/zhongling/zhongling/relay.py /opt/zhongling/zhongling/a2a_proto.py /opt/zhongling/zhongling/transfer_guard.py /opt/zhongling/zhongling/chatgroup.py")
+    cmd_lines.append("python3 -m py_compile /opt/zhongling/zhongling/relay.py /opt/zhongling/zhongling/pwa_assets.py /opt/zhongling/zhongling/a2a_proto.py /opt/zhongling/zhongling/transfer_guard.py /opt/zhongling/zhongling/chatgroup.py")
     cmd_lines.append("sudo systemctl restart zhongling-relay")
     cmd_lines.append("sleep 1 && sudo systemctl is-active zhongling-relay")
     r3 = subprocess.run(
@@ -425,10 +435,11 @@ def _upload_to_vps(
             for rel in relay_files:
                 fname = Path(rel).name
                 extra_relay_cmd += (
-                    f"sudo install -m 644 /tmp/{fname} /opt/zhongling/{rel}\n"
+                    f"sudo install -D -m 644 /tmp/{fname} /opt/zhongling/{rel}\n"
                     f"if id zhongling >/dev/null 2>&1; then sudo chown zhongling:zhongling /opt/zhongling/{rel}; fi\n"
                     f"rm -f /tmp/{fname}\n"
                 )
+            extra_relay_cmd += "if id zhongling >/dev/null 2>&1; then sudo chown -R zhongling:zhongling /opt/zhongling/web/pwa; fi\n"
             extra_relay_cmd += "sudo systemctl restart zhongling-relay\n"
 
         remote_bash = f"""set -e

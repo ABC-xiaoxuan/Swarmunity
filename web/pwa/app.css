@@ -1,0 +1,174 @@
+:root {
+  color-scheme: light dark;
+  --paper: #fafaf8;
+  --panel: #fff;
+  --ink: #1b1e26;
+  --muted: #666359;
+  --line: #d6d3c9;
+  --accent: #574f40;
+  --gold: #fbb933;
+  --hover: #efede6;
+  --focus: #875a00;
+  font: 100%/1.5 system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: var(--ink);
+  background: var(--paper);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #141619;
+    --panel: #202226;
+    --ink: #f7f6f0;
+    --muted: #bcbab2;
+    --line: #494b50;
+    --accent: #ddd2b9;
+    --gold: #ffc34c;
+    --hover: #2b2d31;
+    --focus: #ffe19e;
+  }
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  min-height: 100svh;
+  display: grid;
+  place-items: center;
+  position: relative;
+  isolation: isolate;
+  padding: max(32px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right))
+           max(32px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left));
+}
+
+main {
+  width: min(100%, 20rem);
+  min-width: 0;
+  text-align: center;
+  padding-bottom: 4svh;
+}
+.brand {
+  display: block;
+  margin: 0 auto;
+  filter: drop-shadow(0 8px 12px rgb(19 22 30 / 12%));
+}
+h1, h2, p { margin: 0; }
+h1 {
+  margin-top: 24px;
+  font: 700 2.375rem/1.2 "Avenir Next", Arial, sans-serif;
+  overflow-wrap: anywhere;
+}
+.domain {
+  margin-top: 8px;
+  font-size: .9375rem;
+  color: var(--muted);
+}
+.actions { display: grid; gap: 12px; margin-top: 40px; }
+button, a, #installed {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  min-height: 50px;
+  border: 0;
+  border-radius: 8px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  font-weight: 550;
+  padding: 10px 14px;
+  text-decoration: none;
+  touch-action: manipulation;
+}
+button, a { cursor: pointer; }
+svg {
+  width: 1.2em;
+  height: 1.2em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+}
+#login {
+  background: var(--gold);
+  color: #211c0e;
+  font-weight: 650;
+}
+#login svg { width: 1.3em; height: 1.3em; }
+#install { border: 1px solid var(--line); background: var(--panel); }
+#installed, #status { color: var(--muted); font-size: .875rem; font-weight: 400; }
+#status:not(:empty) { margin-top: 18px; }
+.alt-note {
+  margin-top: 18px;
+  font-size: .8125rem;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.alt-note .alt-link {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  border-radius: 0;
+  font-weight: 600;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+@media (hover: hover) {
+  #login:hover { background: #ffca5f; }
+  #install:hover, #close:hover { background: var(--hover); }
+}
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 4px; }
+button:active, #login:active { filter: brightness(.94); }
+#login[aria-disabled="true"], #install:disabled {
+  color: var(--muted);
+  background: var(--hover);
+  cursor: default;
+}
+
+dialog {
+  width: min(24rem, 100% - 32px);
+  padding: 18px 24px 26px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--ink);
+}
+dialog::backdrop { background: rgb(9 11 16 / 48%); }
+.heading { display: flex; align-items: center; justify-content: space-between; }
+h2 { font-size: 1.125rem; }
+#close { min-height: 44px; width: 44px; margin-right: -10px; color: var(--muted); }
+ol { padding-left: 1.45em; margin: 14px 0 0; color: var(--accent); line-height: 1.7; }
+li { padding-left: 4px; }
+li + li { margin-top: 10px; }
+
+canvas {
+  position: absolute;
+  z-index: -1;
+  bottom: 0;
+  width: 100%;
+  height: 26%;
+  pointer-events: none;
+}
+@media (max-width: 480px) {
+  h1 { font-size: 2rem; }
+  .brand { width: 88px; height: 88px; }
+  canvas { height: 20%; }
+}
+@media (max-height: 640px) {
+  main { padding: 0; }
+  .brand { width: 72px; height: 72px; }
+  h1 { margin-top: 16px; font-size: 2rem; }
+  .actions { margin-top: 24px; }
+  canvas { height: 12%; }
+}
+@media (max-height: 480px) {
+  canvas { display: none; }
+  body { padding-block: 16px; }
+  .brand { width: 56px; height: 56px; }
+  h1 { margin-top: 12px; font-size: 1.75rem; }
+  .actions { margin-top: 16px; gap: 8px; }
+}

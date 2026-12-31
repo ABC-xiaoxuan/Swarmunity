@@ -361,6 +361,11 @@ def collect_kit_files(relay_url: str = "", relay_alt_url: str = "") -> dict[str,
             files[p.relative_to(ROOT).as_posix()] = (p.read_bytes(), 0o644)
     files["web/assets/swarmunity_avatar.svg"] = (DEFAULT_AVATAR_SVG.encode("utf-8"), 0o644)
     files["web/assets/swarmunity_undercover.svg"] = (DEFAULT_UNDERCOVER_SVG.encode("utf-8"), 0o644)
+    pwa_dir = ROOT / "web" / "pwa"
+    if pwa_dir.is_dir():
+        for p in sorted(pwa_dir.rglob("*")):
+            if p.is_file():
+                files[p.relative_to(ROOT).as_posix()] = (p.read_bytes(), 0o644)
 
     # 4. Pre-seeded neutral brand & persona (zero personal data)
     files["data/brand_config.json"] = (

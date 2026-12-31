@@ -69,6 +69,7 @@ from .a2a_proto import (
 from .config import BASE_DIR, WEB_DIR
 from .ota_signing import verify_ota_signature
 from .chatgroup import ChatgroupStore, TOKEN as GROUP_TOKEN
+from .pwa_assets import build_pwa_redirect, serve_pwa_asset
 from .relay_mesh import PeerRecord, RelayMesh, sanitize_relay_id
 from .transfer_guard import RelayTransferGuard, TransferLimitExceeded
 
@@ -2173,6 +2174,9 @@ async def _security_and_cache_middleware(request: Request, call_next):
     resp.headers.setdefault("Permissions-Policy", "camera=(), geolocation=()")
 
     p = request.url.path
+    # Public PWA shell under /pwa/ sets its own strict CSP & Cache-Control: no-cache headers
+    if p == "/pwa" or p.startswith("/pwa/"):
+        return resp
     # Content-hashed Vite bundles under /static/dist/ are immutable; keep HTML & non-hashed assets no-store
     if p.startswith("/static/dist/"):
         if resp.status_code == 200 and "cache-control" not in resp.headers:
@@ -3287,6 +3291,23 @@ async def relay_release_download(request: Request):
         media_type="application/gzip",
         filename="zhongling-latest.tar.gz",
         headers=headers,
+    )
+
+
+@app.api_route("/pwa", methods=["GET", "HEAD"])
+async def pwa_root_redirect(request: Request):
+    return build_pwa_redirect(url_prefix=_url_prefix(request))
+
+
+@app.api_route("/pwa/{rel_path:path}", methods=["GET", "HEAD"])
+async def pwa_public_asset(rel_path: str, request: Request):
+    host_label = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+    return serve_pwa_asset(
+        rel_path,
+        url_prefix=_url_prefix(request),
+        host_label=host_label,
+        description="Swarmunity 中继工作台（同域全屏体验）",
+        head_only=(request.method == "HEAD"),
     )
 
 
