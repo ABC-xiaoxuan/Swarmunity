@@ -514,8 +514,10 @@
         try { localStorage.setItem("zl_last_node_id", node_id); } catch (_) {}
         if (nextParam === "admin") {
           location.href = "./admin";
-        } else if (/^room\/(?:rm_[a-f0-9]{12,40}|cg_[a-f0-9]{24})$/.test(nextParam)) {
-          location.href = `./${nextParam}`;
+        } else if (/^\/?room\/(?:rm_[a-f0-9]{12,40}|cg_[a-f0-9]{24})(?:\?relay=[A-Za-z0-9._:%-]+)?$/i.test(nextParam)) {
+          location.href = `./${nextParam.replace(/^\/+/, "")}`;
+        } else if (/^\/?\?(?:collab_room=rm_[a-f0-9]{12,40}(?:&relay=[A-Za-z0-9._:%-]+)?|chatgroup=cg_[a-f0-9]{24})$/i.test(nextParam)) {
+          location.href = `./${nextParam.replace(/^\/+/, "")}`;
         } else {
           location.href = "./";
         }

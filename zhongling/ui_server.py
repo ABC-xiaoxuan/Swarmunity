@@ -1751,10 +1751,21 @@ def _send_collab_a2a_invites(
     rc = load_bridge_config()
     self_raw = str(rc.get("node_id") or "").strip()
     relay_url = str(rc.get("relay_url") or "").strip()
-    self_domain = to_apex_domain(urlparse(relay_url).hostname or "") if relay_url else ""
+    parsed_relay = urlparse(relay_url) if relay_url else None
+    relay_host = (parsed_relay.hostname or "").strip().lower() if parsed_relay else ""
+    relay_host_with_port = (
+        f"{relay_host}:{parsed_relay.port}" if (parsed_relay and relay_host and parsed_relay.port) else relay_host
+    )
+    self_domain = to_apex_domain(relay_host) if relay_host else ""
     self_addr = format_address(self_raw, self_domain) if (self_raw and self_domain) else ""
 
     share_url = str(collab_rec.get("share_url") or "").strip()
+    parsed_share = urlparse(share_url) if share_url else None
+    share_host = (parsed_share.hostname or "").strip().lower() if parsed_share else ""
+    share_host_with_port = (
+        f"{share_host}:{parsed_share.port}" if (parsed_share and share_host and parsed_share.port) else share_host
+    )
+    host_relay_hint = share_host_with_port or relay_host_with_port or self_domain
     host_name = str(collab_rec.get("host_name") or self_raw or "").strip()
     guest_mirror = bool(collab_rec.get("guest_mirror", False))
     assistant_name = str(collab_rec.get("assistant_name") or "").strip()
@@ -1767,7 +1778,7 @@ def _send_collab_a2a_invites(
         "share_url": share_url,
         "host_name": host_name,
         "host_node": self_addr,
-        "host_relay": self_domain,
+        "host_relay": host_relay_hint,
         "guest_mirror": guest_mirror,
         "assistant_name": assistant_name,
     }

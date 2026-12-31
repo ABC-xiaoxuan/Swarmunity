@@ -277,6 +277,7 @@ class _RelayState:
         # Short-TTL SWR cache for each node's `index.html` to eliminate a full WSS RTT on page open
         self.index_cache: dict[str, tuple[str, bytes, float]] = {}
         self.index_refreshing: set[str] = set()
+        self.strict_e2ee_nodes: dict[str, float] = {}
         # Per-node private short-term LRU cache for authenticated read-only media previews & Range slices
         _media_mb = int(os.environ.get("ZHONGLING_RELAY_MEDIA_CACHE_MB", "256") or "256")
         _media_ttl = float(os.environ.get("ZHONGLING_RELAY_MEDIA_CACHE_TTL_SEC", "600") or "600")
@@ -336,6 +337,23 @@ class _RelayState:
         for k in [k for k in self.dist_cache if k[0] == node_id]:
             self.dist_cache.pop(k, None)
         self.index_cache.pop(node_id, None)
+        if hasattr(self, "strict_e2ee_nodes"):
+            self.strict_e2ee_nodes.pop(node_id, None)
+
+    def mark_strict_e2ee_node(self, node_id: str, ttl_sec: float = 30.0) -> None:
+        if not hasattr(self, "strict_e2ee_nodes"):
+            self.strict_e2ee_nodes = {}
+        self.strict_e2ee_nodes[node_id] = time.monotonic() + max(5.0, float(ttl_sec))
+
+    def is_strict_e2ee_node(self, node_id: str) -> bool:
+        store = getattr(self, "strict_e2ee_nodes", None)
+        if not store:
+            return False
+        exp = store.get(node_id, 0.0)
+        if exp > time.monotonic():
+            return True
+        store.pop(node_id, None)
+        return False
         self.index_refreshing.discard(node_id)
 
     def _load_config(self) -> None:
@@ -3127,6 +3145,11 @@ async def s2s_collab_room_state(token: str, request: Request, limit: int = 80):
         timeout=20.0,
     )
     if status >= 400:
+        if status == 426:
+            raise HTTPException(
+                status_code=426,
+                detail="房主节点已开启强制全加密模式（Strict E2EE），其本机桥接版本暂未放行协作房间通道，请提醒房主更新并重启 Swarmunity",
+            )
         try:
             detail = json.loads(body.decode("utf-8", errors="replace")).get("detail") or body.decode("utf-8", errors="replace")[:200]
         except Exception:
@@ -3194,6 +3217,11 @@ async def s2s_collab_room_send(token: str, request: Request):
         timeout=30.0,
     )
     if status >= 400:
+        if status == 426:
+            raise HTTPException(
+                status_code=426,
+                detail="房主节点已开启强制全加密模式（Strict E2EE），其本机桥接版本暂未放行协作房间通道，请提醒房主更新并重启 Swarmunity",
+            )
         try:
             detail = json.loads(body.decode("utf-8", errors="replace")).get("detail") or body.decode("utf-8", errors="replace")[:200]
         except Exception:
@@ -3698,6 +3726,26 @@ def relay_browser_e2ee_handoff(request: Request):
     )
 
 
+def _room_login_redirect_url(request: Request, clean_tok: str, room: dict[str, Any] | None = None) -> str:
+    """Build `/login?next=...` preserving the host relay hint so cross-shard SSO retains routing."""
+    relay_hint = str(request.query_params.get("relay") or "").strip().lower()
+    if not relay_hint and room is not None:
+        relay_hint = str(room.get("host_relay_id") or "").strip().lower()
+    if not relay_hint and room is not None and relay_state.mesh.enabled:
+        pub_url = _resolve_public_relay_url(request)
+        if pub_url:
+            parsed = urlparse(pub_url)
+            host = (parsed.hostname or "").strip().lower()
+            if host and host not in ("testserver", "localhost", "127.0.0.1"):
+                relay_hint = f"{host}:{parsed.port}" if parsed.port else host
+        if not relay_hint and relay_state.mesh.relay_id:
+            relay_hint = relay_state.mesh.relay_id
+    if relay_hint:
+        relay_qs = quote(f"?relay={quote(relay_hint, safe='')}", safe="")
+        return f"{_url_prefix(request)}/login?next=room/{clean_tok}{relay_qs}"
+    return f"{_url_prefix(request)}/login?next=room/{clean_tok}"
+
+
 @app.get("/room/{token}")
 async def collab_room_page(token: str, request: Request):
     clean_tok = token.strip().lower()
@@ -3719,8 +3767,8 @@ async def collab_room_page(token: str, request: Request):
         hint_relay = str(request.query_params.get("relay") or "").strip().lower() or (
             relay_state.get_joined_collab_relay_hint(nid, clean_tok) if nid else ""
         )
-        peer = relay_state.mesh.resolve_collab_room_peer(clean_tok, hint_relay=hint_relay)
-        if peer is not None:
+        candidates = relay_state.mesh.resolve_collab_room_candidates(clean_tok, hint_relay=hint_relay)
+        for peer in candidates:
             try:
                 r = await relay_state.mesh.send_s2s_request(
                     peer,
@@ -3729,28 +3777,38 @@ async def collab_room_page(token: str, request: Request):
                     query=f"visitor={quote(nid, safe='')}",
                     timeout=10.0,
                 )
-                if r.status_code == 200:
-                    meta_room = (r.json() or {}).get("room")
-                    if isinstance(meta_room, dict):
-                        room = meta_room
-                        remote_verified = True
-                elif r.status_code == 403 and nid:
-                    return HTMLResponse(
-                        "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'><title>无权进入</title>"
-                        "<body style='font-family:sans-serif;background:#0f1117;color:#e5e7eb;display:grid;place-items:center;min-height:100vh;margin:0'>"
-                        "<div style='text-align:center;max-width:420px;padding:28px;border:1px solid #2b3040;border-radius:14px;background:#171a23'>"
-                        "<h2 style='margin:0 0 10px'>403 · 无权进入该协作房间</h2>"
-                        "<p style='color:#9ca3af;font-size:14px;line-height:1.6'>当前节点未在房主设置的允许名单中。</p>"
-                        "<a href='../' style='color:#f2a93b;text-decoration:none'>← 返回我的指挥台</a></div></body></html>",
-                        status_code=403,
-                    )
             except Exception:
-                pass
+                continue
+            if r.status_code == 200:
+                meta_room = (r.json() or {}).get("room")
+                if isinstance(meta_room, dict):
+                    room = meta_room
+                    remote_verified = True
+                    relay_state.mesh.remember_collab_room_peer(peer.relay_id, clean_tok)
+                    break
+            elif r.status_code == 401 and not nid:
+                # Private room exists on this peer; preserve peer hint on login redirect.
+                room = {"token": clean_tok, "is_public": False, "host_relay_id": peer.relay_id}
+                relay_state.mesh.remember_collab_room_peer(peer.relay_id, clean_tok)
+                break
+            elif r.status_code == 403 and nid:
+                relay_state.mesh.remember_collab_room_peer(peer.relay_id, clean_tok)
+                return HTMLResponse(
+                    "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'><title>无权进入</title>"
+                    "<body style='font-family:sans-serif;background:#0f1117;color:#e5e7eb;display:grid;place-items:center;min-height:100vh;margin:0'>"
+                    "<div style='text-align:center;max-width:420px;padding:28px;border:1px solid #2b3040;border-radius:14px;background:#171a23'>"
+                    "<h2 style='margin:0 0 10px'>403 · 无权进入该协作房间</h2>"
+                    "<p style='color:#9ca3af;font-size:14px;line-height:1.6'>当前节点未在房主设置的允许名单中。</p>"
+                    "<a href='../' style='color:#f2a93b;text-decoration:none'>← 返回我的指挥台</a></div></body></html>",
+                    status_code=403,
+                )
+            elif r.status_code in (404, 410):
+                continue
 
     is_public = bool(room and room.get("is_public"))
     if not nid:
         if not is_public:
-            return RedirectResponse(url=f"{_url_prefix(request)}/login?next=room/{clean_tok}", status_code=302)
+            return RedirectResponse(url=_room_login_redirect_url(request, clean_tok, room), status_code=302)
         room_file = WEB_DIR / "collab_room.html"
         if room_file.exists():
             return FileResponse(str(room_file))
@@ -3797,35 +3855,50 @@ async def api_room_state(token: str, request: Request, limit: int = 80):
     room = relay_state.get_collab_room(token)
     if room is None:
         if relay_state.mesh.enabled:
+            clean_tok = token.strip().lower()
             hint_relay = str(request.query_params.get("relay") or "").strip().lower() or (
-                relay_state.get_joined_collab_relay_hint(nid, token) if nid else ""
+                relay_state.get_joined_collab_relay_hint(nid, clean_tok) if nid else ""
             )
-            peer = relay_state.mesh.resolve_collab_room_peer(token, hint_relay=hint_relay)
-            if peer is not None:
-                lim = max(10, min(int(limit or 80), 200))
+            candidates = relay_state.mesh.resolve_collab_room_candidates(clean_tok, hint_relay=hint_relay)
+            lim = max(10, min(int(limit or 80), 200))
+            last_err_status: int | None = None
+            last_err_detail: str = ""
+            for peer in candidates:
                 try:
                     resp = await relay_state.mesh.send_s2s_request(
                         peer,
                         "GET",
-                        f"/s2s/collab/room/{quote(token.strip().lower(), safe='')}/state",
+                        f"/s2s/collab/room/{quote(clean_tok, safe='')}/state",
                         query=f"visitor={quote(nid, safe='')}&limit={lim}",
                         timeout=25.0,
                     )
                 except Exception as exc:
-                    raise HTTPException(status_code=502, detail=f"连接房主中继「{peer.relay_id}」失败：{str(exc)[:160]}") from exc
+                    last_err_status = 502
+                    last_err_detail = f"连接房主中继「{peer.relay_id}」失败：{str(exc)[:160]}"
+                    continue
+                if resp.status_code in (404, 410):
+                    try:
+                        last_err_detail = str(resp.json().get("detail") or resp.text[:200])
+                    except Exception:
+                        last_err_detail = resp.text[:200]
+                    last_err_status = resp.status_code
+                    continue
                 if resp.status_code >= 400:
                     try:
                         detail = str(resp.json().get("detail") or resp.text[:200])
                     except Exception:
                         detail = resp.text[:200]
+                    if resp.status_code in (401, 403, 503):
+                        relay_state.mesh.remember_collab_room_peer(peer.relay_id, clean_tok)
                     raise HTTPException(status_code=resp.status_code, detail=detail)
                 data = resp.json()
+                relay_state.mesh.remember_collab_room_peer(peer.relay_id, clean_tok)
                 if nid:
                     host_nid, _ = parse_address(str(data.get("host_node") or ""))
                     relay_state.record_joined_collab_room(
                         nid,
                         {
-                            "token": token.strip().lower(),
+                            "token": clean_tok,
                             "host_node_id": host_nid or str(data.get("host_node") or ""),
                             "host_relay_id": peer.relay_id,
                             "work_id": str(data.get("work_id") or ""),
@@ -3834,6 +3907,8 @@ async def api_room_state(token: str, request: Request, limit: int = 80):
                         live_title=str(data.get("title") or ""),
                     )
                 return data
+            if last_err_status == 502 and len(candidates) == 1:
+                raise HTTPException(status_code=502, detail=last_err_detail)
         if not nid:
             raise HTTPException(status_code=401, detail="缺少有效节点凭证或登录会话")
         raise HTTPException(status_code=410, detail="该协作房间不存在或已切换回普通 Session")
@@ -3857,6 +3932,11 @@ async def api_room_state(token: str, request: Request, limit: int = 80):
         timeout=20.0,
     )
     if status >= 400:
+        if status == 426:
+            raise HTTPException(
+                status_code=426,
+                detail="房主节点已开启强制全加密模式（Strict E2EE），其本机桥接版本暂未放行协作房间通道，请提醒房主更新并重启 Swarmunity",
+            )
         try:
             detail = json.loads(body.decode("utf-8", errors="replace")).get("detail") or body.decode("utf-8", errors="replace")[:200]
         except Exception:
@@ -3888,11 +3968,12 @@ async def api_room_send(token: str, body_req: RelayRoomSendReq, request: Request
     room = relay_state.get_collab_room(token)
     if room is None:
         if relay_state.mesh.enabled:
+            clean_tok = token.strip().lower()
             hint_relay = str(request.query_params.get("relay") or "").strip().lower() or (
-                relay_state.get_joined_collab_relay_hint(nid, token) if nid else ""
+                relay_state.get_joined_collab_relay_hint(nid, clean_tok) if nid else ""
             )
-            peer = relay_state.mesh.resolve_collab_room_peer(token, hint_relay=hint_relay)
-            if peer is not None:
+            candidates = relay_state.mesh.resolve_collab_room_candidates(clean_tok, hint_relay=hint_relay)
+            if candidates:
                 if not nid:
                     client_ip = _get_client_ip(request.headers, request.client)
                     if not relay_state.check_public_room_rate_limit(client_ip, token):
@@ -3905,24 +3986,37 @@ async def api_room_send(token: str, body_req: RelayRoomSendReq, request: Request
                     },
                     ensure_ascii=False,
                 ).encode("utf-8")
-                try:
-                    resp = await relay_state.mesh.send_s2s_request(
-                        peer,
-                        "POST",
-                        f"/s2s/collab/room/{quote(token.strip().lower(), safe='')}/send",
-                        body=s2s_body,
-                        content_type="application/json",
-                        timeout=30.0,
-                    )
-                except Exception as exc:
-                    raise HTTPException(status_code=502, detail=f"连接房主中继「{peer.relay_id}」失败：{str(exc)[:160]}") from exc
-                if resp.status_code >= 400:
+                last_err_status: int | None = None
+                last_err_detail: str = ""
+                for peer in candidates:
                     try:
-                        detail = str(resp.json().get("detail") or resp.text[:200])
-                    except Exception:
-                        detail = resp.text[:200]
-                    raise HTTPException(status_code=resp.status_code, detail=detail)
-                return resp.json()
+                        resp = await relay_state.mesh.send_s2s_request(
+                            peer,
+                            "POST",
+                            f"/s2s/collab/room/{quote(clean_tok, safe='')}/send",
+                            body=s2s_body,
+                            content_type="application/json",
+                            timeout=30.0,
+                        )
+                    except Exception as exc:
+                        last_err_status = 502
+                        last_err_detail = f"连接房主中继「{peer.relay_id}」失败：{str(exc)[:160]}"
+                        continue
+                    if resp.status_code in (404, 410):
+                        last_err_status = resp.status_code
+                        continue
+                    if resp.status_code >= 400:
+                        try:
+                            detail = str(resp.json().get("detail") or resp.text[:200])
+                        except Exception:
+                            detail = resp.text[:200]
+                        if resp.status_code in (401, 403, 503):
+                            relay_state.mesh.remember_collab_room_peer(peer.relay_id, clean_tok)
+                        raise HTTPException(status_code=resp.status_code, detail=detail)
+                    relay_state.mesh.remember_collab_room_peer(peer.relay_id, clean_tok)
+                    return resp.json()
+                if last_err_status == 502 and len(candidates) == 1:
+                    raise HTTPException(status_code=502, detail=last_err_detail)
         if not nid:
             raise HTTPException(status_code=401, detail="缺少有效节点凭证或登录会话")
         raise HTTPException(status_code=410, detail="该协作房间不存在或已切换回普通 Session")
@@ -3960,6 +4054,11 @@ async def api_room_send(token: str, body_req: RelayRoomSendReq, request: Request
         timeout=30.0,
     )
     if status >= 400:
+        if status == 426:
+            raise HTTPException(
+                status_code=426,
+                detail="房主节点已开启强制全加密模式（Strict E2EE），其本机桥接版本暂未放行协作房间通道，请提醒房主更新并重启 Swarmunity",
+            )
         try:
             detail = json.loads(body.decode("utf-8", errors="replace")).get("detail") or body.decode("utf-8", errors="replace")[:200]
         except Exception:
@@ -4004,12 +4103,18 @@ async def _refresh_node_index_bg(node_id: str) -> None:
 async def index(request: Request):
     nid = _get_authed_node(request)
     if not nid:
+        if request.query_params.get("collab_room") or request.query_params.get("chatgroup"):
+            nxt = f"/?{request.url.query}"
+            return RedirectResponse(
+                url=f"{_url_prefix(request)}/login?next={quote(nxt, safe='')}",
+                status_code=302,
+            )
         return RedirectResponse(url=f"{_url_prefix(request)}/login", status_code=302)
     # Serve the logged-in node's own web/index.html over the tunnel so each node's
     # frontend and backend are ALWAYS 100% version-matched (no cross-node drift!).
     # Use a short-TTL SWR cache (fresh 10s, SWR up to 120s, cleared on bridge reconnect)
     # to eliminate a full blocking WSS round-trip on every remote page open.
-    if nid in relay_state.tunnels:
+    if nid in relay_state.tunnels and not relay_state.is_strict_e2ee_node(nid):
         bypass_cache = request.query_params.get("safe") == "1" or request.query_params.get("fresh") == "1"
         if not bypass_cache:
             cached_idx = relay_state.get_cached_index(nid)
@@ -4032,7 +4137,10 @@ async def index(request: Request):
         try:
             q = request.url.query or ""
             status, rheaders, body = await _forward_http_via_tunnel(nid, "GET", "/", query=q, timeout=15.0)
-            if status == 200 and body:
+            if status == 426:
+                relay_state.clear_node_dist_cache(nid)
+                relay_state.mark_strict_e2ee_node(nid)
+            elif status == 200 and body:
                 ctype = rheaders.get("content-type") or "text/html; charset=utf-8"
                 if not bypass_cache:
                     relay_state.put_cached_index(nid, ctype, body)
@@ -4063,7 +4171,7 @@ async def serve_static(subpath: str, request: Request):
 
     # Authenticated requests pull static assets from the logged-in node itself so
     # each node serves its own Vite bundle & assets without version mismatch.
-    if nid and nid in relay_state.tunnels and clean:
+    if nid and nid in relay_state.tunnels and clean and not relay_state.is_strict_e2ee_node(nid):
         if is_hashed_dist:
             cached = relay_state.get_cached_dist(nid, clean)
             if cached is not None:
@@ -4085,7 +4193,10 @@ async def serve_static(subpath: str, request: Request):
                 query=request.url.query or "",
                 timeout=20.0,
             )
-            if status == 200:
+            if status == 426:
+                relay_state.clear_node_dist_cache(nid)
+                relay_state.mark_strict_e2ee_node(nid)
+            elif status == 200:
                 ctype = (
                     rheaders.get("content-type")
                     or mimetypes.guess_type(clean)[0]

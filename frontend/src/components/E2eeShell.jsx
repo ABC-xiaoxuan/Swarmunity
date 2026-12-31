@@ -28,7 +28,8 @@ function readInitialHandoffParams() {
     const searchStr = String(window.location.search || "").replace(/^\?/, "");
     const hp = new URLSearchParams(hashStr);
     const sp = new URLSearchParams(searchStr);
-    const relay = cleanRelayInput(hp.get("relay") || sp.get("relay") || "");
+    const isCollabQuery = Boolean(sp.get("collab_room"));
+    const relay = cleanRelayInput(hp.get("relay") || (isCollabQuery ? sp.get("e2ee_relay") : sp.get("relay")) || "");
     const node = String(hp.get("node") || sp.get("node") || "").trim();
     const token = String(hp.get("token") || "").trim();
     if (hashStr && (hp.get("token") || hp.get("relay") || hp.get("node"))) {
