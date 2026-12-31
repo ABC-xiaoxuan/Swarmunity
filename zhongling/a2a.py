@@ -570,11 +570,13 @@ class A2AManager:
         if self._brand_mgr is None:
             raise ValueError("尚未配置助理品牌头像，请直接上传 PNG / JPG / WebP 图片")
         cfg = self._brand_mgr.get_config() if hasattr(self._brand_mgr, "get_config") else {}
-        avatar_url = str((cfg or {}).get("avatar_url") or "").strip()
+        raw_url = str((cfg or {}).get("avatar_url") or "").strip().split("?", 1)[0].split("#", 1)[0]
+        norm_url = raw_url.lstrip("./")
         src_path: Path | None = None
-        if "/api/brand/assets/" in avatar_url and hasattr(self._brand_mgr, "resolve_asset_path"):
-            fname = avatar_url.split("/api/brand/assets/", 1)[1].split("?", 1)[0]
-            src_path = self._brand_mgr.resolve_asset_path(fname)
+        if norm_url.startswith("api/brand/assets/") and hasattr(self._brand_mgr, "resolve_asset_path"):
+            fname = norm_url[len("api/brand/assets/") :].lstrip("/")
+            if fname:
+                src_path = self._brand_mgr.resolve_asset_path(fname)
         if src_path is None or not src_path.is_file():
             raise ValueError("当前助理使用的是默认矢量图标，不支持直接复用；请上传一张 PNG / JPG / WebP 头像")
         return self.set_my_profile_avatar(src_path.read_bytes())

@@ -117,15 +117,24 @@ def test_profile_persistence_payload_size_and_assistant_reuse(tmp_path):
     asst_png.write_bytes(_make_png(200, 200, (220, 120, 40)))
 
     brand_mgr = MagicMock()
-    brand_mgr.get_config.return_value = {"name": "钟灵", "avatar_url": "/api/brand/assets/avatar_1.png"}
+    # BrandManager persists relative "api/brand/assets/..." (no leading slash)
+    brand_mgr.get_config.return_value = {"name": "钟灵", "avatar_url": "api/brand/assets/avatar_1.png?v=3"}
     brand_mgr.resolve_asset_path.return_value = asst_png
 
     mgr = _make_mgr(tmp_path, brand_mgr=brand_mgr)
     mgr.update_my_profile(display_name="飞哥", bio="图形学与多 Agent 架构")
     prof = mgr.use_assistant_avatar_for_profile()
+    brand_mgr.resolve_asset_path.assert_called_with("avatar_1.png")
     assert prof["has_avatar"] is True
     assert prof["avatar_size"] <= MAX_CARD_AVATAR_BYTES
     assert (tmp_path / "a2a_profile.json").is_file()
+
+    # Leading slash and "./" variants also work, while external URLs are rejected
+    brand_mgr.get_config.return_value = {"name": "钟灵", "avatar_url": "/api/brand/assets/avatar_1.png"}
+    assert mgr.use_assistant_avatar_for_profile()["has_avatar"] is True
+    brand_mgr.get_config.return_value = {"name": "钟灵", "avatar_url": "https://evil.example/api/brand/assets/avatar_1.png"}
+    with pytest.raises(ValueError):
+        mgr.use_assistant_avatar_for_profile()
 
     card = mgr.build_sender_card_payload()
     assert card is not None
