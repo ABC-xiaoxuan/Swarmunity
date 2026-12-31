@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import BASE_DIR, DATA_DIR, get_neutral_worker_cwd, image_ext_for_mime, sniff_image_mime
+from .engine_base import EngineCapabilities, engine_capabilities_for
 from .group_turns import GroupTurn, GroupTurnRequest, WorkerBusy
 from .models import ChatMessage, DiscoveredSession, ManagedRecord, SwarmWorkerState
 from .store import ManagedStore
@@ -279,6 +280,7 @@ def _turns_to_messages(turns: list[dict[str, Any]], limit: int = 80) -> list[Cha
     for turn in turns:
         if not isinstance(turn, dict):
             continue
+        turn_id = str(turn.get("id") or "")
         t_ts = _epoch_to_iso(turn.get("startedAt") or turn.get("completedAt") or 0)
         items = turn.get("items") or []
         cur_assistant: ChatMessage | None = None
@@ -321,6 +323,7 @@ def _turns_to_messages(turns: list[dict[str, Any]], limit: int = 80) -> list[Cha
                         ChatMessage(
                             id=str(it.get("id") or f"u-{len(messages)}"),
                             role="user",
+                            turn_id=turn_id,
                             text=txt,
                             images=images,
                             created_at=it_ts,
@@ -331,6 +334,7 @@ def _turns_to_messages(turns: list[dict[str, Any]], limit: int = 80) -> list[Cha
                     cur_assistant = ChatMessage(
                         id=str(it.get("id") or f"a-{len(messages)}"),
                         role="assistant",
+                        turn_id=turn_id,
                         text="",
                         created_at=it_ts,
                     )
@@ -344,6 +348,7 @@ def _turns_to_messages(turns: list[dict[str, Any]], limit: int = 80) -> list[Cha
                     cur_assistant = ChatMessage(
                         id=f"a-{len(messages)}",
                         role="assistant",
+                        turn_id=turn_id,
                         text="",
                         created_at=it_ts,
                     )
@@ -367,6 +372,7 @@ def _turns_to_messages(turns: list[dict[str, Any]], limit: int = 80) -> list[Cha
                     cur_assistant = ChatMessage(
                         id=f"a-{len(messages)}",
                         role="assistant",
+                        turn_id=turn_id,
                         text="",
                         created_at=it_ts,
                     )
@@ -382,6 +388,7 @@ def _turns_to_messages(turns: list[dict[str, Any]], limit: int = 80) -> list[Cha
                 ChatMessage(
                     id=f"e-{len(messages)}",
                     role="error",
+                    turn_id=turn_id,
                     text=str(err["message"]),
                     created_at=t_ts,
                 )
@@ -1066,17 +1073,23 @@ class CodexSwarmBackend:
 
             elif method == "turn/started":
                 turn = params.get("turn") or {}
-                w.active_turn_id = str(turn.get("id") or "")
+                tid_str = str(turn.get("id") or "")
+                w.active_turn_id = tid_str
                 w.status = "running"
                 w.status_detail = "正在思考…"
+                if tid_str and w.messages and w.messages[-1].role == "user" and not w.messages[-1].turn_id:
+                    w.messages[-1].turn_id = tid_str
                 if w.streaming_message is None:
                     w.streaming_message = ChatMessage(
                         id=f"a-{uuid.uuid4().hex[:8]}",
                         role="assistant",
+                        turn_id=tid_str,
                         text="",
                         created_at=now,
                         streaming=True,
                     )
+                elif tid_str and not w.streaming_message.turn_id:
+                    w.streaming_message.turn_id = tid_str
                 should_force = True
 
             elif method == "item/agentMessage/delta":
@@ -1432,6 +1445,38 @@ class CodexSwarmBackend:
             codex_blocks.append({"type": "localImage", "path": str(fpath.resolve())})
         return ui_refs, codex_blocks
 
+    @property
+    def engine_name(self) -> str:
+        return "codex"
+
+    def capabilities(self) -> EngineCapabilities:
+        return engine_capabilities_for("codex")
+
+    def create_managed(
+        self,
+        cwd: str,
+        title: str = "",
+        project: str = "",
+        model: str | None = None,
+        mode: str = "auto",
+        auto_approve: bool = True,
+        reasoning_effort: str | None = None,
+        initial_prompt: str = "",
+        *,
+        service_tier: str = "",
+    ) -> ManagedRecord:
+        return self.create_fresh_managed(
+            cwd=cwd,
+            title=title,
+            project=project,
+            initial_prompt=initial_prompt,
+            mode=mode,
+            model=model or "",
+            auto_approve=auto_approve,
+            reasoning_effort=reasoning_effort,
+            service_tier=service_tier,
+        )
+
     def create_fresh_managed(
         self,
         cwd: str,
@@ -1513,6 +1558,7 @@ class CodexSwarmBackend:
         project: str = "",
         auto_approve: bool = True,
         mode: str = "auto",
+        release_pid: int | None = None,
     ) -> ManagedRecord:
         self.ensure_started()
         params: dict[str, Any] = {
@@ -1614,6 +1660,191 @@ class CodexSwarmBackend:
         self._store.log_journal(f"[Codex] 从 {session_id[:8]} Fork 出 {new_tid[:8]} ({run_cwd})")
         self._notify(force=True)
         return self._store.get(new_tid) or rec
+
+    def rollback_managed(
+        self,
+        session_id: str,
+        *,
+        message_id: str = "",
+        turn_id: str = "",
+        mode: str = "after",
+        in_place: bool = True,
+        title: str = "",
+    ) -> dict[str, Any]:
+        """Roll back a Codex session using native `thread/fork(lastTurnId=...)` (or fresh thread if before turn 0)."""
+        rec = self._store.get(session_id)
+        if rec is None:
+            raise ValueError("该 Codex 会话尚未加入 Swarmunity 管理列表")
+        with self._lock:
+            cur_w = self._workers.get(session_id)
+            if session_id in self._development or (cur_w and (cur_w.status in ("running", "waiting_permission") or cur_w.group_turn)):
+                raise WorkerBusy("当前会话正在运行或等待权限确认，请先停止后再回滚")
+
+        msgs = self.get_messages(session_id)
+        clean_mode = "before" if str(mode or "").strip().lower() == "before" else "after"
+        resolved_turn_id = str(turn_id or "").strip()
+        prefill_text = ""
+        kept_msgs: list[ChatMessage] = list(msgs)
+        dropped_count = 0
+
+        if message_id:
+            target_idx = next((i for i, m in enumerate(msgs) if m.id == message_id), -1)
+            if target_idx < 0:
+                raise ValueError("未找到目标消息，请刷新会话后重试")
+            target_msg = msgs[target_idx]
+            if clean_mode == "before":
+                prefill_text = target_msg.text if target_msg.role == "user" else ""
+                kept_msgs = [m.model_copy(deep=True) for m in msgs[:target_idx]]
+                dropped_count = len(msgs) - target_idx
+                if not resolved_turn_id:
+                    for prev in reversed(kept_msgs):
+                        if prev.turn_id:
+                            resolved_turn_id = prev.turn_id
+                            break
+            else:
+                kept_msgs = [m.model_copy(deep=True) for m in msgs[: target_idx + 1]]
+                dropped_count = len(msgs) - (target_idx + 1)
+                if not resolved_turn_id:
+                    resolved_turn_id = target_msg.turn_id
+                    if not resolved_turn_id:
+                        for prev in reversed(kept_msgs):
+                            if prev.turn_id:
+                                resolved_turn_id = prev.turn_id
+                                break
+
+        # If kept_msgs is non-empty but turn_id wasn't hydrated in memory yet, refresh from thread/read once
+        if kept_msgs and not resolved_turn_id:
+            self.ensure_started()
+            try:
+                read_res = self._rpc_call("thread/read", {"threadId": session_id, "includeTurns": True}, timeout=20.0)
+                read_turns = (read_res.get("thread") or {}).get("turns") or []
+                hydrated = _turns_to_messages(read_turns, limit=max(len(msgs) + 20, 120))
+                if message_id:
+                    h_idx = next((i for i, m in enumerate(hydrated) if m.id == message_id), -1)
+                    if h_idx >= 0:
+                        slice_end = h_idx if clean_mode == "before" else (h_idx + 1)
+                        for prev in reversed(hydrated[:slice_end]):
+                            if prev.turn_id:
+                                resolved_turn_id = prev.turn_id
+                                break
+                if not resolved_turn_id and read_turns:
+                    user_turns_kept = sum(1 for m in kept_msgs if m.role == "user")
+                    if user_turns_kept > 0 and user_turns_kept <= len(read_turns):
+                        resolved_turn_id = str((read_turns[user_turns_kept - 1] or {}).get("id") or "")
+            except Exception:
+                pass
+
+        self.ensure_started()
+        eff_mode = "read-only" if rec.guest_readonly else (rec.mode or "auto")
+        run_cwd = rec.cwd or str(Path.home())
+
+        if kept_msgs and not resolved_turn_id:
+            raise RuntimeError("未能解析目标轮次的 Codex turn_id，请先刷新会话后重试")
+
+        if resolved_turn_id:
+            params: dict[str, Any] = {
+                "threadId": session_id,
+                "lastTurnId": resolved_turn_id,
+                "approvalPolicy": "on-request",
+                "sandbox": _mode_to_sandbox(eff_mode),
+            }
+            if run_cwd and (self._ssh_host_cfg or Path(run_cwd).is_dir()):
+                params["cwd"] = run_cwd
+            res = self._rpc_call("thread/fork", params, timeout=30.0)
+            th = res.get("thread") or {}
+            new_tid = str(th.get("id") or "")
+            if not new_tid:
+                raise RuntimeError("Codex thread/fork(lastTurnId) 未返回新的 thread.id")
+            run_cwd = str(th.get("cwd") or run_cwd)
+            new_model = str(res.get("model") or rec.model or "")
+            new_turns = th.get("turns") or []
+            new_msgs = _turns_to_messages(new_turns) if new_turns else kept_msgs
+        else:
+            # Rolling back before the very first turn -> open a clean empty Codex thread in the same workspace
+            params = {
+                "cwd": run_cwd,
+                "approvalPolicy": "on-request",
+                "sandbox": _mode_to_sandbox(eff_mode),
+            }
+            if rec.model:
+                params["model"] = rec.model
+            res = self._rpc_call("thread/start", params, timeout=30.0)
+            th = res.get("thread") or {}
+            new_tid = str(th.get("id") or "")
+            if not new_tid:
+                raise RuntimeError("Codex thread/start 未返回新的 thread.id")
+            run_cwd = str(th.get("cwd") or run_cwd)
+            new_model = str(res.get("model") or rec.model or "")
+            new_msgs = []
+
+        if in_place:
+            was_connected = bool(cur_w and cur_w.connected)
+            new_rec = self._store.rebind_managed_id(
+                session_id,
+                new_tid,
+                title=title.strip() or None,
+                cwd=run_cwd,
+                model=new_model or None,
+                mode=eff_mode,
+            )
+            new_w = _CodexWorkerRuntime(new_tid, run_cwd, new_rec)
+            new_w.connected = True
+            new_w.status = "idle"
+            new_w.messages = new_msgs
+            new_w.history_loaded = True
+            new_w.status_detail = f"已原生回滚（新线程 {new_tid[:8]}，原线程 {session_id[:8]} 保留在历史）"
+            with self._lock:
+                self._workers.pop(session_id, None)
+                self._workers[new_tid] = new_w
+            if was_connected and new_tid != session_id and self.is_alive():
+                try:
+                    self._rpc_call("thread/unsubscribe", {"threadId": session_id}, timeout=6.0)
+                except Exception:
+                    pass
+        else:
+            branch_title = title.strip() or f"{rec.title} (回滚分支)"
+            new_rec = self._store.register_managed(
+                work_id=new_tid,
+                cwd=run_cwd,
+                title=branch_title,
+                project=rec.project,
+                mode=eff_mode,
+                model=new_model or None,
+                reasoning_effort=rec.reasoning_effort,
+                auto_approve=rec.auto_approve,
+                guest_readonly=rec.guest_readonly,
+                source_type="codex",
+                service_tier=rec.service_tier,
+                ssh_host=rec.ssh_host,
+                ssh_label=rec.ssh_label,
+            )
+            new_w = _CodexWorkerRuntime(new_tid, run_cwd, new_rec)
+            new_w.connected = True
+            new_w.status = "idle"
+            new_w.messages = new_msgs
+            new_w.history_loaded = True
+            new_w.status_detail = f"已从 {session_id[:8]} 原生回滚并创建分支线程"
+            with self._lock:
+                self._workers[new_tid] = new_w
+
+        cap = self.capabilities()
+        self._store.log_journal(
+            f"[Codex] 原生回滚 {session_id[:8]} -> {new_tid[:8]} (mode={clean_mode}, in_place={in_place}, dropped={dropped_count})"
+        )
+        self._notify(force=True)
+        return {
+            "ok": True,
+            "engine": "codex",
+            "rollback_mode": cap.rollback_mode,
+            "in_place": bool(in_place),
+            "old_work_id": session_id,
+            "new_work_id": new_tid,
+            "target_turn_id": resolved_turn_id,
+            "dropped_messages": dropped_count,
+            "kept_messages": len(new_msgs),
+            "prefill_text": prefill_text,
+            "record": new_rec.model_dump(),
+        }
 
     def _ensure_worker_connected(self, session_id: str, *, force_reload: bool = False) -> _CodexWorkerRuntime:
         rec = self._store.get(session_id)
@@ -2276,6 +2507,9 @@ class CodexSwarmBackend:
             return "cancelled"
         except Exception:
             return "unsupported" if steer else "unknown"
+
+    def cancel_worker(self, session_id: str) -> bool:
+        return self.interrupt(session_id)
 
     def interrupt(self, session_id: str) -> bool:
         with self._lock:

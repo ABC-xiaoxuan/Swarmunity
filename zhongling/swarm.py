@@ -33,6 +33,14 @@ from .config import (
     image_ext_for_mime,
     sniff_image_mime,
 )
+from .engine_base import (
+    EngineCapabilities,
+    build_rollback_replay_context,
+    engine_capabilities_for,
+    expand_rollback_context_messages,
+    parse_rollback_context_block,
+    strip_rollback_context,
+)
 from .group_turns import GroupTurn, GroupTurnRequest, WorkerBusy
 from .models import ChatMessage, DiscoveredSession, ManagedRecord, SwarmWorkerState
 from .store import ManagedStore
@@ -775,10 +783,10 @@ def _clean_user_text(raw: str) -> str:
         return ""
     m = _USER_REQ_RE.search(raw)
     if m:
-        return m.group(1).strip()
+        return strip_rollback_context(m.group(1).strip())
     cleaned = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", raw, flags=re.DOTALL)
     cleaned = re.sub(r"<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>", "", cleaned, flags=re.DOTALL)
-    return cleaned.strip()
+    return strip_rollback_context(cleaned.strip())
 
 
 def _unquote_arg(val: Any) -> Any:
@@ -1063,7 +1071,15 @@ def load_messages_from_transcript(session_id: str, limit: int = 80) -> list[Chat
             _flush_pending_errors()
             cur_assistant = None
             cur_text_is_progress = False
-            text = _clean_user_text(raw_content)
+            m_req = _USER_REQ_RE.search(raw_content)
+            inner_raw = m_req.group(1).strip() if m_req else raw_content
+            if "<ROLLBACK_CONTEXT>" in inner_raw:
+                restored_hist, clean_tail = parse_rollback_context_block(inner_raw)
+                if restored_hist and not messages:
+                    messages.extend(restored_hist)
+                text = _clean_user_text(clean_tail)
+            else:
+                text = _clean_user_text(raw_content)
             if text:
                 messages.append(
                     ChatMessage(
@@ -1457,6 +1473,7 @@ class _WorkerRuntime:
         self._in_prompt_turn: bool = False
         self._turn_gen: int = 0
         self._pending_steer: dict[str, Any] | None = None
+        self._pending_rollback_context: str = ""
         self._last_stream_mono: float = 0.0
         self._auto_reconciling: bool = False
         self._auto_reconcile_reason: str = ""
@@ -2859,6 +2876,38 @@ class SwarmManager:
             self._store.patch_record(session_id, patch)
         self._notify(force=True)
 
+    @property
+    def engine_name(self) -> str:
+        return self.engine
+
+    def capabilities(self) -> EngineCapabilities:
+        return engine_capabilities_for(self.engine)
+
+    def preview_session(self, session_id: str, limit: int = 30) -> dict[str, Any]:
+        return preview_agy_session(session_id, limit)
+
+    def create_managed(
+        self,
+        cwd: str,
+        title: str = "",
+        project: str = "",
+        model: str | None = None,
+        mode: str = "auto",
+        auto_approve: bool = True,
+        reasoning_effort: str | None = None,
+        initial_prompt: str = "",
+    ) -> ManagedRecord:
+        return self.create_new_managed(
+            cwd=cwd,
+            title=title,
+            project=project,
+            model=model,
+            mode=mode,
+            prompt=initial_prompt or None,
+            auto_approve=auto_approve,
+            reasoning_effort=reasoning_effort,
+        )
+
     # --- Public Managed Session Operations ---
 
     def create_new_managed(
@@ -3079,6 +3128,140 @@ class SwarmManager:
         self._notify(force=True)
         return self._store.get(new_sid) or rec
 
+    def rollback_managed(
+        self,
+        session_id: str,
+        *,
+        message_id: str = "",
+        turn_id: str = "",
+        mode: str = "after",
+        in_place: bool = True,
+        title: str = "",
+    ) -> dict[str, Any]:
+        """Soft-rollback an ACP session (`agy` / `opencode` / `kiro`) by opening a fresh session
+        in the same workspace and lazily injecting the truncated context on the next user turn."""
+        rec = self._store.get(session_id)
+        if rec is None:
+            raise ValueError("该会话尚未加入 Swarmunity 管理列表")
+        with self._lock:
+            cur_w = self._workers.get(session_id)
+            if cur_w and (cur_w.status in ("running", "waiting_permission") or cur_w.group_turn or cur_w._in_prompt_turn):
+                raise WorkerBusy("当前会话正在运行或等待权限确认，请先停止后再回滚")
+
+        msgs = self.get_messages(session_id)
+        clean_mode = "before" if str(mode or "").strip().lower() == "before" else "after"
+        prefill_text = ""
+        kept_msgs: list[ChatMessage] = [m.model_copy(deep=True) for m in msgs]
+        dropped_count = 0
+
+        if message_id:
+            target_idx = next((i for i, m in enumerate(msgs) if m.id == message_id), -1)
+            if target_idx < 0:
+                raise ValueError("未找到目标消息，请刷新会话后重试")
+            target_msg = msgs[target_idx]
+            if clean_mode == "before":
+                prefill_text = target_msg.text if target_msg.role == "user" else ""
+                kept_msgs = [m.model_copy(deep=True) for m in msgs[:target_idx]]
+                dropped_count = len(msgs) - target_idx
+            else:
+                kept_msgs = [m.model_copy(deep=True) for m in msgs[: target_idx + 1]]
+                dropped_count = len(msgs) - (target_idx + 1)
+
+        if self._ssh_host_cfg:
+            run_cwd = rec.cwd.strip() or str(self._ssh_host_cfg.get("default_cwd") or "").strip() or "."
+        else:
+            run_cwd = rec.cwd.strip() if (rec.cwd and Path(rec.cwd.strip()).is_dir()) else str(Path.home())
+            if self.engine in ("opencode", "kiro") and Path(run_cwd).is_dir():
+                run_cwd = str(Path(run_cwd).resolve())
+
+        self.ensure_started()
+        res = self._rpc_call("session/new", {"cwd": run_cwd, "mcpServers": []}, timeout=35.0 if self._ssh_host_cfg else 25.0)
+        new_sid = str(res.get("sessionId") or "")
+        if not new_sid:
+            raise RuntimeError("ACP session/new 未返回新的 sessionId")
+
+        replay_ctx = build_rollback_replay_context(kept_msgs)
+        eff_mode = "read-only" if rec.guest_readonly else (rec.mode or "auto")
+
+        if in_place:
+            was_connected = bool(cur_w and cur_w.connected)
+            new_rec = self._store.rebind_managed_id(
+                session_id,
+                new_sid,
+                title=title.strip() or None,
+                cwd=run_cwd,
+                mode=eff_mode,
+            )
+            new_w = _WorkerRuntime(new_sid, run_cwd, new_rec)
+            new_w.connected = True
+            new_w.status = "idle"
+            new_w.messages = kept_msgs
+            new_w._pending_rollback_context = replay_ctx
+            new_w.status_detail = (
+                f"已软回滚至目标节点（新会话 {new_sid[:8]}，发送下条消息时自动注入截断上下文）"
+                if replay_ctx
+                else f"已回滚到开端（新会话 {new_sid[:8]}）"
+            )
+            self._capture_session_meta(new_w, res)
+            with self._lock:
+                self._workers.pop(session_id, None)
+                self._workers[new_sid] = new_w
+            if was_connected and new_sid != session_id and self.is_alive():
+                try:
+                    self._rpc_call("session/close", {"sessionId": session_id}, timeout=6.0)
+                except Exception:
+                    pass
+        else:
+            branch_title = title.strip() or f"{rec.title} (回滚分支)"
+            new_rec = self._store.register_managed(
+                work_id=new_sid,
+                cwd=run_cwd,
+                title=branch_title,
+                project=rec.project,
+                model=rec.model,
+                mode=eff_mode,
+                reasoning_effort=rec.reasoning_effort,
+                auto_approve=rec.auto_approve,
+                guest_readonly=rec.guest_readonly,
+                source_type=self.engine,
+                ssh_host=rec.ssh_host,
+                ssh_label=rec.ssh_label,
+            )
+            new_w = _WorkerRuntime(new_sid, run_cwd, new_rec)
+            new_w.connected = True
+            new_w.status = "idle"
+            new_w.messages = kept_msgs
+            new_w._pending_rollback_context = replay_ctx
+            new_w.status_detail = f"已从 {session_id[:8]} 软回滚并创建分支会话"
+            self._capture_session_meta(new_w, res)
+            with self._lock:
+                self._workers[new_sid] = new_w
+
+        self._apply_mode_model_if_needed(
+            new_w,
+            eff_mode,
+            rec.model or new_w.model,
+            reasoning_effort=rec.reasoning_effort or new_w.reasoning_effort,
+        )
+        cap = self.capabilities()
+        self._store.log_journal(
+            f"[Swarm:{self.engine}] 软回滚 {session_id[:8]} -> {new_sid[:8]} (mode={clean_mode}, in_place={in_place}, dropped={dropped_count})"
+        )
+        self._notify(force=True)
+        return {
+            "ok": True,
+            "engine": self.engine,
+            "rollback_mode": cap.rollback_mode,
+            "in_place": bool(in_place),
+            "old_work_id": session_id,
+            "new_work_id": new_sid,
+            "target_turn_id": "",
+            "dropped_messages": dropped_count,
+            "kept_messages": len(kept_msgs),
+            "prefill_text": prefill_text,
+            "record": new_rec.model_dump(),
+        }
+
     def _resume_session_rpc(self, session_id: str, run_cwd: str) -> dict[str, Any]:
         last_err: Exception | None = None
         for method in ("session/resume", "session/load"):
@@ -3292,6 +3475,16 @@ class SwarmManager:
             w._auto_reconciling = False
             w._auto_reconcile_reason = ""
             w._pending_steer = None
+            rollback_ctx = w._pending_rollback_context
+            if rollback_ctx:
+                w._pending_rollback_context = ""
+                if prompt_blocks and prompt_blocks[0].get("type") == "text":
+                    prompt_blocks[0] = {
+                        "type": "text",
+                        "text": rollback_ctx + str(prompt_blocks[0].get("text") or ""),
+                    }
+                else:
+                    prompt_blocks.insert(0, {"type": "text", "text": rollback_ctx})
             w._turn_gen += 1
             my_turn_gen = w._turn_gen
             w.messages.append(
@@ -3872,11 +4065,13 @@ class OpenCodeSwarmBackend(SwarmManager):
         # OpenCode replays persisted ACP messages during session/load as update events.
         with self._lock:
             worker = self._workers.get(session_id)
-            if worker and worker.streaming_message:
-                worker.streaming_message.streaming = False
-                if worker.streaming_message.text or worker.streaming_message.tools:
-                    worker.messages.append(worker.streaming_message)
-                worker.streaming_message = None
+            if worker:
+                if worker.streaming_message:
+                    worker.streaming_message.streaming = False
+                    if worker.streaming_message.text or worker.streaming_message.tools:
+                        worker.messages.append(worker.streaming_message)
+                    worker.streaming_message = None
+                worker.messages = expand_rollback_context_messages(worker.messages)
         return result
 
     def preview_session(self, session_id: str, limit: int = 30) -> dict[str, Any]:
@@ -4044,7 +4239,7 @@ class KiroSwarmBackend(SwarmManager):
             w._replay_messages = []
             w._replay_last_user_msg_id = ""
             if replayed:
-                w.messages = replayed
+                w.messages = expand_rollback_context_messages(replayed)
             return list(w.messages)
 
     def _resume_session_rpc(self, session_id: str, run_cwd: str) -> dict[str, Any]:

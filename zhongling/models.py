@@ -21,6 +21,7 @@ UserStage = Literal["active", "paused", "done", "archived"]
 class ChatMessage(BaseModel):
     id: str
     role: Literal["user", "assistant", "error"]
+    turn_id: str = ""
     text: str = ""
     progress_logs: list[str] = Field(default_factory=list)  # Intermediate turn narrations before final report
     images: list[dict[str, str]] = Field(default_factory=list)  # [{url, mime_type, name}]
@@ -157,6 +158,7 @@ class DashboardSnapshot(BaseModel):
     items: list[ManagedWorkSnapshot]
     projects: list[str]
     recent_alerts: list[dict[str, Any]] = Field(default_factory=list)
+    engine_capabilities: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
 class DiscoveredSession(BaseModel):

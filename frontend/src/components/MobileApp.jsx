@@ -62,6 +62,8 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
   onRefreshPrediction,
   onStyleFeedback,
   onUploadSessionFile,
+  rollbackPrefill,
+  onConsumeRollbackPrefill,
   toast,
 }) {
   const { tr } = useI18n();
@@ -77,6 +79,17 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
   const [composerFocused, setComposerFocused] = useState(false);
   const pickedPredRef = useRef("");
   const fileInputRef = useRef(null);
+  const lastPrefillTickRef = useRef(0);
+
+  useEffect(() => {
+    if (!rollbackPrefill || rollbackPrefill.workId !== selectedItem.work_id) return;
+    if (!rollbackPrefill.tick || rollbackPrefill.tick === lastPrefillTickRef.current) return;
+    lastPrefillTickRef.current = rollbackPrefill.tick;
+    if (rollbackPrefill.text) {
+      setPromptText(rollbackPrefill.text);
+    }
+    onConsumeRollbackPrefill?.();
+  }, [rollbackPrefill, selectedItem.work_id, onConsumeRollbackPrefill]);
 
   const forceVisible =
     composerFocused ||
@@ -719,6 +732,9 @@ export function MobileApp({
   onRecallQueued,
   onSteerQueuedIdea,
   onDeleteIdea,
+  onRequestRollback,
+  rollbackPrefill,
+  onConsumeRollbackPrefill,
   chatMessages,
   chatBusy,
   chatQueue = [],
@@ -1223,6 +1239,12 @@ export function MobileApp({
             onCopyText={onCopyText}
             onLocalLink={onLocalLink}
             onPreviewMedia={onPreviewMedia}
+            onRollbackMessage={onRequestRollback}
+            canRollback={
+              selectedItem.source_type !== "manual" &&
+              selectedItem.state !== "running" &&
+              selectedItem.state !== "waiting_approval"
+            }
             scrollSignal={selectedItem.work_id}
             onNearBottomChange={handleNearBottomChange}
             scrollBottomTick={scrollBottomTick}
@@ -1270,6 +1292,8 @@ export function MobileApp({
             onRefreshPrediction={onRefreshPrediction}
             onStyleFeedback={onStyleFeedback}
             onUploadSessionFile={onUploadSessionFile}
+            rollbackPrefill={rollbackPrefill}
+            onConsumeRollbackPrefill={onConsumeRollbackPrefill}
             toast={toast}
           />
         )}

@@ -269,6 +269,62 @@ class ManagedStore:
                 path.unlink()
             return True
 
+    def rebind_managed_id(
+        self,
+        old_work_id: str,
+        new_work_id: str,
+        *,
+        title: str | None = None,
+        cwd: str | None = None,
+        model: str | None = None,
+        mode: str | None = None,
+    ) -> ManagedRecord:
+        """Atomically migrate an existing ManagedRecord to a new session/thread ID in place.
+
+        Preserves `created_at` (stable card ordering), `project`, `priority`, `ideas`
+        (demoting any queued 'ready' items to 'draft' safely), and SSH host metadata.
+        """
+        with self._lock:
+            old_rec = self._records.get(old_work_id)
+            if old_rec is None:
+                raise ValueError(f"未找到原托管项：{old_work_id}")
+            if not new_work_id or not new_work_id.strip():
+                raise ValueError("新的会话 ID 不能为空")
+            new_id = new_work_id.strip()
+            now = _utc_now_iso()
+            data = old_rec.model_dump()
+            data["work_id"] = new_id
+            if title is not None and title.strip():
+                data["title"] = title.strip()
+            if cwd is not None and cwd.strip():
+                data["cwd"] = cwd.strip()
+            if model is not None and model.strip():
+                data["model"] = model.strip()
+            if mode is not None and mode.strip():
+                data["mode"] = mode.strip()
+            # Clear stale recap/suggestion fields that belonged to rolled-back turns
+            data["recap_one_line"] = ""
+            data["recap_paragraph"] = ""
+            data["current_status_note"] = ""
+            data["last_outcome"] = ""
+            data["needs_decision"] = ""
+            data["suggested_next"] = ""
+            data["updated_at"] = now
+            # Safely demote any 'ready' queued ideas back to 'draft'
+            for idea in data.get("ideas") or []:
+                if isinstance(idea, dict) and idea.get("status") == "ready":
+                    idea["status"] = "draft"
+                    idea["updated_at"] = now
+            new_rec = ManagedRecord.model_validate(data)
+            self._records[new_id] = new_rec
+            self._save_record(new_rec)
+            if new_id != old_work_id:
+                self._records.pop(old_work_id, None)
+                old_path = MANAGED_DIR / f"{_safe_filename(old_work_id)}.json"
+                if old_path.exists():
+                    old_path.unlink()
+            return new_rec.model_copy(deep=True)
+
     def patch_record(self, work_id: str, patch: dict[str, Any]) -> ManagedRecord | None:
         with self._lock:
             existing = self._records.get(work_id)

@@ -53,7 +53,7 @@
    - 如仅修改了 `ui_server.py` / `agentic.py` / `style_memory.py` / `brand.py` / `character_pack.py`，调用 `/api/ui/reload` 或点击页面顶部 **`🔄 重新加载`**（仅安全重启 `3721`，完全不打断 `3722`）。
    - 如仅修改了前端 `frontend/`，执行 `npm run build` 后刷新浏览器即生效（中继会自动从对应节点拉取新版前端）。
 2. **相对路径子目录兼容**
-   - 前端必须同时在 `/`（本地）和子路径（如 `/zl/`）正常工作：所有请求统一走 `frontend/src/api.js` 的 `appUrl(...)`；`frontend/vite.config.js` 使用 `base: "./"` + `staticSubpathPrefix` 插件，且 `emptyOutDir: false` 以保留 `web/styles.css`、`web/login.html`、`web/assets/*`。
+   - 前端必须同时在 `/`（本地）和子路径（如 `/zl/`）正常工作：所有请求统一走 `frontend/src/api.js` 的 `appUrl(...)`；`frontend/vite.config.js` 使用 `base: "./"` + `staticSubpathPrefix` 插件，且 `emptyOutDir: false` 以保留独立静态页（`web/login.html`、`web/collab_room.html`、`web/relay_admin.html`、`web/styles.css`、`web/assets/*`、`web/pwa/*`）。**主工作台 React 样式统一写在 `frontend/src/styles.css`**，`web/styles.css` 仅保留给上述独立静态页共用基础变量与控件。
 3. **Windows 平台细节**
    - 所有后台子进程必须带 `subprocess.CREATE_NO_WINDOW`（且不混用 `DETACHED_PROCESS`），杜绝弹出黑色控制台窗口。
    - Windows PowerShell 5.1 不支持 `&&` / `||`；远端 SSH 执行 bash 脚本时通过 `tr -d '\r' | bash -s` 过滤 CRLF。

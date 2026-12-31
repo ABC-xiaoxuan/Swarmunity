@@ -277,7 +277,15 @@ function sameObjectArray(a, b, keys) {
 
 function areSingleMessagePropsEqual(prev, next) {
   if (prev.workId !== next.workId || prev.sessionCwd !== next.sessionCwd || prev.sshHost !== next.sshHost) return false;
-  if (prev.onCopyText !== next.onCopyText || prev.onPreviewMedia !== next.onPreviewMedia) return false;
+  if (
+    prev.onCopyText !== next.onCopyText ||
+    prev.onPreviewMedia !== next.onPreviewMedia ||
+    prev.onRollbackMessage !== next.onRollbackMessage ||
+    prev.canRollback !== next.canRollback ||
+    prev.isLastMessage !== next.isLastMessage
+  ) {
+    return false;
+  }
   const a = prev.msg;
   const b = next.msg;
   if (a === b) return true;
@@ -285,6 +293,7 @@ function areSingleMessagePropsEqual(prev, next) {
   if (
     a.id !== b.id ||
     a.role !== b.role ||
+    a.turn_id !== b.turn_id ||
     a.text !== b.text ||
     Boolean(a.streaming) !== Boolean(b.streaming) ||
     a.created_at !== b.created_at ||
@@ -310,6 +319,9 @@ export const SingleMessage = React.memo(function SingleMessage({
   sshHost = "",
   onCopyText,
   onPreviewMedia,
+  onRollbackMessage,
+  canRollback = false,
+  isLastMessage = false,
 }) {
   const { tr } = useI18n();
   const { effectiveText, effectiveProgress } = useMemo(() => {
@@ -400,6 +412,18 @@ export const SingleMessage = React.memo(function SingleMessage({
             {msg.speaker ? <strong style={{ color: "var(--amber)" }}>{speakerLabel}</strong> : speakerLabel} ·{" "}
             {fmtRelative(msg.created_at)}
           </span>
+          {canRollback && onRollbackMessage && !msg.streaming && msg.id ? (
+            <span className="msg-head-actions">
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                onClick={() => onRollbackMessage(msg, "before")}
+                title={tr("回滚到此消息之前，并将原内容填回输入框以便修改重发", "Roll back before this message and restore text into composer")}
+              >
+                <Icon name="refresh" size={12} /> {tr("从此重来", "Rewind")}
+              </button>
+            </span>
+          ) : null}
         </div>
         <div className="msg-bubble-user">
           {imgs.length > 0 && (
@@ -464,16 +488,28 @@ export const SingleMessage = React.memo(function SingleMessage({
     <div className="msg-row assistant">
       <div className="msg-role-head">
         <span>Agent · {msg.streaming ? tr("实时输出中…", "Streaming…") : fmtRelative(msg.created_at)}</span>
-        {effectiveText ? (
-          <button
-            type="button"
-            className="btn btn-xs btn-ghost"
-            onClick={() => onCopyText?.(effectiveText)}
-            title={effectiveProgress.length > 0 ? tr("复制最终报告正文", "Copy final report") : tr("复制", "Copy")}
-          >
-            {effectiveProgress.length > 0 ? tr("复制报告", "Copy Report") : tr("复制", "Copy")}
-          </button>
-        ) : null}
+        <span className="msg-head-actions">
+          {canRollback && onRollbackMessage && !msg.streaming && !isLastMessage && msg.id ? (
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              onClick={() => onRollbackMessage(msg, "after")}
+              title={tr("回滚到这条回复，放弃其后的所有轮次", "Roll back to this reply and discard subsequent turns")}
+            >
+              <Icon name="refresh" size={12} /> {tr("回滚至此", "Rollback Here")}
+            </button>
+          ) : null}
+          {effectiveText ? (
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              onClick={() => onCopyText?.(effectiveText)}
+              title={effectiveProgress.length > 0 ? tr("复制最终报告正文", "Copy final report") : tr("复制", "Copy")}
+            >
+              {effectiveProgress.length > 0 ? tr("复制报告", "Copy Report") : tr("复制", "Copy")}
+            </button>
+          ) : null}
+        </span>
       </div>
       <div className={`msg-bubble-assistant ${msg.streaming ? "streaming" : ""}`}>
         {msg.thinking ? (
@@ -564,6 +600,8 @@ export const MessageList = React.memo(function MessageList({
   onCopyText,
   onLocalLink,
   onPreviewMedia,
+  onRollbackMessage,
+  canRollback = false,
   scrollSignal,
   onNearBottomChange,
   scrollBottomTick = 0,
@@ -890,6 +928,9 @@ export const MessageList = React.memo(function MessageList({
               sshHost={sshHost}
               onCopyText={onCopyText}
               onPreviewMedia={onPreviewMedia}
+              onRollbackMessage={onRollbackMessage}
+              canRollback={canRollback}
+              isLastMessage={latestMsgs.length === 0 && idx === visibleOlderMsgs.length - 1}
             />
           ))}
           {latestMsgs.map((m, idx) => (
@@ -901,6 +942,9 @@ export const MessageList = React.memo(function MessageList({
               sshHost={sshHost}
               onCopyText={onCopyText}
               onPreviewMedia={onPreviewMedia}
+              onRollbackMessage={onRollbackMessage}
+              canRollback={canRollback}
+              isLastMessage={idx === latestMsgs.length - 1}
             />
           ))}
         </div>

@@ -261,6 +261,8 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
   onStyleFeedback,
   onUploadSessionFile,
   onBumpScrollBottom,
+  rollbackPrefill,
+  onConsumeRollbackPrefill,
   toast,
 }) {
   const { tr } = useI18n();
@@ -285,6 +287,19 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
       : { workId: selectedItem.work_id, text: "", images: [], files: [], pickedPred: "", lastFocusTick: draftRef.current?.lastFocusTick || 0 };
     draftRef.current = { ...prev, workId: selectedItem.work_id, ...patch };
   };
+
+  const lastPrefillTickRef = useRef(0);
+  useEffect(() => {
+    if (!rollbackPrefill || rollbackPrefill.workId !== selectedItem.work_id) return;
+    if (!rollbackPrefill.tick || rollbackPrefill.tick === lastPrefillTickRef.current) return;
+    lastPrefillTickRef.current = rollbackPrefill.tick;
+    if (rollbackPrefill.text) {
+      setPromptText(rollbackPrefill.text);
+      syncDraft({ text: rollbackPrefill.text });
+      setTimeout(() => promptInputRef.current?.focus?.(), 60);
+    }
+    onConsumeRollbackPrefill?.();
+  }, [rollbackPrefill, selectedItem.work_id, onConsumeRollbackPrefill]);
 
   const updatePromptText = (updater) => {
     setPromptText((prev) => {
@@ -1033,6 +1048,9 @@ export function DesktopApp({
   onRecallQueued,
   onSteerQueuedIdea,
   onDeleteIdea,
+  onRequestRollback,
+  rollbackPrefill,
+  onConsumeRollbackPrefill,
   chatOpen,
   chatMessages,
   chatBusy,
@@ -2301,6 +2319,12 @@ export function DesktopApp({
                   onCopyText={onCopyText}
                   onLocalLink={onLocalLink}
                   onPreviewMedia={onPreviewMedia}
+                  onRollbackMessage={onRequestRollback}
+                  canRollback={
+                    selectedItem.source_type !== "manual" &&
+                    selectedItem.state !== "running" &&
+                    selectedItem.state !== "waiting_approval"
+                  }
                   scrollSignal={selectedItem.work_id}
                   scrollBottomTick={sessionScrollTick}
                 />
@@ -2357,6 +2381,8 @@ export function DesktopApp({
                   onStyleFeedback={onStyleFeedback}
                   onUploadSessionFile={onUploadSessionFile}
                   onBumpScrollBottom={handleBumpScrollBottom}
+                  rollbackPrefill={rollbackPrefill}
+                  onConsumeRollbackPrefill={onConsumeRollbackPrefill}
                   toast={toast}
                 />
               )}

@@ -225,6 +225,10 @@ export default function App() {
   const [selectedWorkId, setSelectedWorkId] = useState(null);
   const [sessionDetail, setSessionDetail] = useState(null);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+  const [rollbackTarget, setRollbackTarget] = useState(null);
+  const [rollbackInPlace, setRollbackInPlace] = useState(true);
+  const [rollbackBusy, setRollbackBusy] = useState(false);
+  const [rollbackPrefill, setRollbackPrefill] = useState(null);
 
   const [chatOpen, setChatOpen] = useState(false);
   const [voiceCallOpen, setVoiceCallOpen] = useState(false);
@@ -2121,6 +2125,73 @@ export default function App() {
     }
   };
 
+  const handleRequestRollback = useCallback(
+    (msg, mode = "after") => {
+      const wid = selectedWorkId;
+      const curItem = (snapshot?.items || []).find((x) => x.work_id === wid) || null;
+      if (!curItem || !msg?.id || curItem.source_type === "manual") return;
+      if (curItem.state === "running" || curItem.state === "waiting_approval") {
+        toast(tr("当前会话正在执行中，请先停止后再回滚", "Stop the active turn before rolling back"), "warn");
+        return;
+      }
+      const list = sessionDetail?.messages || [];
+      const idx = list.findIndex((m) => m?.id === msg.id);
+      const cleanMode = mode === "before" ? "before" : "after";
+      const droppedCount = idx >= 0 ? Math.max(0, list.length - (cleanMode === "before" ? idx : idx + 1)) : 0;
+      setRollbackInPlace(true);
+      setRollbackTarget({
+        item: curItem,
+        msg,
+        mode: cleanMode,
+        droppedCount,
+      });
+    },
+    [selectedWorkId, snapshot?.items, sessionDetail?.messages, toast, tr]
+  );
+
+  const handleConsumeRollbackPrefill = useCallback(() => {
+    setRollbackPrefill(null);
+  }, []);
+
+  const handleConfirmRollback = async () => {
+    if (!rollbackTarget || rollbackBusy) return;
+    const { item, msg, mode } = rollbackTarget;
+    setRollbackBusy(true);
+    try {
+      const res = await api(`/api/managed/${encodeURIComponent(item.work_id)}/rollback`, {
+        method: "POST",
+        body: JSON.stringify({
+          message_id: msg.id,
+          turn_id: msg.turn_id || "",
+          mode,
+          in_place: rollbackInPlace,
+        }),
+      });
+      setRollbackTarget(null);
+      await refreshSnapshot();
+      const nextWorkId = res?.new_work_id || item.work_id;
+      if (nextWorkId) {
+        await handleSelectWork(nextWorkId);
+      }
+      if (res?.prefill_text) {
+        setRollbackPrefill({ workId: nextWorkId, text: res.prefill_text, tick: Date.now() });
+      } else {
+        setRollbackPrefill(null);
+      }
+      toast(
+        tr(
+          `已回滚${rollbackInPlace ? "" : "并新建分叉卡"}（本地文件未改动）`,
+          `Rolled back${rollbackInPlace ? "" : " to new branch"} (local files untouched)`
+        ),
+        "ok"
+      );
+    } catch (err) {
+      toast(tr(`回滚失败: ${err.message}`, `Rollback failed: ${err.message}`), "warn");
+    } finally {
+      setRollbackBusy(false);
+    }
+  };
+
   useEffect(() => {
     return () => {
       Object.values(handoffTimersRef.current).forEach((t) => clearInterval(t));
@@ -3067,6 +3138,9 @@ export default function App() {
     onRecallQueued: handleRecallQueued,
     onSteerQueuedIdea: handleSteerQueuedIdea,
     onDeleteIdea: handleDeleteIdea,
+    onRequestRollback: handleRequestRollback,
+    rollbackPrefill,
+    onConsumeRollbackPrefill: handleConsumeRollbackPrefill,
     chatOpen,
     chatMessages,
     chatBusy,
@@ -3711,6 +3785,107 @@ export default function App() {
           onRefresh={handleRefreshUsage}
         />
       )}
+
+      {rollbackTarget && (() => {
+        const eng = String(rollbackTarget.item?.source_type || "agy").toLowerCase();
+        const cap = snapshot?.engine_capabilities?.[eng] || null;
+        const isCodexNative = (cap?.rollback_mode || (eng === "codex" ? "native_turn_fork" : "handoff_replay")) === "native_turn_fork";
+        const engLabel = cap?.label || (eng === "codex" ? "Codex" : eng === "opencode" ? "OpenCode" : eng === "kiro" ? "Kiro" : "agy");
+        const badgeText = isCodexNative
+          ? tr("Codex 原生截断", "Codex Native Fork")
+          : tr(`${engLabel} 软回滚`, `${engLabel} Context Rollback`);
+        const summaryText = isCodexNative
+          ? tr(
+              "通过原生 thread/fork(lastTurnId) 截断后续轮次；仅撤回对话，不改本地文件，原线程保留在历史中。",
+              "Truncates via native thread/fork(lastTurnId). Conversation only; local files stay untouched."
+            )
+          : tr(
+              `新开 ${engLabel} 会话并在下条消息时带入截断历史；仅撤回对话，不改本地文件，原会话保留在历史中。`,
+              `Opens a fresh ${engLabel} session and replays truncated history on your next turn. Local files stay untouched.`
+            );
+        const rawSnippet = String(rollbackTarget.msg?.text || "").replace(/\s+/g, " ").trim();
+        const snippet = rawSnippet.length > 96 ? `${rawSnippet.slice(0, 96)}…` : rawSnippet || tr("（无正文）", "(No text)");
+        return (
+          <div
+            className="modal-backdrop"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !rollbackBusy) setRollbackTarget(null);
+            }}
+          >
+            <div className="modal rollback-modal-card" role="dialog" aria-modal="true">
+              <div className="modal-head rollback-modal-head">
+                <h3>
+                  {rollbackTarget.mode === "before"
+                    ? tr("从此重来", "Rewind & Edit")
+                    : tr("回滚至此", "Roll Back Here")}
+                </h3>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  disabled={rollbackBusy}
+                  onClick={() => setRollbackTarget(null)}
+                >
+                  <Icon name="close" size={15} />
+                </button>
+              </div>
+              <div className="modal-body rollback-modal-body">
+                <div className="rollback-meta-row">
+                  <span className={`rollback-cap-pill ${isCodexNative ? "is-native" : "is-soft"}`}>
+                    {badgeText}
+                  </span>
+                  <span className="rollback-drop-hint">
+                    {rollbackTarget.mode === "before"
+                      ? tr(`撤回 ${rollbackTarget.droppedCount} 条 · 原文填回输入框`, `Drops ${rollbackTarget.droppedCount} · Restores text`)
+                      : tr(`撤回后续 ${rollbackTarget.droppedCount} 条`, `Drops ${rollbackTarget.droppedCount} subsequent`)}
+                  </span>
+                </div>
+                <div className="rollback-quote">{snippet}</div>
+                <p className="rollback-summary">{summaryText}</p>
+                <div className="rollback-seg" role="radiogroup" aria-label={tr("回滚方式", "Rollback mode")}>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={rollbackInPlace}
+                    className={`rollback-seg-btn ${rollbackInPlace ? "is-active" : ""}`}
+                    disabled={rollbackBusy}
+                    onClick={() => setRollbackInPlace(true)}
+                  >
+                    {tr("原地切当前卡", "In place")}
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={!rollbackInPlace}
+                    className={`rollback-seg-btn ${!rollbackInPlace ? "is-active" : ""}`}
+                    disabled={rollbackBusy}
+                    onClick={() => setRollbackInPlace(false)}
+                  >
+                    {tr("另开分叉卡", "New branch card")}
+                  </button>
+                </div>
+                <div className="modal-actions rollback-modal-actions">
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    disabled={rollbackBusy}
+                    onClick={() => setRollbackTarget(null)}
+                  >
+                    {tr("取消", "Cancel")}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={rollbackBusy}
+                    onClick={handleConfirmRollback}
+                  >
+                    {rollbackBusy ? tr("回滚中…", "Rolling back…") : tr("确认回滚", "Roll Back")}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {resultViewer?.open && (
         <ResultViewerModal

@@ -93,6 +93,8 @@ def test_new_session_routes_speed_only_to_codex(monkeypatch):
     # Capture the backend arguments without starting any external process.
     import zhongling.daemon as daemon
     runtime = mock.Mock()
+    backends = {eng: mock.Mock() for eng in ('agy', 'codex', 'opencode', 'kiro')}
+    runtime.get_backend.side_effect = lambda eng, ssh_host='': backends[eng]
     monkeypatch.setattr(daemon, 'daemon_runtime', runtime)
 
     # Forward both controls when creating a Codex session.
@@ -101,16 +103,15 @@ def test_new_session_routes_speed_only_to_codex(monkeypatch):
         service_tier='priority',
     )
     asyncio.run(daemon.create_managed_new(request))
-    call = runtime.codex.create_fresh_managed.call_args
-    assert call.args[-1] == 'persistent'
+    call = backends['codex'].create_managed.call_args
+    assert call.args[6] == 'persistent'
     assert call.kwargs['service_tier'] == 'priority'
 
     # Other engines must not receive the Codex-specific keyword.
     for engine in ('agy', 'opencode', 'kiro'):
         request = daemon.NewManagedReq(engine=engine, service_tier='priority')
         asyncio.run(daemon.create_managed_new(request))
-        client = runtime.swarm if engine == 'agy' else getattr(runtime, engine)
-        call = client.create_new_managed.call_args
+        call = backends[engine].create_managed.call_args
         assert 'service_tier' not in call.kwargs
 
 

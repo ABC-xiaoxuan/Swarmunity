@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .codex_backend import CodexSwarmBackend
+from .engine_base import EngineRegistry
 from .group_turns import GroupTurnRequest, GroupTurns, WorkerBusy, local_turn_transport
 from .config import DAEMON_HOST, DAEMON_PORT, DATA_DIR, ensure_data_dirs, image_ext_for_mime, sniff_image_mime
 from .media_viewer import RangeNotSatisfiableError, read_raw_media_range
@@ -103,6 +104,14 @@ class ForkManagedReq(BaseModel):
     mode: str = "auto"
     auto_approve: bool = True
     guest_readonly: bool = False
+
+
+class RollbackManagedReq(BaseModel):
+    message_id: str = ""
+    turn_id: str = ""
+    mode: str = "after"  # "after" (keep through target message) | "before" (drop target message & prefill)
+    in_place: bool = True
+    title: str = ""
 
 
 class ImageInput(BaseModel):
@@ -253,76 +262,66 @@ class DaemonRuntime:
             on_update=self.schedule_broadcast,
             on_alert=self._push_alert,
         )
-        self._remote_lock = threading.RLock()
-        self._remote_backends: dict[tuple[str, str], Any] = {}
+        self.engines = EngineRegistry(
+            local_backends={
+                "agy": lambda: self.swarm,
+                "codex": lambda: self.codex,
+                "opencode": lambda: self.opencode,
+                "kiro": lambda: self.kiro,
+            },
+            remote_factory=self._create_remote_backend,
+        )
+
+    def _create_remote_backend(self, eng: str, host_cfg: dict[str, Any]):
+        if eng == "codex":
+            return CodexSwarmBackend(
+                self.store,
+                on_update=self.schedule_broadcast,
+                on_alert=self._push_alert,
+                ssh_host_cfg=host_cfg,
+            )
+        if eng == "opencode":
+            return OpenCodeSwarmBackend(
+                self.store,
+                on_update=self.schedule_broadcast,
+                on_alert=self._push_alert,
+                ssh_host_cfg=host_cfg,
+            )
+        if eng == "kiro":
+            return KiroSwarmBackend(
+                self.store,
+                on_update=self.schedule_broadcast,
+                on_alert=self._push_alert,
+                ssh_host_cfg=host_cfg,
+            )
+        return SwarmManager(
+            self.store,
+            on_update=self.schedule_broadcast,
+            on_alert=self._push_alert,
+            engine="agy",
+            ssh_host_cfg=host_cfg,
+        )
+
+    def _get_engines(self) -> EngineRegistry:
+        reg = getattr(self, "engines", None)
+        if reg is None:
+            reg = EngineRegistry(
+                local_backends={
+                    "agy": lambda: getattr(self, "swarm", None),
+                    "codex": lambda: getattr(self, "codex", None),
+                    "opencode": lambda: getattr(self, "opencode", None),
+                    "kiro": lambda: getattr(self, "kiro", None),
+                },
+                remote_factory=self._create_remote_backend,
+            )
+            self.engines = reg
+        return reg
 
     def get_backend(self, engine: str, ssh_host: str = ""):
-        eng = str(engine or "agy").strip().lower()
-        clean_ssh = str(ssh_host or "").strip().lower()
-        if not clean_ssh:
-            if eng == "codex":
-                return self.codex
-            if eng == "opencode":
-                return self.opencode
-            if eng == "kiro":
-                return self.kiro
-            return self.swarm
-
-        from .ssh_hosts import get_ssh_hosts_manager
-
-        host_cfg = get_ssh_hosts_manager().get_host(clean_ssh)
-        if not host_cfg:
-            raise ValueError(f"未找到远程 SSH 主机配置：{clean_ssh}")
-
-        key = (clean_ssh, eng)
-        with self._remote_lock:
-            existing = self._remote_backends.get(key)
-            if existing is not None:
-                # Refresh label/config if user edited host entry
-                existing._ssh_host_cfg = dict(host_cfg)
-                existing._ssh_label = str(host_cfg.get("label") or clean_ssh)
-                return existing
-            if eng == "codex":
-                backend = CodexSwarmBackend(
-                    self.store,
-                    on_update=self.schedule_broadcast,
-                    on_alert=self._push_alert,
-                    ssh_host_cfg=host_cfg,
-                )
-            elif eng == "opencode":
-                backend = OpenCodeSwarmBackend(
-                    self.store,
-                    on_update=self.schedule_broadcast,
-                    on_alert=self._push_alert,
-                    ssh_host_cfg=host_cfg,
-                )
-            elif eng == "kiro":
-                backend = KiroSwarmBackend(
-                    self.store,
-                    on_update=self.schedule_broadcast,
-                    on_alert=self._push_alert,
-                    ssh_host_cfg=host_cfg,
-                )
-            else:
-                backend = SwarmManager(
-                    self.store,
-                    on_update=self.schedule_broadcast,
-                    on_alert=self._push_alert,
-                    engine="agy",
-                    ssh_host_cfg=host_cfg,
-                )
-            self._remote_backends[key] = backend
-            return backend
+        return self._get_engines().get(engine, ssh_host=ssh_host)
 
     def shutdown_remote_backends(self) -> None:
-        with self._remote_lock:
-            backends = list(self._remote_backends.values())
-            self._remote_backends.clear()
-        for b in backends:
-            try:
-                b.shutdown()
-            except Exception:
-                pass
+        self._get_engines().shutdown_remote()
 
     def is_codex(self, work_id: str) -> bool:
         rec = self.store.get(work_id)
@@ -332,16 +331,11 @@ class DaemonRuntime:
         rec = self.store.get(work_id)
         if rec and rec.ssh_host:
             try:
-                return self.get_backend(rec.source_type, rec.ssh_host)
+                return self._get_engines().get(rec.source_type, ssh_host=rec.ssh_host)
             except ValueError:
                 pass
-        if rec and rec.source_type == "codex":
-            return self.codex
-        if rec and rec.source_type == "opencode":
-            return self.opencode
-        if rec and rec.source_type == "kiro":
-            return self.kiro
-        return self.swarm
+        eng = rec.source_type if rec and rec.source_type in ("agy", "codex", "opencode", "kiro") else "agy"
+        return self._get_engines().get(eng)
 
     def _push_alert(self, work_id: str, title: str, state: str, reason: str) -> None:
         self.recent_alerts.append(
@@ -504,6 +498,7 @@ class DaemonRuntime:
             items=items,
             projects=projects,
             recent_alerts=self.recent_alerts[-15:],
+            engine_capabilities=self._get_engines().capabilities_map(),
         )
 
     def collect_awake_work_ids(self) -> list[str]:
@@ -952,46 +947,28 @@ async def discover_sessions(limit: int = 60, engine: str = "all"):
     return {"sessions": [s.model_dump() for s in combined[: limit * 2 if eng == "all" else limit]]}
 
 
+@app.get("/api/engines/capabilities")
+async def get_engines_capabilities():
+    return {"ok": True, "engines": daemon_runtime._get_engines().capabilities_map()}
+
+
 @app.post("/api/managed/new")
 async def create_managed_new(body: NewManagedReq):
     try:
-        ssh_host = (body.ssh_host or "").strip()
-        if ssh_host:
-            backend = daemon_runtime.get_backend(body.engine, ssh_host)
-        elif body.engine == "codex":
-            backend = daemon_runtime.codex
-        elif body.engine == "opencode":
-            backend = daemon_runtime.opencode
-        elif body.engine == "kiro":
-            backend = daemon_runtime.kiro
-        else:
-            backend = daemon_runtime.swarm
-
-        if body.engine == "codex":
-            rec = await asyncio.to_thread(
-                backend.create_fresh_managed,
-                body.cwd,
-                body.title,
-                body.project,
-                body.prompt or "",
-                body.mode,
-                body.model or "",
-                body.auto_approve,
-                body.reasoning_effort,
-                service_tier=body.service_tier,
-            )
-        else:
-            rec = await asyncio.to_thread(
-                backend.create_new_managed,
-                body.cwd,
-                body.title,
-                body.project,
-                body.model,
-                body.mode,
-                body.prompt,
-                body.auto_approve,
-                body.reasoning_effort,
-            )
+        backend = daemon_runtime.get_backend(body.engine, (body.ssh_host or "").strip())
+        extra_kwargs: dict[str, Any] = {"service_tier": body.service_tier} if body.engine == "codex" else {}
+        rec = await asyncio.to_thread(
+            backend.create_managed,
+            body.cwd,
+            body.title,
+            body.project,
+            body.model,
+            body.mode,
+            body.auto_approve,
+            body.reasoning_effort,
+            body.prompt or "",
+            **extra_kwargs,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -1003,47 +980,17 @@ async def create_managed_new(body: NewManagedReq):
 @app.post("/api/managed/adopt")
 async def adopt_managed_existing(body: AdoptManagedReq):
     try:
-        if body.engine == "codex":
-            rec = await asyncio.to_thread(
-                daemon_runtime.codex.adopt_existing_managed,
-                body.session_id,
-                body.cwd,
-                body.title,
-                body.project,
-                body.auto_approve,
-                body.mode,
-            )
-        elif body.engine == "opencode":
-            rec = await asyncio.to_thread(
-                daemon_runtime.opencode.adopt_existing_managed,
-                body.session_id,
-                body.cwd,
-                body.title,
-                body.project,
-                body.auto_approve,
-                body.mode,
-            )
-        elif body.engine == "kiro":
-            rec = await asyncio.to_thread(
-                daemon_runtime.kiro.adopt_existing_managed,
-                body.session_id,
-                body.cwd,
-                body.title,
-                body.project,
-                body.auto_approve,
-                body.mode,
-            )
-        else:
-            rec = await asyncio.to_thread(
-                daemon_runtime.swarm.adopt_existing_managed,
-                body.session_id,
-                body.cwd,
-                body.title,
-                body.project,
-                body.auto_approve,
-                body.mode,
-                body.release_pid,
-            )
+        backend = daemon_runtime.get_backend(body.engine)
+        rec = await asyncio.to_thread(
+            backend.adopt_existing_managed,
+            body.session_id,
+            body.cwd,
+            body.title,
+            body.project,
+            body.auto_approve,
+            body.mode,
+            body.release_pid,
+        )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     daemon_runtime.broadcast_now()
@@ -1053,54 +1000,54 @@ async def adopt_managed_existing(body: AdoptManagedReq):
 @app.post("/api/managed/fork")
 async def fork_managed_existing(body: ForkManagedReq):
     try:
-        if body.engine == "codex":
-            rec = await asyncio.to_thread(
-                daemon_runtime.codex.fork_existing_managed,
-                body.session_id,
-                body.cwd,
-                body.title,
-                body.project,
-                body.auto_approve,
-                body.mode,
-                guest_readonly=body.guest_readonly,
-            )
-        elif body.engine == "opencode":
-            rec = await asyncio.to_thread(
-                daemon_runtime.opencode.fork_existing_managed,
-                body.session_id,
-                body.cwd,
-                body.title,
-                body.project,
-                body.auto_approve,
-                body.mode,
-                guest_readonly=body.guest_readonly,
-            )
-        elif body.engine == "kiro":
-            rec = await asyncio.to_thread(
-                daemon_runtime.kiro.fork_existing_managed,
-                body.session_id,
-                body.cwd,
-                body.title,
-                body.project,
-                body.auto_approve,
-                body.mode,
-                guest_readonly=body.guest_readonly,
-            )
-        else:
-            rec = await asyncio.to_thread(
-                daemon_runtime.swarm.fork_existing_managed,
-                body.session_id,
-                body.cwd,
-                body.title,
-                body.project,
-                body.auto_approve,
-                body.mode,
-                guest_readonly=body.guest_readonly,
-            )
+        backend = daemon_runtime.get_backend(body.engine)
+        rec = await asyncio.to_thread(
+            backend.fork_existing_managed,
+            body.session_id,
+            body.cwd,
+            body.title,
+            body.project,
+            body.auto_approve,
+            body.mode,
+            guest_readonly=body.guest_readonly,
+        )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     daemon_runtime.broadcast_now()
     return rec.model_dump()
+
+
+@app.post("/api/managed/{work_id}/rollback")
+async def rollback_managed_session(work_id: str, body: RollbackManagedReq):
+    rec = daemon_runtime.store.get(work_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="未找到该托管项")
+    if rec.source_type == "manual":
+        raise HTTPException(status_code=400, detail="纯手动任务卡不支持对话回滚")
+    backend = daemon_runtime.backend_for(work_id)
+    try:
+        res = await asyncio.to_thread(
+            backend.rollback_managed,
+            work_id,
+            message_id=body.message_id,
+            turn_id=body.turn_id,
+            mode=body.mode,
+            in_place=body.in_place,
+            title=body.title,
+        )
+    except WorkerBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"回滚失败：{exc}") from exc
+    if res.get("in_place") and res.get("new_work_id") and res.get("new_work_id") != work_id:
+        new_wid = str(res["new_work_id"])
+        for al in daemon_runtime.recent_alerts:
+            if al.get("work_id") == work_id:
+                al["work_id"] = new_wid
+    daemon_runtime.broadcast_now()
+    return res
 
 
 @app.delete("/api/managed/{work_id}")
@@ -1183,14 +1130,7 @@ async def delete_session_permanently(session_id: str, engine: str = ""):
         rec = daemon_runtime.store.get(session_id)
         eng = rec.source_type if rec and rec.source_type in ("codex", "opencode", "kiro") else "agy"
     try:
-        if eng == "codex":
-            backend = daemon_runtime.codex
-        elif eng == "opencode":
-            backend = daemon_runtime.opencode
-        elif eng == "kiro":
-            backend = daemon_runtime.kiro
-        else:
-            backend = daemon_runtime.swarm
+        backend = daemon_runtime.get_backend(eng)
         res = await asyncio.to_thread(backend.delete_session_permanently, session_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1450,10 +1390,7 @@ async def wake_managed(work_id: str):
 @app.post("/api/managed/{work_id}/cancel")
 async def cancel_managed(work_id: str):
     backend = daemon_runtime.backend_for(work_id)
-    ok = await asyncio.to_thread(
-        backend.interrupt if isinstance(backend, CodexSwarmBackend) else backend.cancel_worker,
-        work_id,
-    )
+    ok = await asyncio.to_thread(backend.cancel_worker, work_id)
     if not ok:
         raise HTTPException(status_code=404, detail="当前没有运行中的轮次")
     daemon_runtime.broadcast_now()

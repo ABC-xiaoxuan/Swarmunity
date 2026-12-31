@@ -1646,6 +1646,112 @@ select:focus {
   font-size: 11.5px;
   color: var(--text-muted);
 }
+.msg-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.rollback-modal-card {
+  width: min(420px, 92vw);
+  border-radius: 16px;
+}
+.rollback-modal-head {
+  padding: 14px 18px 12px;
+}
+.rollback-modal-head h3 {
+  font-size: 15px;
+  font-weight: 600;
+}
+.rollback-modal-body {
+  padding: 14px 18px 16px;
+  gap: 12px;
+}
+.rollback-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.rollback-cap-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.rollback-cap-pill.is-native {
+  background: var(--jade-bg);
+  border: 1px solid var(--jade-border);
+  color: var(--jade);
+}
+.rollback-cap-pill.is-soft {
+  background: var(--amber-bg);
+  border: 1px solid var(--amber-border);
+  color: var(--amber);
+}
+.rollback-drop-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.rollback-quote {
+  padding: 9px 12px;
+  border-left: 3px solid var(--amber-border);
+  border-radius: 0 9px 9px 0;
+  background: var(--bg-subtle);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.rollback-summary {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-soft);
+}
+.rollback-seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+.rollback-seg-btn {
+  appearance: none;
+  border: 0;
+  border-radius: 7px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  background: transparent;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.rollback-seg-btn:hover:not(:disabled) {
+  color: var(--text);
+}
+.rollback-seg-btn.is-active {
+  background: var(--bg-card);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
+}
+.rollback-modal-actions {
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
 
 .msg-bubble-user {
   max-width: 86%;
