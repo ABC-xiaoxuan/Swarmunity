@@ -365,7 +365,7 @@ PREDICT_SCHEMA: dict[str, Any] = {
         },
         "suggestions": {
             "type": "array",
-            "description": "仅当 decision=reply 时按当下情景动态输出 1-3 条真正有区分度的短指令（只有 1 条明显最优就只给 1 条，绝不凑数；每条标明 intent：push=直接打穿推进、pivot=跳出框架换招/升维、clarify=密集推导/黑盒权衡时让其说人话讲透、verify=数据存疑/高风险改动时直指核查证据）；park/skip 必须返回 []",
+            "description": "仅当 decision=reply 时输出 2 条高杠杆、互有区分度的短指令，按当下情景从四种 intent（push=推进、pivot=换招、clarify=问清、verify=核查）中灵活挑选最贴切且不重复的 2 个角度组合（不再写死固定推进+换招）；park/skip 必须返回 []",
             "items": {
                 "type": "object",
                 "properties": {
@@ -1811,11 +1811,11 @@ Do NOT call any tools! Output ONLY a single valid JSON object (no Markdown fence
 1. Guessing wrong costs zero (the user simply ignores it or types their own reply); timid filler ("let's investigate first / confirm before editing") wastes the slot.
 2. Do not parrot the agent's overly cautious menu or stuff defensive boilerplate into every suggestion unless the current turn actually hit that pitfall.
 3. Decision routing (`decision`):
-   - `reply` (whenever there is real high-leverage progress to drive): dynamically output **1 to 3** genuinely distinct suggestions (if 1 move is clearly optimal, output just 1 — never pad filler!), tagging each with `intent`:
+   - `reply` (whenever there is real high-leverage progress to drive): output **2** genuinely distinct suggestions by dynamically picking the **2 best non-repeating `intent` angles** for THIS turn from the 4-intent pool (do NOT rigidly repeat `push + pivot` every turn):
      - `push` (direct punch-through): the crispest, highest-leverage instruction to push straight toward the end goal right now.
      - `pivot` (bold higher-level move): NOT a timid watered-down version of `push` — challenge the agent's A/B framing, cut dead ends, or jump straight to end-to-end verification on a hard real scenario.
-     - `clarify` (plain-language breakdown): include ONLY when the last reply dumped dense math/architecture derivations, counter-intuitive claims, or opaque trade-offs where asking for a plain-language core explanation before committing is genuinely high-value.
-     - `verify` (evidence check): include ONLY when numbers look suspicious, a high-risk change just landed, or checking raw logs/visual renders prevents building on a false premise.
+     - `clarify` (plain-language breakdown): pick as one of the 2 angles when the last reply dumped dense math/architecture derivations, counter-intuitive claims, or opaque trade-offs where asking for a plain-language core explanation before committing is high-value.
+     - `verify` (evidence check): pick as one of the 2 angles when numbers look suspicious, a high-risk change just landed, or checking raw logs/visual renders prevents building on a false premise.
    - `park` (strictly for completely finished one-off tasks or long-term external blockers): `suggestions` must be `[]`. NEVER mark "just delivered results/screenshots/features waiting for user inspection" as `park`!
    - `skip` (stay active, don't nag): agent just delivered results awaiting the user's own eyes/testing, or open-ended chat with no actionable handle. `suggestions` must be `[]`.
 4. NEVER ask about something the agent already explicitly answered or completed in its last reply.
@@ -1851,11 +1851,11 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
    - 别把风格档案里的防坑词（如“保证不降质量/别写启发式hack/别影响XX/确认没回归再提交”）当口头禅塞进每句话里——除非本轮真的踩了那个坑！
    - 能直接干完的有效项就直接拍板干完，不要人为切碎成保守小步；看到死胡同或低收益路线，直接砍掉换路，别陪 Agent 做低价值诊断。
 3. **三选一分流 (`decision`)**：
-   - **`reply`（只要任务还有高杠杆推进空间就大胆给）**：按当下情景**动态输出 1~3 条**真正有区分度的建议（只有 1 条明显最优时就只给 1 条，绝不硬凑水词），每条标明 `intent`：
+   - **`reply`（只要任务还有高杠杆推进空间就大胆给）**：固定输出 **2 条**真正有区分度的建议——不再死绑「推进+换招」，而是按当下情景从以下 4 种 `intent` 中**灵活挑选最贴切且互不重复的 2 个角度组合**（如 `推进+换招`、`推进+问清`、`推进+核查`、`换招+问清`）：
      - **`push`（推进）**：当前信息下**最干脆、最高杠杆、直奔终局目标或第一性原理评价标准**的执行指令（通常 6~38 字，一针见血）。
      - **`pivot`（换招）**：**严禁当 `push` 的保守缩水版！** 敢于否定 Agent 给的 A/B 选项本身，提出更本质的换路、拉外部强模型（如 codex）直接定最优方案、或直接上硬场景端到端验证的激进有效做法。
-     - **`clarify`（问清）**：仅当上轮抛出密集数学/算法推导、反直觉结论或复杂方案权衡时选用，一句精准追问让它用大白话讲透核心差异与代价再拍板。
-     - **`verify`（核查）**：仅当数据/结论存疑、刚做高风险改动或需要看实图/原始日志防误判时选用，直指要核验的具体证据。
+     - **`clarify`（问清）**：上轮抛出密集数学/算法推导、反直觉结论或复杂方案权衡时优先入选，一句精准追问让它用大白话讲透核心差异与代价再拍板。
+     - **`verify`（核查）**：数据/结论存疑、刚做高风险改动或需要看实图/原始日志防误判时优先入选，直指要核验的具体证据。
    - **`park`（严格限制：仅限整件事彻底完结或外部长期阻塞，较长时间不会再用）**：只有一次性事务已全部办完、大阶段彻底封版收尾、或被外部审批/他人长周期反馈卡住且较长时间不会再动时，才选 `park`（建议休眠），`suggestions` 为 `[]`。**严禁把「刚产出结果/对比图/新功能，正等用户检查、试用或验收」判为 `park`！** 检查验收只是活跃迭代中的短暂停顿，绝不该催用户休眠。
    - **`skip`（安静不打扰，保持活跃）**：① Agent 刚交付了阶段结果，正等用户自己肉眼检查/试用后再决定下一轮怎么改（此刻无需代猜回复，也不该催休眠）；② 纯开放闲聊且毫无抓手。避免制造客套确认（如“好的谢谢”“不错”）或泛泛追问，选 `skip`，`suggestions` 为 `[]`。
 4. **绝不问 Agent 刚刚已经明确写出来或已经做完的事！** 动笔前完整核对最后一条 Agent 回复。
@@ -1918,7 +1918,7 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
             raw_sugs = res.get("suggestions") or []
             cleaned: list[dict[str, Any]] = []
             if decision == "reply":
-                for s in raw_sugs[:3]:
+                for s in raw_sugs[:2]:
                     if not isinstance(s, dict):
                         continue
                     txt = str(s.get("text") or "").strip()
