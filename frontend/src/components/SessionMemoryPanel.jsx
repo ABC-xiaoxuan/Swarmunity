@@ -61,6 +61,19 @@ export function SessionMemoryPanel({
     <div className="memory-panel">
       <div className="card-block subtle" style={{ padding: "10px 14px" }}>
         <div className="drawer-meta-row" style={{ marginTop: 0 }}>
+          <label className="inline-field" style={{ flex: "1 1 180px" }}>
+            <span>{tr("标题", "Title")}</span>
+            <input
+              key={`mem-title-${item.work_id}`}
+              type="text"
+              style={{ flex: 1, minWidth: 120 }}
+              defaultValue={item.title || ""}
+              onBlur={(e) => {
+                const v = e.target.value.trim();
+                if (v && v !== (item.title || "")) onSaveMemory(item.work_id, { title: v });
+              }}
+            />
+          </label>
           <label className="inline-field">
             <span>{tr("项目", "Project")}</span>
             <input

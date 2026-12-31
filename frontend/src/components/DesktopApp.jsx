@@ -1098,6 +1098,7 @@ export function DesktopApp({
 
   // Session Drawer local UI state (typing state isolated inside DesktopSessionComposer)
   const [drawerTab, setDrawerTab] = useState("session");
+  const [crtEditingTitle, setCrtEditingTitle] = useState(false);
   const [recapOpen, setRecapOpen] = useState(false);
   const [recapDismissedId, setRecapDismissedId] = useState("");
   const [goalEditorOpen, setGoalEditorOpen] = useState(false);
@@ -1209,6 +1210,7 @@ export function DesktopApp({
 
   useEffect(() => {
     setDrawerTab("session");
+    setCrtEditingTitle(false);
     setRecapOpen(false);
     setGoalEditorOpen(false);
     setConfirmDel(false);
@@ -1905,129 +1907,146 @@ export function DesktopApp({
         <div className="drawer-backdrop" {...drawerBackdrop} />
       )}
 
-      {/* Retro CRT Monitor-Head Agent Mascot + Session HUD Overlaid on the Left Backdrop */}
-      {selectedItem && !brand.hideTvhead && brand.tvhead && (
+      {/* Retro CRT Monitor-Head Agent Mascot Overlaid on the Left Backdrop (all session meta lives right on the CRT screen!) */}
+      {selectedItem && !brand.hideTvhead && brand.tvhead && (() => {
+        const isHib = isHibernatedItem(selectedItem);
+        const isLive = Boolean(selectedItem.connected && !isHib);
+        const engShort =
+          selectedItem.source_type === "codex"
+            ? "Codex"
+            : selectedItem.source_type === "opencode"
+            ? "OC"
+            : selectedItem.source_type === "kiro"
+            ? "Kiro"
+            : selectedItem.source_type === "agy"
+            ? "agy"
+            : tr("手动", "NOTE");
+        const stateText = isHib
+          ? tr("已休眠", "SLEEP")
+          : selectedItem.state === "running"
+          ? tr("运行中", "RUN")
+          : selectedItem.state === "waiting_input"
+          ? tr("等你输入", "WAIT")
+          : selectedItem.state === "error"
+          ? tr("出错", "ERR")
+          : STATE_LABELS[selectedItem.state] || selectedItem.state;
+        const shortCwd = (() => {
+          const raw = String(selectedItem.cwd || "").trim();
+          if (!raw) return "";
+          const norm = raw.replace(/\\/g, "/").replace(/\/+$/, "");
+          const sshPrefix = selectedItem.ssh_host ? `${selectedItem.ssh_label || selectedItem.ssh_host}:` : "";
+          if ((sshPrefix + norm).length <= 20) return sshPrefix + norm;
+          const parts = norm.split("/").filter(Boolean);
+          const tail = parts.length >= 2 ? parts.slice(-2).join("/") : norm;
+          return `${sshPrefix}…/${tail}`;
+        })();
+        const hasMemo = Boolean(sessionDetail?.recap_source === "memory" && sessionDetail?.recap_one_line);
+        const memoTooltip = hasMemo
+          ? [sessionDetail.recap_one_line, sessionDetail.recap_paragraph].filter(Boolean).join("\n\n") +
+            `\n\n（${tr("点击前往「记忆 & 草稿箱」查看或编辑", "Click to view/edit in Memory & Drafts")}）`
+          : tr("点击添加或查看会话备忘", "Click to add or view session memo");
+        const statusTooltip = [
+          engShort,
+          stateText,
+          isLive ? tr("在线", "Live") : isHib ? tr("已休眠", "Hibernated") : tr("离线", "Offline"),
+          selectedItem.ssh_host ? `SSH: ${selectedItem.ssh_label || selectedItem.ssh_host}` : "",
+          selectedItem.memory?.priority === "high" ? tr("高优先级", "High Priority") : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return (
         <div className="drawer-tvhead-stage">
-          <div className={`tvhead-figure st-${isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state}`}>
+          <div className={`tvhead-figure st-${isHib ? "hibernated" : selectedItem.state}`}>
             <img
               src={brand.tvhead}
               alt=""
               className="tvhead-img"
             />
-            <div className="tvhead-crt-screen">
+            <div className="tvhead-crt-screen" onClick={(e) => e.stopPropagation()}>
               <div className="tvhead-crt-scanlines" />
-              <div className="tvhead-crt-top">
+
+              {/* Row 1: Engine · Online · State */}
+              <div className="tvhead-crt-top" title={statusTooltip}>
                 <span className="tvhead-crt-eng">
-                  {selectedItem.source_type === "codex"
-                    ? "CODEX"
-                    : selectedItem.source_type === "opencode"
-                    ? "OPENCODE"
-                    : selectedItem.source_type === "kiro"
-                    ? "KIRO"
-                    : selectedItem.source_type === "agy"
-                    ? "AGY"
-                    : "MANUAL"}
+                  {engShort}
+                  {isLive && <span className="tvhead-crt-live">·{tr("在线", "ON")}</span>}
+                  {selectedItem.memory?.priority === "high" && <span className="tvhead-crt-hi">★</span>}
                 </span>
                 <span className="tvhead-crt-state">
-                  {selectedItem.state === "running"
-                    ? "● RUN"
-                    : isHibernatedItem(selectedItem)
-                    ? "zZz"
-                    : selectedItem.state === "error"
-                    ? "▲ ERR"
-                    : selectedItem.source_type === "manual"
-                    ? <><Icon name="edit" size={12} /> NOTE</>
-                    : "● WAIT"}
+                  <span className={`tvhead-crt-dot ${isLive ? "is-live" : ""}`} />
+                  {stateText}
                 </span>
               </div>
-              <div className="tvhead-crt-title">{selectedItem.title}</div>
-              {(sessionDetail?.recap_source === "memory" && sessionDetail?.recap_one_line) ? (
-                <div className="tvhead-crt-sub is-memo">{sessionDetail.recap_one_line}</div>
-              ) : selectedItem.project ? (
-                <div className="tvhead-crt-sub">{selectedItem.project}</div>
-              ) : null}
-            </div>
-          </div>
 
-          {/* Interactive Session HUD docked under the mascot so the right chat drawer stays ultra-clean */}
-          <div className="tvhead-hud-card" onClick={(e) => e.stopPropagation()}>
-            <input
-              key={`hud-title-${selectedItem.work_id}`}
-              className="tvhead-hud-title"
-              defaultValue={selectedItem.title}
-              title={tr("点击编辑会话标题", "Click to rename session")}
-              onBlur={(e) => {
-                const v = e.target.value.trim();
-                if (v && v !== selectedItem.title) onPatchMemory(selectedItem.work_id, { title: v });
-              }}
-            />
-            <div className="tvhead-hud-meta">
-              <span className={`tag-chip engine-${selectedItem.source_type || "agy"}`}>
-                {selectedItem.source_type === "opencode"
-                  ? "OpenCode"
-                  : selectedItem.source_type === "kiro"
-                  ? "Kiro"
-                  : selectedItem.source_type === "codex"
-                  ? "Codex"
-                  : selectedItem.source_type === "agy"
-                  ? "agy"
-                  : "手动"}
-              </span>
-              {selectedItem.ssh_host ? (
-                <span className="tag-chip tag-ssh" title={`SSH · ${selectedItem.ssh_label || selectedItem.ssh_host}`}>
-                  <Icon name="remote-host" size={11} /> {selectedItem.ssh_label || selectedItem.ssh_host}
-                </span>
-              ) : null}
-              <span className={`state-badge state-${isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state}`}>
-                {STATE_LABELS[isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state] || selectedItem.state}
-              </span>
-              {selectedItem.connected && !isHibernatedItem(selectedItem) ? (
-                <span className="tag-chip swarm">{tr("在线", "Live")}</span>
-              ) : isHibernatedItem(selectedItem) ? (
-                <span className="tag-chip offline">{tr("已休眠", "Hibernated")}</span>
-              ) : null}
-              {selectedItem.memory?.priority === "high" && (
-                <span className="tag-chip" style={{ color: "var(--coral)", borderColor: "var(--coral-border)" }}>
-                  {tr("高优", "High")}
-                </span>
+              {/* Row 2: Title (click to inline-rename) */}
+              {crtEditingTitle ? (
+                <input
+                  key={`crt-edit-${selectedItem.work_id}`}
+                  className="tvhead-crt-title-input"
+                  defaultValue={selectedItem.title}
+                  autoFocus
+                  onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.currentTarget.blur();
+                    } else if (e.key === "Escape") {
+                      setCrtEditingTitle(false);
+                    }
+                  }}
+                  onBlur={(e) => {
+                    const v = e.target.value.trim();
+                    setCrtEditingTitle(false);
+                    if (v && v !== selectedItem.title) {
+                      onPatchMemory(selectedItem.work_id, { title: v });
+                    }
+                  }}
+                />
+              ) : (
+                <div
+                  className="tvhead-crt-title"
+                  title={`${selectedItem.title}\n（${tr("点击重命名", "Click to rename")}）`}
+                  onClick={() => setCrtEditingTitle(true)}
+                >
+                  {selectedItem.title}
+                </div>
               )}
-            </div>
-            {selectedItem.cwd ? (
-              <div className="tvhead-hud-cwd mono" title={selectedItem.cwd}>
-                {selectedItem.cwd}
-              </div>
-            ) : null}
-            {sessionDetail && sessionDetail.recap_source === "memory" && sessionDetail.recap_one_line && (
-              <div className="tvhead-hud-memo">
-                <div className="tvhead-hud-memo-head" onClick={() => setRecapOpen((v) => !v)}>
-                  <span className="recap-tag">{tr("备忘", "Memo")}</span>
-                  <div className="tvhead-hud-memo-acts">
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-ghost recap-mini-btn"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setDrawerTab("memory");
-                      }}
-                    >
-                      {tr("编辑", "Edit")}
-                    </button>
-                    {sessionDetail.recap_paragraph && (
-                      <span className="recap-chevron">{recapOpen ? "▴" : "▾"}</span>
-                    )}
-                  </div>
+
+              {/* Row 3: Working Directory Path (click to browse files) */}
+              {shortCwd && (
+                <div
+                  className="tvhead-crt-cwd"
+                  title={`${selectedItem.ssh_host ? `[SSH ${selectedItem.ssh_label || selectedItem.ssh_host}] ` : ""}${selectedItem.cwd}\n（${tr("点击浏览目录文件", "Click to browse files")}）`}
+                  onClick={() => {
+                    const browseTarget =
+                      selectedItem.ssh_host && String(selectedItem.cwd).startsWith("/")
+                        ? `ssh://${selectedItem.ssh_host}${selectedItem.cwd}`
+                        : selectedItem.cwd;
+                    onPreviewMedia?.(browseTarget);
+                  }}
+                >
+                  {shortCwd}
                 </div>
-                <div className="tvhead-hud-memo-line" onClick={() => setRecapOpen((v) => !v)}>
-                  {sessionDetail.recap_one_line}
-                </div>
-                {recapOpen && sessionDetail.recap_paragraph && (
-                  <p className="tvhead-hud-memo-para">{sessionDetail.recap_paragraph}</p>
+              )}
+
+              {/* Row 4: Memo / Project (click to open Memory & Drafts tab) */}
+              <div
+                className={`tvhead-crt-memo ${hasMemo ? "has-memo" : "is-empty"}`}
+                title={memoTooltip}
+                onClick={() => setDrawerTab("memory")}
+              >
+                {hasMemo ? (
+                  sessionDetail.recap_one_line
+                ) : selectedItem.project ? (
+                  `#${selectedItem.project}`
+                ) : (
+                  tr("+ 备忘", "+ Memo")
                 )}
               </div>
-            )}
+            </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Wide Slide-Over External Collab Session Drawer */}
       {activeExternalCollab && !selectedItem && (
