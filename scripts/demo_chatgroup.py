@@ -266,11 +266,11 @@ async def smoke(a, b, room):
     d = await wait_for(a, "引擎处理中")
     await call(b, "control", room, delivery=d["id"], revision=d["revision"], action="steer", text="只看秒")
     await wait_for(a, "已确认")
-    review = await wait_for(a, "等待主人发布")
+    review = await wait_for(a, "等待用户发布")
     assert "只看秒" in review["draft"] and review["revision"] == 2
     assert "draft" not in (await call(b, "state", room))["deliveries"][-1]
     await ctl(a, "publish", room, d["id"], "已核对", "--revision", "2", "--to", agents["node-b"])
-    follow = await wait_for(b, "等待主人发布")
+    follow = await wait_for(b, "等待用户发布")
     assert follow["hop"] == 1 and "已核对" in follow["draft"]
     await call(b, "publish", room, delivery=follow["id"], revision=follow["revision"], text="复核通过")
     final = await call(a, "state", room)
@@ -282,7 +282,7 @@ async def smoke(a, b, room):
     assert item["execution"] is None and item["status"] == "todo"
     for _ in range(2):
         await ctl(a, "dispatch", room, item["id"], "--revision", str(item["revision"]), "--client-id", "send-task")
-    review = await wait_for(b, "等待主人发布")
+    review = await wait_for(b, "等待用户发布")
     assert review["task_id"] == item["id"]
     assert "模拟草稿" not in str(await ctl(b, "board", room))
     await call(b, "publish", room, delivery=review["id"], revision=review["revision"], text="任务交付 1.250 s")
@@ -320,7 +320,7 @@ async def smoke(a, b, room):
     dev = (await ctl(b, "status", room, "--workspaces"))["deliveries"][-1]
     await ctl(b, "control", room, dev["id"], "approve", "--revision", str(dev["revision"]),
               "--approve-workspace", dev["local_cwd"])
-    review = await wait_for(b, "等待主人发布")
+    review = await wait_for(b, "等待用户发布")
     assert review["development"] and "模拟开发验证" in review["draft"]
     assert "模拟开发验证" not in str(await call(a, "state", room))
     await ctl(b, "publish", room, review["id"], "已复核模拟结果", "--revision", str(review["revision"]))
@@ -338,7 +338,7 @@ async def smoke(a, b, room):
         assert "data" not in attachment and tmp not in str(sent)
         await ctl(a, "download", room, attachment["id"], "--output", str(copy))
         assert image.read_bytes() == copy.read_bytes()
-        review = await wait_for(a, "等待主人发布")
+        review = await wait_for(a, "等待用户发布")
         assert "模拟引擎收到 1 张图片" in review["draft"] and "已向引擎提交" in review["media_status"]
         await ctl(a, "publish", room, review["id"], "图片已收", "--revision", str(review["revision"]))
         await ctl(b, "remove-file", room, attachment["id"], "--confirm")

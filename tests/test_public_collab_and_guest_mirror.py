@@ -78,9 +78,9 @@ def test_public_collab_manager_and_post_fork_replay_boundary(tmp_path: Path) -> 
     room["transitions"][-1]["ts"] = "2026-12-28T10:00:00Z"
 
     with mock.patch("zhongling.collab.is_english", return_value=False):
-        prompt, ids = mgr.prepare_outbound_prompt(wid, "你好，介绍一下主人", sender_name="路人甲", is_host=False)
+        prompt, ids = mgr.prepare_outbound_prompt(wid, "你好，介绍一下房主", sender_name="路人甲", is_host=False)
     assert "只读记忆镜像规范" in prompt
-    assert prompt.endswith("路人甲：你好，介绍一下主人")
+    assert prompt.endswith("路人甲：你好，介绍一下房主")
     mgr.mark_transitions_injected(wid, ids)
 
     # Case 1: Normal transcript containing pre-fork anchor `tr-99` -> hides private messages before `tr-99`
@@ -91,7 +91,7 @@ def test_public_collab_manager_and_post_fork_replay_boundary(tmp_path: Path) -> 
         {"id": "a-1", "role": "assistant", "text": "你好呀！", "created_at": "2026-12-28T10:01:05Z", "tools": ["read_file"]},
     ]
     visible = mgr.guest_messages(wid, full_msgs, complete_history=True)
-    assert [m["text"] for m in visible] == ["你好，介绍一下主人", "你好呀！"]
+    assert [m["text"] for m in visible] == ["你好，介绍一下房主", "你好呀！"]
     assert visible[0]["speaker"] == "路人甲"
     assert "tools" not in visible[1]
 
@@ -101,7 +101,7 @@ def test_public_collab_manager_and_post_fork_replay_boundary(tmp_path: Path) -> 
         {"id": "new-2", "role": "assistant", "text": "欢迎来做客！", "created_at": "2026-12-28T10:01:05Z"},
     ]
     visible_pf = mgr.guest_messages(wid, post_fork_only, complete_history=True)
-    assert [m["text"] for m in visible_pf] == ["你好，介绍一下主人", "欢迎来做客！"]
+    assert [m["text"] for m in visible_pf] == ["你好，介绍一下房主", "欢迎来做客！"]
     assert visible_pf[0]["speaker"] == "路人甲"
 
     # Switching back to solo revokes public flag

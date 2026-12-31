@@ -67,7 +67,7 @@ def test_turn_origin_detection_and_registry(isolated_style_mgr):
     )
     assert (
         sm.detect_non_user_turn_origin(
-            "项老师的助理 Nova 刚发来一份补丁。主人交代：先转给你分析。\n### 严格边界\n1. 只读分析"
+            "项老师的助理 Nova 刚发来一份补丁。用户交代：先转给你分析。\n### 严格边界\n1. 只读分析"
         )
         == "assistant"
     )
@@ -192,7 +192,7 @@ def test_learn_worker_separates_injections_and_applies_semantic_calibration(isol
             "engine": "agy",
             "note": "",
             "pairs": [
-                {"origin": "assistant", "prev_agent": "", "text": "主人交代：帮我查一下日志### 严格边界"},
+                {"origin": "assistant", "prev_agent": "", "text": "用户交代：帮我查一下日志### 严格边界"},
                 {"origin": "handoff", "prev_agent": "", "text": "这是从上一个较长会话交接过来的新会话"},
             ],
         },
@@ -203,7 +203,7 @@ def test_learn_worker_separates_injections_and_applies_semantic_calibration(isol
             "engine": "agy",
             "note": "",
             "pairs": [
-                {"origin": "assistant", "prev_agent": "", "text": "项老师的助理发来补丁，主人交代先分析"},
+                {"origin": "assistant", "prev_agent": "", "text": "项老师的助理发来补丁，用户交代先分析"},
                 {"origin": "user", "prev_agent": "已分析完毕，有4处小隐患", "text": "合入并修掉那4处小问题，测完推送发OTA"},
             ],
         },
@@ -227,7 +227,7 @@ def test_learn_worker_separates_injections_and_applies_semantic_calibration(isol
                 # Attempted quote of an assistant-injected brief -> must be rejected by guard!
                 {
                     "context": "转交",
-                    "user_quote": "主人交代：先转给你分析。### 严格边界",
+                    "user_quote": "用户交代：先转给你分析。### 严格边界",
                     "takeaway": "不应收录",
                 },
                 {

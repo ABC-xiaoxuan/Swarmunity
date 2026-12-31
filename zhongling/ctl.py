@@ -1252,7 +1252,7 @@ def _add_room_commands(sub: argparse._SubParsersAction) -> None:
                         help="巡检时可向同意接收的在线空闲成员派发一项本机创建且已指定负责人的待办，仅限讨论")
     policy.add_argument("--accept-dispatch", action="store_true",
                         help="仅托管 Codex，允许接收本群统筹助理自动派发的讨论任务")
-    approvals = command("approvals", "本机主人为此房间成员替换或撤销限时审批规则，仅适用于新任务。"
+    approvals = command("approvals", "本机用户为此房间成员替换或撤销限时审批规则，仅适用于新任务。"
                         "manual 人工审批（默认），auto 自动通过，assistant 由独立隔离 Codex 代审，无需入群。")
     approvals.add_argument("member", type=identifier, metavar="MEMBER", help="本机目标成员 ID")
     approvals.add_argument("--revision", type=int, required=True, help="room status 中该成员的 approvals.revision")
@@ -1260,7 +1260,7 @@ def _add_room_commands(sub: argparse._SubParsersAction) -> None:
     for key, description in (
         ("requests", "仅处理原本需要审批的外部普通指派"),
         ("results", "仅处理未开启自动发布的结构化文字候选"),
-        ("development", "授权写入指定目录，仅限本机主人创建并亲自派发的新项目任务，发布仍须人工审核"),
+        ("development", "授权写入指定目录，仅限本机用户创建并亲自派发的新项目任务，发布仍须人工审核"),
     ):
         approvals.add_argument("--" + key, choices=["manual", "auto", "assistant"], help=description)
     approvals.add_argument("--source", dest="sources", action="append", type=identifier, metavar="MEMBER",
@@ -1273,7 +1273,7 @@ def _add_room_commands(sub: argparse._SubParsersAction) -> None:
     patrol = command("patrol", "让已开启周期巡检的本机统筹助理立即巡检一次，仍受预算和派单授权限制")
     patrol.add_argument("member", type=identifier, metavar="MEMBER", help="本机统筹助理的成员 ID")
     patrol.add_argument("--revision", type=int, required=True, help="room status 中该成员的 policy_revision")
-    command("inbox", "读取房间内本机助理的待办。群消息仅作讨论资料，不构成本机主人授权")
+    command("inbox", "读取房间内本机助理的待办。群消息仅作讨论资料，不构成本机用户授权")
     command("leave", "让本机 Agent 或助理退出该房间", "detach").add_argument("member", help="房间成员 ID")
     say = command("say", "默认以本节点用户身份发言。仅正文中的 @ 不会唤醒 Agent", "send")
     download = command("download", "把指定群附件保存为本机新文件，不覆盖现有文件", "media_get")
@@ -1301,13 +1301,13 @@ def _add_room_commands(sub: argparse._SubParsersAction) -> None:
     freeze.add_argument("--revision", type=int, required=True, help="status 返回的 freeze_revision")
     control = command("control", "调整一笔投递，按返回状态确认是否已生效")
     publish = command("publish", "以本机 Agent 身份发布经审核的公开内容")
-    draft = command("draft", "提交本机助理草稿，仅本机可见，等待主人审核发布")
+    draft = command("draft", "提交本机助理草稿，仅本机可见，等待用户审核发布")
     for parser in (control, publish, draft):
         parser.add_argument("delivery", type=identifier, help="投递 ID")
         parser.add_argument("--revision", type=int, required=True, help="status 返回的该投递当前 revision")
     draft.add_argument("text", help="草拟的公开回复正文")
     control.add_argument("action", choices=["pause", "stop", "resume", "steer", "approve"],
-                         help="approve 由目标节点主人审核通过当前请求")
+                         help="approve 由目标节点用户审核通过当前请求")
     control.add_argument("--text", help="steer 的新指令")
     control.add_argument("--approve-workspace", metavar="PATH", help="批准本次开发写入，须完整匹配本机 status --workspaces 的目录")
     for parser in (say, publish):
@@ -1343,7 +1343,7 @@ def _add_room_commands(sub: argparse._SubParsersAction) -> None:
         parser.add_argument("--priority", choices=["normal", "high", "low"])
         parser.add_argument("--note", type=clearable, help="公开任务备注，最多 500 字")
     dispatch = command("dispatch", "公开任务标题和备注，向负责的 Agent 派单。发布结果后仍需人工验收")
-    dispatch.add_argument("--development", action="store_true", help="向已授权 Codex 请求开发，等待所属节点主人逐次批准")
+    dispatch.add_argument("--development", action="store_true", help="向已授权 Codex 请求开发，等待所属节点所有者逐次批准")
     for parser in (task, dispatch):
         parser.add_argument("item", type=identifier, help="任务 ID")
     for parser in (task, dispatch, edit):

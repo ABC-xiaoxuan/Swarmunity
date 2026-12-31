@@ -21,7 +21,7 @@ const KIND_LABELS = {
 };
 
 const STATUS_BADGE_LABELS = {
-  need_human: { zh: "需主人确认", en: "Needs Approval" },
+  need_human: { zh: "需人工确认", en: "Needs Approval" },
   deferred: { zh: "延后处理", en: "Deferred" },
   declined: { zh: "已婉拒", en: "Declined" },
 };
@@ -69,7 +69,7 @@ const ALLOW_RULE_PRESETS = [
 const ACTOR_LABELS = {
   auto_assistant: { icon: "bolt", zh: "助理自动执行", en: "Auto-Assistant" },
   assistant_ctl: { icon: "sparkle", zh: "助理代发", en: "Assistant Sent" },
-  user: { icon: "user", zh: "主人指示", en: "Owner Instruction" },
+  user: { icon: "user", zh: "用户指示", en: "Owner Instruction" },
   peer: { icon: "mail", zh: "对方助理来信", en: "Peer Assistant" },
   system: { icon: "settings", zh: "协议系统", en: "Protocol System" },
 };

@@ -197,6 +197,7 @@ class ChatReq(BaseModel):
     model: str | None = None
     voice_mode: bool = False
     interrupt_if_running: bool = False
+    quiet_trigger: bool = False
 
 
 class VoiceTtsReq(BaseModel):
@@ -910,6 +911,7 @@ async def lifespan(_app: FastAPI):
         brand_mgr=brand_mgr,
         plugin_mgr=plugin_mgr,
         memory_mgr=memory_mgr,
+        on_state_changed=lambda info: _broadcast_sse_event("chat_refresh", info),
     )
     style_mgr = StyleMemoryManager(
         daemon_url_fn=_get_daemon_url,
@@ -2609,6 +2611,9 @@ async def ui_post_chat(body: ChatReq):
             model,
             body.voice_mode,
             body.interrupt_if_running or body.voice_mode,
+            "",
+            None,
+            body.quiet_trigger,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -3831,6 +3836,33 @@ _SSE_THROTTLE_SEC = 0.45
 _sse_watch_lock = threading.Lock()
 _sse_watch_registry: dict[str, tuple[str, float]] = {}  # client_key -> (work_id, expires_mono)
 _sse_watch_wakers: set[asyncio.Event] = set()
+_sse_clients_lock = threading.Lock()
+_sse_clients: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str], asyncio.Event]] = set()
+
+
+def _broadcast_sse_event(event_name: str, payload: dict[str, Any]) -> None:
+    """Thread-safe broadcast of a custom SSE event to all connected `/api/events` streams."""
+    chunk = f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
+    with _sse_clients_lock:
+        clients = list(_sse_clients)
+    for loop, q, wake in clients:
+        def _enqueue(q_ref=q, w_ref=wake, data_chunk=chunk) -> None:
+            if q_ref.full():
+                try:
+                    q_ref.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q_ref.put_nowait(data_chunk)
+            except asyncio.QueueFull:
+                pass
+            w_ref.set()
+
+        try:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(_enqueue)
+        except Exception:
+            pass
 
 _STEP_TEXT_BURST_DEBOUNCE_SEC = 15.0
 _step_text_lock = threading.Lock()
@@ -4245,7 +4277,11 @@ async def sse_multiplex(request: Request, delta: bool = True, client_id: str = "
                 await asyncio.sleep(2.0)
 
     async def gen():
+        loop = asyncio.get_running_loop()
+        sse_client_entry = (loop, passthrough_q, wake_evt)
         _sse_watch_wakers.add(wake_evt)
+        with _sse_clients_lock:
+            _sse_clients.add(sse_client_entry)
         t_daemon = asyncio.create_task(pump_daemon_sse())
         if is_dashboard:
             _adjust_dashboard_clients(1)
@@ -4320,6 +4356,8 @@ async def sse_multiplex(request: Request, delta: bool = True, client_id: str = "
         finally:
             stop_evt.set()
             _sse_watch_wakers.discard(wake_evt)
+            with _sse_clients_lock:
+                _sse_clients.discard(sse_client_entry)
             if client_id:
                 with _sse_watch_lock:
                     _sse_watch_registry.pop(client_id.strip(), None)

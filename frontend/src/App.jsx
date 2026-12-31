@@ -1022,6 +1022,11 @@ export default function App() {
           triggerE2eeBlocked("");
         }
       });
+      es.addEventListener("chat_refresh", () => {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("swarmunity:chat-refresh"));
+        }
+      });
       es.onerror = () => setConnected(false);
       return () => {
         if (snapTimer) clearTimeout(snapTimer);
@@ -1276,6 +1281,19 @@ export default function App() {
     setChatStatusDetail(data.status_detail || "");
     prevChatBusyRef.current = running;
   }, []);
+
+  useEffect(() => {
+    const onChatRefresh = () => {
+      if (chatSendingRef.current) return;
+      api("/api/chat")
+        .then((d) => {
+          if (mountedRef.current) applyChatState(d);
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("swarmunity:chat-refresh", onChatRefresh);
+    return () => window.removeEventListener("swarmunity:chat-refresh", onChatRefresh);
+  }, [applyChatState]);
 
   const refreshWatchers = useCallback(async () => {
     try {

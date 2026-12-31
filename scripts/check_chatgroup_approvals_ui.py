@@ -52,7 +52,7 @@ def room_fixture():
         messages=[dict(id="m_one", ts=now, text="请核对表格中的三组数据。", author=PEER,
                        targets=[WRITER])],
         deliveries=[dict(id="d_one", target=WRITER, director=PEER, message_id="m_one",
-                         state="approval", revision=1, detail="等待节点主人批准", can_approve=True,
+                         state="approval", revision=1, detail="等待节点所有者批准", can_approve=True,
                          approval_note="已有投递仍需手动确认")],
     )
 

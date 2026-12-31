@@ -424,7 +424,7 @@
         : (data.source_type === "codex" ? "Codex" : data.source_type === "opencode" ? "OpenCode" : data.source_type === "kiro" ? "Kiro" : "agy");
       subEl.textContent = data.guest_mirror
         ? T(
-            `主人：${data.host_name || data.host_node} · ${asstName || "助理"}的只读记忆分身（可自由聊天了解主人，无法操作本机）`,
+            `房主：${data.host_name || data.host_node} · ${asstName || "助理"}的只读记忆分身（可自由聊天了解房主，无法操作本机）`,
             `Host: ${data.host_name || data.host_node} · Read-only memory mirror of ${asstName || "Assistant"}`
           )
         : T(
@@ -462,7 +462,7 @@
         const p = document.createElement("span");
         p.textContent = data.guest_mirror
           ? T(
-              `右上角可以填一下你的名字，直接在下方发消息，和 ${asstName || "助理"} 聊聊天、了解 ${data.host_name || "主人"} 吧。`,
+              `右上角可以填一下你的名字，直接在下方发消息，和 ${asstName || "助理"} 聊聊天、了解 ${data.host_name || "房主"} 吧。`,
               `Set your display name above and start chatting with ${asstName || "the assistant"} below.`
             )
           : T(

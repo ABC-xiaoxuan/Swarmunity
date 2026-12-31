@@ -335,7 +335,7 @@ def test_four_role_summary_template_perspective_and_compat(tmp_path: Path):
         from_addr="swfly@pupla.fun",
         to_addr="zassist@pupla.fun",
         summary="{sender_assistant}代{sender}转告{recipient}：晚安，往后还有更多美好夜晚。",
-        body="小白你好，我是钟灵，我这边主人让我转告你们老板一句晚安。",
+        body="小白你好，我是本机助理，本机用户让我转告对方一句晚安。",
         meta={"assistant_name": "钟灵", "recipient_assistant_name": "小白"},
     )
     # Wire summary MUST be plain text (zero raw braces leaked to older nodes)
@@ -539,7 +539,7 @@ def test_unified_summary_body_and_compose_instruction(tmp_path: Path):
     assert comp["meta"]["action"] == "compose"
     assert comp["meta"]["peer_short"] == "zassist"
     assert "--summary" in comp["prompt"] and "--body" in comp["prompt"]
-    assert "不要假装自己是主人" in comp["prompt"]
+    assert "不要假装自己是用户" in comp["prompt"]
     assert assistant_session.ASSISTANT_CAP_VERSION >= 6
 
 

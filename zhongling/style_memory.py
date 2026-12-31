@@ -492,8 +492,8 @@ _ASSISTANT_INJECT_STRONG_MARKERS = (
     "### 现场快速线索",
     "### 备用：站内信回信能力说明",
     "python -m zhongling.ctl a2a-send",
-    "### 建议你先核查并和主人讨论的重点",
-    "### 请重点分析并给主人讲清楚",
+    "### 建议你先核查并和",
+    "### 请重点分析并给",
     "### 具体开发与验收要求",
 )
 _HANDOFF_MARKERS = (
@@ -533,8 +533,9 @@ def detect_non_user_turn_origin(text: str) -> str | None:
     if any(m in s for m in _ASSISTANT_INJECT_STRONG_MARKERS):
         return "assistant"
     if (
-        s.startswith(("主人刚才在助理对话框里", "主人交代：", "【转交"))
-        or ("主人交代：" in s and ("来信" in s or "补丁" in s or "附件路径" in s))
+        s.startswith(("用户刚才在助理对话框里", "用户交代：", "【转交"))
+        or bool(re.match(r"^[\u4e00-\u9fff]{1,3}(?:刚才在助理对话框里|交代：)", s))
+        or (bool(re.search(r"[\u4e00-\u9fff]{1,3}交代：", s)) and ("来信" in s or "补丁" in s or "附件路径" in s))
     ):
         return "assistant"
     return None

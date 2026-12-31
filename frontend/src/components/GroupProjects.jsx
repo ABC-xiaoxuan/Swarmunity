@@ -231,10 +231,10 @@ function Editor({ project, current, defaults, pending, act, fault, byId, room, m
             申请开发任务
           </label>}
           {development ? <small className="cg-danger">{canDevelop
-            ? "申请在目标工作区修改文件。节点主人核对工作目录并批准后才会执行，结果须人工审核。"
+            ? "申请在目标工作区修改文件。节点所有者核对工作目录并批准后才会执行，结果须人工审核。"
             : "开发权限已撤销。取消勾选后可派发讨论任务。"}</small>
             : <small>仅讨论 · 不授权修改代码。{!canDevelop && room.autonomy_version === 1 &&
-              "如需开发，请由托管 Codex 的主人在「成员 → 房间授权」中开启申请。"}</small>}
+              "如需开发，请由托管 Codex 的所属用户在「成员 → 房间授权」中开启申请。"}</small>}
           <div className="cg-row">
             <button type="button" className="btn" disabled={pending} onClick={() => setDispatchRevision(null)}>取消</button>
             <button type="button" className="btn btn-primary" disabled={pending || (development && !canDevelop)}

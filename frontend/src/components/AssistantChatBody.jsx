@@ -110,9 +110,9 @@ function areAssistantMsgEqual(prevProps, nextProps) {
 
 function parseLegacyA2AHandoff(content, t = tr) {
   const s = String(content || "");
-  if (s.startsWith("【主人指示：代发站内信")) {
+  if (/^【[^】]{1,8}指示：代发站内信/.test(s)) {
     const peerM = s.match(/^- 目标节点：(.+)$/m);
-    const instM = s.match(/^- 主人指示：(.+)$/m);
+    const instM = s.match(/^- [^：\n]{1,8}指示：(.+)$/m);
     const actM = s.match(/^- 动作类型：(.+)$/m);
     const peerRaw = (peerM?.[1] || "").trim();
     const peerShort = peerRaw.split("@")[0] || peerRaw || t("外部节点", "External Node");
