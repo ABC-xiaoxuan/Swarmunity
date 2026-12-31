@@ -2,6 +2,18 @@ import React, { useEffect, useRef, useState } from "react";
 import { Icon } from "./Icons";
 import { useI18n } from "../i18n";
 
+const INTENT_META = {
+  push: { zh: "推进", en: "Push" },
+  pivot: { zh: "换招", en: "Pivot" },
+  clarify: { zh: "问清", en: "Clarify" },
+  verify: { zh: "核查", en: "Verify" },
+};
+
+function getIntentKey(sug) {
+  const k = String(sug?.intent || "").trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(INTENT_META, k) ? k : "";
+}
+
 export function PredictionBar({
   prediction,
   predicting = false,
@@ -138,8 +150,28 @@ export function PredictionBar({
     );
   }
 
-  const cur = suggestions[idx % suggestions.length] || suggestions[0];
+  const activeIdx = suggestions.length > 0 ? idx % suggestions.length : 0;
+  const cur = suggestions[activeIdx] || suggestions[0];
+  const curIntent = getIntentKey(cur);
   const confPct = Math.round(Number(cur.confidence || 0.7) * 100);
+
+  // Build disambiguated short labels for multi-suggestion intent pills (e.g. 推进 / 换招 / 问清 / 核查)
+  const intentTotals = {};
+  for (const s of suggestions) {
+    const k = getIntentKey(s);
+    if (k) intentTotals[k] = (intentTotals[k] || 0) + 1;
+  }
+  const intentSeen = {};
+  const pillLabels = suggestions.map((s, i) => {
+    const k = getIntentKey(s);
+    if (!k) return tr(`方案 ${i + 1}`, `#${i + 1}`);
+    const base = tr(INTENT_META[k].zh, INTENT_META[k].en);
+    if (intentTotals[k] > 1) {
+      intentSeen[k] = (intentSeen[k] || 0) + 1;
+      return `${base}${intentSeen[k]}`;
+    }
+    return base;
+  });
 
   // Collapsed 1-line pill (triggered automatically when tapping outside, or clicking "收起")
   if (!expanded) {
@@ -153,6 +185,11 @@ export function PredictionBar({
             title={tr("展开查看完整猜测回复", "Expand to view full suggested reply")}
           >
             <span className="pred-tag"><Icon name="orb" size={14} /> {tr("猜你会说", " Suggested Reply")}</span>
+            {curIntent && (
+              <span className={`pred-intent-badge intent-${curIntent}`}>
+                {tr(INTENT_META[curIntent].zh, INTENT_META[curIntent].en)}
+              </span>
+            )}
             {suggestions.length > 1 && <span className="pred-count-pill">{suggestions.length}</span>}
             {prediction.based_on_notes && <span className="pred-note-pill">{tr("含笔记", "With Notes")}</span>}
             <span className="pred-collapsed-preview">{cur.text}</span>
@@ -177,24 +214,37 @@ export function PredictionBar({
       <div className="pred-top">
         <div className="pred-meta">
           <span className="pred-tag"><Icon name="orb" size={14} /> {tr("猜你会说", " Suggested Reply")}</span>
+          {suggestions.length === 1 && curIntent && (
+            <span className={`pred-intent-badge intent-${curIntent}`}>
+              {tr(INTENT_META[curIntent].zh, INTENT_META[curIntent].en)}
+            </span>
+          )}
+          {suggestions.length > 1 && (
+            <div className="pred-intent-tabs" role="tablist" aria-label={tr("切换预判角度", "Switch prediction angle")}>
+              {suggestions.map((s, i) => {
+                const k = getIntentKey(s);
+                const isActive = i === activeIdx;
+                return (
+                  <button
+                    key={`${k || "opt"}-${i}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    className={`pred-intent-pill ${k ? `intent-${k}` : ""} ${isActive ? "is-active" : ""}`}
+                    onClick={() => setIdx(i)}
+                    title={s.reason || pillLabels[i]}
+                  >
+                    {pillLabels[i]}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           {prediction.based_on_notes && <span className="pred-note-pill">{tr("含笔记", "With Notes")}</span>}
           <span className="muted-sm">{confPct}%</span>
           {cur.reason && !compact && <span className="pred-reason">· {cur.reason}</span>}
         </div>
         <div className="pred-acts">
-          {suggestions.length > 1 && (
-            <button
-              type="button"
-              className="btn btn-xs btn-ghost"
-              onClick={() => setIdx((n) => (n + 1) % suggestions.length)}
-              title={tr("切换另一个预判角度", "Switch to another suggestion")}
-            >
-              {tr(
-                `换一条 (${(idx % suggestions.length) + 1}/${suggestions.length})`,
-                `Next (${(idx % suggestions.length) + 1}/${suggestions.length})`
-              )}
-            </button>
-          )}
           <button type="button" className="btn btn-xs btn-ghost" onClick={onRefresh} title={tr("结合最新笔记重新预判", "Re-predict with latest notes")}>
             ↻
           </button>

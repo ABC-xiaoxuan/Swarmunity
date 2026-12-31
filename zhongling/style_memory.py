@@ -306,6 +306,43 @@ DEEP_ROLLUP_SCHEMA: dict[str, Any] = {
     ],
 }
 
+PREDICT_INTENTS: tuple[str, ...] = ("push", "pivot", "clarify", "verify")
+
+_PREDICT_INTENT_ALIASES: dict[str, str] = {
+    "push": "push",
+    "advance": "push",
+    "direct": "push",
+    "推进": "push",
+    "直推": "push",
+    "打穿": "push",
+    "pivot": "pivot",
+    "reframe": "pivot",
+    "alt": "pivot",
+    "换招": "pivot",
+    "换路": "pivot",
+    "升维": "pivot",
+    "clarify": "clarify",
+    "explain": "clarify",
+    "ask": "clarify",
+    "问清": "clarify",
+    "讲透": "clarify",
+    "追问": "clarify",
+    "verify": "verify",
+    "check": "verify",
+    "audit": "verify",
+    "核查": "verify",
+    "验收": "verify",
+    "核验": "verify",
+}
+
+
+def _normalize_predict_intent(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return ""
+    return _PREDICT_INTENT_ALIASES.get(s, "")
+
+
 PREDICT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -328,15 +365,20 @@ PREDICT_SCHEMA: dict[str, Any] = {
         },
         "suggestions": {
             "type": "array",
-            "description": "仅当 decision=reply 时输出 1-2 条高杠杆、有效推进的短指令（第1条=最直接有效打穿；第2条=敢跳出Agent选项框架的大胆换招/升维，绝不当第1条的保守缩水版）；park/skip 必须返回 []",
+            "description": "仅当 decision=reply 时按当下情景动态输出 1-3 条真正有区分度的短指令（只有 1 条明显最优就只给 1 条，绝不凑数；每条标明 intent：push=直接打穿推进、pivot=跳出框架换招/升维、clarify=密集推导/黑盒权衡时让其说人话讲透、verify=数据存疑/高风险改动时直指核查证据）；park/skip 必须返回 []",
             "items": {
                 "type": "object",
                 "properties": {
+                    "intent": {
+                        "type": "string",
+                        "enum": ["push", "pivot", "clarify", "verify"],
+                        "description": "建议意图标签：push=推进 | pivot=换招 | clarify=问清 | verify=核查",
+                    },
                     "text": {"type": "string", "description": "直接可发给 Agent 的短狠有效指令（不堆防御套话安全垫，不凑废话）"},
                     "reason": {"type": "string", "description": "一句话说明为什么这步最有效（<=26字）"},
                     "confidence": {"type": "number", "description": "有效推进把握度 0.0-1.0（>=0.55 即可大胆给）"},
                 },
-                "required": ["text", "reason", "confidence"],
+                "required": ["intent", "text", "reason", "confidence"],
             },
         },
     },
@@ -1763,15 +1805,17 @@ You are the user's personal multi-agent next-move copilot (strictly scoped to TH
 1) Distill a one-line card recap (`recap_one_line`, <=60 chars) and a 2-3 sentence factual memo (`recap_paragraph`) stating what was just finished and what is blocked or awaiting the user's call (zero fluff);
 2) Decide the highest-leverage next move for THIS session.
 Do NOT call any tools! Output ONLY a single valid JSON object (no Markdown fences or extra prose) with exact keys:
-{{"recap_one_line":"...","recap_paragraph":"...","decision":"reply|park|skip","park_reason":"...","suggestions":[{{"text":"...","reason":"...","confidence":0.85}}]}}
+{{"recap_one_line":"...","recap_paragraph":"...","decision":"reply|park|skip","park_reason":"...","suggestions":[{{"intent":"push|pivot|clarify|verify","text":"...","reason":"...","confidence":0.85}}]}}
 
 [Core Philosophy: Optimize for EFFECTIVENESS, not "playing it safe"]
 1. Guessing wrong costs zero (the user simply ignores it or types their own reply); timid filler ("let's investigate first / confirm before editing") wastes the slot.
 2. Do not parrot the agent's overly cautious menu or stuff defensive boilerplate into every suggestion unless the current turn actually hit that pitfall.
 3. Decision routing (`decision`):
-   - `reply` (whenever there is real high-leverage progress to drive):
-     - Suggestion 1 (direct punch-through): the crispest, highest-leverage instruction to push toward the end goal right now.
-     - Suggestion 2 (bold pivot / higher-level move): NOT a timid watered-down version of #1 — challenge the agent's framing, propose a cleaner root fix, or jump straight to end-to-end verification.
+   - `reply` (whenever there is real high-leverage progress to drive): dynamically output **1 to 3** genuinely distinct suggestions (if 1 move is clearly optimal, output just 1 — never pad filler!), tagging each with `intent`:
+     - `push` (direct punch-through): the crispest, highest-leverage instruction to push straight toward the end goal right now.
+     - `pivot` (bold higher-level move): NOT a timid watered-down version of `push` — challenge the agent's A/B framing, cut dead ends, or jump straight to end-to-end verification on a hard real scenario.
+     - `clarify` (plain-language breakdown): include ONLY when the last reply dumped dense math/architecture derivations, counter-intuitive claims, or opaque trade-offs where asking for a plain-language core explanation before committing is genuinely high-value.
+     - `verify` (evidence check): include ONLY when numbers look suspicious, a high-risk change just landed, or checking raw logs/visual renders prevents building on a false premise.
    - `park` (strictly for completely finished one-off tasks or long-term external blockers): `suggestions` must be `[]`. NEVER mark "just delivered results/screenshots/features waiting for user inspection" as `park`!
    - `skip` (stay active, don't nag): agent just delivered results awaiting the user's own eyes/testing, or open-ended chat with no actionable handle. `suggestions` must be `[]`.
 4. NEVER ask about something the agent already explicitly answered or completed in its last reply.
@@ -1799,7 +1843,7 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
 1) 顺手提炼该会话的**一句话外层卡片战报**（`recap_one_line`，<=24字）与 **2~3 句干货备忘**（`recap_paragraph`），写清刚完成什么、现在卡在哪或等你拍板啥（不要空话）；
 2) 判断当前这个会话**下一步怎么走最有效**。
 严禁调用任何工具！每轮只输出一个合法 JSON 对象（不要 Markdown 围栏或额外解释文字），字段严格为：
-{{"recap_one_line":"...","recap_paragraph":"...","decision":"reply|park|skip","park_reason":"...","suggestions":[{{"text":"...","reason":"...","confidence":0.85}}]}}
+{{"recap_one_line":"...","recap_paragraph":"...","decision":"reply|park|skip","park_reason":"...","suggestions":[{{"intent":"push|pivot|clarify|verify","text":"...","reason":"...","confidence":0.85}}]}}
 
 【核心心法：追求「有效」而非「安全」；不怕猜错，越错越要大胆猜！】
 1. **猜错零成本，保守才致命**：你猜错了用户直接忽略或自己打字，没有任何损失；但如果你为了“稳妥不错”去猜“先摸底/先跑诊断/挑最稳的/先别改代码/再确认一下”，虽然安全，却对推进毫无价值！
@@ -1807,9 +1851,11 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
    - 别把风格档案里的防坑词（如“保证不降质量/别写启发式hack/别影响XX/确认没回归再提交”）当口头禅塞进每句话里——除非本轮真的踩了那个坑！
    - 能直接干完的有效项就直接拍板干完，不要人为切碎成保守小步；看到死胡同或低收益路线，直接砍掉换路，别陪 Agent 做低价值诊断。
 3. **三选一分流 (`decision`)**：
-   - **`reply`（只要任务还有高杠杆推进空间就大胆给）**：
-     - **建议 1（直接打穿 / 最有效推进）**：当前信息下**最干脆、最高杠杆、直奔终局目标或第一性原理评价标准**的执行指令（通常 6~38 字，一针见血）。
-     - **建议 2（大胆升维 / 跳出框架换招）**：**严禁当建议 1 的保守缩水版！** 敢于否定 Agent 给的 A/B 选项本身，提出更本质的换路、拉外部强模型（如 codex）直接定最优方案、或直接上硬场景端到端验证的激进有效做法。
+   - **`reply`（只要任务还有高杠杆推进空间就大胆给）**：按当下情景**动态输出 1~3 条**真正有区分度的建议（只有 1 条明显最优时就只给 1 条，绝不硬凑水词），每条标明 `intent`：
+     - **`push`（推进）**：当前信息下**最干脆、最高杠杆、直奔终局目标或第一性原理评价标准**的执行指令（通常 6~38 字，一针见血）。
+     - **`pivot`（换招）**：**严禁当 `push` 的保守缩水版！** 敢于否定 Agent 给的 A/B 选项本身，提出更本质的换路、拉外部强模型（如 codex）直接定最优方案、或直接上硬场景端到端验证的激进有效做法。
+     - **`clarify`（问清）**：仅当上轮抛出密集数学/算法推导、反直觉结论或复杂方案权衡时选用，一句精准追问让它用大白话讲透核心差异与代价再拍板。
+     - **`verify`（核查）**：仅当数据/结论存疑、刚做高风险改动或需要看实图/原始日志防误判时选用，直指要核验的具体证据。
    - **`park`（严格限制：仅限整件事彻底完结或外部长期阻塞，较长时间不会再用）**：只有一次性事务已全部办完、大阶段彻底封版收尾、或被外部审批/他人长周期反馈卡住且较长时间不会再动时，才选 `park`（建议休眠），`suggestions` 为 `[]`。**严禁把「刚产出结果/对比图/新功能，正等用户检查、试用或验收」判为 `park`！** 检查验收只是活跃迭代中的短暂停顿，绝不该催用户休眠。
    - **`skip`（安静不打扰，保持活跃）**：① Agent 刚交付了阶段结果，正等用户自己肉眼检查/试用后再决定下一轮怎么改（此刻无需代猜回复，也不该催休眠）；② 纯开放闲聊且毫无抓手。避免制造客套确认（如“好的谢谢”“不错”）或泛泛追问，选 `skip`，`suggestions` 为 `[]`。
 4. **绝不问 Agent 刚刚已经明确写出来或已经做完的事！** 动笔前完整核对最后一条 Agent 回复。
@@ -1872,20 +1918,22 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
             raw_sugs = res.get("suggestions") or []
             cleaned: list[dict[str, Any]] = []
             if decision == "reply":
-                for s in raw_sugs[:2]:
+                for s in raw_sugs[:3]:
                     if not isinstance(s, dict):
                         continue
                     txt = str(s.get("text") or "").strip()
                     conf = round(max(0.1, min(0.99, float(s.get("confidence") or 0.65))), 2)
                     if not txt or conf < 0.55:
                         continue
-                    cleaned.append(
-                        {
-                            "text": txt,
-                            "reason": str(s.get("reason") or "").strip()[:60],
-                            "confidence": conf,
-                        }
-                    )
+                    intent = _normalize_predict_intent(s.get("intent"))
+                    item_out: dict[str, Any] = {
+                        "text": txt,
+                        "reason": str(s.get("reason") or "").strip()[:60],
+                        "confidence": conf,
+                    }
+                    if intent:
+                        item_out["intent"] = intent
+                    cleaned.append(item_out)
                 if not cleaned:
                     decision = "skip"
 

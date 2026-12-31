@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from zhongling.engine_base import ALL_ENGINE_NAMES
-from zhongling.style_memory import _has_user_notes, _is_style_memory_engine
+from zhongling.style_memory import (
+    PREDICT_INTENTS,
+    PREDICT_SCHEMA,
+    _has_user_notes,
+    _is_style_memory_engine,
+    _normalize_predict_intent,
+)
 
 
 def test_has_user_notes_ignores_auto_recaps_and_handoff_banners() -> None:
@@ -55,3 +61,19 @@ def test_style_memory_supports_all_registered_engines() -> None:
     assert _is_style_memory_engine("manual") is False
     assert _is_style_memory_engine("") is False
     assert _is_style_memory_engine(None) is False
+
+
+def test_predict_intent_schema_and_normalization() -> None:
+    sug_item = PREDICT_SCHEMA["properties"]["suggestions"]["items"]
+    assert tuple(sug_item["properties"]["intent"]["enum"]) == PREDICT_INTENTS
+    assert "intent" in sug_item["required"]
+    assert _normalize_predict_intent("push") == "push"
+    assert _normalize_predict_intent("推进") == "push"
+    assert _normalize_predict_intent("pivot") == "pivot"
+    assert _normalize_predict_intent("换招") == "pivot"
+    assert _normalize_predict_intent("clarify") == "clarify"
+    assert _normalize_predict_intent("问清") == "clarify"
+    assert _normalize_predict_intent("verify") == "verify"
+    assert _normalize_predict_intent("核查") == "verify"
+    assert _normalize_predict_intent("unknown") == ""
+    assert _normalize_predict_intent(None) == ""
