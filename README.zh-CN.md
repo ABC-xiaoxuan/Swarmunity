@@ -16,11 +16,13 @@
 >
 > Agent 会自动探测你的本机环境、安装 Python 依赖、按你的喜好现场捏角色/画透明底立绘（或导入 `.swarmpack.zip`）、配置公网中继与自启动，并做完端到端实测再交给你。
 
-Swarmunity 将本机 **`agy` (Antigravity)**、**`Codex`**、**`OpenCode`** 与 **`Kiro CLI`** 四个无头 Agent 引擎统一进一套桌面端 + 手机端 Web 指挥台（内置 **简体中文 / English** 一键切换），把单兵 Agent 调度进化为真正的 **Swarm + Community**：支持多人协作 Session、跨引擎无损交接、助理间站内信与 OTA 安全的社区插件生态。
+Swarmunity 将本机 **`agy` (Antigravity)**、**`Codex`**、**`OpenCode`** 与 **`Kiro CLI`** 四个无头 Agent 引擎统一进一套桌面端 + 手机端 Web 指挥台（内置 **简体中文 / English** 一键切换），把单兵 Agent 调度进化为真正的 **Swarm + Community**：支持零知识**端到端加密（Strict E2EE）**、多人协作 Session、跨引擎无损交接、助理间站内信与 OTA 安全的社区插件生态。
 
 ---
 
 ## 核心特性
+
+- **零知识端到端加密（Strict E2EE）**（[docs/E2EE_SECURITY.md](docs/E2EE_SECURITY.md)）：支持通过公开可审计的 **GitHub Pages** 纯静态前端（`swfly.github.io/Swarmunity`）与本机直连端到端加密通信，采用 **PBKDF2-SHA256（31 万次迭代）+ HKDF + AES-256-GCM** 认证加密（明文口令永不落盘）。公网中继仅作为不可信盲管道透传密文，完全无法窥探你的对话正文、代码、附件、内部路径或 SSE 事件；同时配套 15 分钟限域交接令牌（改密即秒级吊销）、跨重启持久化 SQLite 防重放缓存（fail-closed）与流式体积上限防护。
 
 - **四引擎无头蜂群（`agy` / `Codex` / `OpenCode` / `Kiro CLI`）**：在一个稳定工作区里统一新建、监控、唤醒、休眠、分支（Fork）与接管多个本机 Agent 会话（外加可就地转为活跃对话的手动任务卡）；未安装的引擎被动隐藏、零后台开销。
 - **标准交接与跨引擎接力（Handoff）**：长对话一键整理交接文档并无缝开新，或在中途直接切换目标引擎与模型（`agy` ↔ `Codex` ↔ `OpenCode` ↔ `Kiro`）；遇到原会话报错或额度耗尽时自动通过本地历史提取兜底交接。
@@ -65,7 +67,7 @@ python run.py
 
 - **方式 A — 使用官方托管云端门户（[Swarmunity Cloud · smucloud.com](https://smucloud.com)）*（免买 VPS、免运维）***：
   - 不想自己折腾服务器、域名和 SSL 证书？前往 **[smucloud.com](https://smucloud.com)** 注册即可快速接入（详见 [下载与 3 分钟接入指南](https://smucloud.com/guide) 与 [套餐定价](https://smucloud.com/pricing)）。
-  - **Swarmunity Plus 公网中转（¥15/月，季卡 ¥42/90 天）**：开通后自动从中继池分配专属高速节点，一键复制 `relay.json`（或直接发给你的 AI 助理自动配置）；通过统一固定工作台入口 **[v.smucloud.com](https://v.smucloud.com)** 支持主站一键免密直达（7 天免登录、支持手机 PWA 添加到主屏幕），后台多中继负载均衡与容灾迁移全程无感，代码、密钥与聊天记录 100% 留在本机。
+  - **Swarmunity Plus 公网中转（¥15/月，季卡 ¥42/90 天）**：开通后自动从中继池分配专属高速节点，一键复制 `relay.json`（或直接发给你的 AI 助理自动配置）；通过统一固定工作台入口 **[v.smucloud.com](https://v.smucloud.com)** 支持主站一键免密直达（7 天免登录、支持手机 PWA 添加到主屏幕），支持开启 **Strict E2EE** 经由可审计 GitHub Pages 零知识加密直连，后台多中继负载均衡与容灾迁移全程无感，代码、密钥与聊天记录 100% 留在本机。
   - **云主机全天候虚拟助理（独立可选档位，¥99/月起）**：提供 24×7 在线的独立云端 Swarmunity 实例（标准版 2C4G / 进阶版 4C8G），电脑关机时助理依然在线巡检、后台盯盘与收发跨节点站内信，同样从 `v.smucloud.com` 一键进入，完整支持自定义角色包与 `custom_ui`。
 - **方式 B — 加入好友或团队的中继**：打开管理员发来的邀请注册链接（`/login?tab=register&code=...`），自设主机识别码与网页访问密码，将页面生成的 `relay.json` 保存到 Swarmunity 根目录，待管理员审批通过后重启 `run.py` 即可连上。
 - **方式 C — 自行部署开源中继**：参考 `relay.example.json` 配置 `relay_server.json`（添加 `"admin_nodes": ["你的节点名"]` 即可开启 `/admin` 审批后台与邀请注册），详见 [deploy/DEPLOY_RELAY.md](deploy/DEPLOY_RELAY.md)。

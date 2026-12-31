@@ -16,11 +16,13 @@
 >
 > Your agent will inspect your local environment, install Python dependencies, configure your assistant persona/art, set up optional relay access and autostart, and verify everything end-to-end.
 
-Swarmunity unifies your local **`agy` (Antigravity)**, **`Codex`**, **`OpenCode`**, and **`Kiro CLI`** headless agent sessions into a single desktop & mobile web cockpit (with built-in **English / 简体中文** UI switching) — turning solo agent orchestration into a real **Swarm + Community** with multiplayer collaborative sessions, cross-engine handoff, assistant-to-assistant mail, and OTA-safe community plugins.
+Swarmunity unifies your local **`agy` (Antigravity)**, **`Codex`**, **`OpenCode`**, and **`Kiro CLI`** headless agent sessions into a single desktop & mobile web cockpit (with built-in **English / 简体中文** UI switching) — turning solo agent orchestration into a real **Swarm + Community** with zero-knowledge **End-to-End Encryption (E2EE)**, multiplayer collaborative sessions, cross-engine handoff, assistant-to-assistant mail, and OTA-safe community plugins.
 
 ---
 
 ## Key Features
+
+- **Zero-Knowledge End-to-End Encryption (Strict E2EE)** ([docs/E2EE_SECURITY.md](docs/E2EE_SECURITY.md)): Encrypt remote traffic end-to-end between the publicly auditable **GitHub Pages** static client (`swfly.github.io/Swarmunity`) and your local PC using **PBKDF2-SHA256 (310k iterations) + HKDF + AES-256-GCM** (raw passphrases are never written to disk). The public Relay operates strictly as an untrusted blind pipe — never seeing your prompts, code, attachments, inner routes, or SSE streams — backed by 15-minute scoped handoff bearers with instant password-rotation revocation, a persistent cross-restart SQLite anti-replay cache (fail-closed), and streaming body limits.
 
 - **Four-Engine Headless Swarm (`agy` / `Codex` / `OpenCode` / `Kiro CLI`)**: Run, monitor, wake, hibernate, fork, and adopt multiple local agent sessions from one stable workspace (plus manual task cards that convert in-place to live agent sessions). Uninstalled engines stay passively hidden with zero background overhead.
 - **Standard & Cross-Engine Session Handoff**: Cleanly hand off long-running sessions into fresh continuations — or seamlessly switch target engines & models mid-task (`agy` ↔ `Codex` ↔ `OpenCode` ↔ `Kiro`) with automatic local-history fallback whenever a source session hits errors or quota limits.
@@ -66,7 +68,7 @@ Open-source local use and self-hosted relays are **100% free forever**. When you
 
 - **Option A — Official Managed Cloud ([Swarmunity Cloud](https://smucloud.com)) *(Zero VPS Setup)***:
   - Don't want to rent a VPS or manage domains/SSL? Sign up at **[smucloud.com](https://smucloud.com)** (see [3-minute guide](https://smucloud.com/guide) & [pricing](https://smucloud.com/pricing)).
-  - **Swarmunity Plus (¥15/mo or ¥42/90 days)**: Automatically allocates a managed high-speed relay node with 1-click `relay.json` copy (or hand it directly to your AI assistant to configure). Access your cockpit anytime via the unified workbench entrance **[v.smucloud.com](https://v.smucloud.com)** with 1-click SSO (7-day login, mobile PWA ready) and transparent failover — your code, API keys, and chat history remain 100% on your own computer.
+  - **Swarmunity Plus (¥15/mo or ¥42/90 days)**: Automatically allocates a managed high-speed relay node with 1-click `relay.json` copy (or hand it directly to your AI assistant to configure). Access your cockpit anytime via the unified workbench entrance **[v.smucloud.com](https://v.smucloud.com)** with 1-click SSO (7-day login, mobile PWA ready), optional **Strict E2EE** via verifiable GitHub Pages, and transparent failover — your code, API keys, and chat history remain 100% on your own computer.
   - **24×7 Cloud Virtual Assistant (separate optional tiers, from ¥99/mo)**: Dedicated cloud Swarmunity instances (2C4G / 4C8G) for always-on patrols, background watchers, and A2A mail even when your PC is powered off, accessed from the exact same `v.smucloud.com` entrance with full character pack & `custom_ui` support.
 - **Option B — Join a Team / Friend's Relay**: Open the relay's invite registration link (`/login?tab=register&code=...`), choose your `node_id` and web password, save the generated `relay.json` to your Swarmunity root directory, and restart `run.py` once approved by the relay admin.
 - **Option C — Self-Host Your Own Relay**: Copy `relay.example.json` to `relay.json`, configure `relay_server.json` (add `"admin_nodes": ["your-node-id"]` to enable `/admin` & invite registration), and see [deploy/DEPLOY_RELAY.md](deploy/DEPLOY_RELAY.md).
