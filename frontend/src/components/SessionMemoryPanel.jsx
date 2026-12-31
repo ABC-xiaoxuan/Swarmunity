@@ -59,6 +59,34 @@ export function SessionMemoryPanel({
 
   return (
     <div className="memory-panel">
+      <div className="card-block subtle" style={{ padding: "10px 14px" }}>
+        <div className="drawer-meta-row" style={{ marginTop: 0 }}>
+          <label className="inline-field">
+            <span>{tr("项目", "Project")}</span>
+            <input
+              key={`mem-proj-${item.work_id}`}
+              type="text"
+              defaultValue={item.project || ""}
+              onBlur={(e) => {
+                const v = e.target.value.trim();
+                if (v !== (item.project || "")) onSaveMemory(item.work_id, { project: v });
+              }}
+            />
+          </label>
+          <label className="inline-field">
+            <span>{tr("优先级", "Priority")}</span>
+            <select
+              value={mem.priority || "normal"}
+              onChange={(e) => onSaveMemory(item.work_id, { priority: e.target.value })}
+            >
+              <option value="high">{tr("高", "High")}</option>
+              <option value="normal">{tr("普通", "Normal")}</option>
+              <option value="low">{tr("低", "Low")}</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
       <div className="card-block">
         <div className="block-head">
           <h3><Icon name="bulb" size={14} /> {tr("草稿便签", " Draft Notes")}</h3>

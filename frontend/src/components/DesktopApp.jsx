@@ -1099,6 +1099,7 @@ export function DesktopApp({
   // Session Drawer local UI state (typing state isolated inside DesktopSessionComposer)
   const [drawerTab, setDrawerTab] = useState("session");
   const [recapOpen, setRecapOpen] = useState(false);
+  const [recapDismissedId, setRecapDismissedId] = useState("");
   const [goalEditorOpen, setGoalEditorOpen] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
   const [drawerMenuOpen, setDrawerMenuOpen] = useState(false);
@@ -1964,70 +1965,18 @@ export function DesktopApp({
       {/* Wide Slide-Over Session Drawer */}
       {selectedItem && (
         <aside className="drawer" aria-label="会话详情">
-          <div className="drawer-header">
+          <div className="drawer-header is-compact">
             <div className="drawer-title-col">
-              <div className="drawer-badges">
-                {selectedItem.source_type === "opencode" ? (
-                  <span className="tag-chip engine-opencode"><Icon name="plug" size={13} /> OpenCode</span>
-                ) : selectedItem.source_type === "kiro" ? (
-                  <span className="tag-chip engine-kiro"><Icon name="ghost" size={13} /> Kiro</span>
-                ) : selectedItem.source_type === "codex" ? (
-                  <span className="tag-chip engine-codex"><Icon name="bolt" size={13} /> Codex</span>
-                ) : selectedItem.source_type === "agy" ? (
-                  <span className="tag-chip engine-agy"><Icon name="swarm" size={13} /> agy</span>
-                ) : (
-                  <span className="tag-chip"><Icon name="file-text" size={13} /> 手动</span>
-                )}
-                {selectedItem.ssh_host ? (
-                  <span className="tag-chip tag-ssh" title={`SSH · ${selectedItem.ssh_label || selectedItem.ssh_host}`}>
-                    <Icon name="remote-host" size={12} /> {selectedItem.ssh_label || selectedItem.ssh_host}
-                  </span>
-                ) : null}
-                <span className={`state-badge state-${isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state}`}>
-                  {STATE_LABELS[isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state] || selectedItem.state}
-                </span>
-                {selectedItem.connected && !isHibernatedItem(selectedItem) ? (
-                  <span className="tag-chip swarm">在线</span>
-                ) : isHibernatedItem(selectedItem) ? (
-                  <span className="tag-chip offline">
-                    <Icon name="sleep" size={13} /> {selectedItem.source_type === "manual" ? "已休眠（点恢复回活跃区）" : "已休眠（发消息或唤醒自动回活跃区）"}
-                  </span>
-                ) : null}
-                {selectedItem.cwd ? <span className="tag-chip mono">{selectedItem.cwd}</span> : null}
-              </div>
-              <input
-                key={`title-${selectedItem.work_id}`}
-                className="drawer-title-input"
-                defaultValue={selectedItem.title}
-                onBlur={(e) => {
-                  const v = e.target.value.trim();
-                  if (v && v !== selectedItem.title) onPatchMemory(selectedItem.work_id, { title: v });
-                }}
-              />
-              <div className="drawer-meta-row">
-                <label className="inline-field">
-                  <span>{tr("项目", "Project")}</span>
-                  <input
-                    key={`proj-${selectedItem.work_id}`}
-                    type="text"
-                    defaultValue={selectedItem.project}
-                    onBlur={(e) => {
-                      const v = e.target.value.trim();
-                      if (v !== selectedItem.project) onPatchMemory(selectedItem.work_id, { project: v });
-                    }}
-                  />
-                </label>
-                <label className="inline-field">
-                  <span>{tr("优先级", "Priority")}</span>
-                  <select
-                    value={selectedItem.memory?.priority || "normal"}
-                    onChange={(e) => onPatchMemory(selectedItem.work_id, { priority: e.target.value })}
-                  >
-                    <option value="high">{tr("高", "High")}</option>
-                    <option value="normal">{tr("普通", "Normal")}</option>
-                    <option value="low">{tr("低", "Low")}</option>
-                  </select>
-                </label>
+              <div className="drawer-title-line">
+                <input
+                  key={`title-${selectedItem.work_id}`}
+                  className="drawer-title-input"
+                  defaultValue={selectedItem.title}
+                  onBlur={(e) => {
+                    const v = e.target.value.trim();
+                    if (v && v !== selectedItem.title) onPatchMemory(selectedItem.work_id, { title: v });
+                  }}
+                />
               </div>
             </div>
 
@@ -2233,41 +2182,82 @@ export function DesktopApp({
             </div>
           </div>
 
-          <div className="drawer-tabs">
-            <button type="button" className={`dtab ${drawerTab === "session" ? "active" : ""}`} onClick={() => setDrawerTab("session")}>
-              <Icon name="chat" size={14} /> {tr("对话", "Chat")}
-            </button>
-            <button type="button" className={`dtab ${drawerTab === "memory" ? "active" : ""}`} onClick={() => setDrawerTab("memory")}>
-              <Icon name="brain" size={14} /> {tr("记忆 & 草稿箱", "Memory & Drafts")}
-            </button>
-            {selectedItem.source_type === "codex" && (
-              <button
-                type="button"
-                className={`dtab dtab-goal ${w?.goal ? "has-goal" : ""}`}
-                onClick={() => {
-                  setDrawerTab("session");
-                  setGoalEditorOpen((v) => !v);
-                }}
-                title={tr("Codex Goal 目标长跑模式", "Codex Goal Mode")}
-              >
-                <span className={`goal-dot ${w?.goal?.status === "active" ? "is-active" : w?.goal ? "is-paused" : ""}`} />
-                {w?.goal ? tr("Goal 目标", "Goal") : tr("+ Goal", "+ Goal")}
+          <div className="drawer-subbar">
+            <div className="drawer-tabs">
+              <button type="button" className={`dtab ${drawerTab === "session" ? "active" : ""}`} onClick={() => setDrawerTab("session")}>
+                <Icon name="chat" size={13} /> {tr("对话", "Chat")}
               </button>
-            )}
+              <button type="button" className={`dtab ${drawerTab === "memory" ? "active" : ""}`} onClick={() => setDrawerTab("memory")}>
+                <Icon name="brain" size={13} /> {tr("记忆 & 草稿箱", "Memory & Drafts")}
+              </button>
+              {selectedItem.source_type === "codex" && (
+                <button
+                  type="button"
+                  className={`dtab dtab-goal ${w?.goal ? "has-goal" : ""}`}
+                  onClick={() => {
+                    setDrawerTab("session");
+                    setGoalEditorOpen((v) => !v);
+                  }}
+                  title={tr("Codex Goal 目标长跑模式", "Codex Goal Mode")}
+                >
+                  <span className={`goal-dot ${w?.goal?.status === "active" ? "is-active" : w?.goal ? "is-paused" : ""}`} />
+                  {w?.goal ? tr("Goal 目标", "Goal") : tr("+ Goal", "+ Goal")}
+                </button>
+              )}
+            </div>
+            <div className="drawer-badges-inline">
+              {selectedItem.source_type === "opencode" ? (
+                <span className="tag-chip engine-opencode"><Icon name="plug" size={11} /> OpenCode</span>
+              ) : selectedItem.source_type === "kiro" ? (
+                <span className="tag-chip engine-kiro"><Icon name="ghost" size={11} /> Kiro</span>
+              ) : selectedItem.source_type === "codex" ? (
+                <span className="tag-chip engine-codex"><Icon name="bolt" size={11} /> Codex</span>
+              ) : selectedItem.source_type === "agy" ? (
+                <span className="tag-chip engine-agy"><Icon name="swarm" size={11} /> agy</span>
+              ) : (
+                <span className="tag-chip"><Icon name="file-text" size={11} /> 手动</span>
+              )}
+              {selectedItem.ssh_host ? (
+                <span className="tag-chip tag-ssh" title={`SSH · ${selectedItem.ssh_label || selectedItem.ssh_host}`}>
+                  <Icon name="remote-host" size={11} /> {selectedItem.ssh_label || selectedItem.ssh_host}
+                </span>
+              ) : null}
+              <span className={`state-badge state-${isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state}`}>
+                {STATE_LABELS[isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state] || selectedItem.state}
+              </span>
+              {selectedItem.connected && !isHibernatedItem(selectedItem) ? (
+                <span className="tag-chip swarm">在线</span>
+              ) : isHibernatedItem(selectedItem) ? (
+                <span className="tag-chip offline" title={selectedItem.source_type === "manual" ? "已休眠（点恢复回活跃区）" : "已休眠（发消息或唤醒自动回活跃区）"}>
+                  <Icon name="sleep" size={11} /> 已休眠
+                </span>
+              ) : null}
+              {selectedItem.memory?.priority === "high" && (
+                <span className="tag-chip" style={{ color: "var(--coral)", borderColor: "var(--coral-border)" }}>高优</span>
+              )}
+              {selectedItem.cwd ? (
+                <span className="tag-chip mono drawer-cwd-chip" title={selectedItem.cwd}>
+                  {selectedItem.cwd}
+                </span>
+              ) : null}
+            </div>
           </div>
 
           {drawerTab === "session" ? (
             <div className="drawer-session-layout">
-              {/* Collapsible Memo Strip (only shown when user/memory actually pinned a note) */}
-              {sessionDetail && sessionDetail.recap_source === "memory" && sessionDetail.recap_one_line && (
-                <div className="recap-wrap">
+              {/* Ultra-slim collapsible Memo Strip (only shown when pinned and not dismissed) */}
+              {sessionDetail &&
+                sessionDetail.recap_source === "memory" &&
+                sessionDetail.recap_one_line &&
+                recapDismissedId !== selectedItem.work_id && (
+                <div className="recap-wrap is-slim">
                   <div className="recap-box">
                     <div className="recap-summary-row" onClick={() => setRecapOpen((v) => !v)}>
                       <span className="recap-tag">备忘</span>
                       <span className="recap-one-line">{sessionDetail.recap_one_line}</span>
                       <button
                         type="button"
-                        className="btn btn-xs btn-ghost"
+                        className="btn btn-xs btn-ghost recap-mini-btn"
                         onClick={(e) => {
                           e.stopPropagation();
                           setDrawerTab("memory");
@@ -2276,6 +2266,17 @@ export function DesktopApp({
                         编辑
                       </button>
                       <span className="recap-chevron">{recapOpen ? "收起 ▴" : "展开 ▾"}</span>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost recap-mini-btn"
+                        title={tr("暂时隐藏备忘条（可在「记忆 & 草稿箱」查看）", "Hide memo strip")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setRecapDismissedId(selectedItem.work_id);
+                        }}
+                      >
+                        <Icon name="close" size={12} />
+                      </button>
                     </div>
                     {recapOpen && sessionDetail.recap_paragraph && (
                       <div className="recap-expanded">
