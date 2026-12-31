@@ -339,6 +339,8 @@ class _RelayState:
         self.index_cache.pop(node_id, None)
         if hasattr(self, "strict_e2ee_nodes"):
             self.strict_e2ee_nodes.pop(node_id, None)
+        if hasattr(self, "index_refreshing"):
+            self.index_refreshing.discard(node_id)
 
     def mark_strict_e2ee_node(self, node_id: str, ttl_sec: float = 30.0) -> None:
         if not hasattr(self, "strict_e2ee_nodes"):
@@ -354,7 +356,6 @@ class _RelayState:
             return True
         store.pop(node_id, None)
         return False
-        self.index_refreshing.discard(node_id)
 
     def _load_config(self) -> None:
         self.nodes.clear()
