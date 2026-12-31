@@ -655,6 +655,7 @@ export function ResultViewerModal({
               {kind === "image" && <span className="rv-badge img">IMG</span>}
               {kind === "html" && <span className="rv-badge html">HTML</span>}
               {kind === "video" && <span className="rv-badge video">VIDEO</span>}
+              {kind === "pdf" && <span className="rv-badge pdf">PDF</span>}
               {kind === "dir" && <span className="rv-badge dir"><Icon name="folder" size={14} /> {tr("目录", " Folder")}</span>}
               {isMarkdown && <span className="rv-badge md">MD</span>}
               <span className="rv-title" title={info?.path || curPath}>
@@ -1206,8 +1207,8 @@ export function ResultViewerModal({
             <div className="rv-center-msg">
               <div>
                 {tr(
-                  `暂不支持在手机端直接预览该文件类型（${info?.name || curPath}）`,
-                  `Inline preview is not supported for this file type (${info?.name || curPath})`
+                  `该文件暂不支持在线预览（${info?.name || curPath}${info?.size ? ` · ${fmtBytes(info.size)}` : ""}），可直接下载到本地`,
+                  `Inline preview is not supported for this file (${info?.name || curPath}${info?.size ? ` · ${fmtBytes(info.size)}` : ""}). You can download it directly.`
                 )}
               </div>
               <div style={{ display: "flex", gap: 8, justifyContent: "center", flexWrap: "wrap", marginTop: 12 }}>

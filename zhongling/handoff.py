@@ -570,8 +570,17 @@ def _safe_slug(text: str) -> str:
     return s[:24] or "session"
 
 
-def clean_successor_title(old_title: str) -> str:
+def clean_successor_title(
+    old_title: str,
+    *,
+    strip_ssh_label: str = "",
+) -> str:
     base = ARCHIVE_SUFFIX_RE.sub("", str(old_title or "").strip()).strip()
+    lbl = str(strip_ssh_label or "").strip()
+    if lbl:
+        suffix = f"({lbl})"
+        if base.endswith(suffix):
+            base = base[: -len(suffix)].rstrip()
     return base or "接棒对话"
 
 
@@ -1193,11 +1202,20 @@ def build_successor_prompt(
     inline_content: str = "",
     source_engine: str = "",
     target_engine: str = "",
+    source_ssh_host: str = "",
+    target_ssh_host: str = "",
+    source_cwd: str = "",
+    target_cwd: str = "",
     fallback_used: bool = False,
 ) -> str:
     src_norm = str(source_engine or "").strip().lower()
     tgt_norm = str(target_engine or "").strip().lower()
     is_cross = bool(src_norm and tgt_norm and src_norm != tgt_norm)
+    src_host = str(source_ssh_host or "").strip()
+    tgt_host = str(target_ssh_host or "").strip()
+    is_cross_host = src_host != tgt_host
+    src_cwd_s = str(source_cwd or "").strip()
+    tgt_cwd_s = str(target_cwd or "").strip()
     if is_english():
         if is_cross:
             intro_line = (
@@ -1205,6 +1223,13 @@ def build_successor_prompt(
             )
         else:
             intro_line = f"This is a fresh successor session handed off from the previous longer session \"{old_title}\".\n"
+        if is_cross_host:
+            src_env = f"remote SSH host `{src_host}` (`{src_cwd_s or '~'}`)" if src_host else f"local machine (`{src_cwd_s or '~'}`)"
+            tgt_env = f"remote SSH host `{tgt_host}` (`{tgt_cwd_s or '~'}`)" if tgt_host else f"local machine (`{tgt_cwd_s or '~'}`)"
+            intro_line += (
+                f"(Environment shift: handed off from {src_env} to {tgt_env}. "
+                "Do NOT assume paths from the previous host exist locally on the new host; fetch/sync files explicitly when needed.)\n"
+            )
         if fallback_used:
             intro_line += "(Note: Because the previous session encountered an error/quota limit or direct-fallback mode was chosen, this handoff document was synthesized automatically from local history and memos.)\n"
         inline = str(inline_content or "").strip()
@@ -1232,6 +1257,13 @@ def build_successor_prompt(
         )
     else:
         intro_line = f"这是从上一个较长会话「{old_title}」交接过来的新会话。\n"
+    if is_cross_host:
+        src_env = f"远程 SSH 主机 `{src_host}`（目录 `{src_cwd_s or '~'}`）" if src_host else f"本机（目录 `{src_cwd_s or '~'}`）"
+        tgt_env = f"远程 SSH 主机 `{tgt_host}`（目录 `{tgt_cwd_s or '~'}`）" if tgt_host else f"本机（目录 `{tgt_cwd_s or '~'}`）"
+        intro_line += (
+            f"（运行环境切换：本次交接从 {src_env} 迁移至 {tgt_env} 继续。"
+            "原主机上的文件与路径不会自动出现在新环境中，切勿把旧主机路径直接当成当前环境路径，如需原主机文件请显式同步或拉取。）\n"
+        )
     if fallback_used:
         intro_line += "（注：因原会话异常/额度受限或选择了本地历史直出模式，交接文档已由系统从本地历史记录与备忘自动整理落盘。）\n"
 
@@ -1417,6 +1449,8 @@ class HandoffManager:
         target_engine: str = "",
         target_model: str = "",
         target_effort: str = "",
+        target_ssh_host: str | None = None,
+        target_cwd: str = "",
         direct_fallback: bool = False,
     ) -> dict[str, Any]:
         wid = str(work_id or "").strip()
@@ -1446,6 +1480,52 @@ class HandoffManager:
         if worker_status == "running" or item_state == "running":
             raise ValueError("该会话当前正在运行中，请等本轮完成后再交接")
 
+        memory_meta = item.get("memory") or {}
+        source_ssh_host = str(item.get("ssh_host") or memory_meta.get("ssh_host") or "").strip()
+        source_ssh_label = str(item.get("ssh_label") or memory_meta.get("ssh_label") or source_ssh_host).strip()
+        if target_ssh_host is None:
+            resolved_target_ssh_host = source_ssh_host
+        else:
+            resolved_target_ssh_host = str(target_ssh_host).strip()
+
+        if resolved_target_ssh_host and resolved_target_engine == "kiro":
+            raise ValueError("Kiro 暂不支持在远程 SSH 主机上运行，请改用 Codex / OpenCode / agy 或切回本机")
+
+        source_cwd = str(item.get("cwd") or "").strip()
+        req_cwd = str(target_cwd or "").strip()
+        if resolved_target_ssh_host != source_ssh_host:
+            if req_cwd:
+                resolved_target_cwd = req_cwd
+            elif resolved_target_ssh_host:
+                default_remote_cwd = ""
+                try:
+                    from .ssh_hosts import get_ssh_hosts_manager
+
+                    host_cfg = get_ssh_hosts_manager().get_host(resolved_target_ssh_host)
+                    if host_cfg is None:
+                        raise ValueError(f"未找到远程 SSH 主机配置：{resolved_target_ssh_host}")
+                    default_remote_cwd = str(host_cfg.get("default_cwd") or "").strip()
+                except ValueError:
+                    raise
+                except Exception:
+                    default_remote_cwd = ""
+                resolved_target_cwd = default_remote_cwd
+            else:
+                # Remote -> Local without explicit local dir: NEVER inherit remote POSIX path
+                resolved_target_cwd = str(Path.home())
+        else:
+            resolved_target_cwd = req_cwd or source_cwd
+            if resolved_target_ssh_host:
+                try:
+                    from .ssh_hosts import get_ssh_hosts_manager
+
+                    if get_ssh_hosts_manager().get_host(resolved_target_ssh_host) is None:
+                        raise ValueError(f"未找到远程 SSH 主机配置：{resolved_target_ssh_host}")
+                except ValueError:
+                    raise
+                except Exception:
+                    pass
+
         worker_meta = item.get("worker") or {}
         resolved_model, _ = resolve_handoff_model_and_mode(
             source_engine=source_type,
@@ -1463,6 +1543,10 @@ class HandoffManager:
         will_skip_llm = bool(direct_fallback) or worker_status == "error" or item_state == "error"
         job_id = f"ho_{uuid.uuid4().hex[:10]}"
         old_title = str(item.get("title") or wid[:8])
+        default_successor_title = clean_successor_title(
+            old_title,
+            strip_ssh_label=source_ssh_label if resolved_target_ssh_host != source_ssh_host else "",
+        )
         job: dict[str, Any] = {
             "job_id": job_id,
             "status": "running",
@@ -1475,9 +1559,12 @@ class HandoffManager:
             "old_work_id": wid,
             "old_title": old_title,
             "new_work_id": "",
-            "new_title": new_title.strip() or clean_successor_title(old_title),
+            "new_title": new_title.strip() or default_successor_title,
             "source_engine": source_type,
             "target_engine": resolved_target_engine,
+            "source_ssh_host": source_ssh_host,
+            "target_ssh_host": resolved_target_ssh_host,
+            "target_cwd": resolved_target_cwd,
             "target_model": resolved_model or "",
             "target_effort": str(target_effort or "").strip(),
             "direct_fallback": bool(direct_fallback),
@@ -1513,6 +1600,8 @@ class HandoffManager:
                 resolved_target_engine,
                 str(target_model or "").strip(),
                 str(target_effort or "").strip(),
+                resolved_target_ssh_host,
+                resolved_target_cwd,
                 bool(direct_fallback),
             ),
             name=f"handoff-{job_id}",
@@ -1532,12 +1621,14 @@ class HandoffManager:
         target_engine: str,
         requested_target_model: str,
         requested_target_effort: str,
+        target_ssh_host: str,
+        target_cwd: str,
         direct_fallback: bool,
     ) -> None:
         wid = str(initial_item.get("work_id") or "")
         old_title = str(initial_item.get("title") or wid[:8])
-        project = str(initial_item.get("project") or "")
-        cwd = str(initial_item.get("cwd") or "")
+        source_project = str(initial_item.get("project") or "")
+        source_cwd = str(initial_item.get("cwd") or "").strip()
         source_engine = str(initial_item.get("source_type") or "agy").strip().lower()
         is_cross_engine = target_engine != source_engine
         worker_meta = initial_item.get("worker") or {}
@@ -1553,10 +1644,20 @@ class HandoffManager:
         priority = str(memory_meta.get("priority") or "normal")
         auto_queue_ideas = bool(memory_meta.get("auto_queue_ideas", False))
         old_ideas = list(memory_meta.get("ideas") or [])
-        ssh_host = str(initial_item.get("ssh_host") or memory_meta.get("ssh_host") or "").strip()
+        source_ssh_host = str(initial_item.get("ssh_host") or memory_meta.get("ssh_host") or "").strip()
+        source_ssh_label = str(initial_item.get("ssh_label") or memory_meta.get("ssh_label") or source_ssh_host).strip()
+        resolved_target_ssh_host = str(target_ssh_host or "").strip()
+        resolved_target_cwd = str(target_cwd or "").strip() or ("" if resolved_target_ssh_host != source_ssh_host else source_cwd)
+        is_cross_host = resolved_target_ssh_host != source_ssh_host
+        if resolved_target_cwd and resolved_target_cwd != source_cwd:
+            cleaned_tail = resolved_target_cwd.rstrip("/\\")
+            project = cleaned_tail.replace("\\", "/").rsplit("/", 1)[-1] or source_project
+        else:
+            project = source_project
 
         source_label = engine_display_name(source_engine)
         target_label = engine_display_name(target_engine)
+        env_shift_label = f"{source_ssh_label or '本机'}→{resolved_target_ssh_host or '本机'}" if is_cross_host else ""
 
         try:
             with self._make_client(timeout=45.0) as client:
@@ -1595,11 +1696,11 @@ class HandoffManager:
                     doc_prompt = build_handoff_doc_prompt(
                         target_path,
                         title=old_title,
-                        project=project,
+                        project=source_project,
                         next_focus=next_focus,
                         source_engine=source_engine,
                         target_engine=target_engine,
-                        inline_only=bool(ssh_host),
+                        inline_only=bool(source_ssh_host),
                     )
                     send_ok = False
                     try:
@@ -1693,13 +1794,17 @@ class HandoffManager:
                     self._write_handoff_doc_atomic(target_path, handoff_text)
                     file_ok = True
 
-                # Phase 2: Create successor session with target_engine & safe model/mode mapping
-                successor_title = requested_title or clean_successor_title(old_title)
-                creating_label = (
-                    f"交接文档已落盘，正在切换至 {target_label} 创建新会话「{successor_title}」…"
-                    if is_cross_engine
-                    else f"交接文档已落盘，正在创建新会话「{successor_title}」…"
+                # Phase 2: Create successor session with target_engine, target_ssh_host & safe model/mode mapping
+                successor_title = requested_title or clean_successor_title(
+                    old_title,
+                    strip_ssh_label=source_ssh_label if is_cross_host else "",
                 )
+                if is_cross_host:
+                    creating_label = f"交接文档已落盘，正在跨环境（{env_shift_label}）创建新会话「{successor_title}」…"
+                elif is_cross_engine:
+                    creating_label = f"交接文档已落盘，正在切换至 {target_label} 创建新会话「{successor_title}」…"
+                else:
+                    creating_label = f"交接文档已落盘，正在创建新会话「{successor_title}」…"
                 self._update_job(
                     job_id,
                     phase="creating_new",
@@ -1707,8 +1812,8 @@ class HandoffManager:
                     fallback_used=fallback_used,
                     fallback_reason=fallback_reason,
                 )
-                need_inline_doc = bool(ssh_host) or used_inline_fallback or (
-                    target_engine == "codex" and not _is_path_within(target_path, cwd)
+                need_inline_doc = bool(resolved_target_ssh_host) or used_inline_fallback or (
+                    target_engine == "codex" and not _is_path_within(target_path, resolved_target_cwd)
                 )
                 starter_prompt = build_successor_prompt(
                     target_path,
@@ -1717,6 +1822,10 @@ class HandoffManager:
                     inline_content=handoff_text if need_inline_doc else "",
                     source_engine=source_engine,
                     target_engine=target_engine,
+                    source_ssh_host=source_ssh_host,
+                    target_ssh_host=resolved_target_ssh_host,
+                    source_cwd=source_cwd,
+                    target_cwd=resolved_target_cwd,
                     fallback_used=fallback_used,
                 )
                 resolved_effort = requested_target_effort
@@ -1742,8 +1851,8 @@ class HandoffManager:
                         pass
                 new_payload: dict[str, Any] = {
                     "engine": target_engine,
-                    "ssh_host": ssh_host,
-                    "cwd": cwd,
+                    "ssh_host": resolved_target_ssh_host,
+                    "cwd": resolved_target_cwd,
                     "title": successor_title,
                     "project": project,
                     "model": model,
@@ -1775,15 +1884,26 @@ class HandoffManager:
                     phase_label="正在迁移备忘与未发草稿…",
                 )
                 try:
+                    fb_tag = " · 本地历史兜底" if fallback_used else ""
+                    env_tag = f" · {env_shift_label}" if is_cross_host else ""
                     if is_cross_engine:
                         recap_line = (
-                            f"已接棒（{source_label}→{target_label}）：{next_focus[:34]}"
+                            f"已接棒（{source_label}→{target_label}{env_tag}）：{next_focus[:30]}"
                             if next_focus
-                            else f"已接棒（{source_label}→{target_label}）自「{clean_successor_title(old_title)}」"
+                            else f"已接棒（{source_label}→{target_label}{env_tag}）自「{clean_successor_title(old_title)}」"
                         )
-                        fb_tag = " · 本地历史兜底" if fallback_used else ""
                         new_status_note = (
-                            f"🔀 跨引擎接棒：{source_label} → {target_label} · "
+                            f"🔀 跨引擎接棒：{source_label} → {target_label}{env_tag} · "
+                            f"来源「{old_title}」({wid[:8]}){fb_tag} · 交接文档：{target_path}"
+                        )
+                    elif is_cross_host:
+                        recap_line = (
+                            f"已跨环境接棒（{env_shift_label}）：{next_focus[:30]}"
+                            if next_focus
+                            else f"已跨环境接棒（{env_shift_label}）自「{clean_successor_title(old_title)}」"
+                        )
+                        new_status_note = (
+                            f"🌐 跨环境接棒：{env_shift_label} · "
                             f"来源「{old_title}」({wid[:8]}){fb_tag} · 交接文档：{target_path}"
                         )
                     else:
@@ -1792,7 +1912,6 @@ class HandoffManager:
                             if next_focus
                             else f"已接棒自「{clean_successor_title(old_title)}」，交接文档已就绪"
                         )
-                        fb_tag = " · 本地历史兜底" if fallback_used else ""
                         new_status_note = f"🔁 接棒自「{old_title}」({wid[:8]}){fb_tag} · 交接文档：{target_path}"
                     client.patch(
                         f"{self._base_url()}/api/managed/{new_work_id}/memory",
@@ -1861,9 +1980,13 @@ class HandoffManager:
                         pass
 
                 done_label = (
-                    f"已从 {source_label} 切换至 {target_label} 接棒：「{successor_title}」"
-                    if is_cross_engine
-                    else f"交接完成，已开启新会话「{successor_title}」"
+                    f"已跨环境（{env_shift_label}）交接至新会话「{successor_title}」"
+                    if is_cross_host
+                    else (
+                        f"已从 {source_label} 切换至 {target_label} 接棒：「{successor_title}」"
+                        if is_cross_engine
+                        else f"交接完成，已开启新会话「{successor_title}」"
+                    )
                 )
                 self._update_job(
                     job_id,

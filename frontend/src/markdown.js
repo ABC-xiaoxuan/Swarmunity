@@ -649,18 +649,99 @@ export function renderMarkdown(mdText, opts = null) {
         const trimmedRow = row.trim().replace(/^\|/, "").replace(/\|$/, "");
         const cells = [];
         let cur = "";
-        let inCode = false;
-        let inMath = false;
-        for (let k = 0; k < trimmedRow.length; k++) {
+        const n = trimmedRow.length;
+        for (let k = 0; k < n; k++) {
           const ch = trimmedRow[k];
-          if (ch === "\\" && k + 1 < trimmedRow.length) {
-            cur += ch + trimmedRow[k + 1];
+          if (ch === "\\" && k + 1 < n) {
+            if (trimmedRow[k + 1] === "|") {
+              cur += "|";
+            } else {
+              cur += ch + trimmedRow[k + 1];
+            }
             k++;
             continue;
           }
-          if (ch === "`" && !inMath) inCode = !inCode;
-          else if (ch === "$" && !inCode) inMath = !inMath;
-          else if (ch === "|" && !inCode && !inMath) {
+          // Backtick code span: only protect pipes if a matching closing backtick exists on this row
+          if (ch === "`") {
+            let ticks = 1;
+            while (k + ticks < n && trimmedRow[k + ticks] === "`") ticks++;
+            const delim = "`".repeat(ticks);
+            const closeIdx = trimmedRow.indexOf(delim, k + ticks);
+            if (closeIdx !== -1) {
+              cur += trimmedRow.slice(k, closeIdx + ticks);
+              k = closeIdx + ticks - 1;
+              continue;
+            }
+            cur += delim;
+            k += ticks - 1;
+            continue;
+          }
+          // Inline math ($...$ or $$...$$): only protect pipes for genuine in-cell LaTeX,
+          // NEVER for currency tokens like `<$20`, `$3,959.37`, `+$616.62`
+          if (ch === "$") {
+            const isDouble = k + 1 < n && trimmedRow[k + 1] === "$";
+            if (isDouble) {
+              let j = k + 2;
+              let closePos = -1;
+              while (j < n - 1) {
+                if (trimmedRow[j] === "\\" && j + 1 < n) {
+                  j += 2;
+                  continue;
+                }
+                if (trimmedRow[j] === "|" && j > 0 && trimmedRow[j - 1] === " " && j + 1 < n && trimmedRow[j + 1] === " ") {
+                  break;
+                }
+                if (trimmedRow[j] === "$" && trimmedRow[j + 1] === "$") {
+                  closePos = j;
+                  break;
+                }
+                j++;
+              }
+              if (closePos > k + 2) {
+                cur += trimmedRow.slice(k, closePos + 2);
+                k = closePos + 1;
+                continue;
+              }
+            } else if (k + 1 < n && !/\s/.test(trimmedRow[k + 1])) {
+              const afterDollar = trimmedRow.slice(k + 1);
+              const looksLikeCurrency = /^\d[\d,]*(?:\.\d+)?(?:[%kKmMbB])?(?=\s*(?:\||$))/.test(afterDollar);
+              if (looksLikeCurrency) {
+                cur += ch;
+                continue;
+              }
+              let j = k + 1;
+              let closePos = -1;
+              while (j < n) {
+                const c = trimmedRow[j];
+                if (c === "\\" && j + 1 < n) {
+                  j += 2;
+                  continue;
+                }
+                // Stop immediately at an unescaped spaced table column separator ` | `
+                if (c === "|" && j > 0 && trimmedRow[j - 1] === " " && j + 1 < n && trimmedRow[j + 1] === " ") {
+                  break;
+                }
+                if (c === "$") {
+                  const prevOk = j > k + 1 && !/\s/.test(trimmedRow[j - 1]);
+                  const nextOk = j + 1 >= n || !/[0-9$]/.test(trimmedRow[j + 1]);
+                  if (prevOk && nextOk) {
+                    closePos = j;
+                    break;
+                  }
+                  break;
+                }
+                j++;
+              }
+              if (closePos !== -1) {
+                cur += trimmedRow.slice(k, closePos + 1);
+                k = closePos;
+                continue;
+              }
+            }
+            cur += ch;
+            continue;
+          }
+          if (ch === "|") {
             cells.push(cur.trim());
             cur = "";
             continue;

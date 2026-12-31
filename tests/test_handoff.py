@@ -328,6 +328,78 @@ class HandoffTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             mgr.start_handoff("missing")
 
+    def test_handoff_remote_to_local_strips_ssh_label_and_sets_local_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            handoffs_dir = Path(tmp) / "handoffs"
+            local_dir = Path(tmp) / "local_paper"
+            local_dir.mkdir(parents=True, exist_ok=True)
+            calls: list[tuple[str, str, dict]] = []
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content.decode("utf-8")) if request.content else {}
+                calls.append((request.method, request.url.path, body))
+                if request.url.path == "/api/snapshot":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "items": [
+                                {
+                                    "work_id": "rem-1",
+                                    "source_type": "codex",
+                                    "title": "LightSamplerUpgrade (wuyou)",
+                                    "project": "lightsampler",
+                                    "cwd": "/home/wuyou/lightsampler",
+                                    "ssh_host": "wuyou",
+                                    "ssh_label": "wuyou",
+                                    "state": "waiting_input",
+                                    "message_count": 12,
+                                    "worker": {"status": "idle"},
+                                    "memory": {"ssh_host": "wuyou", "ssh_label": "wuyou"},
+                                }
+                            ]
+                        },
+                    )
+                if request.url.path == "/api/managed/rem-1/messages":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "total": 2,
+                            "messages": [
+                                {"id": "u1", "role": "user", "text": "编译论文 PDF"},
+                                {"id": "a1", "role": "assistant", "text": "已完成 main.pdf"},
+                            ],
+                        },
+                    )
+                if request.url.path == "/api/managed/new":
+                    return httpx.Response(200, json={"work_id": "loc-2"})
+                if request.url.path.startswith("/api/managed/"):
+                    return httpx.Response(200, json={"ok": True})
+                return httpx.Response(404)
+
+            transport = httpx.MockTransport(handler)
+            mgr = HandoffManager(
+                lambda: "http://127.0.0.1:3722",
+                handoffs_dir=handoffs_dir,
+                client_factory=lambda: httpx.Client(transport=transport),
+                poll_interval_sec=0.02,
+            )
+            started = mgr.start_handoff(
+                "rem-1",
+                target_engine="agy",
+                target_ssh_host="",
+                target_cwd=str(local_dir),
+                direct_fallback=True,
+            )
+            done = _wait_job(mgr, started["job_id"])
+            self.assertEqual(done["status"], "done")
+            new_call = next(p for m, u, p in calls if m == "POST" and u == "/api/managed/new")
+            self.assertEqual(new_call["ssh_host"], "")
+            self.assertEqual(new_call["cwd"], str(local_dir))
+            self.assertEqual(new_call["title"], "LightSamplerUpgrade")
+            self.assertEqual(new_call["engine"], "agy")
+            self.assertIn("wuyou", new_call["prompt"])
+            self.assertIn("/home/wuyou/lightsampler", new_call["prompt"])
+
 
 if __name__ == "__main__":
     unittest.main()

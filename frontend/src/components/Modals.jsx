@@ -1,5 +1,5 @@
 import CodexOptions from './CodexOptions';
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./Icons";
 import { api, appUrl, engineDisplayName, fmtRelative, getBrandAssets, getCodexEfforts, getEngineEfforts, getEngineModels, getEngineModes, hasKiroSupport } from "../api";
 import { E2EE_GITHUB_PAGES_URL, setE2eeUnlockToken } from "../e2ee";
@@ -2878,6 +2878,7 @@ export function HandoffModal({
   initialTargetEngine = "",
   initialDirectFallback = false,
   snapshot = null,
+  sshHosts = [],
   opencodeModels = [],
   opencodeModelsLoading = false,
   onRefreshOpenCodeModels,
@@ -2892,11 +2893,15 @@ export function HandoffModal({
   const [targetEngine, setTargetEngine] = useState("");
   const [targetModel, setTargetModel] = useState("");
   const [targetEffort, setTargetEffort] = useState("");
+  const [targetSshHost, setTargetSshHost] = useState("");
+  const [targetCwd, setTargetCwd] = useState("");
   const [directFallback, setDirectFallback] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const backdrop = useBackdropClose(onClose);
 
   const sourceEngine = String(item?.source_type || "agy").toLowerCase();
+  const sourceSshHost = String(item?.ssh_host || item?.memory?.ssh_host || "").trim();
+  const sourceCwd = String(item?.cwd || "").trim();
   const isErrorState = Boolean(item && (item.state === "error" || item.worker?.status === "error"));
 
   useEffect(() => {
@@ -2910,11 +2915,27 @@ export function HandoffModal({
         ? item.reasoning_effort || item.memory?.reasoning_effort || ""
         : ""
     );
+    setTargetSshHost(sourceSshHost);
+    setTargetCwd("");
     setDirectFallback(Boolean(initialDirectFallback || item.state === "error" || item.worker?.status === "error"));
     setSubmitting(false);
-  }, [open, item?.work_id, initialTargetEngine, initialDirectFallback]);
+  }, [open, item?.work_id, initialTargetEngine, initialDirectFallback, sourceSshHost]);
 
   const effectiveEngine = targetEngine || sourceEngine;
+  const isCrossHost = targetSshHost !== sourceSshHost;
+  const localRecentDirs = useMemo(() => {
+    const seen = new Set();
+    const out = [];
+    for (const it of snapshot?.items || []) {
+      if (!it || it.ssh_host || !it.cwd) continue;
+      const d = String(it.cwd).trim();
+      if (!d || seen.has(d.toLowerCase())) continue;
+      seen.add(d.toLowerCase());
+      out.push(d);
+      if (out.length >= 5) break;
+    }
+    return out;
+  }, [snapshot?.items]);
   const ocModels = opencodeModels.length > 0 ? opencodeModels : snapshot?.opencode_models || [];
 
   useEffect(() => {
@@ -2954,6 +2975,8 @@ export function HandoffModal({
         targetEngine: targetEngine === sourceEngine ? "" : targetEngine,
         targetModel: targetModel.trim(),
         targetEffort: targetEfforts.length > 0 ? targetEffort.trim() : "",
+        targetSshHost: isCrossHost ? targetSshHost : undefined,
+        targetCwd: targetCwd.trim(),
         directFallback,
       });
     } finally {
@@ -2961,12 +2984,19 @@ export function HandoffModal({
     }
   }
 
+  const hostOptions = Array.isArray(sshHosts) ? sshHosts : [];
+  const showHostSwitch = Boolean(sourceSshHost || hostOptions.length > 0);
+  const sourceEnvLabel = sourceSshHost || tr("本机", "Local PC");
+  const targetEnvLabel = targetSshHost || tr("本机", "Local PC");
+
   return (
     <div className="modal-backdrop" {...backdrop}>
       <div className="modal">
         <div className="modal-head">
           <h3>
-            {isCrossEngine
+            {isCrossHost
+              ? <><Icon name="remote-host" size={13} /> {tr(`跨环境交接（${sourceEnvLabel} → ${targetEnvLabel}）`, ` Cross-Host Handoff (${sourceEnvLabel} → ${targetEnvLabel})`)}</>
+              : isCrossEngine
               ? <><Icon name="branch" size={13} /> {tr("跨引擎切换接力（Handoff）", " Cross-Engine Handoff")}</>
               : <><Icon name="repeat" size={13} /> {tr("标准交接开新（Handoff）", " Standard Session Handoff")}</>}
           </h3>
@@ -3029,6 +3059,85 @@ export function HandoffModal({
             <div className="card-block" style={{ borderColor: "var(--amber-border)", background: "var(--amber-bg)", fontSize: 12.5 }}>
               <Icon name="hourglass" size={14} /> {activeJob.phase_label || tr("正在执行交接中…", "Handoff in progress…")}
             </div>
+          )}
+
+          {showHostSwitch && (
+            <>
+              <label className="field-label">
+                {tr("目标运行位置（支持远端 ↔ 本机无缝交接）", "Target Execution Host (Remote ↔ Local Handoff)")}
+              </label>
+              <div className="ssh-host-strip">
+                <button
+                  type="button"
+                  className={`ssh-host-pill ${!targetSshHost ? "is-active" : ""}`}
+                  onClick={() => {
+                    setTargetSshHost("");
+                    setTargetCwd(sourceSshHost ? (localRecentDirs[0] || "") : "");
+                  }}
+                >
+                  <Icon name="monitor" size={13} /> {tr("本机", "Local PC")}
+                  {!sourceSshHost && <span className="muted-sm">{tr("（当前）", " (Current)")}</span>}
+                </button>
+                {hostOptions.map((h) => {
+                  const isCurrent = sourceSshHost === h.id;
+                  return (
+                    <button
+                      key={h.id}
+                      type="button"
+                      className={`ssh-host-pill ${targetSshHost === h.id ? "is-active" : ""}`}
+                      onClick={() => {
+                        setTargetSshHost(h.id);
+                        setTargetCwd(isCurrent ? "" : (h.default_cwd || ""));
+                        if (effectiveEngine === "kiro") {
+                          setTargetEngine("codex");
+                          setTargetModel("");
+                          setTargetEffort("");
+                        }
+                      }}
+                      title={`${h.target}${h.port && Number(h.port) !== 22 ? `:${h.port}` : ""}`}
+                    >
+                      <Icon name="remote-host" size={13} /> {h.label || h.id}
+                      {isCurrent && <span className="muted-sm">{tr("（当前）", " (Current)")}</span>}
+                    </button>
+                  );
+                })}
+              </div>
+              {isCrossHost && (
+                <>
+                  <label className="field-label" style={{ marginTop: 4 }}>
+                    {targetSshHost
+                      ? tr(`目标远程目录（${targetEnvLabel}，留空走主机默认）`, `Target Remote Directory (${targetEnvLabel})`)
+                      : tr("目标本机目录（留空默认本机主目录）", "Target Local Directory (blank = home folder)")}
+                  </label>
+                  <input
+                    type="text"
+                    value={targetCwd}
+                    onChange={(e) => setTargetCwd(e.target.value)}
+                    placeholder={
+                      targetSshHost
+                        ? (hostOptions.find((h) => h.id === targetSshHost)?.default_cwd || "/home/user/project")
+                        : tr("例如 G:\\MyProject（留空默认用户主目录）", "e.g. G:\\MyProject (blank = home)")
+                    }
+                  />
+                  {!targetSshHost && localRecentDirs.length > 0 && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
+                      {localRecentDirs.map((dir) => (
+                        <button
+                          key={dir}
+                          type="button"
+                          className={`btn btn-xs ${targetCwd === dir ? "btn-primary" : "btn-ghost"}`}
+                          style={{ maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis" }}
+                          onClick={() => setTargetCwd(dir)}
+                          title={dir}
+                        >
+                          {dir}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </>
           )}
 
           <label className="field-label">{tr("接棒引擎（选当前引擎即普通交接）", "Target Engine (same engine = standard handoff)")}</label>

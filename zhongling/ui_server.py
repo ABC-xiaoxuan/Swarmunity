@@ -126,6 +126,8 @@ class HandoffStartReq(BaseModel):
     target_engine: str = ""
     target_model: str = ""
     target_effort: str = ""
+    target_ssh_host: str | None = None
+    target_cwd: str = ""
     direct_fallback: bool = False
 
 
@@ -2303,6 +2305,10 @@ async def ui_start_handoff(work_id: str, body: HandoffStartReq | None = None):
         }
         if req.target_effort:
             handoff_kwargs["target_effort"] = req.target_effort
+        if req.target_ssh_host is not None:
+            handoff_kwargs["target_ssh_host"] = req.target_ssh_host
+        if req.target_cwd:
+            handoff_kwargs["target_cwd"] = req.target_cwd
         job = await asyncio.to_thread(
             handoff_mgr.start_handoff,
             work_id,

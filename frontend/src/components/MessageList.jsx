@@ -6,9 +6,17 @@ import { useI18n } from "../i18n";
 import { renderMarkdown } from "../markdown";
 import { mediaRenderUrl } from "./ResultViewerModal";
 
-const RESULT_EXT_RE = /\.(exr|hdr|pfm|png|jpe?g|webp|gif|bmp|tiff?|html?|mp4|webm|svg)$/i;
+const RESULT_EXT_SOURCE = "(?:exr|hdr|pfm|png|jpe?g|webp|gif|bmp|tiff?|html?|mp4|webm|svg|pdf|tar\\.gz|tgz|zip|tar|7z|rar)";
+const RESULT_EXT_RE = new RegExp(`\\.${RESULT_EXT_SOURCE}$`, "i");
+const BACKTICK_RESULT_RE = new RegExp("`([^`\\n\\s]+\\." + RESULT_EXT_SOURCE + ")`", "gi");
+const WIN_RESULT_RE = new RegExp("(?<![a-zA-Z])[a-zA-Z]:[\\\\/][^\\s<>\"'`\\)\\]*|?,;]+\\." + RESULT_EXT_SOURCE, "gi");
+const POSIX_RESULT_RE = new RegExp(
+  "(?:^|[\\s\"'`(\\[=,:;])(\\/(?:Users|home|Volumes|opt|srv|workspace|workspaces|projects|tmp|var|mnt|data)\\/[^\\s<>\"'`\\)\\]*|?,;]+\\." + RESULT_EXT_SOURCE + ")",
+  "gi"
+);
 const HDR_EXT_RE = /\.(exr|hdr|pfm)$/i;
 const IMG_EXT_RE = /\.(exr|hdr|pfm|png|jpe?g|webp|gif|bmp|tiff?)$/i;
+const ARCHIVE_EXT_RE = /\.(tar\.gz|tgz|zip|tar|7z|rar)$/i;
 
 function normalizeExtractedPath(raw) {
   let s = String(raw || "").trim().replace(/^["'`<(]+/, "").replace(/["'`>),.;:!?]+$/, "");
@@ -100,6 +108,10 @@ function extractResultPaths(rawText, { cwd = "", sshHost = "" } = {}) {
       ? "hdr"
       : IMG_EXT_RE.test(p)
       ? "image"
+      : /\.pdf$/i.test(p)
+      ? "pdf"
+      : ARCHIVE_EXT_RE.test(p)
+      ? "archive"
       : /\.html?$/i.test(p)
       ? "html"
       : /\.(mp4|webm)$/i.test(p)
@@ -123,20 +135,20 @@ function extractResultPaths(rawText, { cwd = "", sshHost = "" } = {}) {
     push(m, false);
     return " ";
   });
-  // 4) Backtick-quoted relative media paths when session cwd is available
+  // 4) Backtick-quoted relative media/deliverable paths when session cwd is available
   if (cwd) {
-    rest = rest.replace(/`([^`\n\s]+\.(?:exr|hdr|pfm|png|jpe?g|webp|gif|bmp|tiff?|html?|mp4|webm|svg))`/gi, (m, p) => {
+    rest = rest.replace(BACKTICK_RESULT_RE, (m, p) => {
       push(p, true);
       return " ";
     });
   }
-  // 5) Raw Windows drive paths ending in viewable media/report extension
-  rest = rest.replace(/(?<![a-zA-Z])[a-zA-Z]:[\\/][^\s<>"'`)\]*|?,;]+\.(?:exr|hdr|pfm|png|jpe?g|webp|gif|bmp|tiff?|html?|mp4|webm|svg)/gi, (m) => {
+  // 5) Raw Windows drive paths ending in viewable media/report/archive extension
+  rest = rest.replace(WIN_RESULT_RE, (m) => {
     push(m, false);
     return " ";
   });
-  // 6) Raw macOS/Linux POSIX absolute paths ending in viewable media/report extension
-  for (const m of rest.matchAll(/(?:^|[\s"'`(\[=,:;])(\/(?:Users|home|Volumes|opt|srv|workspace|workspaces|projects|tmp|var|mnt|data)\/[^\s<>"'`)\]*|?,;]+\.(?:exr|hdr|pfm|png|jpe?g|webp|gif|bmp|tiff?|html?|mp4|webm|svg))/gi)) {
+  // 6) Raw macOS/Linux POSIX absolute paths ending in viewable media/report/archive extension
+  for (const m of rest.matchAll(POSIX_RESULT_RE)) {
     push(m[1], false);
   }
   return out;
@@ -174,8 +186,27 @@ const ResultStrip = React.memo(function ResultStrip({ items, onPreviewMedia }) {
               </div>
             ) : (
               <div className="msg-res-thumb is-file">
-                <span className="msg-res-ico"><Icon name={it.kind === "html" ? "network" : it.kind === "video" ? "video" : "image"} size={22} /></span>
-                <span className={`rv-badge sm ${it.kind}`}>{it.kind.toUpperCase()}</span>
+                <span className="msg-res-ico">
+                  <Icon
+                    name={
+                      it.kind === "pdf"
+                        ? "file-text"
+                        : it.kind === "archive"
+                        ? "download"
+                        : it.kind === "html"
+                        ? "network"
+                        : it.kind === "video"
+                        ? "video"
+                        : "image"
+                    }
+                    size={22}
+                  />
+                </span>
+                <span className={`rv-badge sm ${it.kind}`}>
+                  {it.kind === "archive"
+                    ? (it.name.match(/\.(tar\.gz|tgz|zip|tar|7z|rar)$/i)?.[1] || "FILE").toUpperCase()
+                    : it.kind.toUpperCase()}
+                </span>
               </div>
             )}
             <span className="msg-res-name">{it.name}</span>

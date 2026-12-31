@@ -2248,21 +2248,30 @@ export default function App() {
       targetEngine = "",
       targetModel = "",
       targetEffort = "",
+      targetSshHost,
+      targetCwd = "",
       directFallback = false,
     } = {}
   ) => {
     if (!item?.work_id) return;
     try {
+      const payload = {
+        next_focus: nextFocus,
+        hibernate_old: hibernateOld,
+        target_engine: targetEngine,
+        target_model: targetModel,
+        target_effort: targetEffort,
+        direct_fallback: Boolean(directFallback),
+      };
+      if (targetSshHost !== undefined) {
+        payload.target_ssh_host = targetSshHost;
+      }
+      if (targetCwd) {
+        payload.target_cwd = targetCwd;
+      }
       const res = await api(`/api/managed/${encodeURIComponent(item.work_id)}/handoff`, {
         method: "POST",
-        body: JSON.stringify({
-          next_focus: nextFocus,
-          hibernate_old: hibernateOld,
-          target_engine: targetEngine,
-          target_model: targetModel,
-          target_effort: targetEffort,
-          direct_fallback: Boolean(directFallback),
-        }),
+        body: JSON.stringify(payload),
       });
       const job = res?.job;
       setHandoffModalState(null);
@@ -2272,14 +2281,22 @@ export default function App() {
       }
       const srcEng = String(item.source_type || "agy").toLowerCase();
       const tgtEng = String(targetEngine || srcEng).toLowerCase();
-      if (tgtEng !== srcEng) {
+      const srcHost = String(item.ssh_host || "").trim();
+      const tgtHost = targetSshHost !== undefined ? String(targetSshHost || "").trim() : srcHost;
+      if (tgtHost !== srcHost) {
+        toast(
+          `已启动跨环境交接：正从 ${srcHost || "本机"} 迁移至 ${tgtHost || "本机"} 接棒…`,
+          "",
+          { duration: 5000 }
+        );
+      } else if (tgtEng !== srcEng) {
         toast(
           `已启动跨引擎切换：正从 ${engineDisplayName(srcEng)} 切至 ${engineDisplayName(tgtEng)} 接棒…`,
           "",
           { duration: 5000 }
         );
       } else {
- toast(`已启动标准交接：正在请「${item.title}」整理交接文档…`, "", { duration: 5000 });
+        toast(`已启动标准交接：正在请「${item.title}」整理交接文档…`, "", { duration: 5000 });
       }
     } catch (err) {
       toast(`启动交接失败: ${err.message}`, "warn");
@@ -3439,6 +3456,7 @@ export default function App() {
         initialTargetEngine={handoffModalState?.targetEngine || ""}
         initialDirectFallback={Boolean(handoffModalState?.directFallback)}
         snapshot={snapshot}
+        sshHosts={sshHosts}
         opencodeModels={mergedOpenCodeModels}
         opencodeModelsLoading={opencodeModelsLoading}
         onRefreshOpenCodeModels={refreshOpenCodeModels}
