@@ -97,3 +97,5 @@ python scripts\publish_release.py --build --notes "本次更新说明"
 - Use only an owner-provisioned Ed25519 public trust key on portal, relays, and clients; production private keys stay on an offline publisher and must never enter this checkout.
 - Set `SWARMUNITY_OTA_SIGNING_KEY_FILE` and `SWARMUNITY_OTA_SIGNING_KEY_ID` for the publisher. Keep `SWARMUNITY_OTA_TRUSTED_PUBLIC_KEYS_JSON` synchronized across verifiers, overlap keys during rotation, and publish revocations to all verifiers.
 - Leave `SWARMUNITY_OTA_REQUIRE_SIGNATURE` disabled until all active clients have verifier-capable code and a signed release has been confirmed. Follow `docs/OTA_SIGNATURE_ROLLOUT.md`.
+
+- Cross-relay A2A attachment downloads must enforce the protocol attachment byte maximum while streaming the S2S response; do not buffer an untrusted peer response and only check size afterwards. Oversize replies are rejected and closed.
