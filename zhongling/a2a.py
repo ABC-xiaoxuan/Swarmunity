@@ -11,7 +11,9 @@ Design invariants:
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import json
 import mimetypes
 import re
@@ -23,6 +25,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
+from PIL import Image, ImageOps
 
 from .a2a_proto import (
     DEFAULT_MAX_HOPS,
@@ -53,6 +56,15 @@ from .config import BASE_DIR, DATA_DIR, DAEMON_URL, ensure_data_dirs, sniff_imag
 
 A2A_STORE_FILE = DATA_DIR / "a2a_mail.json"
 A2A_ATTACHMENTS_DIR = DATA_DIR / "a2a_attachments"
+A2A_PROFILE_FILE = DATA_DIR / "a2a_profile.json"
+A2A_AVATARS_DIR = DATA_DIR / "a2a_avatars"
+A2A_CARD_VERSION = 1
+CARD_AVATAR_SIZE = 96
+MAX_CARD_DISPLAY_NAME_CHARS = 48
+MAX_CARD_BIO_CHARS = 120
+MAX_CARD_AVATAR_BYTES = 6 * 1024
+MAX_CARD_JSON_BYTES = 8500
+MAX_AVATAR_UPLOAD_BYTES = 5 * 1024 * 1024
 VALID_CONTACT_MODES = ("manual", "auto_readonly", "blocked")
 LOCAL_HARD_MAX_HOPS = 6
 MAX_STORED_MESSAGES = 500
@@ -64,6 +76,127 @@ _COLLAB_URL_RE = re.compile(
     r"(?:https?://[^\s)\]>\"']+)?(?:/room/(rm_[a-f0-9]{12,40})/?(?:\?[^\s)\]>\"'#]*)?|/\?[^\s)\]>\"'#]*\bcollab_room=(rm_[a-f0-9]{12,40})(?:&[^\s)\]>\"'#]*)?)",
     re.IGNORECASE,
 )
+
+
+def _check_forbidden_avatar_bytes(raw_bytes: bytes) -> None:
+    if not raw_bytes:
+        raise ValueError("头像文件为空")
+    if len(raw_bytes) > MAX_AVATAR_UPLOAD_BYTES:
+        raise ValueError(f"上传图片超过 {MAX_AVATAR_UPLOAD_BYTES // (1024 * 1024)} MB 上限")
+    head = raw_bytes[:512].lstrip()
+    head_low = head.lower()
+    if raw_bytes[:6] in (b"GIF87a", b"GIF89a"):
+        raise ValueError("不支持 GIF 动图作为名片头像，请使用静态 PNG / JPG / WebP 图片")
+    if (
+        head_low.startswith(b"<svg")
+        or head_low.startswith(b"<?xml")
+        or head_low.startswith(b"<!doctype")
+        or head_low.startswith(b"<html")
+        or b"<svg" in head_low
+        or b"<script" in head_low
+    ):
+        raise ValueError("不支持 SVG 或 HTML 文件作为名片头像，请使用静态 PNG / JPG / WebP 图片")
+
+
+def _encode_static_webp_avatar(raw_bytes: bytes, *, require_webp_input: bool = False) -> bytes:
+    """Validate and re-encode an avatar strictly into a 96x96 static WebP <= 6 KB."""
+    _check_forbidden_avatar_bytes(raw_bytes)
+    if require_webp_input and len(raw_bytes) > MAX_CARD_AVATAR_BYTES:
+        raise ValueError(f"名片头像超过 {MAX_CARD_AVATAR_BYTES // 1024} KB 上限")
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            fmt = str(im.format or "").upper()
+            if fmt == "GIF":
+                raise ValueError("不支持 GIF 格式作为名片头像")
+            if getattr(im, "is_animated", False) or int(getattr(im, "n_frames", 1) or 1) > 1:
+                raise ValueError("不支持动图作为名片头像，请使用静态图片")
+            if require_webp_input:
+                if fmt != "WEBP":
+                    raise ValueError("名片头像必须是静态 WebP 格式")
+                if im.width <= 0 or im.height <= 0 or im.width > 128 or im.height > 128:
+                    raise ValueError("名片头像尺寸超出上限")
+            elif fmt not in ("PNG", "JPEG", "WEBP", "BMP"):
+                raise ValueError("仅支持静态 PNG / JPG / WebP 图片作为名片头像")
+            if im.width <= 0 or im.height <= 0 or im.width > 8192 or im.height > 8192:
+                raise ValueError("图片尺寸无效或过大")
+            im.load()
+            norm = ImageOps.exif_transpose(im)
+            rgba = norm.convert("RGBA")
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("无法解析图片文件，请上传有效的静态 PNG / JPG / WebP 图片") from exc
+
+    # Center-crop to square and resize cleanly to 96x96
+    w, h = rgba.size
+    side = min(w, h)
+    left = (w - side) // 2
+    top = (h - side) // 2
+    sq = rgba.crop((left, top, left + side, top + side))
+    sq = sq.resize((CARD_AVATAR_SIZE, CARD_AVATAR_SIZE), Image.Resampling.LANCZOS)
+
+    # Check if image actually uses transparency; opaque RGB compresses much smaller
+    alpha_extrema = sq.getchannel("A").getextrema()
+    has_alpha = alpha_extrema[0] < 255
+    candidates: list[Image.Image] = [sq] if has_alpha else [sq.convert("RGB")]
+    if has_alpha:
+        flat_bg = Image.new("RGB", (CARD_AVATAR_SIZE, CARD_AVATAR_SIZE), (255, 255, 255))
+        flat_bg.paste(sq, mask=sq.getchannel("A"))
+        candidates.append(flat_bg)
+
+    for img_cand in candidates:
+        for quality in (82, 72, 62, 52, 42, 32, 24, 16):
+            buf = io.BytesIO()
+            img_cand.save(buf, format="WEBP", quality=quality, method=6)
+            out = buf.getvalue()
+            if len(out) <= MAX_CARD_AVATAR_BYTES:
+                return out
+    raise ValueError(f"头像压缩后仍超过 {MAX_CARD_AVATAR_BYTES // 1024} KB 上限，请换一张更简洁的图片")
+
+
+def _sanitize_inbound_sender_card(raw_card: Any) -> dict[str, Any] | None:
+    """Strictly validate and re-encode an inbound `meta.sender_card` payload."""
+    if not isinstance(raw_card, dict):
+        return None
+    try:
+        raw_size = len(json.dumps(raw_card, ensure_ascii=False).encode("utf-8"))
+    except Exception:
+        return None
+    if raw_size > MAX_CARD_JSON_BYTES:
+        return None
+
+    display_name = " ".join(str(raw_card.get("display_name") or "").split()).strip()[:MAX_CARD_DISPLAY_NAME_CHARS]
+    bio = " ".join(str(raw_card.get("bio") or "").split()).strip()[:MAX_CARD_BIO_CHARS]
+
+    avatar_bytes = b""
+    avatar_sha = ""
+    raw_b64 = raw_card.get("avatar_b64")
+    if isinstance(raw_b64, str) and raw_b64.strip():
+        clean_b64 = raw_b64.strip()
+        low = clean_b64.lower()
+        # Reject any external URLs or data URIs; only raw base64 of <= 6KB static WebP allowed
+        if (
+            not low.startswith(("http://", "https://", "data:", "file:", "//"))
+            and len(clean_b64) <= 9000
+        ):
+            try:
+                decoded = base64.b64decode(clean_b64, validate=True)
+                avatar_bytes = _encode_static_webp_avatar(decoded, require_webp_input=True)
+                avatar_sha = hashlib.sha256(avatar_bytes).hexdigest()[:16]
+            except Exception:
+                avatar_bytes = b""
+                avatar_sha = ""
+
+    if not display_name and not bio and not avatar_bytes:
+        return None
+    return {
+        "v": A2A_CARD_VERSION,
+        "display_name": display_name,
+        "bio": bio,
+        "avatar_bytes": avatar_bytes,
+        "avatar_sha": avatar_sha,
+    }
 
 
 def _extract_host_token(raw_url: str) -> str:
@@ -217,6 +350,12 @@ class A2AManager:
         self._attachments_dir = (
             self._store_path.parent / "a2a_attachments" if store_path is not None else A2A_ATTACHMENTS_DIR
         )
+        self._profile_path = (
+            self._store_path.parent / "a2a_profile.json" if store_path is not None else A2A_PROFILE_FILE
+        )
+        self._avatars_dir = (
+            self._store_path.parent / "a2a_avatars" if store_path is not None else A2A_AVATARS_DIR
+        )
         self._daemon_url_fn = daemon_url_fn or (lambda: DAEMON_URL)
         self._engine_cfg_fn = engine_cfg_fn or (lambda: {})
         self._brand_mgr = brand_mgr
@@ -226,6 +365,14 @@ class A2AManager:
         self._id_recorder = _InternalIdRecorder(self._daemon_url_fn)
 
         self._lock = threading.RLock()
+        self._profile: dict[str, Any] = {
+            "display_name": "",
+            "bio": "",
+            "avatar_file": "",
+            "avatar_sha": "",
+            "avatar_size": 0,
+            "updated_at": "",
+        }
         self._contacts: dict[str, dict[str, Any]] = {}
         self._messages: list[dict[str, Any]] = []
         self._activity_log: list[dict[str, Any]] = []
@@ -248,6 +395,7 @@ class A2AManager:
 
     def _load_disk(self) -> None:
         with self._lock:
+            self._load_profile_locked()
             if not self._store_path.is_file():
                 return
             try:
@@ -262,6 +410,17 @@ class A2AManager:
                             mode = str(v.get("reply_mode") or "manual").strip().lower()
                             if mode not in VALID_CONTACT_MODES:
                                 mode = "manual"
+                            raw_pending = v.get("pending_card")
+                            pending_card = None
+                            if isinstance(raw_pending, dict):
+                                pending_card = {
+                                    "display_name": str(raw_pending.get("display_name") or "").strip()[:MAX_CARD_DISPLAY_NAME_CHARS],
+                                    "bio": str(raw_pending.get("bio") or "").strip()[:MAX_CARD_BIO_CHARS],
+                                    "avatar_file": str(raw_pending.get("avatar_file") or "").strip()[:120],
+                                    "avatar_sha": str(raw_pending.get("avatar_sha") or "").strip()[:32],
+                                    "received_at": str(raw_pending.get("received_at") or ""),
+                                    "msg_id": str(raw_pending.get("msg_id") or "")[:128],
+                                }
                             self._contacts[ck] = {
                                 "contact_key": ck,
                                 "node_id": str(v.get("node_id") or ck),
@@ -275,6 +434,14 @@ class A2AManager:
                                 "added_manually": bool(v.get("added_manually", False)),
                                 "allow_rule": str(v.get("allow_rule") or ""),
                                 "note": str(v.get("note") or ""),
+                                "card_trusted": bool(v.get("card_trusted", True)),
+                                "card_display_name": str(v.get("card_display_name") or "").strip()[:MAX_CARD_DISPLAY_NAME_CHARS],
+                                "card_bio": str(v.get("card_bio") or "").strip()[:MAX_CARD_BIO_CHARS],
+                                "card_avatar_file": str(v.get("card_avatar_file") or "").strip()[:120],
+                                "card_avatar_sha": str(v.get("card_avatar_sha") or "").strip()[:32],
+                                "custom_avatar_file": str(v.get("custom_avatar_file") or "").strip()[:120],
+                                "custom_avatar_sha": str(v.get("custom_avatar_sha") or "").strip()[:32],
+                                "pending_card": pending_card,
                             }
                 msgs = raw.get("messages")
                 if isinstance(msgs, list):
@@ -305,6 +472,287 @@ class A2AManager:
             tmp.replace(self._store_path)
         except Exception:
             pass
+
+    # --- Own Business Card Profile (`data/a2a_profile.json` & `data/a2a_avatars/`) ---
+
+    def _safe_avatar_filename(self, prefix: str, key: str) -> str:
+        safe = re.sub(r"[^a-zA-Z0-9_-]", "_", str(key or "x").strip().lower())[:48] or "x"
+        return f"{prefix}_{safe}.webp"
+
+    def _avatar_path(self, filename: str) -> Path | None:
+        clean = str(filename or "").strip()
+        if not clean or "/" in clean or "\\" in clean or ".." in clean:
+            return None
+        return self._avatars_dir / clean
+
+    def _write_avatar_file(self, filename: str, webp_bytes: bytes) -> Path:
+        self._avatars_dir.mkdir(parents=True, exist_ok=True)
+        p = self._avatars_dir / filename
+        tmp = p.with_suffix(".webp.tmp")
+        tmp.write_bytes(webp_bytes)
+        tmp.replace(p)
+        return p
+
+    def _remove_avatar_file(self, filename: str) -> None:
+        p = self._avatar_path(filename)
+        if p is not None:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _load_profile_locked(self) -> None:
+        if not self._profile_path.is_file():
+            return
+        try:
+            raw = json.loads(self._profile_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            self._profile = {
+                "display_name": str(raw.get("display_name") or "").strip()[:MAX_CARD_DISPLAY_NAME_CHARS],
+                "bio": str(raw.get("bio") or "").strip()[:MAX_CARD_BIO_CHARS],
+                "avatar_file": str(raw.get("avatar_file") or "").strip()[:120],
+                "avatar_sha": str(raw.get("avatar_sha") or "").strip()[:32],
+                "avatar_size": max(0, int(raw.get("avatar_size") or 0)),
+                "updated_at": str(raw.get("updated_at") or ""),
+            }
+        except Exception:
+            pass
+
+    def _save_profile_locked(self) -> None:
+        self._profile_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._profile_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._profile, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self._profile_path)
+
+    def get_my_profile(self) -> dict[str, Any]:
+        with self._lock:
+            p = dict(self._profile)
+        af = p.get("avatar_file") or ""
+        ap = self._avatar_path(af)
+        has_avatar = bool(ap is not None and ap.is_file())
+        sha = p.get("avatar_sha") or ""
+        return {
+            "display_name": p.get("display_name") or "",
+            "bio": p.get("bio") or "",
+            "has_avatar": has_avatar,
+            "avatar_url": f"/api/a2a/profile/avatar?v={quote(sha, safe='')}" if has_avatar else "",
+            "avatar_size": int(p.get("avatar_size") or (ap.stat().st_size if has_avatar and ap else 0)),
+            "avatar_sha": sha if has_avatar else "",
+            "updated_at": p.get("updated_at") or "",
+            "ready": bool((p.get("display_name") or "").strip() or (p.get("bio") or "").strip() or has_avatar),
+        }
+
+    def update_my_profile(self, *, display_name: str | None = None, bio: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            if display_name is not None:
+                self._profile["display_name"] = " ".join(str(display_name).split()).strip()[:MAX_CARD_DISPLAY_NAME_CHARS]
+            if bio is not None:
+                self._profile["bio"] = " ".join(str(bio).split()).strip()[:MAX_CARD_BIO_CHARS]
+            self._profile["updated_at"] = utc_now_iso()
+            self._save_profile_locked()
+        return self.get_my_profile()
+
+    def set_my_profile_avatar(self, raw_bytes: bytes) -> dict[str, Any]:
+        webp_bytes = _encode_static_webp_avatar(raw_bytes, require_webp_input=False)
+        sha = hashlib.sha256(webp_bytes).hexdigest()[:16]
+        fname = "_self.webp"
+        with self._lock:
+            self._write_avatar_file(fname, webp_bytes)
+            self._profile["avatar_file"] = fname
+            self._profile["avatar_sha"] = sha
+            self._profile["avatar_size"] = len(webp_bytes)
+            self._profile["updated_at"] = utc_now_iso()
+            self._save_profile_locked()
+        return self.get_my_profile()
+
+    def use_assistant_avatar_for_profile(self) -> dict[str, Any]:
+        if self._brand_mgr is None:
+            raise ValueError("尚未配置助理品牌头像，请直接上传 PNG / JPG / WebP 图片")
+        cfg = self._brand_mgr.get_config() if hasattr(self._brand_mgr, "get_config") else {}
+        avatar_url = str((cfg or {}).get("avatar_url") or "").strip()
+        src_path: Path | None = None
+        if "/api/brand/assets/" in avatar_url and hasattr(self._brand_mgr, "resolve_asset_path"):
+            fname = avatar_url.split("/api/brand/assets/", 1)[1].split("?", 1)[0]
+            src_path = self._brand_mgr.resolve_asset_path(fname)
+        if src_path is None or not src_path.is_file():
+            raise ValueError("当前助理使用的是默认矢量图标，不支持直接复用；请上传一张 PNG / JPG / WebP 头像")
+        return self.set_my_profile_avatar(src_path.read_bytes())
+
+    def clear_my_profile_avatar(self) -> dict[str, Any]:
+        with self._lock:
+            old = str(self._profile.get("avatar_file") or "")
+            if old:
+                self._remove_avatar_file(old)
+            self._profile["avatar_file"] = ""
+            self._profile["avatar_sha"] = ""
+            self._profile["avatar_size"] = 0
+            self._profile["updated_at"] = utc_now_iso()
+            self._save_profile_locked()
+        return self.get_my_profile()
+
+    def get_my_profile_avatar_path(self) -> Path:
+        with self._lock:
+            af = str(self._profile.get("avatar_file") or "")
+        ap = self._avatar_path(af)
+        if ap is None or not ap.is_file():
+            raise FileNotFoundError("尚未设置个人名片头像")
+        return ap
+
+    def build_sender_card_payload(self) -> dict[str, Any] | None:
+        """Build a compact `meta.sender_card` payload (< 8.5 KB JSON) from `data/a2a_profile.json`."""
+        with self._lock:
+            p = dict(self._profile)
+        display_name = str(p.get("display_name") or "").strip()[:MAX_CARD_DISPLAY_NAME_CHARS]
+        bio = str(p.get("bio") or "").strip()[:MAX_CARD_BIO_CHARS]
+        avatar_b64 = ""
+        ap = self._avatar_path(str(p.get("avatar_file") or ""))
+        if ap is not None and ap.is_file():
+            try:
+                raw = ap.read_bytes()
+                if 0 < len(raw) <= MAX_CARD_AVATAR_BYTES:
+                    avatar_b64 = base64.b64encode(raw).decode("ascii")
+            except OSError:
+                avatar_b64 = ""
+        if not display_name and not bio and not avatar_b64:
+            return None
+        card: dict[str, Any] = {
+            "v": A2A_CARD_VERSION,
+            "display_name": display_name,
+            "bio": bio,
+        }
+        if avatar_b64:
+            card["avatar_b64"] = avatar_b64
+        encoded = json.dumps(card, ensure_ascii=False).encode("utf-8")
+        if len(encoded) > MAX_CARD_JSON_BYTES:
+            # Drop avatar if combined JSON somehow exceeded 8.5 KB cap
+            card.pop("avatar_b64", None)
+            if not display_name and not bio:
+                return None
+        return card
+
+    def _enrich_contact_for_view(self, c: dict[str, Any]) -> dict[str, Any]:
+        out = dict(c)
+        out["address"] = format_apex_address(str(c.get("address") or c.get("node_id") or "")) or str(c.get("address") or "")
+        ck = str(out.get("contact_key") or "")
+        custom_f = str(c.get("custom_avatar_file") or "")
+        card_f = str(c.get("card_avatar_file") or "")
+        custom_p = self._avatar_path(custom_f)
+        card_p = self._avatar_path(card_f)
+        has_custom = bool(custom_p is not None and custom_p.is_file())
+        has_card_av = bool(card_p is not None and card_p.is_file())
+        if has_custom:
+            sha = str(c.get("custom_avatar_sha") or "")
+            out["avatar_url"] = f"/api/a2a/contacts/{quote(ck, safe='')}/avatar?v={quote(sha, safe='')}"
+            out["avatar_source"] = "custom"
+        elif has_card_av:
+            sha = str(c.get("card_avatar_sha") or "")
+            out["avatar_url"] = f"/api/a2a/contacts/{quote(ck, safe='')}/avatar?v={quote(sha, safe='')}"
+            out["avatar_source"] = "card"
+        else:
+            out["avatar_url"] = ""
+            out["avatar_source"] = ""
+        out["has_custom_avatar"] = has_custom
+        out["has_card_avatar"] = has_card_av
+
+        pending = c.get("pending_card")
+        if isinstance(pending, dict):
+            pend_p = self._avatar_path(str(pending.get("avatar_file") or ""))
+            out["pending_card"] = {
+                "display_name": str(pending.get("display_name") or ""),
+                "bio": str(pending.get("bio") or ""),
+                "has_avatar": bool(pend_p is not None and pend_p.is_file()),
+                "received_at": str(pending.get("received_at") or ""),
+                "msg_id": str(pending.get("msg_id") or ""),
+            }
+        else:
+            out["pending_card"] = None
+        return out
+
+    def accept_contact_card(self, contact_key: str) -> dict[str, Any]:
+        ck = normalize_node_id(contact_key).lower()
+        with self._lock:
+            contact = self._contacts.get(ck)
+            if contact is None:
+                raise KeyError(f"未找到联系人「{contact_key}」")
+            pending = contact.get("pending_card")
+            if not isinstance(pending, dict):
+                raise ValueError("该联系人没有待收下的名片")
+            if pending.get("display_name"):
+                contact["card_display_name"] = str(pending["display_name"])[:MAX_CARD_DISPLAY_NAME_CHARS]
+            if pending.get("bio"):
+                contact["card_bio"] = str(pending["bio"])[:MAX_CARD_BIO_CHARS]
+            pend_file = str(pending.get("avatar_file") or "")
+            pend_path = self._avatar_path(pend_file)
+            if pend_path is not None and pend_path.is_file():
+                target_file = self._safe_avatar_filename("peer", ck)
+                target_path = self._avatars_dir / target_file
+                self._avatars_dir.mkdir(parents=True, exist_ok=True)
+                pend_path.replace(target_path)
+                contact["card_avatar_file"] = target_file
+                contact["card_avatar_sha"] = str(pending.get("avatar_sha") or "")
+            contact["card_trusted"] = True
+            contact["pending_card"] = None
+            self._save_disk_locked()
+            return self._enrich_contact_for_view(contact)
+
+    def dismiss_contact_card(self, contact_key: str) -> dict[str, Any]:
+        ck = normalize_node_id(contact_key).lower()
+        with self._lock:
+            contact = self._contacts.get(ck)
+            if contact is None:
+                raise KeyError(f"未找到联系人「{contact_key}」")
+            pending = contact.get("pending_card")
+            if isinstance(pending, dict) and pending.get("avatar_file"):
+                self._remove_avatar_file(str(pending["avatar_file"]))
+            contact["pending_card"] = None
+            self._save_disk_locked()
+            return self._enrich_contact_for_view(contact)
+
+    def set_contact_avatar(self, contact_key: str, raw_bytes: bytes) -> dict[str, Any]:
+        ck = normalize_node_id(contact_key).lower()
+        webp_bytes = _encode_static_webp_avatar(raw_bytes, require_webp_input=False)
+        sha = hashlib.sha256(webp_bytes).hexdigest()[:16]
+        with self._lock:
+            contact = self._contacts.get(ck)
+            if contact is None:
+                raise KeyError(f"未找到联系人「{contact_key}」")
+            fname = self._safe_avatar_filename("custom", ck)
+            self._write_avatar_file(fname, webp_bytes)
+            contact["custom_avatar_file"] = fname
+            contact["custom_avatar_sha"] = sha
+            self._save_disk_locked()
+            return self._enrich_contact_for_view(contact)
+
+    def clear_contact_avatar(self, contact_key: str) -> dict[str, Any]:
+        ck = normalize_node_id(contact_key).lower()
+        with self._lock:
+            contact = self._contacts.get(ck)
+            if contact is None:
+                raise KeyError(f"未找到联系人「{contact_key}」")
+            for field in ("custom_avatar_file", "card_avatar_file"):
+                old = str(contact.get(field) or "")
+                if old:
+                    self._remove_avatar_file(old)
+                contact[field] = ""
+            contact["custom_avatar_sha"] = ""
+            contact["card_avatar_sha"] = ""
+            self._save_disk_locked()
+            return self._enrich_contact_for_view(contact)
+
+    def get_contact_avatar_path(self, contact_key: str) -> Path:
+        ck = normalize_node_id(contact_key).lower()
+        with self._lock:
+            contact = self._contacts.get(ck)
+            if contact is None:
+                raise KeyError(f"未找到联系人「{contact_key}」")
+            custom_f = str(contact.get("custom_avatar_file") or "")
+            card_f = str(contact.get("card_avatar_file") or "")
+        for fname in (custom_f, card_f):
+            p = self._avatar_path(fname)
+            if p is not None and p.is_file():
+                return p
+        raise FileNotFoundError("该联系人暂无头像")
 
     def _record_activity_locked(
         self,
@@ -742,6 +1190,7 @@ class A2AManager:
 
             # Register/update contact ONLY upon receiving mail from this sender!
             contact = self._contacts.get(contact_key)
+            existed_before = contact is not None
             if contact is None:
                 contact = {
                     "contact_key": contact_key,
@@ -755,6 +1204,14 @@ class A2AManager:
                     "received_count": 1,
                     "allow_rule": "",
                     "note": "",
+                    "card_trusted": False,
+                    "card_display_name": "",
+                    "card_bio": "",
+                    "card_avatar_file": "",
+                    "card_avatar_sha": "",
+                    "custom_avatar_file": "",
+                    "custom_avatar_sha": "",
+                    "pending_card": None,
                 }
                 self._contacts[contact_key] = contact
             else:
@@ -767,6 +1224,57 @@ class A2AManager:
 
             reply_mode = str(contact.get("reply_mode") or "manual")
             blocked = reply_mode == "blocked"
+
+            # Handle optional `meta.sender_card`:
+            # - Blocked sender: drop completely (never decode/cache avatar).
+            # - Existing trusted contact: auto-update card nickname/bio/avatar (never overwrite manual alias or custom avatar).
+            # - First-time stranger: store sanitized card as pending until user clicks "收下名片".
+            env_meta = envelope.get("meta") if isinstance(envelope.get("meta"), dict) else None
+            raw_sender_card = env_meta.get("sender_card") if env_meta is not None else None
+            if raw_sender_card is not None:
+                if blocked:
+                    env_meta.pop("sender_card", None)
+                else:
+                    clean_card = _sanitize_inbound_sender_card(raw_sender_card)
+                    if clean_card is None:
+                        env_meta.pop("sender_card", None)
+                    else:
+                        av_bytes = clean_card["avatar_bytes"]
+                        av_sha = clean_card["avatar_sha"]
+                        # Keep lean metadata on stored envelope so a2a_mail.json does not bloat with base64
+                        env_meta["sender_card"] = {
+                            "v": A2A_CARD_VERSION,
+                            "display_name": clean_card["display_name"],
+                            "bio": clean_card["bio"],
+                            "has_avatar": bool(av_bytes),
+                        }
+                        if existed_before and bool(contact.get("card_trusted", True)):
+                            if clean_card["display_name"]:
+                                contact["card_display_name"] = clean_card["display_name"]
+                            if clean_card["bio"]:
+                                contact["card_bio"] = clean_card["bio"]
+                            if av_bytes:
+                                fname = self._safe_avatar_filename("peer", contact_key)
+                                self._write_avatar_file(fname, av_bytes)
+                                contact["card_avatar_file"] = fname
+                                contact["card_avatar_sha"] = av_sha
+                        else:
+                            pend_file = ""
+                            if av_bytes:
+                                pend_file = self._safe_avatar_filename("pending", contact_key)
+                                self._write_avatar_file(pend_file, av_bytes)
+                            else:
+                                old_pend = contact.get("pending_card")
+                                if isinstance(old_pend, dict) and old_pend.get("avatar_file"):
+                                    self._remove_avatar_file(str(old_pend["avatar_file"]))
+                            contact["pending_card"] = {
+                                "display_name": clean_card["display_name"],
+                                "bio": clean_card["bio"],
+                                "avatar_file": pend_file,
+                                "avatar_sha": av_sha,
+                                "received_at": now_iso,
+                                "msg_id": msg_id,
+                            }
             proto = str(envelope.get("proto") or SAP_PROTO)
             kind = str(envelope.get("kind") or "request")
             expect_reply = bool(envelope.get("expect_reply"))
@@ -914,6 +1422,7 @@ class A2AManager:
         meta: dict[str, Any] | None = None,
         source: str = "assistant_ctl",
         owner_note: str = "",
+        include_card: bool = False,
     ) -> dict[str, Any]:
         base, node_id, secret = self._get_relay_conn()
         if not base or not node_id or not secret:
@@ -1017,6 +1526,17 @@ class A2AManager:
         meta_out.setdefault("assistant_name", self._get_brand_name())
         if peer_asst_cached:
             meta_out.setdefault("recipient_assistant_name", peer_asst_cached)
+        attached_card_summary: dict[str, Any] | None = None
+        if include_card and "sender_card" not in meta_out:
+            card_payload = self.build_sender_card_payload()
+            if card_payload is not None:
+                meta_out["sender_card"] = card_payload
+                attached_card_summary = {
+                    "v": A2A_CARD_VERSION,
+                    "display_name": str(card_payload.get("display_name") or ""),
+                    "bio": str(card_payload.get("bio") or ""),
+                    "has_avatar": bool(card_payload.get("avatar_b64")),
+                }
 
         envelope = build_envelope(
             from_addr=self._self_canonical_address(base, node_id) or node_id,
@@ -1055,6 +1575,8 @@ class A2AManager:
         # Update envelope with relay-stamped canonical addresses (converged to apex domain for our own relay)
         envelope["from"] = self._converge_address(str(resp_data.get("from") or envelope["from"]), base)
         envelope["to"] = self._converge_address(str(resp_data.get("to") or envelope["to"]), base)
+        if attached_card_summary is not None and isinstance(envelope.get("meta"), dict):
+            envelope["meta"] = {**envelope["meta"], "sender_card": attached_card_summary}
         eff_u, eff_l, has_u = extract_audiences(envelope)
         eff_summary, eff_body = extract_mail_content(envelope)
 
@@ -1260,6 +1782,7 @@ class A2AManager:
         reply_to: str = "",
         expect_reply: bool | None = None,
         attachment_paths: list[str] | None = None,
+        include_card: bool = False,
     ) -> dict[str, Any]:
         """Turn an owner's natural instruction into a main-assistant prompt to write & send an A2A mail."""
         clean_to = str(to or "").strip()
@@ -1299,6 +1822,8 @@ class A2AManager:
         cmd_parts.append('--body "<给对方助理的一份清晰正文>"')
         for ap in clean_atts:
             cmd_parts.append(f'--attach "{ap}"')
+        if include_card:
+            cmd_parts.append("--with-card")
         if expect_reply is False or eff_kind == "notify":
             cmd_parts.append("--no-expect-reply")
         elif expect_reply is True:
@@ -1311,6 +1836,8 @@ class A2AManager:
             f"- 动作类型：{'回复已有线程 (' + tid + ')' if tid else '发起新站内信'}",
             f"- 用户指示：{clean_inst}",
         ]
+        if include_card:
+            prompt_parts.append("- 附带个人名片：用户勾选了「附带我的名片」，发信命令务必保留 `--with-card`。")
         if clean_atts:
             prompt_parts.append(f"- 附带文件（请用 `--attach` 一并发出）：{', '.join(clean_atts)}")
         if prior_lines:
@@ -1693,10 +2220,18 @@ class A2AManager:
                 "added_manually": True,
                 "allow_rule": str(allow_rule or "").strip()[:1000],
                 "note": str(note or "").strip()[:200],
+                "card_trusted": True,
+                "card_display_name": "",
+                "card_bio": "",
+                "card_avatar_file": "",
+                "card_avatar_sha": "",
+                "custom_avatar_file": "",
+                "custom_avatar_sha": "",
+                "pending_card": None,
             }
             self._contacts[ck] = contact
             self._save_disk_locked()
-            return dict(contact)
+            return self._enrich_contact_for_view(contact)
 
     def delete_contact(self, contact_key: str) -> dict[str, Any]:
         ck = normalize_node_id(contact_key).lower()
@@ -1706,6 +2241,12 @@ class A2AManager:
             removed = self._contacts.pop(ck, None)
             if removed is None:
                 raise KeyError(f"未找到联系人「{contact_key}」")
+            for field in ("custom_avatar_file", "card_avatar_file"):
+                if removed.get(field):
+                    self._remove_avatar_file(str(removed[field]))
+            pend = removed.get("pending_card")
+            if isinstance(pend, dict) and pend.get("avatar_file"):
+                self._remove_avatar_file(str(pend["avatar_file"]))
             self._save_disk_locked()
             return dict(removed)
 
@@ -1735,7 +2276,7 @@ class A2AManager:
             if alias is not None:
                 contact["alias"] = str(alias).strip()[:48]
             self._save_disk_locked()
-            return dict(contact)
+            return self._enrich_contact_for_view(contact)
 
     def mark_thread_read(self, thread_id: str) -> int:
         tid = str(thread_id or "").strip()
@@ -1799,9 +2340,7 @@ class A2AManager:
             peer_addr_raw = str(fenv.get("from") if first.get("direction") == "in" else fenv.get("to") or "")
             peer_addr = format_apex_address(peer_addr_raw) or peer_addr_raw
             peer_key = normalize_node_id(peer_addr).lower()
-            contact = dict(self._contacts[peer_key]) if peer_key in self._contacts else None
-            if contact is not None and contact.get("address"):
-                contact["address"] = format_apex_address(str(contact["address"])) or contact["address"]
+            contact = self._enrich_contact_for_view(self._contacts[peer_key]) if peer_key in self._contacts else None
             peer_asst = str((contact or {}).get("assistant_name") or "").strip()
             peer_alias = str((contact or {}).get("alias") or "").strip()
             for m in reversed(matched):
@@ -1883,17 +2422,11 @@ class A2AManager:
                 }
 
             contacts = sorted(
-                (
-                    {
-                        **c,
-                        "address": format_apex_address(str(c.get("address") or c.get("node_id") or ""))
-                        or str(c.get("address") or ""),
-                    }
-                    for c in self._contacts.values()
-                ),
+                (self._enrich_contact_for_view(c) for c in self._contacts.values()),
                 key=lambda c: str(c.get("last_seen_at") or c.get("first_seen_at") or ""),
                 reverse=True,
             )
+            contacts_by_key = {str(c.get("contact_key") or ""): c for c in contacts}
             threads_map: dict[str, dict[str, Any]] = {}
             last_raw_by_tid: dict[str, dict[str, Any]] = {}
             unread_total = 0
@@ -1908,15 +2441,16 @@ class A2AManager:
                     peer_addr_raw = str(env.get("from") if m.get("direction") == "in" else env.get("to") or "")
                     peer_addr = format_apex_address(peer_addr_raw) or peer_addr_raw
                     peer_key = normalize_node_id(peer_addr).lower()
-                    c_dict = dict(self._contacts[peer_key]) if peer_key in self._contacts else None
-                    if c_dict is not None and c_dict.get("address"):
-                        c_dict["address"] = format_apex_address(str(c_dict["address"])) or c_dict["address"]
+                    c_dict = dict(contacts_by_key[peer_key]) if peer_key in contacts_by_key else None
                     t = {
                         "thread_id": tid,
                         "peer_key": peer_key,
                         "peer_address": peer_addr,
                         "peer_alias": str((c_dict or {}).get("alias") or "").strip(),
                         "peer_assistant_name": str((c_dict or {}).get("assistant_name") or "").strip(),
+                        "peer_avatar_url": str((c_dict or {}).get("avatar_url") or ""),
+                        "peer_card_display_name": str((c_dict or {}).get("card_display_name") or ""),
+                        "peer_card_bio": str((c_dict or {}).get("card_bio") or ""),
                         "contact": c_dict,
                         "unread_count": 0,
                         "message_count": 0,
@@ -2006,6 +2540,7 @@ class A2AManager:
                 "last_sync_at": self._last_sync_at,
                 "last_sync_error": self._last_sync_error,
                 "slim": not include_messages,
+                "my_profile": self.get_my_profile(),
                 "contacts": contacts,
                 "threads": threads,
                 "activity_log": act_out,

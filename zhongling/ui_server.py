@@ -314,6 +314,7 @@ class A2ASendReq(BaseModel):
     max_hops: int = 6
     attachments: list[str] = Field(default_factory=list)
     source: str = Field(default="assistant_ctl")
+    include_card: bool = False
 
 
 class A2AInstructReq(BaseModel):
@@ -324,6 +325,12 @@ class A2AInstructReq(BaseModel):
     reply_to: str | None = None
     expect_reply: bool | None = None
     attachments: list[str] = Field(default_factory=list)
+    include_card: bool = False
+
+
+class A2AProfilePatchReq(BaseModel):
+    display_name: str | None = Field(default=None, max_length=48)
+    bio: str | None = Field(default=None, max_length=120)
 
 
 class A2ADraftReq(BaseModel):
@@ -5004,6 +5011,7 @@ async def api_a2a_send(body: A2ASendReq):
             max_hops=body.max_hops,
             attachments=body.attachments,
             source=body.source if body.source in ("user", "assistant_ctl") else "assistant_ctl",
+            include_card=bool(body.include_card),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -5025,6 +5033,7 @@ async def api_a2a_instruct(body: A2AInstructReq):
             reply_to=body.reply_to or "",
             expect_reply=body.expect_reply,
             attachment_paths=body.attachments,
+            include_card=bool(body.include_card),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -5133,6 +5142,130 @@ async def api_a2a_delete_contact(contact_key: str):
         return {"ok": True, "deleted": removed}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/a2a/profile")
+async def api_a2a_get_profile():
+    assert a2a_mgr is not None
+    return {"ok": True, "profile": await asyncio.to_thread(a2a_mgr.get_my_profile)}
+
+
+@app.patch("/api/a2a/profile")
+async def api_a2a_patch_profile(body: A2AProfilePatchReq):
+    assert a2a_mgr is not None
+    profile = await asyncio.to_thread(
+        a2a_mgr.update_my_profile,
+        display_name=body.display_name,
+        bio=body.bio,
+    )
+    return {"ok": True, "profile": profile}
+
+
+@app.post("/api/a2a/profile/avatar")
+async def api_a2a_upload_profile_avatar(request: Request):
+    assert a2a_mgr is not None
+    raw_bytes = await request.body()
+    try:
+        profile = await asyncio.to_thread(a2a_mgr.set_my_profile_avatar, raw_bytes)
+        return {"ok": True, "profile": profile}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/a2a/profile/avatar/from-assistant")
+async def api_a2a_profile_avatar_from_assistant():
+    assert a2a_mgr is not None
+    try:
+        profile = await asyncio.to_thread(a2a_mgr.use_assistant_avatar_for_profile)
+        return {"ok": True, "profile": profile}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/a2a/profile/avatar")
+async def api_a2a_clear_profile_avatar():
+    assert a2a_mgr is not None
+    profile = await asyncio.to_thread(a2a_mgr.clear_my_profile_avatar)
+    return {"ok": True, "profile": profile}
+
+
+@app.get("/api/a2a/profile/avatar")
+async def api_a2a_get_profile_avatar():
+    assert a2a_mgr is not None
+    try:
+        fpath = await asyncio.to_thread(a2a_mgr.get_my_profile_avatar_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return FileResponse(
+        str(fpath),
+        media_type="image/webp",
+        headers={
+            "Cache-Control": "private, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.post("/api/a2a/contacts/{contact_key}/accept-card")
+async def api_a2a_accept_contact_card(contact_key: str):
+    assert a2a_mgr is not None
+    try:
+        c = await asyncio.to_thread(a2a_mgr.accept_contact_card, contact_key)
+        return {"ok": True, "contact": c}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/a2a/contacts/{contact_key}/dismiss-card")
+async def api_a2a_dismiss_contact_card(contact_key: str):
+    assert a2a_mgr is not None
+    try:
+        c = await asyncio.to_thread(a2a_mgr.dismiss_contact_card, contact_key)
+        return {"ok": True, "contact": c}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/a2a/contacts/{contact_key}/avatar")
+async def api_a2a_upload_contact_avatar(contact_key: str, request: Request):
+    assert a2a_mgr is not None
+    raw_bytes = await request.body()
+    try:
+        c = await asyncio.to_thread(a2a_mgr.set_contact_avatar, contact_key, raw_bytes)
+        return {"ok": True, "contact": c}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/a2a/contacts/{contact_key}/avatar")
+async def api_a2a_clear_contact_avatar(contact_key: str):
+    assert a2a_mgr is not None
+    try:
+        c = await asyncio.to_thread(a2a_mgr.clear_contact_avatar, contact_key)
+        return {"ok": True, "contact": c}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/a2a/contacts/{contact_key}/avatar")
+async def api_a2a_get_contact_avatar(contact_key: str):
+    assert a2a_mgr is not None
+    try:
+        fpath = await asyncio.to_thread(a2a_mgr.get_contact_avatar_path, contact_key)
+    except (KeyError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return FileResponse(
+        str(fpath),
+        media_type="image/webp",
+        headers={
+            "Cache-Control": "private, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.get("/api/a2a/threads/{thread_id}")

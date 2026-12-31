@@ -274,6 +274,33 @@ function extractCollabRoomFromMessage(m, bodyText, summaryText) {
   return null;
 }
 
+function ContactAvatar({ avatarUrl = "", fallbackName = "", mode = "manual", undercover = false, size = "md" }) {
+  const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [avatarUrl]);
+  const initial = (String(fallbackName || "?").trim().slice(0, 1) || "?").toUpperCase();
+  if (undercover) {
+    return (
+      <div className={`a2a-contact-avatar is-undercover size-${size}`} aria-hidden="true">
+        {initial}
+      </div>
+    );
+  }
+  if (avatarUrl && !imgFailed) {
+    return (
+      <div className={`a2a-contact-avatar has-img mode-${mode || "manual"} size-${size}`}>
+        <img src={appUrl(avatarUrl)} alt="" loading="lazy" onError={() => setImgFailed(true)} />
+      </div>
+    );
+  }
+  return (
+    <div className={`a2a-contact-avatar mode-${mode || "manual"} size-${size}`} aria-hidden="true">
+      {initial}
+    </div>
+  );
+}
+
 export function A2AMailModal({
   open,
   onClose,
@@ -315,11 +342,22 @@ export function A2AMailModal({
   const [confirmDeleteKey, setConfirmDeleteKey] = useState("");
   const [noteDrafts, setNoteDrafts] = useState({});
 
+  // Own business card profile state (data/a2a_profile.json)
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [profileNameDraft, setProfileNameDraft] = useState("");
+  const [profileBioDraft, setProfileBioDraft] = useState("");
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [uploadingAvatarKey, setUploadingAvatarKey] = useState("");
+  const profileAvatarInputRef = useRef(null);
+  const contactAvatarInputRef = useRef(null);
+  const contactAvatarTargetRef = useRef("");
+
   // Instruction-driven compose state
   const [newTo, setNewTo] = useState("");
   const [newKind, setNewKind] = useState("request");
   const [newInstruction, setNewInstruction] = useState("");
   const [newExpectReply, setNewExpectReply] = useState(true);
+  const [newIncludeCard, setNewIncludeCard] = useState(false);
   const [newAttachments, setNewAttachments] = useState([]);
   const [uploadingAtt, setUploadingAtt] = useState(false);
   const [sending, setSending] = useState(false);
@@ -330,6 +368,7 @@ export function A2AMailModal({
   const [replyActionMode, setReplyActionMode] = useState("reply"); // "reply" | "handoff"
   const [replyInstruction, setReplyInstruction] = useState("");
   const [replyExpectReply, setReplyExpectReply] = useState(false);
+  const [replyIncludeCard, setReplyIncludeCard] = useState(false);
   const [replyTargetMsgId, setReplyTargetMsgId] = useState("");
   const [pinnedTargetMsgId, setPinnedTargetMsgId] = useState("");
   const [replyAttachments, setReplyAttachments] = useState([]);
@@ -380,6 +419,13 @@ export function A2AMailModal({
   const threads = a2aState?.threads || [];
   const contacts = a2aState?.contacts || [];
   const activityLog = a2aState?.activity_log || [];
+  const myProfile = a2aState?.my_profile || null;
+
+  useEffect(() => {
+    if (!myProfile) return;
+    setProfileNameDraft(String(myProfile.display_name || ""));
+    setProfileBioDraft(String(myProfile.bio || ""));
+  }, [myProfile?.display_name, myProfile?.bio, open]);
 
   const selectableContacts = useMemo(
     () => contacts.filter((c) => c && c.reply_mode !== "blocked"),
@@ -450,6 +496,7 @@ export function A2AMailModal({
     setReplyInstruction("");
     setReplyAttachments([]);
     setReplyExpectReply(Boolean(lastIn?.draft?.expect_reply));
+    setReplyIncludeCard(false);
     setPinnedTargetMsgId("");
     setExpandedBodyIds({});
     setEditingHeaderAlias(false);
@@ -663,10 +710,12 @@ export function A2AMailModal({
           instruction: newInstruction.trim(),
           expect_reply: newKind === "notify" ? false : newExpectReply,
           attachments: newAttachments.map((a) => a.path).filter(Boolean),
+          include_card: Boolean(newIncludeCard),
         }),
       });
       setNewInstruction("");
       setNewAttachments([]);
+      setNewIncludeCard(false);
       toast?.(tr(`已交代${assistantLabel}发信，正在打开对话…`, `Instructed ${assistantLabel} to send — opening chat…`));
       onHandoffToAssistant?.(res.chat);
     } catch (err) {
@@ -719,10 +768,12 @@ export function A2AMailModal({
           instruction: replyInstruction.trim(),
           expect_reply: replyExpectReply,
           attachments: replyAttachments.map((a) => a.path).filter(Boolean),
+          include_card: Boolean(replyIncludeCard),
         }),
       });
       setReplyInstruction("");
       setReplyAttachments([]);
+      setReplyIncludeCard(false);
       setPinnedTargetMsgId("");
       if (replyInputRef.current) replyInputRef.current.style.height = "auto";
       toast?.(tr(`已交代${assistantLabel}回复，正在打开对话…`, `Instructed ${assistantLabel} to reply — opening chat…`));
@@ -898,6 +949,144 @@ export function A2AMailModal({
     }
   };
 
+  const handleSaveMyProfile = async (e) => {
+    e?.preventDefault?.();
+    setSavingProfile(true);
+    try {
+      await api("/api/a2a/profile", {
+        method: "PATCH",
+        body: JSON.stringify({
+          display_name: profileNameDraft.trim(),
+          bio: profileBioDraft.trim(),
+        }),
+      });
+      await onRefreshA2A?.();
+      toast?.(tr("已保存我的对外名片", "Saved your profile card"), "ok");
+    } catch (err) {
+      toast?.(tr(`保存名片失败：${err.message}`, `Failed to save profile: ${err.message}`), "error");
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleUploadMyAvatar = async (file) => {
+    if (!file) return;
+    setUploadingAvatarKey("_self");
+    try {
+      const res = await fetch(appUrl("/api/a2a/profile/avatar"), {
+        method: "POST",
+        headers: { "Content-Type": file.type || "application/octet-stream" },
+        body: file,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || tr(`上传失败 (${res.status})`, `Upload failed (${res.status})`));
+      await onRefreshA2A?.();
+      toast?.(tr("已更新名片头像（已压缩为 96×96 静态 WebP）", "Updated profile avatar (96×96 static WebP)"), "ok");
+    } catch (err) {
+      toast?.(tr(`上传头像失败：${err.message}`, `Avatar upload failed: ${err.message}`), "error");
+    } finally {
+      setUploadingAvatarKey("");
+    }
+  };
+
+  const handleUseAssistantAvatar = async () => {
+    setUploadingAvatarKey("_self");
+    try {
+      await api("/api/a2a/profile/avatar/from-assistant", { method: "POST" });
+      await onRefreshA2A?.();
+      toast?.(tr("已复用当前助理头像作为名片头像", "Reused assistant avatar for your card"), "ok");
+    } catch (err) {
+      toast?.(tr(`复用失败：${err.message}`, `Failed to reuse avatar: ${err.message}`), "warn");
+    } finally {
+      setUploadingAvatarKey("");
+    }
+  };
+
+  const handleClearMyAvatar = async () => {
+    setUploadingAvatarKey("_self");
+    try {
+      await api("/api/a2a/profile/avatar", { method: "DELETE" });
+      await onRefreshA2A?.();
+      toast?.(tr("已清除名片头像", "Cleared profile avatar"));
+    } catch (err) {
+      toast?.(tr(`清除失败：${err.message}`, `Failed to clear avatar: ${err.message}`), "error");
+    } finally {
+      setUploadingAvatarKey("");
+    }
+  };
+
+  const handleAcceptCard = async (contactKey) => {
+    setUpdatingContact(contactKey);
+    try {
+      await api(`/api/a2a/contacts/${encodeURIComponent(contactKey)}/accept-card`, { method: "POST" });
+      await onRefreshA2A?.();
+      toast?.(tr("已收下对方名片", "Accepted sender card"), "ok");
+    } catch (err) {
+      toast?.(tr(`收下名片失败：${err.message}`, `Failed to accept card: ${err.message}`), "error");
+    } finally {
+      setUpdatingContact("");
+    }
+  };
+
+  const handleDismissCard = async (contactKey) => {
+    setUpdatingContact(contactKey);
+    try {
+      await api(`/api/a2a/contacts/${encodeURIComponent(contactKey)}/dismiss-card`, { method: "POST" });
+      await onRefreshA2A?.();
+      toast?.(tr("已忽略该名片", "Dismissed card"));
+    } catch (err) {
+      toast?.(tr(`忽略失败：${err.message}`, `Failed to dismiss card: ${err.message}`), "error");
+    } finally {
+      setUpdatingContact("");
+    }
+  };
+
+  const handleUploadContactAvatar = async (contactKey, file) => {
+    if (!contactKey || !file) return;
+    setUploadingAvatarKey(contactKey);
+    try {
+      const res = await fetch(appUrl(`/api/a2a/contacts/${encodeURIComponent(contactKey)}/avatar`), {
+        method: "POST",
+        headers: { "Content-Type": file.type || "application/octet-stream" },
+        body: file,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || tr(`上传失败 (${res.status})`, `Upload failed (${res.status})`));
+      await onRefreshA2A?.();
+      toast?.(tr("已设置联系人自定义头像", "Updated contact custom avatar"), "ok");
+    } catch (err) {
+      toast?.(tr(`设置头像失败：${err.message}`, `Failed to update avatar: ${err.message}`), "error");
+    } finally {
+      setUploadingAvatarKey("");
+    }
+  };
+
+  const handleClearContactAvatar = async (contactKey) => {
+    setUploadingAvatarKey(contactKey);
+    try {
+      await api(`/api/a2a/contacts/${encodeURIComponent(contactKey)}/avatar`, { method: "DELETE" });
+      await onRefreshA2A?.();
+      toast?.(tr("已清除联系人头像", "Cleared contact avatar"));
+    } catch (err) {
+      toast?.(tr(`清除头像失败：${err.message}`, `Failed to clear avatar: ${err.message}`), "error");
+    } finally {
+      setUploadingAvatarKey("");
+    }
+  };
+
+  const toggleIncludeCard = (currentVal, setter) => {
+    if (!currentVal && !myProfile?.ready) {
+      setTab("contacts");
+      setProfileOpen(true);
+      toast?.(
+        tr("请先在「我的名片」设置昵称、简介或头像，再附带发送", "Set up your nickname, bio or avatar in My Card first"),
+        "info"
+      );
+      return;
+    }
+    setter((v) => !v);
+  };
+
   const openThread = (tid) => {
     setSelectedThreadId(tid);
     setTab("inbox");
@@ -947,6 +1136,8 @@ export function A2AMailModal({
         ) : (
           filteredThreads.map((t) => {
             const active = !isCompact && activeThread?.thread_id === t.thread_id;
+            const threadDispName = t.peer_alias || t.peer_card_display_name || formatDisplayAddress(t.peer_address || t.peer_key);
+            const hasPendingCard = Boolean(t.contact?.pending_card);
             return (
               <button
                 key={t.thread_id}
@@ -954,22 +1145,38 @@ export function A2AMailModal({
                 className={`a2a-thread-item ${active ? "is-active" : ""} ${t.unread_count > 0 ? "has-unread" : ""}`}
                 onClick={() => openThread(t.thread_id)}
               >
-                <div className="a2a-thread-title">{t.last_preview || tr("（无摘要）", "(No summary)")}</div>
-                <div className="a2a-thread-meta">
-                  <span className="a2a-thread-peer-sub">
-                    <span className="a2a-thread-peer-name" title={formatDisplayAddress(t.peer_address || t.peer_key)}>
-                      {t.peer_alias || formatDisplayAddress(t.peer_address || t.peer_key)}
-                    </span>
-                    <span>{tr(`· ${t.message_count} 条`, `· ${t.message_count}`)}</span>
-                  </span>
-                  <span className="a2a-thread-right">
-                    {t.last_at ? <span className="a2a-thread-time">{fmtRelative(t.last_at)}</span> : null}
-                    {t.unread_count > 0 ? (
-                      <span className="a2a-unread-pill">{t.unread_count}</span>
-                    ) : isCompact ? (
-                      <span className="a2a-chev">›</span>
-                    ) : null}
-                  </span>
+                <div className="a2a-thread-row-main">
+                  <ContactAvatar
+                    avatarUrl={t.peer_avatar_url || t.contact?.avatar_url || ""}
+                    fallbackName={threadDispName}
+                    mode={t.contact?.reply_mode || "manual"}
+                    undercover={undercover}
+                    size="sm"
+                  />
+                  <div className="a2a-thread-col-text">
+                    <div className="a2a-thread-title">{t.last_preview || tr("（无摘要）", "(No summary)")}</div>
+                    <div className="a2a-thread-meta">
+                      <span className="a2a-thread-peer-sub">
+                        <span className="a2a-thread-peer-name" title={formatDisplayAddress(t.peer_address || t.peer_key)}>
+                          {threadDispName}
+                        </span>
+                        {hasPendingCard && (
+                          <span className="a2a-card-dot-tag" title={tr("对方附带了待收名片", "Sender attached a profile card")}>
+                            {tr("名片", "Card")}
+                          </span>
+                        )}
+                        <span>{tr(`· ${t.message_count} 条`, `· ${t.message_count}`)}</span>
+                      </span>
+                      <span className="a2a-thread-right">
+                        {t.last_at ? <span className="a2a-thread-time">{fmtRelative(t.last_at)}</span> : null}
+                        {t.unread_count > 0 ? (
+                          <span className="a2a-unread-pill">{t.unread_count}</span>
+                        ) : isCompact ? (
+                          <span className="a2a-chev">›</span>
+                        ) : null}
+                      </span>
+                    </div>
+                  </div>
                 </div>
               </button>
             );
@@ -982,7 +1189,10 @@ export function A2AMailModal({
   const renderThreadDetail = () => {
     if (!activeThread) return null;
     const peerShort = shortPeerName(activeThread.peer_address || activeThread.peer_key);
-    const peerName = String(activeThread.peer_alias || "").trim() || peerShort;
+    const peerCardName = String(activeThread.peer_card_display_name || activeThread.contact?.card_display_name || "").trim();
+    const peerCardBio = String(activeThread.peer_card_bio || activeThread.contact?.card_bio || "").trim();
+    const peerName = String(activeThread.peer_alias || "").trim() || peerCardName || peerShort;
+    const pendingCard = activeThread.contact?.pending_card || null;
     return (
       <div className="a2a-detail-pane">
         <div className="a2a-detail-head">
@@ -996,6 +1206,13 @@ export function A2AMailModal({
                 {tr("← 返回", "← Back")}
               </button>
             )}
+            <ContactAvatar
+              avatarUrl={activeThread.peer_avatar_url || activeThread.contact?.avatar_url || ""}
+              fallbackName={peerName}
+              mode={activeThread.contact?.reply_mode || "manual"}
+              undercover={undercover}
+              size="sm"
+            />
             {editingHeaderAlias && activeThread.contact ? (
               <form
                 className="a2a-alias-inline-form"
@@ -1038,13 +1255,11 @@ export function A2AMailModal({
               <>
                 <strong
                   className="a2a-detail-peer"
-                  title={formatDisplayAddress(activeThread.peer_address || activeThread.peer_key)}
+                  title={peerCardBio || formatDisplayAddress(activeThread.peer_address || activeThread.peer_key)}
                 >
-                  {activeThread.peer_alias
-                    ? activeThread.peer_alias
-                    : formatDisplayAddress(activeThread.peer_address || activeThread.peer_key)}
+                  {activeThread.peer_alias || peerCardName || formatDisplayAddress(activeThread.peer_address || activeThread.peer_key)}
                 </strong>
-                {activeThread.peer_alias && (
+                {(activeThread.peer_alias || peerCardName) && (
                   <span className="a2a-sub-hint mono">
                     {formatDisplayAddress(activeThread.peer_address || activeThread.peer_key)}
                   </span>
@@ -1109,6 +1324,44 @@ export function A2AMailModal({
             </button>
           )}
         </div>
+
+        {peerCardBio && !pendingCard && (
+          <div className="a2a-peer-bio-strip" title={peerCardBio}>
+            {peerCardBio}
+          </div>
+        )}
+
+        {pendingCard && activeThread.contact && (
+          <div className="a2a-pending-card-banner">
+            <div className="a2a-pending-card-info">
+              <div className="a2a-pending-card-title">
+                <Icon name="user" size={13} />
+                <strong>{tr("对方附带了名片", "Sender attached a profile card")}</strong>
+                {pendingCard.display_name ? <span>· {pendingCard.display_name}</span> : null}
+                {pendingCard.has_avatar ? <span className="tag-chip">{tr("含头像", "Avatar")}</span> : null}
+              </div>
+              {pendingCard.bio ? <div className="a2a-pending-card-bio">{pendingCard.bio}</div> : null}
+            </div>
+            <div className="a2a-pending-card-acts">
+              <button
+                type="button"
+                className="btn btn-xs btn-primary"
+                disabled={updatingContact === activeThread.contact.contact_key}
+                onClick={() => handleAcceptCard(activeThread.contact.contact_key)}
+              >
+                {tr("收下名片", "Accept Card")}
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                disabled={updatingContact === activeThread.contact.contact_key}
+                onClick={() => handleDismissCard(activeThread.contact.contact_key)}
+              >
+                {tr("忽略", "Dismiss")}
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="a2a-msg-scroll" ref={msgScrollRef} onClick={handleMailAreaClick}>
           {loadingThreadId === activeThread.thread_id && !(activeThread.messages || []).length && (
@@ -1377,6 +1630,15 @@ export function A2AMailModal({
                         title={tr("附带文件（图片/patch/PDF，单文件 ≤ 8MB）", "Attach files (images/patches/PDF, ≤ 8MB each)")}
                       >
                         <Icon name={uploadingAtt ? "hourglass" : "paperclip"} size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className={`a2a-expect-pill ${replyIncludeCard ? "is-on" : ""}`}
+                        aria-pressed={replyIncludeCard}
+                        onClick={() => toggleIncludeCard(replyIncludeCard, setReplyIncludeCard)}
+                        title={tr("随信夹带你的对外名片（头像/昵称/简介，默认不附带）", "Attach your profile card (avatar/nickname/bio; off by default)")}
+                      >
+                        {replyIncludeCard ? tr("● 附带名片", "● Card") : tr("○ 附带名片", "○ Card")}
                       </button>
                       <button
                         type="button"
@@ -1651,6 +1913,15 @@ export function A2AMailModal({
                   >
                     {uploadingAtt ? tr("上传中…", "Uploading…") : <><Icon name="paperclip" size={13} /> {tr("附带文件", " Attach Files")}</>}
                   </button>
+                  <button
+                    type="button"
+                    className={`a2a-expect-pill ${newIncludeCard ? "is-on" : ""}`}
+                    aria-pressed={newIncludeCard}
+                    onClick={() => toggleIncludeCard(newIncludeCard, setNewIncludeCard)}
+                    title={tr("可选勾选：随信夹带你的对外名片（≤8.5KB，默认不附带）", "Optional: attach your profile card (≤8.5KB, off by default)")}
+                  >
+                    {newIncludeCard ? tr("● 附带我的名片", "● Attach My Card") : tr("○ 附带我的名片", "○ Attach My Card")}
+                  </button>
                   {newKind !== "notify" && (
                     <button
                       type="button"
@@ -1677,6 +1948,138 @@ export function A2AMailModal({
 
           {tab === "contacts" && (
             <div className="a2a-list-stack">
+              <input
+                ref={profileAvatarInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) handleUploadMyAvatar(f);
+                  e.target.value = "";
+                }}
+              />
+              <input
+                ref={contactAvatarInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  const ck = contactAvatarTargetRef.current;
+                  if (f && ck) handleUploadContactAvatar(ck, f);
+                  e.target.value = "";
+                }}
+              />
+
+              {/* Compact collapsible My Profile Card ("我的名片") */}
+              <div className={`a2a-my-profile-card ${profileOpen ? "is-open" : ""}`}>
+                <div className="a2a-my-profile-head">
+                  <div className="a2a-my-profile-left">
+                    <ContactAvatar
+                      avatarUrl={myProfile?.avatar_url || ""}
+                      fallbackName={myProfile?.display_name || selfAddress || "我"}
+                      mode="auto_readonly"
+                      undercover={undercover}
+                      size="md"
+                    />
+                    <div className="a2a-my-profile-summary">
+                      <div className="a2a-my-profile-title-row">
+                        <strong>{myProfile?.display_name || tr("我的对外名片", "My Profile Card")}</strong>
+                        <span className="tag-chip">
+                          {myProfile?.ready ? tr("已就绪", "Ready") : tr("未设置", "Not Set")}
+                        </span>
+                        {myProfile?.has_avatar && myProfile?.avatar_size > 0 && (
+                          <span className="a2a-sub-hint mono">{(myProfile.avatar_size / 1024).toFixed(1)} KB</span>
+                        )}
+                      </div>
+                      <div className="a2a-my-profile-bio">
+                        {myProfile?.bio ||
+                          tr(
+                            "仅保存在本机 data/a2a_profile.json；发信勾选「附带我的名片」时才会发送给对方。",
+                            "Stored locally; only sent when you opt into \"Attach My Card\"."
+                          )}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className={`btn btn-xs ${profileOpen ? "btn-accent" : "btn-ghost"}`}
+                    onClick={() => setProfileOpen((v) => !v)}
+                  >
+                    {profileOpen ? tr("收起", "Done") : <><Icon name="edit" size={13} /> {tr("编辑名片", "Edit Card")}</>}
+                  </button>
+                </div>
+
+                {profileOpen && (
+                  <form className="a2a-my-profile-body" onSubmit={handleSaveMyProfile}>
+                    <div className="a2a-profile-avatar-bar">
+                      <span className="a2a-edit-label">{tr("头像", "Avatar")}</span>
+                      <div className="a2a-profile-avatar-acts">
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-ghost"
+                          disabled={uploadingAvatarKey === "_self"}
+                          onClick={() => profileAvatarInputRef.current?.click()}
+                        >
+                          {uploadingAvatarKey === "_self" ? tr("处理中…", "Working…") : tr("上传 PNG/JPG/WebP", "Upload Image")}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-ghost"
+                          disabled={uploadingAvatarKey === "_self"}
+                          onClick={handleUseAssistantAvatar}
+                        >
+                          {tr("一键用助理头像", "Use Assistant Avatar")}
+                        </button>
+                        {myProfile?.has_avatar && (
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-ghost"
+                            disabled={uploadingAvatarKey === "_self"}
+                            onClick={handleClearMyAvatar}
+                          >
+                            {tr("清除", "Clear")}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="a2a-add-contact-grid">
+                      <div>
+                        <label className="field-label">{tr("对外昵称（≤48 字）", "Display Name (≤48 chars)")}</label>
+                        <input
+                          type="text"
+                          maxLength={48}
+                          value={profileNameDraft}
+                          onChange={(e) => setProfileNameDraft(e.target.value)}
+                          placeholder={tr("对方看到的你的昵称", "Nickname shown to peers")}
+                        />
+                      </div>
+                      <div>
+                        <label className="field-label">
+                          {tr(`一句话简介（${profileBioDraft.length}/120）`, `Short Bio (${profileBioDraft.length}/120)`)}
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={120}
+                          value={profileBioDraft}
+                          onChange={(e) => setProfileBioDraft(e.target.value)}
+                          placeholder={tr("一句话介绍自己或协作方向", "One-line intro or focus")}
+                        />
+                      </div>
+                    </div>
+                    <div className="a2a-add-contact-foot">
+                      <span className="a2a-sub-hint">
+                        {tr("头像自动压缩为 96×96 静态 WebP（≤6KB），禁 SVG/GIF 与外链。", "Auto-compressed to 96×96 static WebP (≤6KB); no SVG/GIF or external URLs.")}
+                      </span>
+                      <button type="submit" className="btn btn-xs btn-primary" disabled={savingProfile}>
+                        {savingProfile ? tr("保存中…", "Saving…") : tr("保存名片", "Save Card")}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+
               <div className="a2a-contacts-toolbar">
                 <input
                   type="search"
@@ -1789,8 +2192,7 @@ export function A2AMailModal({
                   {filteredContacts.map((c) => {
                     const ck = c.contact_key;
                     const displayAddr = formatDisplayAddress(c.address || c.node_id);
-                    const displayName = c.alias || c.node_id || displayAddr;
-                    const initial = (displayName || "?").trim().slice(0, 1).toUpperCase();
+                    const displayName = c.alias || c.card_display_name || c.node_id || displayAddr;
                     const isExpanded = expandedContactKey === ck;
                     const isConfirmDel = confirmDeleteKey === ck;
                     const modeEntry = MODE_LABELS[c.reply_mode] || MODE_LABELS.manual;
@@ -1811,7 +2213,13 @@ export function A2AMailModal({
                       <div key={ck} className={`a2a-contact-card ${isExpanded ? "is-expanded" : ""}`}>
                         <div className="a2a-contact-row">
                           <div className="a2a-contact-top">
-                            <div className={`a2a-contact-avatar mode-${c.reply_mode || "manual"}`}>{initial}</div>
+                            <ContactAvatar
+                              avatarUrl={c.avatar_url || ""}
+                              fallbackName={displayName}
+                              mode={c.reply_mode || "manual"}
+                              undercover={undercover}
+                              size="md"
+                            />
                             <div className="a2a-contact-main">
                               <div className="a2a-contact-title-line">
                                 <span className="a2a-contact-name">{displayName}</span>
@@ -1822,6 +2230,9 @@ export function A2AMailModal({
                               {displayAddr && displayAddr !== displayName && (
                                 <div className="a2a-contact-addr mono" title={displayAddr}>{displayAddr}</div>
                               )}
+                              {c.card_bio ? (
+                                <div className="a2a-contact-bio-preview" title={c.card_bio}>{c.card_bio}</div>
+                              ) : null}
                               <div className="a2a-contact-sub-line">
                                 {c.assistant_name ? (
                                   <span>{tr(`助理：${c.assistant_name}`, `Assistant: ${c.assistant_name}`)}</span>
@@ -1891,9 +2302,74 @@ export function A2AMailModal({
                           </div>
                         </div>
 
+                        {c.pending_card && (
+                          <div className="a2a-pending-card-banner is-inline">
+                            <div className="a2a-pending-card-info">
+                              <div className="a2a-pending-card-title">
+                                <Icon name="user" size={13} />
+                                <strong>{tr("对方附带了名片", "Attached profile card")}</strong>
+                                {c.pending_card.display_name ? <span>· {c.pending_card.display_name}</span> : null}
+                                {c.pending_card.has_avatar ? <span className="tag-chip">{tr("含头像", "Avatar")}</span> : null}
+                              </div>
+                              {c.pending_card.bio ? <div className="a2a-pending-card-bio">{c.pending_card.bio}</div> : null}
+                            </div>
+                            <div className="a2a-pending-card-acts">
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-primary"
+                                disabled={updatingContact === ck}
+                                onClick={() => handleAcceptCard(ck)}
+                              >
+                                {tr("收下名片", "Accept")}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-ghost"
+                                disabled={updatingContact === ck}
+                                onClick={() => handleDismissCard(ck)}
+                              >
+                                {tr("忽略", "Dismiss")}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
                         {isExpanded && (
                           <div className="a2a-contact-drawer">
                             <div className="a2a-contact-edit-grid">
+                              <div className="a2a-alias-row">
+                                <span className="a2a-edit-label">{tr("头像", "Avatar")}</span>
+                                <div className="a2a-profile-avatar-acts">
+                                  <span className="a2a-sub-hint">
+                                    {c.has_custom_avatar
+                                      ? tr("本地自定（不被名片覆盖）", "Custom local")
+                                      : c.has_card_avatar
+                                      ? tr("来自对方名片", "From peer card")
+                                      : tr("默认首字母", "Default initial")}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="btn btn-xs btn-ghost"
+                                    disabled={uploadingAvatarKey === ck}
+                                    onClick={() => {
+                                      contactAvatarTargetRef.current = ck;
+                                      contactAvatarInputRef.current?.click();
+                                    }}
+                                  >
+                                    {uploadingAvatarKey === ck ? tr("处理中…", "Working…") : tr("覆盖头像", "Override")}
+                                  </button>
+                                  {(c.has_custom_avatar || c.has_card_avatar) && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-xs btn-ghost"
+                                      disabled={uploadingAvatarKey === ck}
+                                      onClick={() => handleClearContactAvatar(ck)}
+                                    >
+                                      {tr("清除头像", "Clear")}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
                               <div className="a2a-alias-row">
                                 <span className="a2a-edit-label">{tr("策略", "Policy")}</span>
                                 <select

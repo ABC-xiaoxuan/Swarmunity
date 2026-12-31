@@ -780,6 +780,8 @@ def _cmd_a2a(args: argparse.Namespace) -> None:
             payload["reply_to"] = args.reply_to
         if args.no_expect_reply:
             payload["expect_reply"] = False
+        if getattr(args, "with_card", False):
+            payload["include_card"] = True
         elif args.expect_reply:
             payload["expect_reply"] = True
         print(json.dumps(_req("POST", "/api/a2a/send", payload), ensure_ascii=False, indent=2))
@@ -1621,6 +1623,7 @@ def main() -> None:
     asend.add_argument("--attach", action="append", default=[], help="Local file path to attach (repeatable, <= 8MB each)")
     asend.add_argument("--expect-reply", dest="expect_reply", action="store_true")
     asend.add_argument("--no-expect-reply", dest="no_expect_reply", action="store_true")
+    asend.add_argument("--with-card", dest="with_card", action="store_true", help="Attach local sender business card in meta.sender_card")
     asend.set_defaults(func=_cmd_a2a)
 
     acm = sub.add_parser("a2a-contact-mode")
