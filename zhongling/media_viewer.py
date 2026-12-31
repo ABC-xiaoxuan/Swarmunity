@@ -32,8 +32,6 @@ from urllib.parse import quote, unquote, urlparse
 from .config import DATA_DIR, sniff_image_mime
 from .uploads import FILE_EXT_MIME
 
-os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
-
 import numpy as np
 from PIL import Image
 
@@ -413,6 +411,39 @@ def _compute_hdr_stats(rgb: np.ndarray) -> dict[str, Any]:
     }
 
 
+def _load_exr_rgb(p: Path) -> np.ndarray:
+    # Some OpenCV wheels ship without the OpenEXR codec.
+    try:
+        import OpenEXR
+    except (ImportError, OSError) as exc:
+        raise RuntimeError("无法加载 OpenEXR，请运行 python -m pip install -r requirements.txt") from exc
+
+    try:
+        # File reads every channel, so reject unsupported layouts before allocating pixels.
+        with OpenEXR.File(str(p), header_only=True) as header:
+            if not header.parts:
+                raise ValueError("无法读取 EXR 文件头")
+            if len(header.parts) != 1:
+                raise ValueError("暂不支持多部分 EXR")
+            if header.parts[0].type() not in (OpenEXR.scanlineimage, OpenEXR.tiledimage):
+                raise ValueError("暂不支持深度 EXR")
+            channels = header.header()["channels"]
+            names = {c.name for c in channels} - {"A"}
+            if names not in ({"R", "G", "B"}, {"Y"}):
+                raise ValueError("仅支持单层 RGB、RGBA、Y 或 YA 通道的 EXR")
+            if any(c.xSampling != 1 or c.ySampling != 1 for c in channels):
+                raise ValueError("暂不支持通道子采样的 EXR")
+
+        with OpenEXR.File(str(p), separate_channels=True) as image:
+            if not image.parts:
+                raise ValueError("无法读取 EXR 像素数据，文件可能已损坏")
+            pixels = image.channels()
+            order = "YYY" if names == {"Y"} else "RGB"
+            return np.stack([pixels[c].pixels for c in order], axis=-1, dtype=np.float32)
+    except (RuntimeError, OSError, KeyError) as exc:
+        raise ValueError(f"无法解码 EXR，文件损坏或格式不受支持：{p.name}") from exc
+
+
 def load_linear_rgb(p: Path) -> tuple[np.ndarray, dict[str, Any]]:
     """Load an HDR or LDR image into float32 linear RGB [H, W, 3] with LRU cache."""
     st = p.stat()
@@ -424,9 +455,11 @@ def load_linear_rgb(p: Path) -> tuple[np.ndarray, dict[str, Any]]:
             return hit
 
     kind = classify_path(p)
-    if kind == "hdr":
+    if p.suffix.lower() == ".exr":
+        rgb = _load_exr_rgb(p)
+    elif kind == "hdr":
         if cv2 is None:
-            raise RuntimeError("本机未安装 OpenCV，无法解码 EXR/HDR")
+            raise RuntimeError("本机未安装 OpenCV，无法解码 HDR/PFM")
         raw = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
         if raw is None:
             raise RuntimeError(f"OpenCV 无法读取文件：{p.name}")
@@ -438,19 +471,17 @@ def load_linear_rgb(p: Path) -> tuple[np.ndarray, dict[str, Any]]:
         else:
             # OpenCV loads BGR / BGRA
             rgb = arr[:, :, :3][:, :, ::-1].copy()
-        stats = _compute_hdr_stats(rgb)
     else:
         with Image.open(p) as im:
             im_rgb = im.convert("RGB")
             arr01 = np.asarray(im_rgb, dtype=np.float32) / 255.0
         rgb = _srgb_to_linear(arr01).astype(np.float32)
-        stats = _compute_hdr_stats(rgb)
 
     meta = {
         "width": int(rgb.shape[1]),
         "height": int(rgb.shape[0]),
         "channels": 3,
-        "stats": stats,
+        "stats": _compute_hdr_stats(rgb),
         "is_hdr": kind == "hdr",
     }
     with _HDR_CACHE_LOCK:
