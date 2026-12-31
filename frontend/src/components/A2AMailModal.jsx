@@ -326,10 +326,12 @@ export function A2AMailModal({
   const sendingRef = useRef(false);
   const composeFileRef = useRef(null);
 
-  // Instruction-driven thread reply state
+  // Unified thread composer state (single bottom bar: "reply" to peer OR internal "handoff" to assistant)
+  const [replyActionMode, setReplyActionMode] = useState("reply"); // "reply" | "handoff"
   const [replyInstruction, setReplyInstruction] = useState("");
   const [replyExpectReply, setReplyExpectReply] = useState(false);
   const [replyTargetMsgId, setReplyTargetMsgId] = useState("");
+  const [pinnedTargetMsgId, setPinnedTargetMsgId] = useState("");
   const [replyAttachments, setReplyAttachments] = useState([]);
   const replyInputRef = useRef(null);
   const replyFileRef = useRef(null);
@@ -340,9 +342,6 @@ export function A2AMailModal({
   // Per-message expanded raw body state (raw assistant body is collapsed by default)
   const [expandedBodyIds, setExpandedBodyIds] = useState({});
 
-  // Per-message handoff state
-  const [handoffMsgId, setHandoffMsgId] = useState("");
-  const [handoffInstruction, setHandoffInstruction] = useState("");
   const [handingOff, setHandingOff] = useState(false);
   const handoffRef = useRef(false);
 
@@ -451,7 +450,7 @@ export function A2AMailModal({
     setReplyInstruction("");
     setReplyAttachments([]);
     setReplyExpectReply(Boolean(lastIn?.draft?.expect_reply));
-    setHandoffMsgId("");
+    setPinnedTargetMsgId("");
     setExpandedBodyIds({});
     setEditingHeaderAlias(false);
     setHeaderAliasDraft(String(activeThread.peer_alias || ""));
@@ -477,6 +476,12 @@ export function A2AMailModal({
       }
     });
   }, [open, tab, activeThread?.thread_id, activeMsgCount, isCompact, mobileDetailOpen]);
+
+  // Reset pinned target & mode when switching threads
+  useEffect(() => {
+    setPinnedTargetMsgId("");
+    setReplyActionMode("reply");
+  }, [activeThread?.thread_id]);
 
   // Only mark thread read when user is actually viewing that thread in the inbox
   const viewingActiveThread = open && tab === "inbox" && Boolean(activeThread) && (!isCompact || mobileDetailOpen);
@@ -672,9 +677,28 @@ export function A2AMailModal({
     }
   };
 
-  const handleInstructReply = async (e) => {
+  const handleSubmitThreadAction = async (e) => {
     e?.preventDefault?.();
-    if (sendingRef.current || !activeThread) return;
+    if (!activeThread) return;
+    const msgs = Array.isArray(loadedThreadMsgs[activeThread.thread_id])
+      ? loadedThreadMsgs[activeThread.thread_id]
+      : activeThread.messages || [];
+    const inboundList = msgs.filter((m) => m.direction === "in" && m.local_status !== "blocked");
+    const pinnedMsg = pinnedTargetMsgId ? inboundList.find((m) => m.id === pinnedTargetMsgId) : null;
+    const fallbackInbound =
+      inboundList.find((m) => m.id === replyTargetMsgId) || inboundList[inboundList.length - 1] || null;
+    const effectiveTargetId = (pinnedMsg || fallbackInbound)?.id || replyTargetMsgId || "";
+
+    if (replyActionMode === "handoff") {
+      if (!effectiveTargetId) {
+        toast?.(tr("当前会话没有可转交的对方来信", "No incoming message to hand off in this thread"), "warn");
+        return;
+      }
+      await handleHandoffToAssistant(effectiveTargetId, replyInstruction.trim());
+      return;
+    }
+
+    if (sendingRef.current) return;
     if (!replyInstruction.trim()) {
       toast?.(
         tr(`请告诉${assistantLabel}要怎么回复对方助理`, `Please tell ${assistantLabel} how to reply to the peer assistant`),
@@ -691,7 +715,7 @@ export function A2AMailModal({
           to: activeThread.peer_address || activeThread.peer_key,
           kind: "reply",
           thread_id: activeThread.thread_id,
-          reply_to: replyTargetMsgId || undefined,
+          reply_to: effectiveTargetId || undefined,
           instruction: replyInstruction.trim(),
           expect_reply: replyExpectReply,
           attachments: replyAttachments.map((a) => a.path).filter(Boolean),
@@ -699,6 +723,7 @@ export function A2AMailModal({
       });
       setReplyInstruction("");
       setReplyAttachments([]);
+      setPinnedTargetMsgId("");
       if (replyInputRef.current) replyInputRef.current.style.height = "auto";
       toast?.(tr(`已交代${assistantLabel}回复，正在打开对话…`, `Instructed ${assistantLabel} to reply — opening chat…`));
       onHandoffToAssistant?.(res.chat);
@@ -710,7 +735,7 @@ export function A2AMailModal({
     }
   };
 
-  const handleHandoffToAssistant = async (msgId) => {
+  const handleHandoffToAssistant = async (msgId, instruction = "") => {
     if (handoffRef.current) return;
     handoffRef.current = true;
     setHandingOff(true);
@@ -719,11 +744,12 @@ export function A2AMailModal({
         method: "POST",
         body: JSON.stringify({
           msg_id: msgId,
-          instruction: handoffInstruction.trim(),
+          instruction: String(instruction || "").trim(),
         }),
       });
-      setHandoffMsgId("");
-      setHandoffInstruction("");
+      setReplyInstruction("");
+      setPinnedTargetMsgId("");
+      if (replyInputRef.current) replyInputRef.current.style.height = "auto";
       await onRefreshA2A?.();
       toast?.(tr(`已转交${assistantLabel}处理，正在打开对话窗口…`, `Handed off to ${assistantLabel} — opening chat…`));
       onHandoffToAssistant?.(res.chat);
@@ -1201,60 +1227,20 @@ export function A2AMailModal({
                   <div className="a2a-msg-actions">
                     <button
                       type="button"
-                      className="btn btn-xs btn-ghost a2a-handoff-trigger"
+                      className={`btn btn-xs ${pinnedTargetMsgId === m.id ? "btn-accent" : "btn-ghost"} a2a-quote-trigger`}
                       onClick={() => {
-                        if (handoffMsgId === m.id) {
-                          setHandoffMsgId("");
+                        if (pinnedTargetMsgId === m.id) {
+                          setPinnedTargetMsgId("");
                         } else {
-                          setHandoffMsgId(m.id);
-                          setHandoffInstruction("");
+                          setPinnedTargetMsgId(m.id);
+                          setTimeout(() => replyInputRef.current?.focus?.(), 40);
                         }
                       }}
                     >
-                      {handoffMsgId === m.id ? tr("收起", "Collapse") : <><Icon name="sparkle" size={13} /> {tr(`转给${assistantLabel}处理`, ` Hand off to ${assistantLabel}`)}</>}
+                      {pinnedTargetMsgId === m.id
+                        ? <><Icon name="check" size={12} /> {tr("已针对此信", "Targeted")}</>
+                        : <><Icon name="pin" size={12} /> {tr("针对此信", "Target This")}</>}
                     </button>
-                  </div>
-                )}
-
-                {handoffMsgId === m.id && (
-                  <div className="a2a-handoff-box">
-                    <div className="a2a-sub-hint">
-                      {tr(
-                        `交代${assistantLabel}怎么处理这封来信（留空则默认查核后汇报或处理）：`,
-                        `Tell ${assistantLabel} how to handle this message (leave blank to inspect and report back):`
-                      )}
-                    </div>
-                    <textarea
-                      rows={2}
-                      autoFocus
-                      value={handoffInstruction}
-                      onChange={(e) => setHandoffInstruction(e.target.value)}
-                      onKeyDown={(e) => {
-                        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-                          e.preventDefault();
-                          handleHandoffToAssistant(m.id);
-                        }
-                      }}
-                      placeholder={tr("如：查进展后回复 / 先汇报给我", "e.g., Check progress then reply")}
-                    />
-                    <div className="a2a-handoff-acts">
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-ghost"
-                        disabled={handingOff}
-                        onClick={() => setHandoffMsgId("")}
-                      >
-                        {tr("取消", "Cancel")}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-primary"
-                        disabled={handingOff}
-                        onClick={() => handleHandoffToAssistant(m.id)}
-                      >
-                        {handingOff ? tr("转交中…", "Handing off…") : <><Icon name="sparkle" size={13} /> {tr(`转给${assistantLabel}`, ` Send to ${assistantLabel}`)}</>}
-                      </button>
-                    </div>
                   </div>
                 )}
               </div>
@@ -1262,84 +1248,163 @@ export function A2AMailModal({
           })}
         </div>
 
-        <form onSubmit={handleInstructReply} className="a2a-reply-form">
-          {replyAttachments.length > 0 && (
-            <div className="a2a-staged-row">
-              {replyAttachments.map((a) => (
-                <span key={a.id} className="a2a-staged-chip">
-                  <span><Icon name="paperclip" size={14} /> {a.name} ({fmtBytes(a.size)})</span>
-                  <button
-                    type="button"
-                    className="a2a-staged-rm"
-                    onClick={() => setReplyAttachments((prev) => prev.filter((x) => x.id !== a.id))}
-                    aria-label={tr("移除附件", "Remove attachment")}
-                  >
-                    <Icon name="close" size={15} />
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
-          <div className="a2a-reply-bar">
-            <input
-              ref={replyFileRef}
-              type="file"
-              multiple
-              style={{ display: "none" }}
-              onChange={(e) => {
-                stageSelectedFiles(e.target.files, replyAttachments, setReplyAttachments);
-                e.target.value = "";
-              }}
-            />
-            <textarea
-              ref={replyInputRef}
-              rows={1}
-              className="a2a-reply-input"
-              value={replyInstruction}
-              onChange={(e) => {
-                setReplyInstruction(e.target.value);
-                resizeReplyInput(e.target);
-              }}
-              onKeyDown={(e) => {
-                if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-                  e.preventDefault();
-                  handleInstructReply(e);
-                }
-              }}
-              placeholder={tr(
-                `指示${assistantLabel}如何回复… (Ctrl+Enter)`,
-                `Tell ${assistantLabel} how to reply… (Ctrl+Enter)`
+        {(() => {
+          const inboundMsgs = (activeThread.messages || []).filter((x) => x.direction === "in" && x.local_status !== "blocked");
+          const hasInbound = inboundMsgs.length > 0;
+          const pinnedMsg = pinnedTargetMsgId ? inboundMsgs.find((x) => x.id === pinnedTargetMsgId) : null;
+          const pinnedSnippet = pinnedMsg
+            ? String(pinnedMsg.summary || pinnedMsg.for_user || pinnedMsg.envelope?.body || "").replace(/\s+/g, " ").trim().slice(0, 48)
+            : "";
+          const effMode = hasInbound ? replyActionMode : "reply";
+          const isHandoffMode = effMode === "handoff";
+          const busy = sending || handingOff || uploadingAtt;
+
+          return (
+            <form onSubmit={handleSubmitThreadAction} className="a2a-reply-form">
+              {(hasInbound || pinnedMsg) && (
+                <div className="a2a-composer-mode-row">
+                  {hasInbound && (
+                    <div className="a2a-mode-seg" role="tablist" aria-label={tr("操作方式", "Action mode")}>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={!isHandoffMode}
+                        className={`a2a-mode-seg-btn ${!isHandoffMode ? "is-active" : ""}`}
+                        onClick={() => setReplyActionMode("reply")}
+                      >
+                        <Icon name="mail" size={12} /> {tr("回信给对方", "Reply to Peer")}
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={isHandoffMode}
+                        className={`a2a-mode-seg-btn ${isHandoffMode ? "is-active" : ""}`}
+                        onClick={() => setReplyActionMode("handoff")}
+                      >
+                        <Icon name="sparkle" size={12} /> {tr(`仅交给${assistantLabel}处理`, `Internal Handoff`)}
+                      </button>
+                    </div>
+                  )}
+                  {pinnedMsg ? (
+                    <div className="a2a-target-chip" title={pinnedSnippet}>
+                      <span>
+                        {tr("针对：", "Target: ")}
+                        {pinnedSnippet || tr("选中来信", "Selected mail")}
+                      </span>
+                      <button
+                        type="button"
+                        className="a2a-target-clear"
+                        onClick={() => setPinnedTargetMsgId("")}
+                        aria-label={tr("恢复默认最新来信", "Reset to latest message")}
+                      >
+                        <Icon name="close" size={12} />
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="a2a-composer-mode-hint">
+                      {isHandoffMode
+                        ? tr("不对外发信，仅让助理内部查核并向你汇报", "Internal only — assistant reviews & reports to you")
+                        : tr("由助理整理并发送回信给对方", "Assistant drafts and sends a reply to peer")}
+                    </span>
+                  )}
+                </div>
               )}
-            />
-            <div className="a2a-reply-bar-acts">
-              <button
-                type="button"
-                className="btn btn-xs btn-ghost"
-                disabled={uploadingAtt || !a2aState?.configured}
-                onClick={() => replyFileRef.current?.click()}
-                title={tr("附带文件（图片/patch/PDF，单文件 ≤ 8MB）", "Attach files (images/patches/PDF, ≤ 8MB each)")}
-              >
-                <Icon name={uploadingAtt ? "hourglass" : "paperclip"} size={14} />
-              </button>
-              <button
-                type="button"
-                className={`a2a-expect-pill ${replyExpectReply ? "is-on" : ""}`}
-                aria-pressed={replyExpectReply}
-                onClick={() => setReplyExpectReply((v) => !v)}
-                title={tr("切换是否期待对方助理继续回复", "Toggle whether you expect the peer assistant to reply")}
-              >
-                {replyExpectReply ? tr("● 等回复", "● Expect Reply") : tr("○ 等回复", "○ Expect Reply")}
-              </button>
-              <button
-                type="submit"
-                className="btn btn-sm btn-primary"
-                disabled={sending || uploadingAtt || !a2aState?.configured}
-              >
-                {sending ? tr("转交中…", "Sending…") : <><Icon name="sparkle" size={13} /> {tr(`让${assistantLabel}回复`, ` Reply via ${assistantLabel}`)}</>}
-              </button>
-            </div>
-          </div>
-        </form>
+
+              {!isHandoffMode && replyAttachments.length > 0 && (
+                <div className="a2a-staged-row">
+                  {replyAttachments.map((a) => (
+                    <span key={a.id} className="a2a-staged-chip">
+                      <span><Icon name="paperclip" size={14} /> {a.name} ({fmtBytes(a.size)})</span>
+                      <button
+                        type="button"
+                        className="a2a-staged-rm"
+                        onClick={() => setReplyAttachments((prev) => prev.filter((x) => x.id !== a.id))}
+                        aria-label={tr("移除附件", "Remove attachment")}
+                      >
+                        <Icon name="close" size={15} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="a2a-reply-bar">
+                <input
+                  ref={replyFileRef}
+                  type="file"
+                  multiple
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    stageSelectedFiles(e.target.files, replyAttachments, setReplyAttachments);
+                    e.target.value = "";
+                  }}
+                />
+                <textarea
+                  ref={replyInputRef}
+                  rows={1}
+                  className="a2a-reply-input"
+                  value={replyInstruction}
+                  onChange={(e) => {
+                    setReplyInstruction(e.target.value);
+                    resizeReplyInput(e.target);
+                  }}
+                  onKeyDown={(e) => {
+                    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      handleSubmitThreadAction(e);
+                    }
+                  }}
+                  placeholder={
+                    isHandoffMode
+                      ? tr(
+                          `交代${assistantLabel}如何内部处理这封信（可留空直接转交查核）…`,
+                          `Tell ${assistantLabel} how to handle internally (blank = inspect & report)…`
+                        )
+                      : tr(
+                          `告诉${assistantLabel}如何回复对方… (Ctrl+Enter)`,
+                          `Tell ${assistantLabel} how to reply… (Ctrl+Enter)`
+                        )
+                  }
+                />
+                <div className="a2a-reply-bar-acts">
+                  {!isHandoffMode && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        disabled={uploadingAtt || !a2aState?.configured}
+                        onClick={() => replyFileRef.current?.click()}
+                        title={tr("附带文件（图片/patch/PDF，单文件 ≤ 8MB）", "Attach files (images/patches/PDF, ≤ 8MB each)")}
+                      >
+                        <Icon name={uploadingAtt ? "hourglass" : "paperclip"} size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className={`a2a-expect-pill ${replyExpectReply ? "is-on" : ""}`}
+                        aria-pressed={replyExpectReply}
+                        onClick={() => setReplyExpectReply((v) => !v)}
+                        title={tr("切换是否期待对方助理继续回复", "Toggle whether you expect the peer assistant to reply")}
+                      >
+                        {replyExpectReply ? tr("● 等回复", "● Expect Reply") : tr("○ 等回复", "○ Expect Reply")}
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="submit"
+                    className="btn btn-sm btn-primary"
+                    disabled={busy || (!isHandoffMode && !a2aState?.configured)}
+                  >
+                    {busy
+                      ? tr("转交中…", "Working…")
+                      : isHandoffMode
+                      ? <><Icon name="sparkle" size={13} /> {tr(`交给${assistantLabel}`, `Hand Off`)}</>
+                      : <><Icon name="mail" size={13} /> {tr(`让${assistantLabel}回信`, `Reply`)}</>}
+                  </button>
+                </div>
+              </div>
+            </form>
+          );
+        })()}
       </div>
     );
   };
@@ -1745,35 +1810,37 @@ export function A2AMailModal({
                     return (
                       <div key={ck} className={`a2a-contact-card ${isExpanded ? "is-expanded" : ""}`}>
                         <div className="a2a-contact-row">
-                          <div className={`a2a-contact-avatar mode-${c.reply_mode || "manual"}`}>{initial}</div>
-                          <div className="a2a-contact-main">
-                            <div className="a2a-contact-title-line">
-                              <span className="a2a-contact-name">{displayName}</span>
+                          <div className="a2a-contact-top">
+                            <div className={`a2a-contact-avatar mode-${c.reply_mode || "manual"}`}>{initial}</div>
+                            <div className="a2a-contact-main">
+                              <div className="a2a-contact-title-line">
+                                <span className="a2a-contact-name">{displayName}</span>
+                                <span className={`a2a-mode-pill mode-${c.reply_mode || "manual"}`}>
+                                  {tr(modeEntry.zh, modeEntry.en)}
+                                </span>
+                              </div>
                               {displayAddr && displayAddr !== displayName && (
-                                <span className="tag-chip mono">{displayAddr}</span>
+                                <div className="a2a-contact-addr mono" title={displayAddr}>{displayAddr}</div>
                               )}
-                              <span className={`a2a-mode-pill mode-${c.reply_mode || "manual"}`}>
-                                {tr(modeEntry.zh, modeEntry.en)}
-                              </span>
+                              <div className="a2a-contact-sub-line">
+                                {c.assistant_name ? (
+                                  <span>{tr(`助理：${c.assistant_name}`, `Assistant: ${c.assistant_name}`)}</span>
+                                ) : null}
+                                <span>
+                                  {(c.received_count || 0) > 0
+                                    ? tr(`收信 ${c.received_count} 封`, `${c.received_count} received`)
+                                    : tr("手动添加", "Added manually")}
+                                </span>
+                                {c.last_seen_at ? <span>{fmtRelative(c.last_seen_at)}</span> : null}
+                              </div>
+                              {c.note && !isExpanded ? <div className="a2a-contact-note-preview"><Icon name="file-text" size={13} /> {c.note}</div> : null}
                             </div>
-                            <div className="a2a-contact-sub-line">
-                              {c.assistant_name ? (
-                                <span>{tr(`助理：${c.assistant_name}`, `Assistant: ${c.assistant_name}`)}</span>
-                              ) : null}
-                              <span>
-                                {(c.received_count || 0) > 0
-                                  ? tr(`收信 ${c.received_count} 封`, `${c.received_count} received`)
-                                  : tr("手动添加", "Added manually")}
-                              </span>
-                              {c.last_seen_at ? <span>{fmtRelative(c.last_seen_at)}</span> : null}
-                            </div>
-                            {c.note && !isExpanded ? <div className="a2a-contact-note-preview"><Icon name="file-text" size={14} /> {c.note}</div> : null}
                           </div>
 
                           <div className="a2a-contact-actions">
                             {isConfirmDel ? (
                               <div className="a2a-confirm-del">
-                                <span className="a2a-sub-hint">{tr("确认删除？", "Delete?")}</span>
+                                <span className="a2a-sub-hint">{tr("确认移除？", "Remove?")}</span>
                                 <button
                                   type="button"
                                   className="btn btn-xs btn-danger"
@@ -1795,13 +1862,13 @@ export function A2AMailModal({
                                 {c.reply_mode !== "blocked" && (
                                   <button
                                     type="button"
-                                    className="btn btn-xs btn-primary"
+                                    className="btn btn-xs btn-primary a2a-contact-send-btn"
                                     onClick={() => {
                                       setNewTo(pickContactSendTarget(c, a2aState?.relay_url));
                                       setTab("compose");
                                     }}
                                   >
-                                    <Icon name="mail" size={14} /> {tr("发信", " Mail")}
+                                    <Icon name="mail" size={14} /> {tr("发信", "Mail")}
                                   </button>
                                 )}
                                 <button
@@ -1809,7 +1876,7 @@ export function A2AMailModal({
                                   className={`btn btn-xs ${isExpanded ? "btn-accent" : "btn-ghost"}`}
                                   onClick={() => setExpandedContactKey(isExpanded ? "" : ck)}
                                 >
-                                  {isExpanded ? tr("收起", "Done") : <><Icon name="settings" size={13} /> {tr("设置", " Edit")}</>}
+                                  {isExpanded ? tr("收起", "Done") : <><Icon name="settings" size={13} /> {tr("设置", "Edit")}</>}
                                 </button>
                                 <button
                                   type="button"
