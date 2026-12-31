@@ -63,6 +63,7 @@ token-receipt/                 # 打包成 token-receipt-1.0.0.swarmplugin.zip
 | 导出名 | 签名 | 用途 |
 | :--- | :--- | :--- |
 | `toolbarItems` | `Array \| (props) => Array` | 在桌面顶栏 / 手机顶栏注册快捷入口按钮（单按钮直接展示，多插件自动收纳为 `🧩 插件` 下拉菜单）。每项格式：`{ id, icon, label, title, badge?, onClick(props) }`。 |
+| `DesktopShell` / `MobileShell` | `function DesktopShell(props)` | 可选：接管桌面端或手机端主界面壳层（独立 `PluginErrorBoundary` 兜底，异常自动回落官方界面；个人 `data/custom_ui/` 优先级高于插件壳层）。 |
 | `Overlay` | `function Overlay(props)` | 挂载在主界面之上的弹窗、抽屉或悬浮小组件（如「用量小票」弹窗）。每个插件拥有独立 `ErrorBoundary`。 |
 | `SettingsPanel` | `function SettingsPanel(props)` | 嵌入在「⚙ 设置 → 🧩 社区插件」该插件卡片下方的专属配置区。 |
 | `init` | `function init(sdk)` | 可选初始化钩子（可返回清理函数），适合注册全局事件/快捷键。 |
