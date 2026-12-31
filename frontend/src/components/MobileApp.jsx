@@ -1813,6 +1813,23 @@ export function MobileApp({
                     </button>
                     <button
                       type="button"
+                      className={`btn ${drainState?.armed ? "btn-danger" : "btn-ghost"}`}
+                      disabled={drainState?.phase === "restarting"}
+                      onClick={() => {
+                        setShowAsstSheet(false);
+                        if (drainState?.armed) onCancelDrain?.();
+                        else onArmDrain?.();
+                      }}
+                    >
+                      <Icon name={drainState?.phase === "restarting" ? "refresh" : drainState?.armed ? "stop" : "clock"} size={14} spin={drainState?.phase === "restarting"} />{" "}
+                      {drainState?.phase === "restarting"
+                        ? tr("重启中…", "Restarting…")
+                        : drainState?.armed
+                        ? tr("取消预约重启", "Cancel Restart")
+                        : tr("跑完重启 3722", "Restart 3722")}
+                    </button>
+                    <button
+                      type="button"
                       className="btn btn-ghost"
                       style={{ color: "var(--coral)" }}
                       onClick={() => {
@@ -1967,6 +1984,29 @@ export function MobileApp({
             {formatUsagePillText(usageData, true)}
           </button>
           <PluginToolbarSlot items={pluginToolbarItems} compact={true} />
+          <button
+            type="button"
+            className={`m-icon-btn ${drainState?.armed ? "has-badge" : ""}`}
+            disabled={drainState?.phase === "restarting"}
+            onClick={() => {
+              if (drainState?.armed) {
+                onCancelDrain?.();
+              } else if (window.confirm(tr("预约在全部任务空闲 12 秒后自动无感重启 3722？", "Schedule graceful 3722 Daemon restart 12s after all tasks become idle?"))) {
+                onArmDrain?.();
+              }
+            }}
+            title={
+              drainState?.phase === "restarting"
+                ? tr("正在重启 3722…", "Restarting 3722…")
+                : drainState?.armed
+                ? tr("已预约跑完重启 3722（点击取消）", "3722 restart scheduled (tap to cancel)")
+                : tr("跑完自动重启 3722", "Restart 3722 when idle")
+            }
+            aria-label={tr("跑完自动重启 3722", "Restart 3722 when idle")}
+            style={drainState?.armed ? { color: "var(--amber)" } : undefined}
+          >
+            <Icon name={drainState?.phase === "restarting" ? "refresh" : "clock"} size={15} spin={drainState?.phase === "restarting"} />
+          </button>
           <button
             type="button"
             className={`m-icon-btn ${undercover ? "is-undercover" : ""}`}

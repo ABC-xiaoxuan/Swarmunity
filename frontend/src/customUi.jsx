@@ -13,7 +13,13 @@ import {
   notifyDesktop,
   playBellChime,
 } from "./api";
-import { AssistantChatTimeline, AssistantMessageBubble, WatchersStrip } from "./components/AssistantChatBody";
+import {
+  AssistantChatComposer,
+  AssistantChatTimeline,
+  AssistantMessageBubble,
+  WatchersStrip,
+} from "./components/AssistantChatBody";
+import { CodexGoalBar } from "./components/CodexGoalBar";
 import { DesktopApp } from "./components/DesktopApp";
 import { MessageList, SingleMessage } from "./components/MessageList";
 import { MobileApp } from "./components/MobileApp";
@@ -69,8 +75,10 @@ export const CUSTOM_UI_SDK = Object.freeze({
   MessageList,
   SingleMessage,
   AssistantChatTimeline,
+  AssistantChatComposer,
   AssistantMessageBubble,
   WatchersStrip,
+  CodexGoalBar,
   PredictionBar,
   RadarBoard: () => null,
   SessionMemoryPanel,
