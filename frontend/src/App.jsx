@@ -3244,6 +3244,21 @@ export default function App() {
       ? customUiMod.DesktopShell
       : null
     : null;
+  const pluginShellEntry =
+    !CustomShell && !pluginsSafeMode
+      ? loadedPlugins.find((entry) => {
+          if (isMobile) {
+            if (entry?.meta?.ui_target === "desktop_only") return false;
+            return typeof entry?.mod?.MobileShell === "function";
+          }
+          return typeof entry?.mod?.DesktopShell === "function";
+        }) || null
+      : null;
+  const PluginShellComp = pluginShellEntry
+    ? isMobile
+      ? pluginShellEntry.mod.MobileShell
+      : pluginShellEntry.mod.DesktopShell
+    : null;
   const CustomOverlay = !customUiSafeMode && typeof customUiMod?.Overlay === "function" ? customUiMod.Overlay : null;
   const activeCustomUiErr = customUiErrDismissed ? "" : customUiRenderErr || customUiLoadErr;
 
@@ -3281,6 +3296,16 @@ export default function App() {
         >
           <CustomShell {...sharedProps} sdk={CUSTOM_UI_SDK} />
         </CustomUiErrorBoundary>
+      ) : PluginShellComp && pluginShellEntry ? (
+        <PluginErrorBoundary
+          key={`plg-shell-${pluginShellEntry.meta.id}-${isMobile ? "m" : "d"}`}
+          pluginId={pluginShellEntry.meta.id}
+          resetKey={`${pluginShellEntry.versionKey}:${isMobile ? "m" : "d"}`}
+          fallback={defaultShell}
+          onError={reportPluginError}
+        >
+          <PluginShellComp {...sharedProps} sdk={pluginShellEntry.sdk} plugin={pluginShellEntry.meta} />
+        </PluginErrorBoundary>
       ) : (
         defaultShell
       )}

@@ -3329,7 +3329,7 @@ class SwarmManager:
 
         threading.Thread(
             target=self._run_prompt_turn,
-            args=(session_id, prompt_blocks, mode, eff_model, group_turn, eff_effort, my_turn_gen),
+            args=(session_id, prompt_blocks, mode, eff_model, group_turn),
             daemon=True,
         ).start()
         return st
