@@ -1,6 +1,7 @@
 import CodexOptions from './CodexOptions';
 import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Icon, fileTypeIconName } from "./Icons";
+import { useComposerPluginHooks } from "../chatPluginHooks";
 import {
   STATE_LABELS,
   appUrl,
@@ -79,7 +80,15 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
   const [composerFocused, setComposerFocused] = useState(false);
   const pickedPredRef = useRef("");
   const fileInputRef = useRef(null);
+  const promptInputRef = useRef(null);
   const lastPrefillTickRef = useRef(0);
+  const { rememberCaret, dispatchComposerSubmit } = useComposerPluginHooks(
+    `work:${selectedItem.work_id}`,
+    promptInputRef,
+    promptText,
+    setPromptText,
+    { onReveal: () => setComposerFocused(true) }
+  );
 
   useEffect(() => {
     if (!rollbackPrefill || rollbackPrefill.workId !== selectedItem.work_id) return;
@@ -160,6 +169,9 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
   const handleSendSession = async (overrideText = null, forcedOutcome = null) => {
     if (!selectedItem || sending || uploadingFiles) return;
     const finalPrompt = (overrideText !== null ? overrideText : promptText).trim();
+    if (dispatchComposerSubmit(finalPrompt, { clear: () => setPromptText(""), isOverride: overrideText !== null })) {
+      return;
+    }
     if (!finalPrompt && pendingImages.length === 0 && pendingFiles.length === 0) return;
     const isRun = selectedItem.worker?.status === "running" || selectedItem.state === "running";
     const curPred = predictionsState?.predictions?.[selectedItem.work_id];
@@ -626,6 +638,9 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
           <Icon name={uploadingFiles ? "hourglass" : "paperclip"} size={15} />
         </button>
         <textarea
+          ref={promptInputRef}
+          onSelect={rememberCaret}
+          onInput={rememberCaret}
           className="m-input"
           rows={1}
           value={promptText}
@@ -1649,6 +1664,7 @@ export function MobileApp({
         />
 
         <div
+          data-chat-scope="assistant"
           ref={chatScrollRef}
           className="chat-messages"
           style={{ flex: 1 }}

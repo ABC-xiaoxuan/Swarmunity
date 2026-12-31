@@ -231,6 +231,7 @@ export default function App() {
   const [rollbackPrefill, setRollbackPrefill] = useState(null);
 
   const [chatOpen, setChatOpen] = useState(false);
+  const [chatEpoch, setChatEpoch] = useState(0);
   const [voiceCallOpen, setVoiceCallOpen] = useState(false);
   const [chatMessages, setChatMessages] = useState([]);
   const [chatBusy, setChatBusy] = useState(false);
@@ -1921,6 +1922,7 @@ export default function App() {
   const handleClearChat = async () => {
     try {
       const res = await api("/api/chat", { method: "DELETE" });
+      setChatEpoch((ep) => ep + 1);
       applyChatState(res);
       toast(`已开启全新${getBrandAssets(undercoverRef.current).name}对话`);
     } catch (err) {
@@ -3159,6 +3161,7 @@ export default function App() {
     rollbackPrefill,
     onConsumeRollbackPrefill: handleConsumeRollbackPrefill,
     chatOpen,
+    chatEpoch,
     chatMessages,
     chatBusy,
     chatQueue,

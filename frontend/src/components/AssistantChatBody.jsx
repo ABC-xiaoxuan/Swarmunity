@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Icon, fileTypeIconName } from "./Icons";
 import { appUrl, fileKindIcon, formatFileSize, getBrandAssets } from "../api";
+import { useComposerPluginHooks } from "../chatPluginHooks";
 import { tr, useI18n } from "../i18n";
 import { renderInlineMd, renderMarkdown } from "../markdown";
 
@@ -236,9 +237,9 @@ export const AssistantMessageBubble = React.memo(function AssistantMessageBubble
         </div>
       ) : renderedHtml ? (
         msg.role === "assistant" ? (
-          <div className="md-body" dangerouslySetInnerHTML={{ __html: renderedHtml }} />
+          <div data-chat-body="assistant" className="md-body" dangerouslySetInnerHTML={{ __html: renderedHtml }} />
         ) : (
-          <div dangerouslySetInnerHTML={{ __html: renderedHtml }} />
+          <div data-chat-body="user" dangerouslySetInnerHTML={{ __html: renderedHtml }} />
         )
       ) : null}
 
@@ -492,7 +493,7 @@ const AssistantStreamingBubble = React.memo(function AssistantStreamingBubble({
       ) : null}
 
       {streamingHtml ? (
-        <div className="md-body chat-stream-md" dangerouslySetInnerHTML={{ __html: streamingHtml }} />
+        <div data-chat-body="assistant" className="md-body chat-stream-md" dangerouslySetInnerHTML={{ __html: streamingHtml }} />
       ) : (
         <div className="chat-stream-wait">
           {cleanStatus || tr(`${brand.name}正在思考…`, `${brand.name} is thinking…`)}
@@ -666,9 +667,18 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
     );
   };
 
+  const inputRef = useRef(null);
+  const { rememberCaret, dispatchComposerSubmit } = useComposerPluginHooks(
+    "assistant",
+    inputRef,
+    chatInput,
+    updateChatInput
+  );
+
   const submitCurrent = () => {
     if ((!chatInput.trim() && chatAtts.length === 0) || chatUploading) return;
     const txt = chatInput.trim();
+    if (dispatchComposerSubmit(txt, { clear: () => updateChatInput("") })) return;
     const atts = chatAtts;
     updateChatInput("");
     updateChatAtts([]);
@@ -769,6 +779,9 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
             {chatUploading ? <Icon name="hourglass" size={14} /> : <Icon name="paperclip" size={14} />}
           </button>
           <textarea
+            ref={inputRef}
+            onSelect={rememberCaret}
+            onInput={rememberCaret}
             className="m-input"
             rows={1}
             value={chatInput}
@@ -901,6 +914,9 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
           <Icon name={chatUploading ? "hourglass" : "paperclip"} size={14} />
         </button>
         <textarea
+          ref={inputRef}
+          onSelect={rememberCaret}
+          onInput={rememberCaret}
           rows={2}
           value={chatInput}
           onChange={(e) => updateChatInput(e.target.value)}

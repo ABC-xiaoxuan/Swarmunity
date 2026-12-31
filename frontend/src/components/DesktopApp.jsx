@@ -1,6 +1,7 @@
 import CodexOptions from './CodexOptions';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, IconText, fileTypeIconName } from "./Icons";
+import { useComposerPluginHooks } from "../chatPluginHooks";
 import {
   STATE_LABELS,
   appUrl,
@@ -409,9 +410,19 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
     }
   };
 
+  const { rememberCaret, dispatchComposerSubmit } = useComposerPluginHooks(
+    `work:${selectedItem.work_id}`,
+    promptInputRef,
+    promptText,
+    updatePromptText
+  );
+
   const handleSend = async (overrideText = null, forcedOutcome = null) => {
     if (!selectedItem || sending || uploadingFiles) return;
     const finalPrompt = (overrideText !== null ? overrideText : promptText).trim();
+    if (dispatchComposerSubmit(finalPrompt, { clear: () => updatePromptText(""), isOverride: overrideText !== null })) {
+      return;
+    }
     if (!finalPrompt && pendingImages.length === 0 && pendingFiles.length === 0) return;
     const isRun = selectedItem.worker?.status === "running" || selectedItem.state === "running";
     const curPred = predictionsState?.predictions?.[selectedItem.work_id];
@@ -830,6 +841,8 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
 
       <textarea
         ref={promptInputRef}
+        onSelect={rememberCaret}
+        onInput={rememberCaret}
         rows={3}
         value={promptText}
         onChange={(e) => updatePromptText(e.target.value)}
@@ -2783,6 +2796,7 @@ export function DesktopApp({
 
           <div
             className="chat-messages"
+            data-chat-scope="assistant"
             ref={chatScrollRef}
             onScroll={(e) => {
               const el = e.currentTarget;

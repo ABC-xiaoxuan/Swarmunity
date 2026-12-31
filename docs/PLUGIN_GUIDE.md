@@ -80,7 +80,15 @@ token-receipt/                 # 打包成 token-receipt-1.0.0.swarmplugin.zip
 - **`sdk.pluginApi(path, opts)`**：直接请求本插件的后端接口 `/api/plugin-api/<plugin_id><path>`（自动兼容 `/zl/` 子路径）；
 - **`sdk.pluginAssetUrl(relPath)`**：获取插件目录内静态资源（图片、字体等）的 URL。
 
-`props` 同时包含当前实时状态（`snapshot`、`usageData`、`theme`、`remoteMode`、`toast`、`onCopyText`、`onPreviewMedia` 等）。
+`props` 同时包含当前实时状态（`snapshot`、`selectedWorkId`、`chatOpen`、`chatEpoch`、`usageData`、`theme`、`remoteMode`、`toast`、`onCopyText`、`onPreviewMedia` 等）。
+
+### 通用聊天 DOM 标注与输入框事件钩子
+
+官方主界面为社区聊天插件预留了无侵入的通用扩展点（无需改动主仓）：
+
+- **语义属性**：消息列表容器带有 `data-chat-scope="assistant"` 或 `data-chat-scope="work:<work_id>"`，消息正文带有 `data-chat-body="user"` 或 `data-chat-body="assistant"`。
+- **插入草稿到光标处**：派发 `window.dispatchEvent(new CustomEvent("zl:insert-draft", { cancelable: true, detail: { scope, text, quote: true } }))`（`quote: true` 时自动按 Markdown 引用块插入并保留原草稿与附件）。
+- **拦截自定义斜杠命令**：监听 `window.addEventListener("zl:composer-submit", (ev) => { ... })`，`ev.detail` 为 `{ scope, text, clear }`；调用 `ev.preventDefault()` 即可拦截并由插件自行处理（例如 `/side ...`），不影响预测建议与提问卡提交。
 
 ---
 
