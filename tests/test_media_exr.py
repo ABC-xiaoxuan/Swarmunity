@@ -87,13 +87,57 @@ def test_exr_preview(tmp_path, monkeypatch, layout, dtype):
             assert image.getpixel((0, 0)) == ((red,) * 3 if "Y" in layout else (red, green, 0))
 
 
-@pytest.mark.parametrize("names", [("A",), ("Z",), ("R", "G", "B", "layer.R")])
+def test_exr_multi_aov_and_prefixed_layers(tmp_path, monkeypatch):
+    """Multi-AOV EXRs (RGB + albedo/normal/depth) and prefixed beauty layers must preview cleanly."""
+    if _REAL_OPENEXR is None:
+        pytest.skip("OpenEXR optional dependency is not installed")
+    monkeypatch.setattr(media_viewer, "cv2", None)
+
+    # 1. Standard R/G/B + A + extra AOV channels (albedo.*, normal.*, depth.Y)
+    p_aov = tmp_path / "multi_aov.exr"
+    _write_synthetic_exr(
+        p_aov,
+        {
+            "R": np.full((4, 6), 0.5, dtype=np.float32),
+            "G": np.full((4, 6), 0.25, dtype=np.float32),
+            "B": np.full((4, 6), 0.125, dtype=np.float32),
+            "A": np.ones((4, 6), dtype=np.float32),
+            "albedo.R": np.ones((4, 6), dtype=np.float32),
+            "albedo.G": np.ones((4, 6), dtype=np.float32),
+            "albedo.B": np.ones((4, 6), dtype=np.float32),
+            "normal.R": np.zeros((4, 6), dtype=np.float32),
+            "depth.Y": np.full((4, 6), 3.0, dtype=np.float32),
+        },
+    )
+    rgb, meta = media_viewer.load_linear_rgb(p_aov.resolve())
+    assert meta["width"] == 6 and meta["height"] == 4
+    assert np.allclose(rgb[0, 0], [0.5, 0.25, 0.125])
+
+    # 2. Prefixed-only layered EXR (e.g. ViewLayer.Combined.R/G/B alongside albedo.R/G/B)
+    p_layered = tmp_path / "layered.exr"
+    _write_synthetic_exr(
+        p_layered,
+        {
+            "albedo.R": np.full((3, 5), 0.9, dtype=np.float32),
+            "albedo.G": np.full((3, 5), 0.9, dtype=np.float32),
+            "albedo.B": np.full((3, 5), 0.9, dtype=np.float32),
+            "ViewLayer.Combined.R": np.full((3, 5), 0.2, dtype=np.float32),
+            "ViewLayer.Combined.G": np.full((3, 5), 0.4, dtype=np.float32),
+            "ViewLayer.Combined.B": np.full((3, 5), 0.6, dtype=np.float32),
+        },
+    )
+    rgb2, meta2 = media_viewer.load_linear_rgb(p_layered.resolve())
+    assert meta2["width"] == 5 and meta2["height"] == 3
+    assert np.allclose(rgb2[0, 0], [0.2, 0.4, 0.6])
+
+
+@pytest.mark.parametrize("names", [("A",), ("Z",)])
 def test_exr_unsupported_channels(tmp_path, names):
     if _REAL_OPENEXR is None:
         pytest.skip("OpenEXR optional dependency is not installed")
     path = tmp_path / "unsupported.exr"
     _write_synthetic_exr(path, {name: np.ones((2, 2), np.float32) for name in names})
-    with pytest.raises(ValueError, match="单层"):
+    with pytest.raises(ValueError, match="未找到可预览的 RGB 或 Y"):
         media_viewer.load_linear_rgb(path)
 
 
