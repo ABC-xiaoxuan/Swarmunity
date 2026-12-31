@@ -32,6 +32,8 @@ from urllib.parse import quote, unquote, urlparse
 from .config import DATA_DIR, sniff_image_mime
 from .uploads import FILE_EXT_MIME
 
+os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
+
 import numpy as np
 from PIL import Image
 
@@ -411,37 +413,168 @@ def _compute_hdr_stats(rgb: np.ndarray) -> dict[str, Any]:
     }
 
 
+# EXR safety caps to prevent tiny high-compression EXRs from exhausting RAM.
+MAX_EXR_DIM = 16384
+MAX_EXR_PIXELS = 67_108_864  # 8192 x 8192 (~768 MB as float32 RGB)
+MAX_EXR_CV2_FILE_BYTES = 256 * 1024 * 1024
+EXR_INSTALL_HINT = '预览 EXR 需要安装可选依赖：python -m pip install "OpenEXR>=3.3.0"'
+
+
+def _exr_data_window_size(dw: Any) -> tuple[int, int] | None:
+    """Extract (width, height) from OpenEXR 3.3+ ndarray/tuple or legacy Imath.Box2i dataWindow."""
+    if dw is None:
+        return None
+    dw_min = getattr(dw, "min", None)
+    dw_max = getattr(dw, "max", None)
+    if hasattr(dw_min, "x") and hasattr(dw_max, "x"):
+        try:
+            return int(dw_max.x) - int(dw_min.x) + 1, int(dw_max.y) - int(dw_min.y) + 1
+        except (AttributeError, TypeError, ValueError):
+            return None
+    try:
+        arr = np.asarray(dw)
+        if arr.shape == (2, 2):
+            return int(arr[1, 0]) - int(arr[0, 0]) + 1, int(arr[1, 1]) - int(arr[0, 1]) + 1
+        if arr.size == 4:
+            flat = arr.reshape(4)
+            return int(flat[2]) - int(flat[0]) + 1, int(flat[3]) - int(flat[1]) + 1
+    except Exception:
+        return None
+    return None
+
+
+def _validate_exr_dimensions(width: int, height: int) -> None:
+    if width <= 0 or height <= 0:
+        raise ValueError("EXR 图像尺寸无效")
+    if width > MAX_EXR_DIM or height > MAX_EXR_DIM or width * height > MAX_EXR_PIXELS:
+        raise ValueError(
+            f"EXR 分辨率过大（{width}x{height}），超过预览安全上限（单边 <= {MAX_EXR_DIM}，总像素 <= {MAX_EXR_PIXELS}）"
+        )
+
+
+def _load_exr_via_openexr_file(openexr_mod: Any, p: Path) -> np.ndarray:
+    """Decode single-part EXR using OpenEXR >= 3.3 File API with header-only guard."""
+    with openexr_mod.File(str(p), header_only=True) as header:
+        if not header.parts:
+            raise ValueError("无法读取 EXR 文件头")
+        if len(header.parts) != 1:
+            raise ValueError("暂不支持多部分 EXR")
+        part0 = header.parts[0]
+        if part0.type() not in (openexr_mod.scanlineimage, openexr_mod.tiledimage):
+            raise ValueError("暂不支持深度 EXR")
+        hdr = header.header()
+        dims = _exr_data_window_size(hdr.get("dataWindow"))
+        if dims is None:
+            pw = part0.width() if callable(getattr(part0, "width", None)) else getattr(part0, "width", None)
+            ph = part0.height() if callable(getattr(part0, "height", None)) else getattr(part0, "height", None)
+            if pw is not None and ph is not None:
+                dims = (int(pw), int(ph))
+        if dims is not None:
+            _validate_exr_dimensions(dims[0], dims[1])
+        channels = hdr["channels"]
+        names = {c.name for c in channels} - {"A"}
+        if names not in ({"R", "G", "B"}, {"Y"}):
+            raise ValueError("仅支持单层 RGB、RGBA、Y 或 YA 通道的 EXR")
+        if any(c.xSampling != 1 or c.ySampling != 1 for c in channels):
+            raise ValueError("暂不支持通道子采样的 EXR")
+
+    with openexr_mod.File(str(p), separate_channels=True) as image:
+        if not image.parts:
+            raise ValueError("无法读取 EXR 像素数据，文件可能已损坏")
+        pixels = image.channels()
+        order = "YYY" if names == {"Y"} else "RGB"
+        rgb = np.stack([pixels[c].pixels for c in order], axis=-1, dtype=np.float32)
+        _validate_exr_dimensions(int(rgb.shape[1]), int(rgb.shape[0]))
+        return rgb
+
+
+def _load_exr_via_openexr_legacy(openexr_mod: Any, p: Path) -> np.ndarray:
+    """Decode single-part EXR using classic OpenEXR InputFile API (e.g. Python 3.10 wheels)."""
+    import Imath  # type: ignore[import-not-found]
+
+    exr = openexr_mod.InputFile(str(p))
+    try:
+        hdr = exr.header()
+        dims = _exr_data_window_size(hdr.get("dataWindow"))
+        if dims is None:
+            raise ValueError("无法读取 EXR 图像尺寸")
+        width, height = dims
+        _validate_exr_dimensions(width, height)
+        channels = hdr.get("channels") or {}
+        names = set(channels.keys()) - {"A"}
+        if names not in ({"R", "G", "B"}, {"Y"}):
+            raise ValueError("仅支持单层 RGB、RGBA、Y 或 YA 通道的 EXR")
+        if any(getattr(c, "xSampling", 1) != 1 or getattr(c, "ySampling", 1) != 1 for c in channels.values()):
+            raise ValueError("暂不支持通道子采样的 EXR")
+        pt = Imath.PixelType(Imath.PixelType.FLOAT)
+        if names == {"Y"}:
+            y_plane = np.frombuffer(exr.channel("Y", pt), dtype=np.float32).reshape((height, width))
+            return np.stack([y_plane, y_plane, y_plane], axis=-1).copy()
+        raw_channels = exr.channels(["R", "G", "B"], pt)
+        planes = [np.frombuffer(buf, dtype=np.float32).reshape((height, width)) for buf in raw_channels]
+        return np.stack(planes, axis=-1).copy()
+    finally:
+        try:
+            exr.close()
+        except Exception:
+            pass
+
+
+def _load_exr_via_cv2(p: Path) -> np.ndarray | None:
+    """Best-effort OpenCV fallback when optional OpenEXR package is unavailable."""
+    if cv2 is None:
+        return None
+    raw = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
+    if raw is None:
+        try:
+            if p.stat().st_size <= MAX_EXR_CV2_FILE_BYTES:
+                buf = np.frombuffer(p.read_bytes(), dtype=np.uint8)
+                raw = cv2.imdecode(buf, cv2.IMREAD_UNCHANGED)
+        except OSError:
+            return None
+    if raw is None:
+        return None
+    _validate_exr_dimensions(int(raw.shape[1]), int(raw.shape[0]))
+    arr = raw.astype(np.float32)
+    if arr.ndim == 2:
+        return np.stack([arr, arr, arr], axis=-1)
+    if arr.shape[2] == 1:
+        return np.repeat(arr, 3, axis=2)
+    # OpenCV loads BGR / BGRA
+    return arr[:, :, :3][:, :, ::-1].copy()
+
+
 def _load_exr_rgb(p: Path) -> np.ndarray:
-    # Some OpenCV wheels ship without the OpenEXR codec.
+    # Prefer optional OpenEXR; fall back to OpenCV if OpenEXR is not installed.
+    openexr_mod = None
+    openexr_err: Exception | None = None
     try:
-        import OpenEXR
+        import OpenEXR as _openexr_mod  # type: ignore[import-not-found]
+        openexr_mod = _openexr_mod
     except (ImportError, OSError) as exc:
-        raise RuntimeError("无法加载 OpenEXR，请运行 python -m pip install -r requirements.txt") from exc
+        openexr_err = exc
 
-    try:
-        # File reads every channel, so reject unsupported layouts before allocating pixels.
-        with OpenEXR.File(str(p), header_only=True) as header:
-            if not header.parts:
-                raise ValueError("无法读取 EXR 文件头")
-            if len(header.parts) != 1:
-                raise ValueError("暂不支持多部分 EXR")
-            if header.parts[0].type() not in (OpenEXR.scanlineimage, OpenEXR.tiledimage):
-                raise ValueError("暂不支持深度 EXR")
-            channels = header.header()["channels"]
-            names = {c.name for c in channels} - {"A"}
-            if names not in ({"R", "G", "B"}, {"Y"}):
-                raise ValueError("仅支持单层 RGB、RGBA、Y 或 YA 通道的 EXR")
-            if any(c.xSampling != 1 or c.ySampling != 1 for c in channels):
-                raise ValueError("暂不支持通道子采样的 EXR")
+    if openexr_mod is not None:
+        if hasattr(openexr_mod, "File"):
+            try:
+                return _load_exr_via_openexr_file(openexr_mod, p)
+            except ValueError:
+                raise
+            except (RuntimeError, OSError, KeyError, TypeError) as exc:
+                raise ValueError(f"无法解码 EXR，文件损坏或格式不受支持：{p.name}") from exc
+        if hasattr(openexr_mod, "InputFile"):
+            try:
+                return _load_exr_via_openexr_legacy(openexr_mod, p)
+            except ValueError:
+                raise
+            except (RuntimeError, OSError, KeyError, TypeError, ImportError) as exc:
+                raise ValueError(f"无法解码 EXR，文件损坏或格式不受支持：{p.name}") from exc
 
-        with OpenEXR.File(str(p), separate_channels=True) as image:
-            if not image.parts:
-                raise ValueError("无法读取 EXR 像素数据，文件可能已损坏")
-            pixels = image.channels()
-            order = "YYY" if names == {"Y"} else "RGB"
-            return np.stack([pixels[c].pixels for c in order], axis=-1, dtype=np.float32)
-    except (RuntimeError, OSError, KeyError) as exc:
-        raise ValueError(f"无法解码 EXR，文件损坏或格式不受支持：{p.name}") from exc
+    # OpenEXR unavailable (or incompatible): try OpenCV fallback before failing.
+    cv2_rgb = _load_exr_via_cv2(p)
+    if cv2_rgb is not None:
+        return cv2_rgb
+    raise RuntimeError(EXR_INSTALL_HINT) from openexr_err
 
 
 def load_linear_rgb(p: Path) -> tuple[np.ndarray, dict[str, Any]]:
