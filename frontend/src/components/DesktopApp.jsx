@@ -1905,9 +1905,9 @@ export function DesktopApp({
         <div className="drawer-backdrop" {...drawerBackdrop} />
       )}
 
-      {/* Retro CRT Monitor-Head Agent Mascot Overlaid on the Left Blurred Backdrop */}
+      {/* Retro CRT Monitor-Head Agent Mascot + Session HUD Overlaid on the Left Backdrop */}
       {selectedItem && !brand.hideTvhead && brand.tvhead && (
-        <div className="drawer-tvhead-stage" aria-hidden="true">
+        <div className="drawer-tvhead-stage">
           <div className={`tvhead-figure st-${isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state}`}>
             <img
               src={brand.tvhead}
@@ -1941,10 +1941,90 @@ export function DesktopApp({
                 </span>
               </div>
               <div className="tvhead-crt-title">{selectedItem.title}</div>
-              {selectedItem.project && (
+              {(sessionDetail?.recap_source === "memory" && sessionDetail?.recap_one_line) ? (
+                <div className="tvhead-crt-sub is-memo">{sessionDetail.recap_one_line}</div>
+              ) : selectedItem.project ? (
                 <div className="tvhead-crt-sub">{selectedItem.project}</div>
+              ) : null}
+            </div>
+          </div>
+
+          {/* Interactive Session HUD docked under the mascot so the right chat drawer stays ultra-clean */}
+          <div className="tvhead-hud-card" onClick={(e) => e.stopPropagation()}>
+            <input
+              key={`hud-title-${selectedItem.work_id}`}
+              className="tvhead-hud-title"
+              defaultValue={selectedItem.title}
+              title={tr("点击编辑会话标题", "Click to rename session")}
+              onBlur={(e) => {
+                const v = e.target.value.trim();
+                if (v && v !== selectedItem.title) onPatchMemory(selectedItem.work_id, { title: v });
+              }}
+            />
+            <div className="tvhead-hud-meta">
+              <span className={`tag-chip engine-${selectedItem.source_type || "agy"}`}>
+                {selectedItem.source_type === "opencode"
+                  ? "OpenCode"
+                  : selectedItem.source_type === "kiro"
+                  ? "Kiro"
+                  : selectedItem.source_type === "codex"
+                  ? "Codex"
+                  : selectedItem.source_type === "agy"
+                  ? "agy"
+                  : "手动"}
+              </span>
+              {selectedItem.ssh_host ? (
+                <span className="tag-chip tag-ssh" title={`SSH · ${selectedItem.ssh_label || selectedItem.ssh_host}`}>
+                  <Icon name="remote-host" size={11} /> {selectedItem.ssh_label || selectedItem.ssh_host}
+                </span>
+              ) : null}
+              <span className={`state-badge state-${isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state}`}>
+                {STATE_LABELS[isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state] || selectedItem.state}
+              </span>
+              {selectedItem.connected && !isHibernatedItem(selectedItem) ? (
+                <span className="tag-chip swarm">{tr("在线", "Live")}</span>
+              ) : isHibernatedItem(selectedItem) ? (
+                <span className="tag-chip offline">{tr("已休眠", "Hibernated")}</span>
+              ) : null}
+              {selectedItem.memory?.priority === "high" && (
+                <span className="tag-chip" style={{ color: "var(--coral)", borderColor: "var(--coral-border)" }}>
+                  {tr("高优", "High")}
+                </span>
               )}
             </div>
+            {selectedItem.cwd ? (
+              <div className="tvhead-hud-cwd mono" title={selectedItem.cwd}>
+                {selectedItem.cwd}
+              </div>
+            ) : null}
+            {sessionDetail && sessionDetail.recap_source === "memory" && sessionDetail.recap_one_line && (
+              <div className="tvhead-hud-memo">
+                <div className="tvhead-hud-memo-head" onClick={() => setRecapOpen((v) => !v)}>
+                  <span className="recap-tag">{tr("备忘", "Memo")}</span>
+                  <div className="tvhead-hud-memo-acts">
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost recap-mini-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setDrawerTab("memory");
+                      }}
+                    >
+                      {tr("编辑", "Edit")}
+                    </button>
+                    {sessionDetail.recap_paragraph && (
+                      <span className="recap-chevron">{recapOpen ? "▴" : "▾"}</span>
+                    )}
+                  </div>
+                </div>
+                <div className="tvhead-hud-memo-line" onClick={() => setRecapOpen((v) => !v)}>
+                  {sessionDetail.recap_one_line}
+                </div>
+                {recapOpen && sessionDetail.recap_paragraph && (
+                  <p className="tvhead-hud-memo-para">{sessionDetail.recap_paragraph}</p>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1963,22 +2043,49 @@ export function DesktopApp({
       )}
 
       {/* Wide Slide-Over Session Drawer */}
-      {selectedItem && (
-        <aside className="drawer" aria-label="会话详情">
-          <div className="drawer-header is-compact">
-            <div className="drawer-title-col">
-              <div className="drawer-title-line">
-                <input
-                  key={`title-${selectedItem.work_id}`}
-                  className="drawer-title-input"
-                  defaultValue={selectedItem.title}
-                  onBlur={(e) => {
-                    const v = e.target.value.trim();
-                    if (v && v !== selectedItem.title) onPatchMemory(selectedItem.work_id, { title: v });
-                  }}
-                />
+      {selectedItem && (() => {
+        const hasTvheadSide = Boolean(!brand.hideTvhead && brand.tvhead);
+        return (
+        <aside className={`drawer ${hasTvheadSide ? "has-tvhead-side" : ""}`} aria-label="会话详情">
+          <div className={`drawer-header ${hasTvheadSide ? "is-ultra-slim" : "is-compact"}`}>
+            {hasTvheadSide ? (
+              <div className="drawer-tabs">
+                <button type="button" className={`dtab ${drawerTab === "session" ? "active" : ""}`} onClick={() => setDrawerTab("session")}>
+                  <Icon name="chat" size={13} /> {tr("对话", "Chat")}
+                </button>
+                <button type="button" className={`dtab ${drawerTab === "memory" ? "active" : ""}`} onClick={() => setDrawerTab("memory")}>
+                  <Icon name="brain" size={13} /> {tr("记忆 & 草稿箱", "Memory & Drafts")}
+                </button>
+                {selectedItem.source_type === "codex" && (
+                  <button
+                    type="button"
+                    className={`dtab dtab-goal ${w?.goal ? "has-goal" : ""}`}
+                    onClick={() => {
+                      setDrawerTab("session");
+                      setGoalEditorOpen((v) => !v);
+                    }}
+                    title={tr("Codex Goal 目标长跑模式", "Codex Goal Mode")}
+                  >
+                    <span className={`goal-dot ${w?.goal?.status === "active" ? "is-active" : w?.goal ? "is-paused" : ""}`} />
+                    {w?.goal ? tr("Goal 目标", "Goal") : tr("+ Goal", "+ Goal")}
+                  </button>
+                )}
               </div>
-            </div>
+            ) : (
+              <div className="drawer-title-col">
+                <div className="drawer-title-line">
+                  <input
+                    key={`title-${selectedItem.work_id}`}
+                    className="drawer-title-input"
+                    defaultValue={selectedItem.title}
+                    onBlur={(e) => {
+                      const v = e.target.value.trim();
+                      if (v && v !== selectedItem.title) onPatchMemory(selectedItem.work_id, { title: v });
+                    }}
+                  />
+                </div>
+              </div>
+            )}
 
             <div className="drawer-header-actions">
               {w?.status === "running" && (
@@ -2182,6 +2289,7 @@ export function DesktopApp({
             </div>
           </div>
 
+          {!hasTvheadSide && (
           <div className="drawer-subbar">
             <div className="drawer-tabs">
               <button type="button" className={`dtab ${drawerTab === "session" ? "active" : ""}`} onClick={() => setDrawerTab("session")}>
@@ -2242,11 +2350,13 @@ export function DesktopApp({
               ) : null}
             </div>
           </div>
+          )}
 
           {drawerTab === "session" ? (
             <div className="drawer-session-layout">
-              {/* Ultra-slim collapsible Memo Strip (only shown when pinned and not dismissed) */}
-              {sessionDetail &&
+              {/* Ultra-slim collapsible Memo Strip (only shown when tvhead side HUD is absent) */}
+              {!hasTvheadSide &&
+                sessionDetail &&
                 sessionDetail.recap_source === "memory" &&
                 sessionDetail.recap_one_line &&
                 recapDismissedId !== selectedItem.work_id && (
@@ -2459,7 +2569,8 @@ export function DesktopApp({
             </div>
           )}
         </aside>
-      )}
+        );
+      })()}
 
       {/* Slide-Over Zhongling Assistant Drawer */}
       {chatOpen && (

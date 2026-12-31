@@ -1179,29 +1179,32 @@ select:focus {
   background: rgba(24, 28, 36, 0.44);
 }
 
-/* Cute Chibi CRT Monitor-Head Agent Mascot on Left Blurred Backdrop (standing low, golden 70/30 offset, looking up-right) */
+/* Cute Chibi CRT Monitor-Head Agent Mascot + Session HUD on Left Backdrop (always visible on desktop & tablets) */
+:root {
+  --session-drawer-w: min(1240px, 78vw);
+}
+@media (max-width: 1180px) {
+  :root {
+    --session-drawer-w: calc(100vw - clamp(200px, 26vw, 290px));
+  }
+}
+
 .drawer-tvhead-stage {
   position: fixed;
   left: 0;
   top: 0;
   bottom: 0;
-  width: calc(100vw - min(1240px, 78vw));
+  width: calc(100vw - var(--session-drawer-w));
   z-index: 45;
   pointer-events: none;
   display: flex;
-  align-items: flex-end;
-  padding: 24px 16px 5.5vh;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 18px 14px 20px;
   overflow: hidden;
   animation: tvheadEnter 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-.drawer-tvhead-stage::before {
-  content: "";
-  flex: 2.2 1 0px;
-}
-.drawer-tvhead-stage::after {
-  content: "";
-  flex: 1 1 0px;
-  max-width: 105px;
 }
 
 @keyframes tvheadEnter {
@@ -1218,9 +1221,10 @@ select:focus {
 .tvhead-figure {
   position: relative;
   /* Lock exact 640x882 aspect ratio at all viewport sizes so CRT overlay stays pixel-aligned */
-  width: min(86%, 320px, calc(52vh * 640 / 882));
+  width: min(92%, 300px, calc(46vh * 640 / 882));
   aspect-ratio: 640 / 882;
   height: auto;
+  flex-shrink: 0;
   filter: drop-shadow(0 16px 30px rgba(0, 0, 0, 0.48));
   --crt-color: #f2a93b;
   --crt-glow: rgba(242, 169, 59, 0.5);
@@ -1336,11 +1340,111 @@ select:focus {
   text-overflow: ellipsis;
   opacity: 0.86;
 }
+.tvhead-crt-sub.is-memo {
+  font-family: inherit;
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  line-height: 1.28;
+  font-size: clamp(7.5px, 5.4cqw, 10px);
+  opacity: 0.9;
+}
 
-@media (max-width: 1120px) {
-  .drawer-tvhead-stage {
-    display: none;
-  }
+.tvhead-hud-card {
+  pointer-events: auto;
+  width: min(100%, 310px);
+  max-height: 42vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--bg-elev) 96%, transparent);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.34);
+}
+[data-theme="light"] .tvhead-hud-card {
+  background: rgba(253, 251, 247, 0.98);
+  box-shadow: 0 10px 28px rgba(24, 29, 38, 0.16);
+}
+.tvhead-hud-title {
+  width: 100%;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  color: var(--text);
+  font-size: 14.5px;
+  font-weight: 700;
+  padding: 2px 5px;
+  margin-left: -5px;
+  line-height: 1.35;
+}
+.tvhead-hud-title:hover,
+.tvhead-hud-title:focus {
+  border-color: var(--border-strong);
+  background: var(--bg-card);
+  outline: none;
+}
+.tvhead-hud-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.tvhead-hud-meta .tag-chip,
+.tvhead-hud-meta .state-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  line-height: 1.45;
+}
+.tvhead-hud-cwd {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tvhead-hud-memo {
+  margin-top: 2px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: var(--indigo-bg);
+  border: 1px solid var(--indigo-border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tvhead-hud-memo-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: pointer;
+}
+.tvhead-hud-memo-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.tvhead-hud-memo-line {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text);
+  cursor: pointer;
+  word-break: break-word;
+}
+.tvhead-hud-memo-para {
+  margin: 4px 0 0;
+  padding-top: 6px;
+  border-top: 1px dashed var(--indigo-border);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-soft);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .drawer {
@@ -1349,13 +1453,22 @@ select:focus {
   right: 0;
   bottom: 0;
   z-index: 50;
-  width: min(1240px, 78vw);
+  width: var(--session-drawer-w);
   max-width: 96vw;
   background: var(--bg-elev);
   border-left: 1px solid var(--border-strong);
   box-shadow: var(--shadow);
   display: flex;
   flex-direction: column;
+}
+.drawer-header.is-ultra-slim {
+  padding: 4px 14px 4px 12px;
+  min-height: 40px;
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+}
+.drawer-header.is-ultra-slim .dtab {
+  padding: 7px 10px;
 }
 .chat-drawer {
   width: min(600px, 95vw);
