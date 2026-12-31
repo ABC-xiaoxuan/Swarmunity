@@ -7,6 +7,7 @@ import { E2eeShell } from "./components/E2eeShell";
 import { clearCustomUiPending, hasCachedCustomUi, preloadCustomUi } from "./customUi";
 import { isTrustedE2eeShell } from "./e2ee";
 import { tr } from "./i18n";
+import { tryRedirectToLocalWorkbench } from "./localProbe";
 import "./styles.css";
 
 const Chatgroup = React.lazy(() => import("./components/Chatgroup"));
@@ -26,6 +27,10 @@ const pluginOnly = searchParams.has("plugin_only");
 
 async function bootstrap() {
   const e2eeMode = isTrustedE2eeShell();
+  if (!e2eeMode) {
+    const redirected = await tryRedirectToLocalWorkbench();
+    if (redirected) return;
+  }
   if (!e2eeMode && groupRoom === null && !collabRoom && !pluginOnly) {
     const preload = preloadCustomUi();
     // Only wait briefly before first mount when user already has an enabled custom_ui cached.

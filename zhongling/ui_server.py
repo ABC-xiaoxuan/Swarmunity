@@ -1378,6 +1378,65 @@ async def ui_safe_reload(force: bool = False):
     return {"ok": True, "reloading": True, "old_pid": os.getpid()}
 
 
+_LOCAL_PROBE_ORIGIN_RE = re.compile(r"^https://(www|v|r\d+)\.smucloud\.com$", re.IGNORECASE)
+
+
+def _local_probe_headers(request: Request) -> dict[str, str]:
+    headers: dict[str, str] = {
+        "Vary": "Origin",
+        "Cache-Control": "no-store",
+    }
+    origin = (request.headers.get("origin") or "").strip()
+    if origin and _LOCAL_PROBE_ORIGIN_RE.fullmatch(origin):
+        headers["Access-Control-Allow-Origin"] = origin
+        headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
+        headers["Access-Control-Allow-Private-Network"] = "true"
+    return headers
+
+
+def _safe_local_probe_url(raw_url: str) -> str:
+    candidate = str(raw_url or "").strip().rstrip("/")
+    if candidate:
+        try:
+            parsed = urlparse(candidate)
+            if (
+                parsed.scheme == "http"
+                and parsed.hostname in ("127.0.0.1", "localhost")
+                and parsed.username is None
+                and parsed.password is None
+            ):
+                port_part = f":{parsed.port}" if parsed.port else ""
+                return f"http://{parsed.hostname}{port_part}"
+        except Exception:
+            pass
+    return _get_local_ui_url().rstrip("/")
+
+
+@app.options("/api/local-probe")
+async def api_local_probe_options(request: Request):
+    if (request.headers.get("x-swarmunity-via-bridge") or "").strip() == "1":
+        raise HTTPException(status_code=403, detail="local-probe is loopback only")
+    return Response(status_code=204, headers=_local_probe_headers(request))
+
+
+@app.get("/api/local-probe")
+async def api_local_probe_get(request: Request):
+    """Read-only loopback discovery endpoint for zero-relay direct open on the same PC."""
+    if (request.headers.get("x-swarmunity-via-bridge") or "").strip() == "1":
+        raise HTTPException(status_code=403, detail="local-probe is loopback only")
+    cfg = load_bridge_config()
+    node_id = str(cfg.get("node_id") or "").strip()
+    local_ui_url = _safe_local_probe_url(str(cfg.get("local_ui_url") or ""))
+    return JSONResponse(
+        {
+            "ok": True,
+            "node_id": node_id,
+            "local_ui_url": local_ui_url,
+        },
+        headers=_local_probe_headers(request),
+    )
+
+
 @app.post("/api/local/open")
 async def ui_open_local_file(body: LocalOpenReq):
     try:

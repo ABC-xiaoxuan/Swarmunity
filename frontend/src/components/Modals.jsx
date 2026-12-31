@@ -6,6 +6,7 @@ import { E2EE_GITHUB_PAGES_URL, setE2eeUnlockToken } from "../e2ee";
 import { EngineSettingsPanel } from "./EngineSettingsPanel";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useI18n } from "../i18n";
+import { getForceRelayPref, setForceRelayPref } from "../localProbe";
 import { PluginErrorBoundary } from "../plugins";
 import { SingleMessage } from "./MessageList";
 
@@ -1329,6 +1330,7 @@ export function SettingsModal({
   const [otaInfo, setOtaInfo] = useState(null);
   const [otaBusy, setOtaBusy] = useState(false);
   const [otaMsg, setOtaMsg] = useState("");
+  const [forceRelayPref, setForceRelayState] = useState(() => getForceRelayPref());
   const [e2eeInfo, setE2eeInfo] = useState(null);
   const [e2eeUnavailable, setE2eeUnavailable] = useState(false);
   const [e2eeCanManage, setE2eeCanManage] = useState(false);
@@ -2855,6 +2857,32 @@ export function SettingsModal({
                   )}
                 </div>
               </div>
+            </div>
+          )}
+
+          {(remoteMode || forceRelayPref) && (
+            <div className="card-block subtle" style={{ marginTop: 4 }}>
+              <label style={{ display: "flex", alignItems: "flex-start", gap: 8, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={forceRelayPref}
+                  onChange={(e) => {
+                    const checked = Boolean(e.target.checked);
+                    setForceRelayState(checked);
+                    setForceRelayPref(checked);
+                  }}
+                  style={{ marginTop: 3 }}
+                />
+                <span>
+                  <strong>{tr("强制留在公网中继（禁用同机直连）", "Stay on Relay (Disable Same-PC Local Redirect)")}</strong>
+                  <div className="muted-sm" style={{ marginTop: 2 }}>
+                    {tr(
+                      "关闭时，桌面端在中继域名打开本机节点会自动 250ms 探测并直连 127.0.0.1:3721（零中继流量）；也可在地址栏加 ?force_relay=1 临时强制走中继。",
+                      "When off, desktop browsers on relay domains auto-detect 127.0.0.1:3721 within 250ms for zero-relay traffic. You can also append ?force_relay=1."
+                    )}
+                  </div>
+                </span>
+              </label>
             </div>
           )}
 
