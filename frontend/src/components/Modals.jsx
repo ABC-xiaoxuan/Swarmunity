@@ -1707,9 +1707,20 @@ export function SettingsModal({
     }
   };
 
+  const reloadWithFreshCache = () => {
+    try {
+      const u = new URL(window.location.href);
+      u.searchParams.set("fresh", "1");
+      window.location.replace(u.toString());
+    } catch (_) {
+      window.location.reload();
+    }
+  };
+
   const handleApplyUpdate = async () => {
     setOtaBusy(true);
     setOtaMsg(tr("正在下载、校验并更新代码包…", "Downloading, verifying, and applying update…"));
+    const prevUiPid = otaInfo?.ui_pid || null;
     try {
       const res = await api("/api/update/apply", {
         method: "POST",
@@ -1717,10 +1728,43 @@ export function SettingsModal({
       });
       if (res?.status) setOtaInfo(res.status);
       setOtaMsg(res?.detail || (res?.ok ? tr("更新完成", "Update complete") : tr("更新未执行", "Update skipped")));
-      if (res?.ok) {
-        setTimeout(() => {
-          window.location.reload();
-        }, res?.restarting ? 5500 : 1200);
+      if (res?.ok && !res?.up_to_date) {
+        if (res?.restarting_ui) {
+          setOtaMsg(
+            tr(
+              res?.daemon_restart_required
+                ? "Web UI（3721）正在重载，等待恢复后自动刷新（底层 3722 请稍后手动或预约重启）…"
+                : "Web UI（3721）正在安全重载，等待恢复后自动刷新…",
+              res?.daemon_restart_required
+                ? "Reloading Web UI (3721)… will refresh once back online (3722 daemon requires manual/graceful restart)."
+                : "Reloading Web UI (3721)… will refresh automatically once back online."
+            )
+          );
+          await new Promise((r) => setTimeout(r, 900));
+          const deadline = Date.now() + 25000;
+          let recovered = false;
+          while (Date.now() < deadline) {
+            try {
+              const st = await api("/api/update/status");
+              if (st && ((!prevUiPid && st.current?.version === res.new_version) || (prevUiPid && st.ui_pid && st.ui_pid !== prevUiPid))) {
+                recovered = true;
+                break;
+              }
+            } catch (_) {
+              // 3721 is restarting; keep polling
+            }
+            await new Promise((r) => setTimeout(r, 600));
+          }
+          if (recovered) {
+            reloadWithFreshCache();
+            return;
+          }
+          setOtaMsg(tr("Web UI 重载耗时较长，请稍后手动刷新页面。", "Web UI reload is taking longer than expected; please refresh manually."));
+        } else if (res?.reload_browser !== false) {
+          setTimeout(() => {
+            reloadWithFreshCache();
+          }, 700);
+        }
       }
     } catch (err) {
       setOtaMsg(tr(`更新失败：${err.message}`, `Update failed: ${err.message}`));
@@ -2768,6 +2812,25 @@ export function SettingsModal({
                       }}
                     >
                       {otaMsg || otaInfo?.last_error || otaInfo?.last_result}
+                    </div>
+                  )}
+                  {otaInfo?.daemon_restart_required && (
+                    <div
+                      className="muted-sm"
+                      style={{
+                        marginTop: 5,
+                        padding: "6px 9px",
+                        borderRadius: 8,
+                        background: "var(--amber-bg)",
+                        border: "1px solid var(--amber-border)",
+                        color: "var(--amber)",
+                      }}
+                    >
+                      <Icon name="alert" size={13} />{" "}
+                      {tr(
+                        "底层 Daemon（3722）含新代码更新，OTA 不会自动重启它以免中断运行中的任务。请在方便时点击下方「预约重启」或手动重启 3722 生效。",
+                        "3722 Daemon has updated code. OTA never restarts the daemon automatically; use Graceful Restart below or restart 3722 manually when ready."
+                      )}
                     </div>
                   )}
                 </div>

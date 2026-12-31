@@ -769,27 +769,48 @@ node_updater: Any = None
 
 
 def _is_node_idle_for_ota() -> tuple[bool, str]:
-    """Return (True, '') only when assistant, voice, and all managed sessions are idle."""
+    """Return (True, '') when 3721 assistant/voice are idle.
+
+    Running 3722 managed sessions do NOT block OTA because OTA never restarts 3722 Daemon.
+    """
     try:
         if assistant_mgr is not None:
             ast = assistant_mgr.get_state()
             if ast.get("running"):
-                return False, "助理正在回复中，稍后空闲时自动更新"
+                return False, "助理正在回复中，请稍候片刻再更新"
             vst = assistant_mgr.get_voice_state()
             if vst.get("running"):
-                return False, "语音通话进行中，稍后空闲时自动更新"
-    except Exception:
-        pass
-    try:
-        with httpx.Client(timeout=3.0, trust_env=False) as c:
-            r = c.get(f"{_get_daemon_url()}/api/snapshot")
-            if r.status_code == 200:
-                running = int((r.json().get("counts") or {}).get("running") or 0)
-                if running > 0:
-                    return False, f"当前有 {running} 个托管会话正在运行，稍后空闲时更新"
+                return False, "语音通话进行中，请结束后再更新"
     except Exception:
         pass
     return True, ""
+
+
+def _get_daemon_started_at() -> str:
+    try:
+        with httpx.Client(timeout=2.0, trust_env=False) as c:
+            r = c.get(f"{_get_daemon_url()}/daemon/health")
+            if r.status_code == 200:
+                return str(r.json().get("started_at") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _schedule_ota_ui_reload() -> bool:
+    """Safely hot-reload ONLY the 3721 UI process (exit code 75) when supervised by run.py.
+
+    NEVER touches or shuts down the 3722 Swarm Daemon.
+    """
+    if os.environ.get("ZHONGLING_UI_SUPERVISED") != "1":
+        return False
+
+    def _exit_soon() -> None:
+        time.sleep(0.55)
+        os._exit(UI_RELOAD_EXIT_CODE)
+
+    threading.Thread(target=_exit_soon, name="zl-ota-ui-reload", daemon=True).start()
+    return True
 
 
 def _is_pid_running(pid: int) -> bool:
@@ -945,7 +966,8 @@ async def lifespan(_app: FastAPI):
     if NodeUpdater is not None:
         node_updater = NodeUpdater(
             is_idle_fn=_is_node_idle_for_ota,
-            on_full_restart_fn=_schedule_ota_full_restart,
+            on_ui_reload_fn=_schedule_ota_ui_reload,
+            get_daemon_started_at_fn=_get_daemon_started_at,
         )
         node_updater.start_background_loop()
     else:

@@ -268,3 +268,92 @@ def test_ui_server_wait_for_daemon_shutdown_polls_until_gone(monkeypatch: pytest
     assert ok is True
     assert state["pid_polls"] == 3
     assert state["http_polls"] == 3
+
+
+def test_ota_never_restarts_daemon_and_flags_daemon_restart_required(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    target = tmp_path / "node"
+    (target / "zhongling").mkdir(parents=True)
+    (target / "web" / "dist").mkdir(parents=True)
+    (target / "zhongling" / "ui_server.py").write_text("UI = 1\n", encoding="utf-8")
+    (target / "zhongling" / "daemon.py").write_text("DAEMON = 1\n", encoding="utf-8")
+    (target / "web" / "index.html").write_text("<html>v1</html>", encoding="utf-8")
+    (target / "run.py").write_text("RUN = 1\n", encoding="utf-8")
+
+    # Case 1: Only ui_server.py changed -> ui_changed=True, daemon_changed=False
+    raw_ui, sha_ui = _make_tar_gz({
+        "zhongling/ui_server.py": b"UI = 2\n",
+        "zhongling/daemon.py": b"DAEMON = 1\n",
+        "web/index.html": b"<html>v2</html>",
+        "run.py": b"RUN = 1\n",
+    })
+    events: list[str] = []
+    daemon_started = {"ts": "2026-12-31T00:00:00Z"}
+
+    class _FakeResp:
+        def __init__(self, payload: bytes, sha: str):
+            self.status_code = 200
+            self.content = payload
+            self.headers = {"x-release-sha256": sha}
+
+    cur_bundle = {"raw": raw_ui, "sha": sha_ui, "ver": "2026.12.31-1720"}
+
+    class _FakeClient:
+        def __init__(self, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url: str, headers=None):
+            return _FakeResp(cur_bundle["raw"], cur_bundle["sha"])
+
+    updater = NodeUpdater(
+        is_idle_fn=lambda: (True, ""),
+        on_full_restart_fn=lambda: events.append("FULL_RESTART_FORBIDDEN"),
+        on_ui_reload_fn=lambda: (events.append("ui_reload") or True),
+        get_daemon_started_at_fn=lambda: daemon_started["ts"],
+        base_dir=target,
+        data_dir=tmp_path / "data",
+    )
+    monkeypatch.setattr(updater, "_get_relay_auth", lambda: ("https://relay.example", "n1", "sec", False, 300))
+    monkeypatch.setattr("zhongling.updater.httpx.Client", _FakeClient)
+    monkeypatch.setattr(
+        updater,
+        "check_update",
+        lambda: {
+            "remote": {"available": True, "version": cur_bundle["ver"], "sha256": cur_bundle["sha"]},
+            "update_available": True,
+            "current": read_local_release_info(target),
+        },
+    )
+
+    r1 = updater.apply_update(force=False)
+    assert r1["ok"] is True
+    assert r1["restarting_ui"] is True
+    assert r1["daemon_restart_required"] is False
+    assert r1["status"]["daemon_restart_required"] is False
+    assert events == ["ui_reload"]
+
+    # Case 2: daemon.py changed -> STILL only reloads 3721 UI, NEVER triggers full daemon restart,
+    # and persists daemon_restart_required=True until daemon starts after installed_at.
+    raw_dm, sha_dm = _make_tar_gz({
+        "zhongling/ui_server.py": b"UI = 2\n",
+        "zhongling/daemon.py": b"DAEMON = 2\n",
+        "web/index.html": b"<html>v3</html>",
+        "run.py": b"RUN = 1\n",
+    })
+    cur_bundle.update({"raw": raw_dm, "sha": sha_dm, "ver": "2026.12.31-1725"})
+    r2 = updater.apply_update(force=False)
+    assert r2["ok"] is True
+    assert r2["restarting_ui"] is True
+    assert r2["daemon_restart_required"] is True
+    assert r2["status"]["daemon_restart_required"] is True
+    assert "FULL_RESTART_FORBIDDEN" not in events
+    assert events == ["ui_reload", "ui_reload"]
+
+    # Once user restarts 3722 daemon (newer started_at), daemon_restart_required clears automatically
+    daemon_started["ts"] = "2099-01-01T00:00:00Z"
+    assert updater.get_status()["daemon_restart_required"] is False

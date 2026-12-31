@@ -42,9 +42,36 @@ from .ota_signing import verify_ota_signature
 
 RELEASE_INFO_FILE = BASE_DIR / "release_info.json"
 OTA_FULL_RESTART_CODE = 76
+UI_RELOAD_EXIT_CODE = 75
 
 ALLOWED_TOP_LEVEL = {"zhongling", "web", "run.py", "requirements.txt", "release_info.json"}
 FORBIDDEN_PARTS = {"data", ".venv", ".git", "__pycache__", "node_modules"}
+
+# Transitive files loaded by 3722 Swarm Daemon (`zhongling/daemon.py`) or process supervisor.
+# Changes to any of these set `daemon_changed=True` so the UI prompts the user to restart 3722
+# when convenient — OTA NEVER kills or restarts the 3722 Daemon automatically.
+DAEMON_CODE_FILES: set[str] = {
+    "zhongling/__init__.py",
+    "zhongling/a2a_proto.py",
+    "zhongling/chatgroup_common.py",
+    "zhongling/chatgroup_media.py",
+    "zhongling/codex_backend.py",
+    "zhongling/collab.py",
+    "zhongling/config.py",
+    "zhongling/daemon.py",
+    "zhongling/engine_base.py",
+    "zhongling/group_assistant.py",
+    "zhongling/group_turns.py",
+    "zhongling/lang.py",
+    "zhongling/media_viewer.py",
+    "zhongling/models.py",
+    "zhongling/ssh_hosts.py",
+    "zhongling/store.py",
+    "zhongling/swarm.py",
+    "zhongling/uploads.py",
+    "run.py",
+    "requirements.txt",
+}
 
 
 def _utc_now_iso() -> str:
@@ -64,6 +91,7 @@ def read_local_release_info(base_dir: Path | None = None) -> dict[str, Any]:
                     "published_at": str(data.get("published_at") or ""),
                     "notes": str(data.get("notes") or ""),
                     "installed_at": str(data.get("installed_at") or ""),
+                    "daemon_changed_at": str(data.get("daemon_changed_at") or ""),
                 }
         except Exception:
             pass
@@ -73,6 +101,7 @@ def read_local_release_info(base_dir: Path | None = None) -> dict[str, Any]:
         "published_at": "",
         "notes": "",
         "installed_at": "",
+        "daemon_changed_at": "",
     }
 
 
@@ -208,12 +237,21 @@ def swap_extracted_bundle(
 ) -> dict[str, Any]:
     """Backup current code and swap in validated files from staging_dir.
 
-    Returns {backend_changed, requirements_changed, backup_dir, new_version}.
+    Returns {backend_changed, ui_changed, daemon_changed, requirements_changed, backup_dir, new_version}.
     """
     before_fp = _dir_py_fingerprint(target_dir)
     after_fp = _dir_py_fingerprint(staging_dir)
-    backend_changed = before_fp != after_fp
+    changed_py_files = {
+        rel
+        for rel in (set(before_fp.keys()) | set(after_fp.keys()))
+        if before_fp.get(rel) != after_fp.get(rel)
+    }
+    backend_changed = bool(changed_py_files)
     req_changed = before_fp.get("requirements.txt") != after_fp.get("requirements.txt")
+    daemon_changed = any(rel in DAEMON_CODE_FILES for rel in changed_py_files)
+    # Any Python/requirements change warrants safe 3721 UI hot-reload so shared modules stay consistent
+    ui_changed = backend_changed or req_changed
+    prev_release = read_local_release_info(target_dir)
 
     # Install new Python requirements before swapping live code
     if install_requirements and req_changed and (staging_dir / "requirements.txt").is_file():
@@ -287,12 +325,15 @@ def swap_extracted_bundle(
             shutil.copy2(src, target_dir / fname)
 
     # Write local release_info.json
+    installed_at = _utc_now_iso()
+    daemon_changed_at = installed_at if daemon_changed else str(prev_release.get("daemon_changed_at") or "")
     new_info = {
         "version": str(manifest.get("version") or __version__),
         "bundle_sha256": bundle_sha256,
         "published_at": str(manifest.get("published_at") or ""),
         "notes": str(manifest.get("notes") or ""),
-        "installed_at": _utc_now_iso(),
+        "installed_at": installed_at,
+        "daemon_changed_at": daemon_changed_at,
     }
     (target_dir / "release_info.json").write_text(
         json.dumps(new_info, ensure_ascii=False, indent=2) + "\n",
@@ -301,6 +342,8 @@ def swap_extracted_bundle(
 
     return {
         "backend_changed": backend_changed,
+        "ui_changed": ui_changed,
+        "daemon_changed": daemon_changed,
         "requirements_changed": req_changed,
         "backup_dir": str(bdir),
         "new_version": new_info["version"],
@@ -308,19 +351,30 @@ def swap_extracted_bundle(
 
 
 class NodeUpdater:
-    """Manages release checking, manual update, and optional idle auto-update."""
+    """Manages release checking, manual update, and optional idle auto-update.
+
+    Safety policy: OTA NEVER kills or restarts the 3722 Swarm Daemon automatically.
+    It hot-updates `web/` and safely reloads only the 3721 UI process when needed;
+    if 3722 Daemon code changed, it flags `daemon_restart_required=True` so the user
+    can restart 3722 on their own schedule (or via Graceful Drain Restart).
+    """
 
     def __init__(
         self,
         is_idle_fn: Callable[[], tuple[bool, str]] | None = None,
         on_full_restart_fn: Callable[[], None] | None = None,
+        on_ui_reload_fn: Callable[[], bool] | None = None,
+        get_daemon_started_at_fn: Callable[[], str] | None = None,
         base_dir: Path | None = None,
         data_dir: Path | None = None,
     ) -> None:
         self._base_dir = base_dir or BASE_DIR
         self._data_dir = data_dir or DATA_DIR
         self._is_idle_fn = is_idle_fn
+        # Kept only for constructor backwards-compatibility; never invoked to kill daemon.
         self._on_full_restart_fn = on_full_restart_fn
+        self._on_ui_reload_fn = on_ui_reload_fn
+        self._get_daemon_started_at_fn = get_daemon_started_at_fn
         self._lock = threading.RLock()
         self._updating = False
         self._last_checked_at = ""
@@ -375,6 +429,19 @@ class NodeUpdater:
             else:
                 update_available = (rver != str(local.get("version") or ""))
 
+        daemon_changed_at = str(local.get("daemon_changed_at") or "").strip()
+        daemon_restart_required = False
+        if daemon_changed_at:
+            daemon_started_at = ""
+            if self._get_daemon_started_at_fn is not None:
+                try:
+                    daemon_started_at = str(self._get_daemon_started_at_fn() or "").strip()
+                except Exception:
+                    daemon_started_at = ""
+            # ISO-8601 UTC timestamps compare lexicographically; if daemon started before the update,
+            # or its start time is unknown, remind the user that 3722 still runs older code.
+            daemon_restart_required = (not daemon_started_at) or (daemon_started_at < daemon_changed_at)
+
         return {
             "configured": configured,
             "relay_url": relay_url,
@@ -385,6 +452,9 @@ class NodeUpdater:
             "remote": remote,
             "update_available": update_available,
             "updating": updating,
+            "ui_pid": os.getpid(),
+            "ui_supervised": os.environ.get("ZHONGLING_UI_SUPERVISED") == "1",
+            "daemon_restart_required": daemon_restart_required,
             "last_checked_at": last_checked,
             "last_error": last_err,
             "last_result": last_res,
@@ -468,22 +538,51 @@ class NodeUpdater:
             shutil.rmtree(self._data_dir / "update_staging", ignore_errors=True)
 
             backend_changed = bool(res.get("backend_changed"))
+            ui_changed = bool(res.get("ui_changed"))
+            daemon_changed = bool(res.get("daemon_changed"))
             new_ver = str(res.get("new_version") or remote.get("version"))
-            msg = (
-                f"已升级到 {new_ver}，正在平滑重启服务…"
-                if backend_changed
-                else f"已热更新前端到 {new_ver}（后端无变更，刷新页面即可）"
-            )
+
+            restarting_ui = False
+            if ui_changed and self._on_ui_reload_fn is not None:
+                try:
+                    restarting_ui = bool(self._on_ui_reload_fn())
+                except Exception:
+                    restarting_ui = False
+
+            manual_ui_restart_required = bool(ui_changed and not restarting_ui)
+            if daemon_changed:
+                if restarting_ui:
+                    msg = (
+                        f"已升级到 {new_ver}，正在安全重载 Web UI（3721）；"
+                        "底层 Daemon（3722）含代码更新且不会自动重启，请在方便时手动或预约重启 3722。"
+                    )
+                elif manual_ui_restart_required:
+                    msg = (
+                        f"已升级到 {new_ver}，请手动重启 Web UI 与底层 Daemon（3722）以使后端更新生效。"
+                    )
+                else:
+                    msg = (
+                        f"已升级到 {new_ver}；底层 Daemon（3722）含代码更新且不会自动重启，"
+                        "请在方便时手动或预约重启 3722。"
+                    )
+            elif restarting_ui:
+                msg = f"已升级到 {new_ver}，正在安全重载 Web UI（3721，不中断运行中的任务）…"
+            elif manual_ui_restart_required:
+                msg = f"已升级到 {new_ver}，请手动重启 Web UI（3721）以加载后端更新。"
+            else:
+                msg = f"已热更新前端到 {new_ver}，正在刷新页面…"
+
             with self._lock:
                 self._last_result = msg
                 self._last_error = ""
 
-            if backend_changed and self._on_full_restart_fn is not None:
-                threading.Thread(target=self._on_full_restart_fn, name="zl-ota-restart", daemon=True).start()
-
             return {
                 "ok": True,
-                "restarting": backend_changed,
+                "restarting": restarting_ui,
+                "restarting_ui": restarting_ui,
+                "manual_restart_required": manual_ui_restart_required,
+                "daemon_restart_required": daemon_changed,
+                "reload_browser": not manual_ui_restart_required,
                 "new_version": new_ver,
                 "detail": msg,
                 "status": self.get_status(),

@@ -4164,7 +4164,8 @@ async def index(request: Request):
                 relay_state.mark_strict_e2ee_node(nid)
             elif status == 200 and body:
                 ctype = rheaders.get("content-type") or "text/html; charset=utf-8"
-                if not bypass_cache:
+                # Refresh node index cache on normal loads and explicit ?fresh=1 reloads (not ?safe=1)
+                if request.query_params.get("safe") != "1":
                     relay_state.put_cached_index(nid, ctype, body)
                 return Response(
                     content=body,

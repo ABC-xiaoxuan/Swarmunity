@@ -12,6 +12,13 @@ import "./styles.css";
 const Chatgroup = React.lazy(() => import("./components/Chatgroup"));
 const CollabRoomView = React.lazy(() => import("./components/CollabRoomView"));
 const searchParams = new URLSearchParams(window.location.search);
+if (searchParams.has("fresh")) {
+  try {
+    const cleanUrl = new URL(window.location.href);
+    cleanUrl.searchParams.delete("fresh");
+    window.history.replaceState(null, "", cleanUrl.toString());
+  } catch (_) {}
+}
 const groupRoom = searchParams.get("chatgroup");
 const collabRoom = searchParams.get("collab_room");
 const collabRelay = searchParams.get("relay") || "";
