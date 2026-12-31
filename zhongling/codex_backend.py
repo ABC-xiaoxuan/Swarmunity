@@ -1891,6 +1891,139 @@ class CodexSwarmBackend:
         ).start()
         return st
 
+    def steer_prompt(
+        self,
+        session_id: str,
+        prompt: str = "",
+        idea_id: str | None = None,
+        images: list[dict[str, str]] | None = None,
+        files: list[dict[str, Any]] | None = None,
+    ) -> tuple[SwarmWorkerState, str]:
+        """Interject a prompt into a running Codex turn via native `turn/steer` RPC.
+
+        If the worker has already become idle, falls back seamlessly to `send_prompt`.
+        Returns `(state, delivery_mode)` where `delivery_mode` is `"steered"` or `"sent"`.
+        """
+        clean_prompt = (prompt or "").strip()
+        ui_images, codex_image_blocks = self._save_uploaded_images(images or [])
+        ui_files, resolved_files = resolve_session_files(files, uploads_dir=DATA_DIR / "uploads")
+        if not clean_prompt and not codex_image_blocks and not ui_files:
+            raise ValueError("插话内容、图片与文件不能同时为空")
+
+        rec = self._store.get(session_id)
+        if rec is None:
+            raise ValueError("该 Codex 会话尚未加入 Swarmunity 管理列表")
+
+        now = _utc_now_iso()
+        input_blocks: list[dict[str, Any]] = []
+        file_prompt_block = format_files_prompt_block(resolved_files)
+        text_parts: list[str] = []
+        if file_prompt_block:
+            text_parts.append(file_prompt_block)
+        if clean_prompt:
+            text_parts.append(clean_prompt)
+        elif file_prompt_block and not codex_image_blocks:
+            text_parts.append("请查看并处理以上附带的本地文件。")
+        if text_parts:
+            input_blocks.append({"type": "text", "text": "\n\n".join(text_parts)})
+        input_blocks.extend(codex_image_blocks)
+
+        with self._lock:
+            w = self._workers.get(session_id)
+            if session_id in self._development or (w and w.group_turn):
+                raise WorkerBusy("群聊任务进行中，暂不支持插话")
+            if w is None or w.status not in ("running", "waiting_permission"):
+                turn_id = ""
+                need_fallback = True
+            elif w.status == "waiting_permission":
+                raise WorkerBusy("当前正在等待权限确认，请先处理权限卡片")
+            else:
+                turn_id = str(w.active_turn_id or "")
+                need_fallback = False
+                is_live = bool(w.connected and self.is_alive())
+
+        if need_fallback:
+            st = self.send_prompt(
+                session_id,
+                clean_prompt,
+                idea_id=idea_id,
+                images=images,
+                files=files,
+            )
+            return st, "sent"
+
+        if not is_live or not turn_id:
+            raise WorkerBusy("当前轮次刚启动尚未就绪，请 1 秒后再点插话")
+
+        try:
+            res = self._rpc_call(
+                "turn/steer",
+                {
+                    "threadId": session_id,
+                    "expectedTurnId": turn_id,
+                    "input": input_blocks,
+                },
+                timeout=10.0,
+            )
+            if res.get("turnId") and str(res.get("turnId")) != turn_id:
+                raise WorkerBusy("当前轮次已切换，请稍后重试")
+        except Exception as exc:
+            # If the turn completed right while steer was in flight, seamlessly send as a fresh turn!
+            with self._lock:
+                w_after = self._workers.get(session_id)
+                now_idle = bool(w_after is None or w_after.status not in ("running", "waiting_permission"))
+            if now_idle:
+                st = self.send_prompt(
+                    session_id,
+                    clean_prompt,
+                    idea_id=idea_id,
+                    images=images,
+                    files=files,
+                )
+                return st, "sent"
+            if isinstance(exc, WorkerBusy):
+                raise
+            raise WorkerBusy(f"Codex 插话失败：{exc}") from exc
+
+        with self._lock:
+            w2 = self._workers.get(session_id)
+            if w2 is not None:
+                if w2.streaming_message is not None:
+                    if (
+                        w2.streaming_message.text.strip()
+                        or w2.streaming_message.tools
+                        or w2.streaming_message.thinking.strip()
+                    ):
+                        w2.streaming_message.streaming = False
+                        w2.messages.append(w2.streaming_message)
+                w2.messages.append(
+                    ChatMessage(
+                        id=f"u-{uuid.uuid4().hex[:8]}",
+                        role="user",
+                        text=clean_prompt,
+                        images=ui_images,
+                        files=ui_files,
+                        created_at=now,
+                    )
+                )
+                w2.streaming_message = ChatMessage(
+                    id=f"a-{uuid.uuid4().hex[:8]}",
+                    role="assistant",
+                    text="",
+                    created_at=now,
+                    streaming=True,
+                )
+                w2.status_detail = "⚡ 已插话，Codex 实时调整中…"
+                w2.last_active_at = now
+                st = w2.to_state(list(self._available_models), list(self._available_modes))
+            else:
+                st = SwarmWorkerState(session_id=session_id, engine="codex")
+
+        if idea_id:
+            self._store.update_idea(session_id, idea_id, status="sent")
+        self._notify(force=True)
+        return st, "steered"
+
     def _run_turn_start(
         self,
         session_id: str,

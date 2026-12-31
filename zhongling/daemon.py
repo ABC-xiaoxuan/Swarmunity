@@ -132,6 +132,13 @@ class SendPromptReq(BaseModel):
     auto_approve: bool | None = None
 
 
+class SteerPromptReq(BaseModel):
+    idea_id: str | None = None
+    prompt: str = ""
+    images: list[ImageInput] = Field(default_factory=list)
+    files: list[FileInput] = Field(default_factory=list)
+
+
 class CodexGoalSetReq(BaseModel):
     objective: str | None = None
     status: str | None = None
@@ -1371,6 +1378,51 @@ async def send_managed_prompt(work_id: str, body: SendPromptReq):
         daemon_runtime.store.patch_record(work_id, {"user_stage": "active"})
     daemon_runtime.broadcast_now()
     return st.model_dump()
+
+
+@app.post("/api/managed/{work_id}/steer")
+async def steer_managed_prompt(work_id: str, body: SteerPromptReq):
+    rec = daemon_runtime.store.get(work_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="未找到该托管项")
+    prompt = str(body.prompt or "")
+    img_dicts = [i.model_dump() for i in body.images]
+    file_dicts = [f.model_dump() for f in body.files]
+    idea_id = (body.idea_id or "").strip() or None
+    if idea_id:
+        idea = next((x for x in (rec.ideas or []) if x.id == idea_id), None)
+        if idea is None:
+            raise HTTPException(status_code=404, detail="未找到该排队消息")
+        if idea.status == "sent":
+            raise HTTPException(status_code=409, detail="该排队消息已经发出")
+        if not prompt.strip():
+            prompt = idea.text or ""
+        if not img_dicts and idea.images:
+            img_dicts = [dict(im) for im in idea.images]
+        if not file_dicts and idea.files:
+            file_dicts = [dict(f) for f in idea.files]
+    try:
+        backend = daemon_runtime.backend_for(work_id)
+        st, mode = await asyncio.to_thread(
+            backend.steer_prompt,
+            work_id,
+            prompt,
+            idea_id,
+            img_dicts,
+            file_dicts,
+        )
+    except InvalidUploadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except WorkerBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if rec.user_stage != "active":
+        daemon_runtime.store.patch_record(work_id, {"user_stage": "active"})
+    daemon_runtime.broadcast_now()
+    return {**st.model_dump(), "delivery_mode": mode}
 
 
 @app.post("/api/managed/{work_id}/wake")

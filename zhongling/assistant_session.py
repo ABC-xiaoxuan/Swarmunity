@@ -684,6 +684,7 @@ class AssistantSessionManager:
         self._active_turn_asst_msg_id: str = ""
         self._active_turn_quiet_trigger: bool = False
         self._active_turn_suppressed: bool = False
+        self._turn_gen: int = 0
         self._known_internal_ids: set[str] = set()
 
         self._load_disk()
@@ -2952,6 +2953,7 @@ Default response language: natural, concise English (unless the user writes in a
         self._active_turn_asst_msg_id = asst_id
         self._active_turn_quiet_trigger = bool(quiet_trigger)
         self._active_turn_suppressed = False
+        self._turn_gen += 1
         self._save_disk_locked()
 
     def _maybe_start_next_queued(self) -> bool:
@@ -2990,6 +2992,193 @@ Default response language: natural, concise English (unless the user writes in a
             removed = len(self._queued_messages) != before
             snap = self.get_state()
         return {**snap, "removed": removed}
+
+    def steer_queued_message(self, queue_id: str) -> dict[str, Any]:
+        """Interject a specific queued message into the currently running assistant turn (preserving all other queued items)."""
+        qid = str(queue_id or "").strip()
+        if not qid:
+            raise KeyError("缺少排队消息 ID")
+
+        with self._lock:
+            idx = next((i for i, q in enumerate(self._queued_messages) if str(q.get("id") or "") == qid), -1)
+            if idx < 0:
+                raise KeyError("未找到该排队消息（可能已发送或已移出）")
+            item = self._queued_messages[idx]
+            running = self._running
+            eng = self._active_turn_engine or self.get_effective_engine()
+            active_sid = self._active_turn_sid
+            acp_alive = self._is_acp_alive() if eng == "agy" else False
+
+            # Case 0: Already idle -> pop and launch directly!
+            if not running:
+                self._queued_messages.pop(idx)
+                self._begin_turn_locked(
+                    clean_msg=str(item.get("message") or ""),
+                    clean_atts=list(item.get("attachments") or []),
+                    voice_mode=bool(item.get("voice_mode")),
+                    display_content=str(item.get("display_content") or ""),
+                    handoff_meta=item.get("handoff_meta"),
+                    quiet_trigger=bool(item.get("quiet_trigger")),
+                )
+                snap = self.get_state()
+                launch_normal = True
+            else:
+                launch_normal = False
+
+        if launch_normal:
+            threading.Thread(
+                target=self._run_turn,
+                args=(
+                    str(item.get("prompt") or item.get("message") or ""),
+                    list(item.get("attachments") or []),
+                    item.get("model"),
+                    bool(item.get("voice_mode")),
+                ),
+                name="zl-assistant-turn",
+                daemon=True,
+            ).start()
+            return {**snap, "steered": True, "delivery_mode": "sent"}
+
+        clean_msg = str(item.get("message") or "")
+        prompt_text = str(item.get("prompt") or clean_msg)
+        display_text = str(item.get("display_content") or clean_msg).strip() or clean_msg
+        atts = list(item.get("attachments") or [])
+        voice_mode = bool(item.get("voice_mode"))
+        model = item.get("model")
+
+        # Case 1: Native Codex `turn/steer`
+        if eng == "codex" and active_sid and self._codex_client and self._codex_client.is_alive():
+            img_paths: list[str] = []
+            notes: list[str] = []
+            for att in atts:
+                kind = str(att.get("kind") or "")
+                fpath = _resolve_upload_path(att)
+                if fpath is None:
+                    continue
+                name = str(att.get("name") or fpath.name)
+                if kind == "image":
+                    img_paths.append(str(fpath))
+                    notes.append(f"[用户附带本地图片路径: {fpath} （文件名：{name}）]")
+                elif kind == "file":
+                    notes.append(f"[用户附带文件: {fpath.resolve()}（文件名：{name}）]")
+            steer_parts = [*notes, prompt_text] if prompt_text else notes
+            steer_body = "\n\n".join(p for p in steer_parts if p)
+            if self._codex_client.steer_turn(active_sid, steer_body, image_paths=img_paths):
+                now = _utc_now_iso()
+                with self._lock:
+                    self._queued_messages = [q for q in self._queued_messages if str(q.get("id") or "") != qid]
+                    smsg = self._streaming_message
+                    if smsg and (str(smsg.get("content") or "").strip() or smsg.get("tools")):
+                        self._messages.append(
+                            {
+                                "id": smsg.get("id") or f"asst-{uuid.uuid4().hex[:8]}",
+                                "role": "assistant",
+                                "content": str(smsg.get("content") or "").strip() or "（已完成部分操作）",
+                                "tools": list(smsg.get("tools") or []),
+                                "created_at": now,
+                            }
+                        )
+                    user_entry: dict[str, Any] = {
+                        "id": f"u-{uuid.uuid4().hex[:8]}",
+                        "role": "user",
+                        "content": display_text,
+                        "attachments": list(atts),
+                        "created_at": now,
+                    }
+                    if item.get("handoff_meta") and isinstance(item.get("handoff_meta"), dict):
+                        user_entry["handoff"] = dict(item["handoff_meta"])
+                    self._messages.append(user_entry)
+                    asst_id = f"asst-{uuid.uuid4().hex[:8]}"
+                    self._streaming_message = {
+                        "id": asst_id,
+                        "role": "assistant",
+                        "content": "",
+                        "thinking": "",
+                        "tools": [],
+                        "streaming": True,
+                        "voice": voice_mode,
+                        "created_at": now,
+                        "updated_at": now,
+                        "event_seq": 0,
+                    }
+                    self._active_turn_user_msg_id = user_entry["id"]
+                    self._active_turn_asst_msg_id = asst_id
+                    self._active_turn_quiet_trigger = bool(item.get("quiet_trigger"))
+                    self._active_turn_suppressed = False
+                    self._status_detail = f"⚡ 已插话，{self._get_brand_name()}实时调整中…"
+                    self._save_disk_locked()
+                    snap = self.get_state()
+                return {**snap, "steered": True, "delivery_mode": "steered"}
+
+        # Case 2: Native agy ACP concurrent `session/prompt` interjection
+        if eng == "agy" and active_sid and acp_alive:
+            now = _utc_now_iso()
+            with self._lock:
+                # Re-check queue item still present
+                found = next((q for q in self._queued_messages if str(q.get("id") or "") == qid), None)
+                if found is None:
+                    raise KeyError("未找到该排队消息（可能已发送或已移出）")
+                self._queued_messages = [q for q in self._queued_messages if str(q.get("id") or "") != qid]
+                smsg = self._streaming_message
+                if smsg and (str(smsg.get("content") or "").strip() or smsg.get("tools")):
+                    self._messages.append(
+                        {
+                            "id": smsg.get("id") or f"asst-{uuid.uuid4().hex[:8]}",
+                            "role": "assistant",
+                            "content": str(smsg.get("content") or "").strip() or "（已完成部分操作）",
+                            "tools": list(smsg.get("tools") or []),
+                            "created_at": now,
+                        }
+                    )
+                user_entry = {
+                    "id": f"u-{uuid.uuid4().hex[:8]}",
+                    "role": "user",
+                    "content": display_text,
+                    "attachments": list(atts),
+                    "created_at": now,
+                }
+                if item.get("handoff_meta") and isinstance(item.get("handoff_meta"), dict):
+                    user_entry["handoff"] = dict(item["handoff_meta"])
+                self._messages.append(user_entry)
+                asst_id = f"asst-{uuid.uuid4().hex[:8]}"
+                self._streaming_message = {
+                    "id": asst_id,
+                    "role": "assistant",
+                    "content": "",
+                    "thinking": "",
+                    "tools": [],
+                    "streaming": True,
+                    "voice": voice_mode,
+                    "created_at": now,
+                    "updated_at": now,
+                    "event_seq": 0,
+                }
+                self._active_turn_user_msg_id = user_entry["id"]
+                self._active_turn_asst_msg_id = asst_id
+                self._active_turn_quiet_trigger = bool(item.get("quiet_trigger"))
+                self._active_turn_suppressed = False
+                self._turn_gen += 1
+                self._status_detail = f"⚡ 已插话，正在同步给{self._get_brand_name()}…"
+                self._save_disk_locked()
+                snap = self.get_state()
+
+            threading.Thread(
+                target=self._run_turn,
+                args=(prompt_text, atts, model, voice_mode),
+                name="zl-assistant-steer",
+                daemon=True,
+            ).start()
+            return {**snap, "steered": True, "delivery_mode": "steered"}
+
+        # Case 3: Graceful fallback (opencode or turn still warming up) — move item to front & interrupt current turn
+        with self._lock:
+            cur_idx = next((i for i, q in enumerate(self._queued_messages) if str(q.get("id") or "") == qid), -1)
+            if cur_idx > 0:
+                picked = self._queued_messages.pop(cur_idx)
+                self._queued_messages.insert(0, picked)
+            self._status_detail = "⚡ 正在打断当前轮次并插话…"
+        snap = self.cancel()
+        return {**snap, "steered": True, "delivery_mode": "queued_interrupt"}
 
     def send_message(
         self,
@@ -3639,6 +3828,8 @@ Default response language: natural, concise English (unless the user writes in a
         model: str | None,
         voice_mode: bool = False,
     ) -> None:
+        with self._lock:
+            my_turn_gen = self._turn_gen
         try:
             attachments = [a for a in attachments if a.get("kind") != "document"]
             eff = self.get_effective_engine()
@@ -3696,6 +3887,9 @@ Default response language: natural, concise English (unless the user writes in a
             msg_count = 0
             last_id = ""
             with self._lock:
+                if self._turn_gen != my_turn_gen:
+                    # Superseded by a newer concurrent steer prompt; let the newer turn own completion.
+                    return
                 if voice_mode:
                     self._voice_bootstrapped = True
                     self._voice_persona_ver = persona_ver
@@ -3733,6 +3927,8 @@ Default response language: natural, concise English (unless the user writes in a
             msg_count = 0
             last_id = ""
             with self._lock:
+                if self._turn_gen != my_turn_gen:
+                    return
                 smsg = self._streaming_message
                 self._streaming_message = None
                 user_id = self._active_turn_user_msg_id
@@ -3780,7 +3976,10 @@ Default response language: natural, concise English (unless the user writes in a
             if suppressed_err:
                 self._notify_state_changed("silent_noop", msg_count, last_id)
         finally:
-            self._maybe_start_next_queued()
+            with self._lock:
+                is_latest = self._turn_gen == my_turn_gen
+            if is_latest:
+                self._maybe_start_next_queued()
 
     def answer_pending_question(
         self,

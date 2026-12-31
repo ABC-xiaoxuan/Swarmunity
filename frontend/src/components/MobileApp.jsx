@@ -55,6 +55,7 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
   onPopDraft,
   onPushDraftToQueue,
   onRecallQueued,
+  onSteerQueuedIdea,
   onDeleteIdea,
   onPatchMemory,
   onHibernate,
@@ -69,6 +70,7 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
   const [pendingFiles, setPendingFiles] = useState([]);
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(null);
+  const [steeringIdeaId, setSteeringIdeaId] = useState("");
   const uploadAbortRef = useRef(null);
   const [sending, setSending] = useState(false);
   const [showOptSheet, setShowOptSheet] = useState(false);
@@ -390,6 +392,26 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
                     : `[图片×${(q.images || []).length}]`)}
               </span>
               <div className="queue-row-btns">
+                {isRun && selectedItem.worker?.status !== "waiting_permission" && onSteerQueuedIdea && (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-primary"
+                    disabled={steeringIdeaId === q.id}
+                    title={tr("立即把这条排队消息插进当前轮次", "Interject into active turn")}
+                    onClick={async () => {
+                      if (steeringIdeaId === q.id) return;
+                      setSteeringIdeaId(q.id);
+                      try {
+                        onBumpScrollBottom?.();
+                        await onSteerQueuedIdea(selectedItem.work_id, q.id);
+                      } finally {
+                        setSteeringIdeaId("");
+                      }
+                    }}
+                  >
+                    <Icon name="bolt" size={12} /> {steeringIdeaId === q.id ? "…" : tr("插话", "Steer")}
+                  </button>
+                )}
                 {!isRun && (
                   <button
                     type="button"
@@ -695,6 +717,7 @@ export function MobileApp({
   onQueuePrompt,
   onPushDraftToQueue,
   onRecallQueued,
+  onSteerQueuedIdea,
   onDeleteIdea,
   chatMessages,
   chatBusy,
@@ -708,6 +731,7 @@ export function MobileApp({
   onSendChat,
   onAnswerChatQuestion,
   onRemoveChatQueue,
+  onSteerChatQueue,
   onCancelChat,
   onUploadChatFile,
   onUploadSessionFile,
@@ -1239,6 +1263,7 @@ export function MobileApp({
             onPopDraft={onPopDraft}
             onPushDraftToQueue={onPushDraftToQueue}
             onRecallQueued={onRecallQueued}
+            onSteerQueuedIdea={onSteerQueuedIdea}
             onDeleteIdea={onDeleteIdea}
             onPatchMemory={onPatchMemory}
             onHibernate={onHibernate}
@@ -1661,6 +1686,7 @@ export function MobileApp({
           onSendChat={submitChatMessage}
           onCancelChat={onCancelChat}
           onRemoveChatQueue={onRemoveChatQueue}
+          onSteerChatQueue={onSteerChatQueue}
           onUploadChatFile={onUploadChatFile}
           toast={toast}
         />

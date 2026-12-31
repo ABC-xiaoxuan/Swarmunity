@@ -1786,6 +1786,24 @@ export default function App() {
     }
   };
 
+  const handleSteerChatQueue = async (queueId) => {
+    if (!queueId) return;
+    try {
+      const res = await api(`/api/chat/queue/${encodeURIComponent(queueId)}/steer`, { method: "POST" });
+      applyChatState(res);
+      const mode = res?.delivery_mode;
+      if (mode === "sent") {
+        toast("已立即发送", "ok");
+      } else if (mode === "queued_interrupt") {
+        toast("⚡ 正在打断当前轮次并插话…", "info");
+      } else {
+        toast("⚡ 已插话到当前轮次", "ok");
+      }
+    } catch (err) {
+      toast(`插话失败: ${err.message}`, "warn");
+    }
+  };
+
   const handleCancelChat = async () => {
     try {
       const res = await api("/api/chat/cancel", { method: "POST" });
@@ -2384,6 +2402,35 @@ export default function App() {
     });
     await refreshSnapshot();
     toast("↩ 已撤回为草稿");
+  };
+
+  const handleSteerQueuedIdea = async (workId, ideaId) => {
+    if (!workId || !ideaId) return;
+    try {
+      const res = await api(`/api/managed/${encodeURIComponent(workId)}/steer`, {
+        method: "POST",
+        body: JSON.stringify({ idea_id: ideaId }),
+      });
+      await refreshSnapshot();
+      if (selectedWorkIdRef.current === workId) {
+        fetchSessionMessages(workId, { quiet: true });
+      }
+      const mode = res?.delivery_mode;
+      if (mode === "sent") {
+        toast("已立即发送", "ok");
+      } else if (mode === "queued_interrupt") {
+        toast("⚡ 正在打断当前轮次并插话…", "info");
+      } else {
+        toast("⚡ 已插话到当前轮次", "ok");
+      }
+    } catch (err) {
+      const msg = String(err?.message || "");
+      if (msg.includes("404") || msg.includes("Not Found") || msg.includes("405")) {
+        toast("后台(3722)尚未重启，重启后即可使用工作卡插话", "warn");
+      } else {
+        toast(`插话失败: ${msg}`, "warn");
+      }
+    }
   };
 
   const handleDeleteIdea = async (workId, ideaId) => {
@@ -3018,6 +3065,7 @@ export default function App() {
     onQueuePrompt: handleQueuePrompt,
     onPushDraftToQueue: handlePushDraftToQueue,
     onRecallQueued: handleRecallQueued,
+    onSteerQueuedIdea: handleSteerQueuedIdea,
     onDeleteIdea: handleDeleteIdea,
     chatOpen,
     chatMessages,
@@ -3042,6 +3090,7 @@ export default function App() {
     onSendChat: handleSendChat,
     onAnswerChatQuestion: handleAnswerChatQuestion,
     onRemoveChatQueue: handleRemoveChatQueue,
+    onSteerChatQueue: handleSteerChatQueue,
     onCancelChat: handleCancelChat,
     onUploadChatFile: handleUploadChatFile,
     onUploadSessionFile: handleUploadSessionFile,

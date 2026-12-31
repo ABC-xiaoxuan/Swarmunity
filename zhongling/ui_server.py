@@ -2903,6 +2903,19 @@ async def ui_remove_chat_queue(queue_id: str):
     return assistant_mgr.remove_queued_message(queue_id)
 
 
+@app.post("/api/chat/queue/{queue_id}/steer")
+async def ui_steer_chat_queue(queue_id: str):
+    assert assistant_mgr is not None
+    try:
+        return await asyncio.to_thread(assistant_mgr.steer_queued_message, queue_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.post("/api/chat/slim")
 async def ui_slim_chat():
     assert assistant_mgr is not None

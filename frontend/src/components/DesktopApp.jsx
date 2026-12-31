@@ -252,6 +252,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
   onPopDraft,
   onPushDraftToQueue,
   onRecallQueued,
+  onSteerQueuedIdea,
   onDeleteIdea,
   onPatchMemory,
   onHibernate,
@@ -269,6 +270,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
   const [pendingFiles, setPendingFiles] = useState(() => initDraft?.files || []);
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(null);
+  const [steeringIdeaId, setSteeringIdeaId] = useState("");
   const uploadAbortRef = useRef(null);
   const [sending, setSending] = useState(false);
   const [dragOver, setDragOver] = useState(false);
@@ -631,6 +633,26 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
                     : `[图片×${(q.images || []).length}]`)}
               </span>
               <div className="queue-row-btns">
+                {isSelectedRunning && selectedItem.worker?.status !== "waiting_permission" && onSteerQueuedIdea && (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-primary"
+                    disabled={steeringIdeaId === q.id}
+                    title={tr("立即把这条排队消息插进正在执行的这一轮", "Interject this queued message into the active turn")}
+                    onClick={async () => {
+                      if (steeringIdeaId === q.id) return;
+                      setSteeringIdeaId(q.id);
+                      try {
+                        onBumpScrollBottom?.();
+                        await onSteerQueuedIdea(selectedItem.work_id, q.id);
+                      } finally {
+                        setSteeringIdeaId("");
+                      }
+                    }}
+                  >
+                    <Icon name="bolt" size={12} /> {steeringIdeaId === q.id ? tr("插话中…", "Steering…") : tr("插话", "Steer")}
+                  </button>
+                )}
                 {!isSelectedRunning && (
                   <button
                     type="button"
@@ -1009,6 +1031,7 @@ export function DesktopApp({
   onQueuePrompt,
   onPushDraftToQueue,
   onRecallQueued,
+  onSteerQueuedIdea,
   onDeleteIdea,
   chatOpen,
   chatMessages,
@@ -1024,6 +1047,7 @@ export function DesktopApp({
   onSendChat,
   onAnswerChatQuestion,
   onRemoveChatQueue,
+  onSteerChatQueue,
   onCancelChat,
   onUploadChatFile,
   onUploadSessionFile,
@@ -2324,6 +2348,7 @@ export function DesktopApp({
                   onPopDraft={onPopDraft}
                   onPushDraftToQueue={onPushDraftToQueue}
                   onRecallQueued={onRecallQueued}
+                  onSteerQueuedIdea={onSteerQueuedIdea}
                   onDeleteIdea={onDeleteIdea}
                   onPatchMemory={onPatchMemory}
                   onHibernate={onHibernate}
@@ -2592,6 +2617,7 @@ export function DesktopApp({
             onSendChat={submitChatMessage}
             onCancelChat={onCancelChat}
             onRemoveChatQueue={onRemoveChatQueue}
+            onSteerChatQueue={onSteerChatQueue}
             onUploadChatFile={onUploadChatFile}
             toast={toast}
           />

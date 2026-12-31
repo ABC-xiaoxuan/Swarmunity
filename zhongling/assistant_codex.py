@@ -352,6 +352,48 @@ class AssistantCodexClient:
             with self._lock:
                 self._active_turns.pop(thread_id, None)
 
+    def steer_turn(
+        self,
+        thread_id: str,
+        prompt_text: str,
+        image_paths: list[str] | None = None,
+    ) -> bool:
+        """Interject a message into an active Codex assistant turn via `turn/steer`."""
+        if not thread_id or not self.is_alive():
+            return False
+        with self._lock:
+            tinfo = self._active_turns.get(thread_id)
+            turn_id = str((tinfo or {}).get("turn_id") or "")
+        if not turn_id:
+            return False
+        input_items: list[dict[str, Any]] = []
+        if prompt_text:
+            input_items.append({"type": "text", "text": prompt_text})
+        for img_p in image_paths or []:
+            if img_p:
+                input_items.append({"type": "localImage", "path": img_p})
+        if not input_items:
+            return False
+        try:
+            res = self._rpc_call(
+                "turn/steer",
+                {
+                    "threadId": thread_id,
+                    "expectedTurnId": turn_id,
+                    "input": input_items,
+                },
+                timeout=10.0,
+            )
+            if res.get("turnId") and str(res.get("turnId")) != turn_id:
+                return False
+            with self._lock:
+                tinfo2 = self._active_turns.get(thread_id)
+                if tinfo2 is not None and str(tinfo2.get("turn_id") or "") == turn_id:
+                    tinfo2["chunks"] = []
+            return True
+        except Exception:
+            return False
+
     def interrupt(self, thread_id: str) -> None:
         if not thread_id or not self.is_alive():
             return

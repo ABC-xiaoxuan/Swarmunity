@@ -581,6 +581,7 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
   onSendChat,
   onCancelChat,
   onRemoveChatQueue,
+  onSteerChatQueue,
   onUploadChatFile,
   toast,
 }) {
@@ -589,6 +590,7 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
   const [chatAtts, setChatAtts] = useState(() => draftRef?.current?.atts || []);
   const [chatUploading, setChatUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(null);
+  const [steeringQueueId, setSteeringQueueId] = useState("");
   const uploadAbortRef = useRef(null);
   const chatFileInputRef = useRef(null);
 
@@ -708,13 +710,34 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 }}>
                   {idx + 1}. {q.content || (q.attachments?.length ? `[${q.attachments.length} 附件]` : "")}
                 </span>
-                <button
-                  type="button"
-                  className="btn btn-xs btn-ghost"
-                  onClick={() => onRemoveChatQueue?.(q.id)}
-                >
-                  <Icon name="close" size={15} />
-                </button>
+                <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                  {chatBusy && onSteerChatQueue && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-primary"
+                      disabled={steeringQueueId === q.id}
+                      title={tr("立即把这条排队消息插进当前轮次", "Interject into active turn")}
+                      onClick={async () => {
+                        if (steeringQueueId === q.id) return;
+                        setSteeringQueueId(q.id);
+                        try {
+                          await onSteerChatQueue(q.id);
+                        } finally {
+                          setSteeringQueueId("");
+                        }
+                      }}
+                    >
+                      <Icon name="bolt" size={12} /> {steeringQueueId === q.id ? "…" : tr("插话", "Steer")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost"
+                    onClick={() => onRemoveChatQueue?.(q.id)}
+                  >
+                    <Icon name="close" size={15} />
+                  </button>
+                </div>
               </div>
             ))}
           </div>
@@ -819,14 +842,35 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
               >
                 {idx + 1}. {q.content || (q.attachments?.length ? `[${q.attachments.length} 附件]` : "")}
               </span>
-              <button
-                type="button"
-                className="btn btn-xs btn-ghost"
-                onClick={() => onRemoveChatQueue?.(q.id)}
-                title={tr("移出排队", "Remove from queue")}
-              >
-                <Icon name="close" size={15} />
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                {chatBusy && onSteerChatQueue && (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-primary"
+                    disabled={steeringQueueId === q.id}
+                    title={tr("立即把这条排队消息插进当前轮次", "Interject this queued message into the active turn")}
+                    onClick={async () => {
+                      if (steeringQueueId === q.id) return;
+                      setSteeringQueueId(q.id);
+                      try {
+                        await onSteerChatQueue(q.id);
+                      } finally {
+                        setSteeringQueueId("");
+                      }
+                    }}
+                  >
+                    <Icon name="bolt" size={12} /> {steeringQueueId === q.id ? tr("插话中…", "Steering…") : tr("插话", "Steer")}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={() => onRemoveChatQueue?.(q.id)}
+                  title={tr("移出排队", "Remove from queue")}
+                >
+                  <Icon name="close" size={15} />
+                </button>
+              </div>
             </div>
           ))}
         </div>

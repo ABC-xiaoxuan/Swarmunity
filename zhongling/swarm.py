@@ -1455,6 +1455,8 @@ class _WorkerRuntime:
         self._transcript_sig: tuple[int, int] = _transcript_signature(session_id) if self.engine == "agy" else (0, 0)
         self.streaming_message: ChatMessage | None = None
         self._in_prompt_turn: bool = False
+        self._turn_gen: int = 0
+        self._pending_steer: dict[str, Any] | None = None
         self._last_stream_mono: float = 0.0
         self._auto_reconciling: bool = False
         self._auto_reconcile_reason: str = ""
@@ -3289,6 +3291,9 @@ class SwarmManager:
             w._last_stream_mono = time.monotonic()
             w._auto_reconciling = False
             w._auto_reconcile_reason = ""
+            w._pending_steer = None
+            w._turn_gen += 1
+            my_turn_gen = w._turn_gen
             w.messages.append(
                 ChatMessage(
                     id=f"u-{uuid.uuid4().hex[:8]}",
@@ -3324,10 +3329,147 @@ class SwarmManager:
 
         threading.Thread(
             target=self._run_prompt_turn,
-            args=(session_id, prompt_blocks, mode, eff_model, group_turn),
+            args=(session_id, prompt_blocks, mode, eff_model, group_turn, eff_effort, my_turn_gen),
             daemon=True,
         ).start()
         return st
+
+    def steer_prompt(
+        self,
+        session_id: str,
+        prompt: str = "",
+        idea_id: str | None = None,
+        images: list[dict[str, str]] | None = None,
+        files: list[dict[str, Any]] | None = None,
+    ) -> tuple[SwarmWorkerState, str]:
+        """Interject a message into an active turn (native concurrent ACP prompt for `agy`, cancel-and-resume for others).
+
+        If the worker has already become idle by the time this runs, falls back seamlessly to `send_prompt`.
+        Returns `(state, delivery_mode)` where `delivery_mode` is `"steered"`, `"queued_interrupt"`, or `"sent"`.
+        """
+        clean_prompt = (prompt or "").strip()
+        ui_images, acp_image_blocks = self._save_uploaded_images(images or [])
+        ui_files, resolved_files = resolve_session_files(files, uploads_dir=DATA_DIR / "uploads")
+        if not clean_prompt and not acp_image_blocks and not ui_files:
+            raise ValueError("插话内容、图片与文件不能同时为空")
+
+        rec = self._store.get(session_id)
+        if rec is None:
+            raise ValueError("该会话尚未加入 Swarmunity 管理列表")
+
+        now = _utc_now_iso()
+        prompt_blocks: list[dict[str, Any]] = []
+        file_prompt_block = format_files_prompt_block(resolved_files)
+        text_parts: list[str] = []
+        if file_prompt_block:
+            text_parts.append(file_prompt_block)
+        if clean_prompt:
+            text_parts.append(clean_prompt)
+        elif file_prompt_block and not acp_image_blocks:
+            text_parts.append("请查看并处理以上附带的本地文件。")
+        if text_parts:
+            prompt_blocks.append({"type": "text", "text": "\n\n".join(text_parts)})
+        prompt_blocks.extend(acp_image_blocks)
+
+        need_fallback_send = False
+        need_cancel_interrupt = False
+        my_turn_gen = 0
+        eff_mode: str | None = None
+        eff_model: str | None = None
+        eff_effort: str | None = None
+
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is None or w.status not in ("running", "waiting_permission"):
+                need_fallback_send = True
+            elif w.group_turn:
+                raise WorkerBusy("群聊投递进行中，暂不支持插话")
+            elif w.status == "waiting_permission":
+                raise WorkerBusy("当前正在等待权限确认，请先处理权限卡片")
+            elif self.engine == "agy" and w.connected and self.is_alive():
+                # Native agy ACP interjection: concurrent session/prompt smoothly supersedes the active turn
+                w._turn_gen += 1
+                my_turn_gen = w._turn_gen
+                w._in_prompt_turn = True
+                w._pending_steer = None
+                w._last_stream_mono = time.monotonic()
+                w._auto_reconciling = False
+                w._auto_reconcile_reason = ""
+                if w.streaming_message is not None:
+                    if w.streaming_message.text or w.streaming_message.tools or w.streaming_message.thinking:
+                        w.streaming_message.streaming = False
+                        w.messages.append(w.streaming_message)
+                w.messages.append(
+                    ChatMessage(
+                        id=f"u-{uuid.uuid4().hex[:8]}",
+                        role="user",
+                        text=clean_prompt,
+                        images=ui_images,
+                        files=ui_files,
+                        created_at=now,
+                    )
+                )
+                w.streaming_message = ChatMessage(
+                    id=f"a-{uuid.uuid4().hex[:8]}",
+                    role="assistant",
+                    text="",
+                    created_at=now,
+                    streaming=True,
+                )
+                w.status = "running"
+                w.status_detail = "⚡ 已插话，正在同步给 Agent…"
+                w.last_error = None
+                w.last_active_at = now
+                eff_mode = w.mode
+                eff_model = w.model
+                eff_effort = w.reasoning_effort
+                st = w.to_state()
+            elif w.connected and self.is_alive():
+                # Non-agy ACP engines (opencode / kiro): cancel current turn and immediately launch this steer message
+                w._pending_steer = {
+                    "prompt": clean_prompt,
+                    "idea_id": idea_id,
+                    "images": list(images or []),
+                    "files": list(files or []),
+                }
+                w.status_detail = "⚡ 正在打断当前轮次并插话…"
+                need_cancel_interrupt = True
+                st = w.to_state()
+            else:
+                raise WorkerBusy("当前会话正在唤醒中，请稍候 1 秒后再点插话")
+
+        if need_fallback_send:
+            st = self.send_prompt(
+                session_id,
+                clean_prompt,
+                idea_id=idea_id,
+                images=images,
+                files=files,
+            )
+            return st, "sent"
+
+        if need_cancel_interrupt:
+            try:
+                self._rpc_notify("session/cancel", {"sessionId": session_id})
+            except Exception:
+                with self._lock:
+                    w_c = self._workers.get(session_id)
+                    if w_c:
+                        w_c._pending_steer = None
+                raise
+            self._notify(force=True)
+            return st, "queued_interrupt"
+
+        if idea_id:
+            self._store.update_idea(session_id, idea_id, status="sent")
+        self._notify(force=True)
+
+        threading.Thread(
+            target=self._run_prompt_turn,
+            args=(session_id, prompt_blocks, eff_mode, eff_model, None, eff_effort, my_turn_gen),
+            daemon=True,
+        ).start()
+        return st, "steered"
 
     def _run_prompt_turn(
         self,
@@ -3337,10 +3479,13 @@ class SwarmManager:
         model: str | None,
         group_turn: GroupTurn | None = None,
         reasoning_effort: str | None = None,
+        turn_gen: int | None = None,
     ) -> None:
         with self._lock:
             w0 = self._workers.get(session_id)
             if w0 is not None:
+                if turn_gen is None:
+                    turn_gen = w0._turn_gen
                 w0._in_prompt_turn = True
                 if reasoning_effort is None:
                     reasoning_effort = getattr(w0, "reasoning_effort", None)
@@ -3421,9 +3566,13 @@ class SwarmManager:
             should_auto_next = False
             alert_title = ""
             alert_reason = ""
+            pending_steer: dict[str, Any] | None = None
 
             with self._lock:
                 w = self._workers.get(session_id)
+                if w and turn_gen is not None and w._turn_gen != turn_gen:
+                    # Superseded by a newer concurrent steer prompt; let the newer turn own completion & state.
+                    return
                 auto_reconcile_reason = ""
                 if w and stop_reason == "cancelled" and w._auto_reconciling:
                     auto_reconcile_reason = w._auto_reconcile_reason or "已回复完成（自动同步结束状态）"
@@ -3442,6 +3591,8 @@ class SwarmManager:
                     w.group_turn = None
                     w.pending_permission = None
                 if w:
+                    pending_steer = w._pending_steer
+                    w._pending_steer = None
                     w.connected = True
                     w.turn_count += 1
                     w.last_error = None
@@ -3456,20 +3607,24 @@ class SwarmManager:
                     w._in_prompt_turn = False
                     w.status = "idle"
                     w.status_detail = (
-                        auto_reconcile_reason
-                        if auto_reconcile_reason
+                        "⚡ 正在发送插话…"
+                        if pending_steer
                         else (
-                            "已打断，等你下一步输入"
-                            if stop_reason == "cancelled"
-                            else "已回复完成，等你下一步输入"
+                            auto_reconcile_reason
+                            if auto_reconcile_reason
+                            else (
+                                "已打断，等你下一步输入"
+                                if stop_reason == "cancelled"
+                                else "已回复完成，等你下一步输入"
+                            )
                         )
                     )
-                    should_auto_next = stop_reason != "cancelled"
+                    should_auto_next = (stop_reason != "cancelled") and not pending_steer
                     rec = self._store.get(session_id)
                     alert_title = (rec.title if rec else "") or w.auto_title or session_id[:8]
                     alert_reason = w.status_detail
 
-            if stop_reason == "cancelled":
+            if stop_reason == "cancelled" and not pending_steer:
                 self._store.revert_ready_ideas_to_draft(session_id)
 
             queued_next = None
@@ -3478,7 +3633,15 @@ class SwarmManager:
                 queued_next = next((i for i in (rec.ideas if rec else []) if i.status == "ready"), None)
 
             self._notify(force=True)
-            if queued_next:
+            if pending_steer:
+                self.send_prompt(
+                    session_id,
+                    str(pending_steer.get("prompt") or ""),
+                    idea_id=pending_steer.get("idea_id"),
+                    images=list(pending_steer.get("images") or []),
+                    files=list(pending_steer.get("files") or []),
+                )
+            elif queued_next:
                 self.send_prompt(
                     session_id,
                     queued_next.text,
@@ -3491,6 +3654,10 @@ class SwarmManager:
 
         except Exception as exc:
             err_msg = str(exc).strip() or type(exc).__name__
+            with self._lock:
+                w_chk = self._workers.get(session_id)
+                if w_chk and turn_gen is not None and w_chk._turn_gen != turn_gen:
+                    return
             self._store.log_journal(f"[Swarm ERROR] {session_id[:8]}: {err_msg[:300]}")
             self._store.revert_ready_ideas_to_draft(session_id)
             with self._lock:
@@ -3502,6 +3669,7 @@ class SwarmManager:
                     group_turn.finish("unknown" if group_turn.sent else "failed")
                     w.group_turn = None
                 if w:
+                    w._pending_steer = None
                     if w.streaming_message is not None:
                         w.streaming_message.streaming = False
                         if w.streaming_message.text or w.streaming_message.tools:
@@ -3526,7 +3694,7 @@ class SwarmManager:
         finally:
             with self._lock:
                 w_end = self._workers.get(session_id)
-                if w_end is not None:
+                if w_end is not None and (turn_gen is None or w_end._turn_gen == turn_gen):
                     w_end._in_prompt_turn = False
 
     def control_group_turn(self, group: GroupTurn, req: GroupTurnRequest) -> str:
