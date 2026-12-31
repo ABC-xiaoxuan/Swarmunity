@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import time
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
-from zhongling import bridge as bridge_mod, relay as relay_mod, ui_server
+from zhongling import bridge as bridge_mod, e2ee as e2ee_mod, relay as relay_mod, ui_server
 from zhongling.e2ee import (
     E2EEManager,
     E2EE_VERSION,
@@ -114,6 +117,105 @@ def test_e2ee_manager_crypto_roundtrip_and_anti_replay(tmp_path: Path):
     st3 = mgr.disable()
     assert st3["enabled"] is False and st3["strict"] is False
     assert is_e2ee_strict_enabled(cfg) is False
+
+
+def test_e2ee_replay_cache_never_evicts_live_request_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    config_file = tmp_path / "e2ee-replay-capacity.json"
+    mgr = E2EEManager(config_file=config_file)
+    status = mgr.configure(passphrase="capacity-test-passphrase", iterations=100_000)
+    salt = base64.b64decode(status["salt_b64"])
+    c2s_key = derive_subkeys(
+        derive_master_key("capacity-test-passphrase", salt, iterations=100_000)
+    )["c2s"]
+    monkeypatch.setattr(e2ee_mod, "E2EE_MAX_NONCE_CACHE", 2)
+
+    def packet(req_id: str) -> bytes:
+        frame = pack_inner_frame(
+            {"id": req_id, "ts": int(time.time()), "method": "GET", "path": "/api/language", "query": "", "headers": {}}
+        )
+        return encrypt_packet(c2s_key, frame, aad=b"swarmunity-e2ee-v1:c2s")
+
+    first = packet("capacity-first")
+    second = packet("capacity-second")
+    third = packet("capacity-third")
+    mgr.decrypt_rpc_request(first)
+    mgr.decrypt_rpc_request(second)
+    restarted_mgr = E2EEManager(config_file=config_file)
+
+    # At capacity, fail closed instead of evicting an unexpired ID and reopening replay.
+    with pytest.raises(PermissionError, match="replay cache is full"):
+        restarted_mgr.decrypt_rpc_request(third)
+    with pytest.raises(PermissionError):
+        restarted_mgr.decrypt_rpc_request(first)
+    replay_db = config_file.with_suffix(".replay.sqlite3")
+    if os.name == "posix":
+        assert replay_db.stat().st_mode & 0o777 == 0o600
+
+
+def test_e2ee_rpc_body_limits_stop_streaming_at_configured_cap(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(ui_server, "_E2EE_MAX_RPC_BYTES", 4)
+    monkeypatch.setattr(relay_mod, "E2EE_RPC_MAX_REQUEST_BYTES", 4)
+
+    def make_request(chunks: list[bytes], content_length: bytes | None = None):
+        received = 0
+
+        async def receive():
+            nonlocal received
+            if received >= len(chunks):
+                return {"type": "http.request", "body": b"", "more_body": False}
+            body = chunks[received]
+            received += 1
+            return {"type": "http.request", "body": body, "more_body": received < len(chunks)}
+
+        headers = [(b"content-length", content_length)] if content_length is not None else []
+        scope = {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/e2ee/rpc",
+            "raw_path": b"/api/e2ee/rpc",
+            "query_string": b"",
+            "headers": headers,
+            "server": ("test", 80),
+            "client": ("127.0.0.1", 12345),
+        }
+        return Request(scope, receive), lambda: received
+
+    async def run_checks():
+        for read_bounded in (
+            ui_server._read_bounded_e2ee_rpc_body,
+            relay_mod._read_bounded_e2ee_rpc_body,
+        ):
+            request, received = make_request([b"123", b"45", b"must-not-read"])
+            with pytest.raises(HTTPException) as exc:
+                await read_bounded(request)
+            assert exc.value.status_code == 413
+            assert received() == 2
+
+            request, received = make_request([b"must-not-read"], b"999")
+            with pytest.raises(HTTPException) as exc:
+                await read_bounded(request)
+            assert exc.value.status_code == 413
+            assert received() == 0
+
+            request, _ = make_request([b"12", b"34"])
+            assert await read_bounded(request) == b"1234"
+            request, received = make_request([b"123", b"45", b"must-not-read"], b"1")
+            with pytest.raises(HTTPException) as exc:
+                await read_bounded(request)
+            assert exc.value.status_code == 413
+            assert received() == 2
+            for declared in (b"-1", b"invalid"):
+                request, received = make_request([b"must-not-read"], declared)
+                with pytest.raises(HTTPException) as exc:
+                    await read_bounded(request)
+                assert exc.value.status_code == 400
+                assert received() == 0
+
+    import asyncio
+
+    asyncio.run(run_checks())
 
 
 def test_ui_server_e2ee_rpc_and_bridge_isolation(tmp_path: Path, monkeypatch):
@@ -280,6 +382,8 @@ def test_relay_cors_bearer_auth_and_csrf_protection(tmp_path: Path, monkeypatch)
     assert hd["node_id"] == "alice"
     assert hd["relay_url"] == "https://r1.example.com"
     assert hd["session_token"]
+    assert relay_mod.relay_state.verify_e2ee_handoff_token(hd["session_token"]) == "alice"
+    assert relay_mod.relay_state.verify_session_token(hd["session_token"]) is None
     assert hd["url"].startswith("https://swfly.github.io/Swarmunity/#relay=https%3A%2F%2Fr1.example.com&node=alice&token=")
 
     # Cross-origin GET /api/e2ee/status with valid Bearer authenticates cleanly (503 since tunnel offline, NOT 401/403!)
@@ -303,12 +407,35 @@ def test_relay_cors_bearer_auth_and_csrf_protection(tmp_path: Path, monkeypatch)
     )
     assert r_mint.status_code == 200
     minted_tok = r_mint.json()["session_token"]
+    assert r_mint.json()["ttl_sec"] == relay_mod.relay_state.e2ee_handoff_ttl_sec
     assert minted_tok
+    assert relay_mod.relay_state.verify_e2ee_handoff_token(minted_tok) == "alice"
+    assert relay_mod.relay_state.verify_session_token(minted_tok) is None
     r_st2 = client.get(
         "/api/e2ee/status",
         headers={"Origin": gh_origin, "Authorization": f"Bearer {minted_tok}"},
     )
     assert r_st2.status_code == 503
+    # Handoff bearer only authenticates the three E2EE transport endpoints.
+    r_scope_denied = client.get(
+        "/relay/a2a/peers",
+        headers={"Authorization": f"Bearer {minted_tok}"},
+    )
+    assert r_scope_denied.status_code == 401
+    r_normal_session_denied = client.get(
+        "/api/console/overview",
+        headers={"Authorization": f"Bearer {minted_tok}"},
+    )
+    assert r_normal_session_denied.status_code == 401
+    cred = relay_mod.relay_state.nodes["alice"]
+    previous_password_updated_at = cred.password_updated_at
+    cred.password_updated_at = int(time.time()) + 5
+    assert relay_mod.relay_state.verify_e2ee_handoff_token(minted_tok) is None
+    cred.password_updated_at = previous_password_updated_at
+    original_time = relay_mod.time.time
+    with monkeypatch.context() as clock_patch:
+        clock_patch.setattr(relay_mod.time, "time", lambda: original_time() + relay_mod.relay_state.e2ee_handoff_ttl_sec + 2)
+        assert relay_mod.relay_state.verify_e2ee_handoff_token(minted_tok) is None
 
 
 def test_e2ee_optional_totp_2fa_enforcement(tmp_path: Path, monkeypatch):
