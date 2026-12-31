@@ -34,6 +34,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .a2a_proto import to_apex_domain
+
 _RELAY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 _MAX_CLOCK_SKEW_SEC = 120
 _NONCE_TTL_SEC = 180
@@ -494,6 +496,101 @@ class RelayMesh:
             candidates = sorted(f"{clean_node}@{p.relay_id}" for p in matches)
             return "ambiguous", None, candidates
         return "not_found", None, []
+
+    def remember_collab_room_peer(self, relay_id: str, token: str) -> None:
+        """Cache a verified remote collab room token on its owning peer so subsequent polls hit in O(1)."""
+        clean_rid = str(relay_id or "").strip().lower()
+        clean_tok = str(token or "").strip().lower()
+        if not clean_rid or not clean_tok:
+            return
+        with self._lock:
+            peer = self._peers.get(clean_rid)
+            if peer is not None:
+                peer.collab_rooms.add(clean_tok)
+                if peer.last_seen <= 0:
+                    peer.last_seen = time.time()
+
+    def resolve_collab_room_candidates(
+        self,
+        token: str,
+        *,
+        hint_relay: str = "",
+        max_candidates: int = 8,
+    ) -> list[PeerRecord]:
+        """Return ordered, deduplicated peer candidates for a cross-relay collab room.
+
+        Only registered mesh peers are returned (no arbitrary hosts). Order:
+        1) Live peer confirmed via gossip to host `token`
+        2) Exact peer matched by `hint_relay`
+        3) Cached peer within 3x TTL hosting `token`
+        4) Peers under `hint_relay`'s apex domain (handles both `smucloud.com` and `v.smucloud.com`)
+        5) Live sibling `trust_scope == "cluster"` shards
+        """
+        if not self.enabled:
+            return []
+        clean_tok = str(token or "").strip().lower()
+        if not clean_tok:
+            return []
+        limit = max(1, int(max_candidates or 8))
+        now = time.time()
+        out: list[PeerRecord] = []
+        seen: set[str] = set()
+
+        def _add(p: PeerRecord | None) -> None:
+            if p is None or p.relay_id in seen or len(out) >= limit:
+                return
+            seen.add(p.relay_id)
+            out.append(p)
+
+        # 1. Live peer confirmed via gossip to host this exact room token
+        with self._lock:
+            for p in self._peers.values():
+                if p.is_alive(now, self.peer_ttl_sec) and clean_tok in p.collab_rooms:
+                    _add(p)
+
+        # 2. Explicit relay hint (exact shard / peer ID / URL match)
+        if hint_relay:
+            _add(self.get_peer(hint_relay))
+
+        with self._lock:
+            # 3. Cached room token within 3x TTL
+            for p in self._peers.values():
+                if p.last_seen > 0 and (now - p.last_seen) <= (self.peer_ttl_sec * 3) and clean_tok in p.collab_rooms:
+                    _add(p)
+
+            # 4. Apex-domain shard peers matching hint_relay (including gateway host like v.smucloud.com -> smucloud.com)
+            if hint_relay:
+                raw_hint = str(hint_relay).strip().lower()
+                hint_host = (urlparse(raw_hint).hostname or "").strip().lower() if "://" in raw_hint else raw_hint.split(":", 1)[0]
+                hint_apex = to_apex_domain(hint_host) if hint_host else ""
+                if hint_apex:
+                    suffix = f".{hint_apex}"
+                    domain_peers = [
+                        p
+                        for p in self._peers.values()
+                        if (
+                            (urlparse(p.url).hostname or "").strip().lower() == hint_apex
+                            or (urlparse(p.url).hostname or "").strip().lower().endswith(suffix)
+                            or p.relay_id == hint_apex
+                            or p.relay_id.endswith(suffix)
+                        )
+                    ]
+                    # Prefer live peers first
+                    domain_peers.sort(key=lambda p: (not p.is_alive(now, self.peer_ttl_sec), p.relay_id))
+                    for p in domain_peers:
+                        _add(p)
+
+            # 5. Sibling cluster shards in the same cluster_secret trust domain
+            cluster_peers = [
+                p
+                for p in self._peers.values()
+                if p.trust_scope == "cluster" and p.url and (p.is_alive(now, self.peer_ttl_sec) or p.source == "static")
+            ]
+            cluster_peers.sort(key=lambda p: (not p.is_alive(now, self.peer_ttl_sec), p.relay_id))
+            for p in cluster_peers:
+                _add(p)
+
+        return out
 
     def resolve_collab_room_peer(self, token: str, *, hint_relay: str = "") -> PeerRecord | None:
         if not self.enabled:

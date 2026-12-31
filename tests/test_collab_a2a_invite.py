@@ -34,7 +34,7 @@ def test_extract_collab_room_info_structured_and_fallback():
     assert info["host_node"] == "alice@example.com"
     assert info["host_relay"] == "example.com"
 
-    # Fallback extraction from plain link in body
+    # Fallback extraction from plain link in body (preserves exact shard host when no explicit ?relay=)
     env_plain = {"from": "bob@studio.org", "meta": {}}
     info2 = _extract_collab_room_info(
         env_plain,
@@ -44,7 +44,42 @@ def test_extract_collab_room_info_structured_and_fallback():
     assert info2 is not None
     assert info2["token"] == "rm_abcdef0123456789"
     assert info2["host_node"] == "bob@studio.org"
-    assert info2["host_relay"] == "studio.org"
+    assert info2["host_relay"] == "r2.studio.org"
+
+    # Fallback extraction from ?collab_room=... query link and trailing slash + multi-param query
+    info3 = _extract_collab_room_info(
+        env_plain,
+        "直达链接",
+        "入口：https://r1.smucloud.com/?foo=1&collab_room=rm_1234567890abcdef&relay=r2.smucloud.com",
+    )
+    assert info3 is not None
+    assert info3["token"] == "rm_1234567890abcdef"
+    assert info3["host_relay"] == "r2.smucloud.com"
+
+    info4 = _extract_collab_room_info(
+        env_plain,
+        "斜杠链接",
+        "入口：https://r1.smucloud.com/room/rm_1234567890abcdef/?foo=1",
+    )
+    assert info4 is not None
+    assert info4["token"] == "rm_1234567890abcdef"
+    assert info4["host_relay"] == "r1.smucloud.com"
+
+    # Legacy structured invite with apex host_relay upgrades to specific shard host from share_url
+    env_legacy = {
+        "from": "alice@smucloud.com",
+        "meta": {
+            "collab_room": {
+                "token": "rm_0123456789abcdef",
+                "title": "旧版邀请",
+                "share_url": "https://r1.smucloud.com/room/rm_0123456789abcdef",
+                "host_relay": "smucloud.com",
+            }
+        },
+    }
+    info_legacy = _extract_collab_room_info(env_legacy, "邀请", "正文")
+    assert info_legacy is not None
+    assert info_legacy["host_relay"] == "r1.smucloud.com"
 
     # Unrelated message returns None
     assert _extract_collab_room_info({"from": "bob@studio.org", "meta": {}}, "普通问候", "hello") is None
@@ -122,7 +157,7 @@ def test_send_collab_a2a_invites_skips_self_and_handles_partial_failure(monkeypa
     assert cr["token"] == "rm_1122334455667788"
     assert cr["title"] == "渲染联调"
     assert cr["host_node"] == "alice@example.com"
-    assert cr["host_relay"] == "example.com"
+    assert cr["host_relay"] == "r1.example.com"
 
 
 def test_collab_external_room_forwards_relay_hint(tmp_path: Path, monkeypatch):
@@ -182,3 +217,118 @@ def test_collab_external_room_forwards_relay_hint(tmp_path: Path, monkeypatch):
     )
     assert st4 == 200
     assert captured[-1] == ("POST", "https://r1.example.com/api/room/rm_1122334455667788/send", {"relay": "r1.studio.org:8443"})
+
+
+def test_collab_load_local_relay_config_supports_env_and_legacy_password(tmp_path: Path, monkeypatch):
+    from zhongling.collab import _load_local_relay_config
+
+    legacy_cfg = tmp_path / "legacy_relay.json"
+    legacy_cfg.write_text(
+        '{"relay_url": "wss://r1.smucloud.com/tunnel/ws", "node_id": "swfly", "access_password": "legacy-pw"}',
+        encoding="utf-8",
+    )
+    loaded = _load_local_relay_config(legacy_cfg)
+    assert loaded == {
+        "relay_url": "https://r1.smucloud.com",
+        "node_id": "swfly",
+        "tunnel_secret": "legacy-pw",
+    }
+
+    monkeypatch.setenv("ZHONGLING_RELAY_CONFIG", str(tmp_path / "missing.json"))
+    monkeypatch.setenv("ZHONGLING_RELAY_URL", "https://v.smucloud.com/")
+    monkeypatch.setenv("ZHONGLING_NODE_ID", "cloudnode")
+    monkeypatch.setenv("ZHONGLING_TUNNEL_SECRET", "env-sec")
+    env_loaded = _load_local_relay_config()
+    assert env_loaded == {
+        "relay_url": "https://v.smucloud.com",
+        "node_id": "cloudnode",
+        "tunnel_secret": "env-sec",
+    }
+
+
+def test_strict_e2ee_rpc_dispatches_external_room_state_and_send(tmp_path: Path, monkeypatch):
+    import base64
+    import json
+    import time
+    from fastapi.testclient import TestClient
+    from zhongling.e2ee import (
+        E2EEManager,
+        decrypt_packet,
+        derive_master_key,
+        derive_subkeys,
+        encrypt_packet,
+        pack_inner_frame,
+        unpack_inner_frame,
+    )
+
+    mgr = E2EEManager(config_file=tmp_path / "e2ee.json")
+    st = mgr.configure(passphrase="strict-collab-e2ee-pass", iterations=100_000, strict=True)
+    salt = base64.b64decode(st["salt_b64"])
+    sub = derive_subkeys(derive_master_key("strict-collab-e2ee-pass", salt, iterations=100_000))
+    monkeypatch.setattr(ui_server, "e2ee_mgr", mgr)
+
+    calls: list[tuple] = []
+
+    class FakeCollab:
+        def fetch_external_room_state(self, token, limit=120, relay_hint=""):
+            calls.append(("state", token, limit, relay_hint))
+            return 200, {"ok": True, "title": "E2EE 协作", "messages": []}
+
+        def send_external_room_message(self, token, prompt, sender="", relay_hint=""):
+            calls.append(("send", token, prompt, sender, relay_hint))
+            return 200, {"ok": True, "speaker": sender}
+
+    monkeypatch.setattr(ui_server, "collab_mgr", FakeCollab())
+    client = TestClient(ui_server.app)
+
+    # 1) Encrypted GET /api/room/{tok}/state?limit=120&relay=r1.smucloud.com
+    req_id = "e2ee-room-state-1"
+    pkt = encrypt_packet(
+        sub["c2s"],
+        pack_inner_frame(
+            {
+                "id": req_id,
+                "ts": int(time.time()),
+                "method": "GET",
+                "path": "/api/room/rm_0123456789abcdef/state",
+                "query": "limit=120&relay=r1.smucloud.com",
+                "headers": {},
+            },
+            b"",
+        ),
+        aad=b"swarmunity-e2ee-v1:c2s",
+    )
+    r1 = client.post("/api/e2ee/rpc", content=pkt, headers={"Content-Type": "application/octet-stream"})
+    assert r1.status_code == 200
+    rhdr, rbody = unpack_inner_frame(
+        decrypt_packet(sub["s2c"], r1.content, aad=f"swarmunity-e2ee-v1:s2c:{req_id}".encode())
+    )
+    assert rhdr["status"] == 200
+    assert json.loads(rbody.decode("utf-8"))["title"] == "E2EE 协作"
+    assert calls[-1] == ("state", "rm_0123456789abcdef", 120, "r1.smucloud.com")
+
+    # 2) Encrypted POST /api/room/{tok}/send?relay=r1.smucloud.com
+    req_id2 = "e2ee-room-send-2"
+    pkt2 = encrypt_packet(
+        sub["c2s"],
+        pack_inner_frame(
+            {
+                "id": req_id2,
+                "ts": int(time.time()),
+                "method": "POST",
+                "path": "/api/room/rm_0123456789abcdef/send",
+                "query": "relay=r1.smucloud.com",
+                "headers": {"content-type": "application/json"},
+            },
+            json.dumps({"prompt": "你好", "sender": "swfly"}).encode("utf-8"),
+        ),
+        aad=b"swarmunity-e2ee-v1:c2s",
+    )
+    r2 = client.post("/api/e2ee/rpc", content=pkt2, headers={"Content-Type": "application/octet-stream"})
+    assert r2.status_code == 200
+    rhdr2, rbody2 = unpack_inner_frame(
+        decrypt_packet(sub["s2c"], r2.content, aad=f"swarmunity-e2ee-v1:s2c:{req_id2}".encode())
+    )
+    assert rhdr2["status"] == 200
+    assert json.loads(rbody2.decode("utf-8"))["ok"] is True
+    assert calls[-1] == ("send", "rm_0123456789abcdef", "你好", "swfly", "r1.smucloud.com")

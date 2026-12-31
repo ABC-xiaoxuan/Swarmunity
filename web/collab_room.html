@@ -524,7 +524,17 @@
         const res = await fetch(`../api/room/${encodeURIComponent(roomToken)}/state?limit=100${relayQuerySuffix}`, { cache: "no-store" });
         const data = await res.json().catch(() => ({}));
         if (res.status === 401) {
-          location.href = `../login?next=room/${encodeURIComponent(roomToken)}`;
+          location.href = `../login?next=${encodeURIComponent(`/room/${roomToken}${relaySendQuery}`)}`;
+          return;
+        }
+        if (res.status === 426) {
+          roomErr.textContent = T(
+            "房主节点已开启强制全加密模式（Strict E2EE），其本机桥接版本暂未放行协作房间通道（HTTP 426），请提醒房主更新并重启 Swarmunity",
+            "Host node has Strict E2EE enabled and its local bridge has not yet allowlisted the collab room channel (HTTP 426). Ask the host to update and restart Swarmunity."
+          );
+          statusBar.textContent = `⚠ ${roomErr.textContent}`;
+          statusBar.classList.remove("hidden");
+          pollTimer = setTimeout(pollOnce, 10000);
           return;
         }
         if (res.status === 404 && isGenericNotFound(data.detail)) {
@@ -573,6 +583,14 @@
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
+          if (res.status === 426) {
+            throw new Error(
+              T(
+                "房主节点已开启强制全加密模式（Strict E2EE），其本机桥接版本暂未放行协作房间通道（HTTP 426），请提醒房主更新并重启 Swarmunity",
+                "Host node has Strict E2EE enabled and its local bridge has not yet allowlisted the collab room channel (HTTP 426)."
+              )
+            );
+          }
           throw new Error(data.detail || T(`发送失败 (HTTP ${res.status})`, `Send failed (HTTP ${res.status})`));
         }
         roomInput.value = "";

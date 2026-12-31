@@ -3310,6 +3310,25 @@ export default function App() {
         defaultShell
       )}
 
+      {activeExternalCollab &&
+        !isMobile &&
+        !selectedWorkId &&
+        ((CustomShell && !customUiMod?.handlesExternalCollab) ||
+          (PluginShellComp && !pluginShellEntry?.mod?.handlesExternalCollab)) && (
+          <>
+            <div className="drawer-backdrop" onClick={() => setActiveExternalCollab(null)} />
+            <React.Suspense fallback={null}>
+              <CollabRoomView
+                token={activeExternalCollab.token}
+                initialRoom={activeExternalCollab}
+                inDrawer={true}
+                onBack={() => setActiveExternalCollab(null)}
+                onCopyText={handleCopyText}
+              />
+            </React.Suspense>
+          </>
+        )}
+
       {CustomOverlay && (
         <CustomUiErrorBoundary
           resetKey="overlay"

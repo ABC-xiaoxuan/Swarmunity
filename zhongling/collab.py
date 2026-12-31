@@ -300,20 +300,44 @@ def _relay_http_base(raw_url: str) -> str:
 
 
 def _load_local_relay_config(relay_cfg_path: Path | None = None) -> dict[str, str]:
-    p = relay_cfg_path or (BASE_DIR / "relay.json")
-    if not p.is_file():
+    use_env = relay_cfg_path is None
+    p = relay_cfg_path or Path(os.environ.get("ZHONGLING_RELAY_CONFIG", str(BASE_DIR / "relay.json")))
+    raw: dict[str, Any] = {}
+    if p.is_file():
+        try:
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw = loaded
+        except Exception:
+            raw = {}
+
+    raw_relay_url = (
+        (os.environ.get("ZHONGLING_RELAY_URL", "").strip() if use_env else "")
+        or str(raw.get("relay_url") or "").strip()
+    )
+    node_id = (
+        (os.environ.get("ZHONGLING_NODE_ID", "").strip() if use_env else "")
+        or str(raw.get("node_id") or "").strip()
+    )
+    tunnel_secret = (
+        (
+            (
+                os.environ.get("ZHONGLING_TUNNEL_SECRET", "").strip()
+                or os.environ.get("ZHONGLING_ACCESS_PASSWORD", "").strip()
+                or os.environ.get("ZHONGLING_PASSWORD", "").strip()
+            )
+            if use_env
+            else ""
+        )
+        or str(raw.get("tunnel_secret") or raw.get("password") or raw.get("access_password") or "").strip()
+    )
+    if not raw_relay_url and not node_id and not tunnel_secret:
         return {}
-    try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return {}
-        return {
-            "relay_url": _relay_http_base(str(raw.get("relay_url") or "")),
-            "node_id": str(raw.get("node_id") or "").strip(),
-            "tunnel_secret": str(raw.get("tunnel_secret") or "").strip(),
-        }
-    except Exception:
-        return {}
+    return {
+        "relay_url": _relay_http_base(raw_relay_url),
+        "node_id": node_id,
+        "tunnel_secret": tunnel_secret,
+    }
 
 
 class CollabManager:

@@ -20,7 +20,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
 
@@ -61,40 +61,77 @@ OUTBOUND_PEER_BURST_WINDOW_SEC = 60.0
 OUTBOUND_PEER_BURST_MAX = 3
 _COLLAB_TOKEN_RE = re.compile(r"^rm_[a-f0-9]{12,40}$")
 _COLLAB_URL_RE = re.compile(
-    r"(https?://[^\s)\]>\"']+)?/room/(rm_[a-f0-9]{12,40})(?:\?relay=([A-Za-z0-9._-]+))?",
+    r"(?:https?://[^\s)\]>\"']+)?(?:/room/(rm_[a-f0-9]{12,40})/?(?:\?[^\s)\]>\"'#]*)?|/\?[^\s)\]>\"'#]*\bcollab_room=(rm_[a-f0-9]{12,40})(?:&[^\s)\]>\"'#]*)?)",
     re.IGNORECASE,
 )
 
 
+def _extract_host_token(raw_url: str) -> str:
+    s = str(raw_url or "").strip()
+    if not s:
+        return ""
+    try:
+        parsed = urlparse(s if "://" in s else f"https://{s}")
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            return ""
+        return f"{host}:{parsed.port}" if parsed.port else host
+    except Exception:
+        return ""
+
+
+def _pick_best_relay_hint(explicit_hint: str, share_url: str) -> str:
+    """Prefer the exact shard host (e.g. r1.smucloud.com) over a collapsed apex domain (smucloud.com)."""
+    clean_hint = _extract_host_token(explicit_hint) if "://" in str(explicit_hint or "") else str(explicit_hint or "").strip().lower()
+    url_host = _extract_host_token(share_url) if share_url else ""
+    if not clean_hint:
+        return url_host
+    if url_host and url_host != clean_hint:
+        url_hostname = url_host.split(":", 1)[0]
+        hint_hostname = clean_hint.split(":", 1)[0]
+        if url_hostname.endswith(f".{hint_hostname}"):
+            return url_host
+    return clean_hint
+
+
 def _extract_collab_room_info(env: dict[str, Any], msum: str, mbody: str) -> dict[str, Any] | None:
-    """Extract validated collab room metadata from envelope.meta.collab_room or fallback /room/rm_... link."""
+    """Extract validated collab room metadata from envelope.meta.collab_room or fallback room URL."""
     env_meta = env.get("meta") if isinstance(env.get("meta"), dict) else {}
     raw_cr = env_meta.get("collab_room")
     if isinstance(raw_cr, dict):
         tok = str(raw_cr.get("token") or "").strip().lower()
         if _COLLAB_TOKEN_RE.fullmatch(tok):
+            share_url = str(raw_cr.get("share_url") or "").strip()[:400]
+            host_relay = _pick_best_relay_hint(str(raw_cr.get("host_relay") or ""), share_url)[:128]
             return {
                 "token": tok,
                 "title": str(raw_cr.get("title") or "").strip()[:120],
-                "share_url": str(raw_cr.get("share_url") or "").strip()[:400],
+                "share_url": share_url,
                 "host_name": str(raw_cr.get("host_name") or "").strip()[:48],
                 "host_node": format_apex_address(str(raw_cr.get("host_node") or env.get("from") or ""))
                 or str(raw_cr.get("host_node") or "").strip()[:120],
-                "host_relay": str(raw_cr.get("host_relay") or "").strip().lower()[:128],
+                "host_relay": host_relay,
                 "guest_mirror": bool(raw_cr.get("guest_mirror", False)),
                 "assistant_name": str(raw_cr.get("assistant_name") or "").strip()[:48],
             }
     for text in (mbody, msum):
         m = _COLLAB_URL_RE.search(str(text or ""))
         if m:
-            tok = m.group(2).lower()
-            host_relay = str(m.group(3) or "").strip().lower()
-            full_url = m.group(0) if m.group(1) else ""
-            if not host_relay and full_url:
-                try:
-                    host_relay = to_apex_domain(urlparse(full_url).hostname or "")
-                except Exception:
-                    host_relay = ""
+            tok = (m.group(1) or m.group(2) or "").lower()
+            if not _COLLAB_TOKEN_RE.fullmatch(tok):
+                continue
+            matched_raw = m.group(0).rstrip(".,;:!?)")
+            full_url = matched_raw if matched_raw.lower().startswith(("http://", "https://")) else ""
+            query_relay = ""
+            try:
+                parsed = urlparse(full_url or f"https://placeholder.local{matched_raw}")
+                qs = parse_qs(parsed.query)
+                raw_q_relay = (qs.get("relay") or [""])[0].strip()
+                if raw_q_relay:
+                    query_relay = _extract_host_token(raw_q_relay) if "://" in raw_q_relay else raw_q_relay.lower()
+            except Exception:
+                query_relay = ""
+            host_relay = _pick_best_relay_hint(query_relay, full_url)[:128]
             from_addr = format_apex_address(str(env.get("from") or ""))
             return {
                 "token": tok,

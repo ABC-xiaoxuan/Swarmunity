@@ -178,18 +178,76 @@ function hasExpandableRawBody(summary, body) {
   return true;
 }
 
-const COLLAB_ROOM_URL_RE = /(?:https?:\/\/[^\s)\]>'"]+)?\/room\/(rm_[a-f0-9]{12,40})(?:\?relay=([A-Za-z0-9._-]+))?/i;
+const COLLAB_TOKEN_RE = /^rm_[a-f0-9]{12,40}$/i;
+const COLLAB_ROOM_URL_RE = /(?:https?:\/\/[^\s)\]>'"]+)?(?:\/room\/(rm_[a-f0-9]{12,40})\/?(?:\?[^\s)\]>'"#]*)?|\/\?[^\s)\]>'"#]*\bcollab_room=(rm_[a-f0-9]{12,40})(?:&[^\s)\]>'"#]*)?)/i;
+
+function extractHostToken(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return "";
+  try {
+    const u = new URL(/^https?:\/\//i.test(s) ? s : `https://${s}`);
+    return (u.host || "").trim().toLowerCase();
+  } catch (_) {
+    return "";
+  }
+}
+
+function pickBestRelayHint(explicitHint, shareUrl) {
+  const rawHint = String(explicitHint || "").trim();
+  const cleanHint = /^https?:\/\//i.test(rawHint) ? extractHostToken(rawHint) : rawHint.toLowerCase();
+  const urlHost = shareUrl ? extractHostToken(shareUrl) : "";
+  if (!cleanHint) return urlHost;
+  if (urlHost && urlHost !== cleanHint) {
+    const urlHostName = urlHost.split(":")[0];
+    const hintHostName = cleanHint.split(":")[0];
+    if (urlHostName.endsWith(`.${hintHostName}`)) {
+      return urlHost;
+    }
+  }
+  return cleanHint;
+}
+
+function parseCollabRoomLink(rawHref) {
+  const raw = String(rawHref || "").trim();
+  if (!raw) return null;
+  let parsed;
+  try {
+    parsed = new URL(raw, /^https?:\/\//i.test(raw) ? undefined : "https://placeholder.local");
+  } catch (_) {
+    return null;
+  }
+  let tok = "";
+  const pathMatch = parsed.pathname.match(/\/room\/(rm_[a-f0-9]{12,40})\/?$/i);
+  if (pathMatch) {
+    tok = pathMatch[1].toLowerCase();
+  } else {
+    const qTok = String(parsed.searchParams.get("collab_room") || "").trim().toLowerCase();
+    if (COLLAB_TOKEN_RE.test(qTok)) {
+      tok = qTok;
+    }
+  }
+  if (!tok) return null;
+  const isHttp = /^https?:\/\//i.test(raw);
+  const queryRelay = String(parsed.searchParams.get("relay") || "").trim();
+  const hostRelay = pickBestRelayHint(queryRelay, isHttp ? parsed.toString() : "");
+  return {
+    token: tok,
+    share_url: isHttp ? parsed.toString() : "",
+    host_relay: hostRelay,
+  };
+}
 
 function extractCollabRoomFromMessage(m, bodyText, summaryText) {
   const raw = m?.collab_room || m?.envelope?.meta?.collab_room;
-  if (raw && typeof raw === "object" && /^rm_[a-f0-9]{12,40}$/i.test(String(raw.token || "").trim())) {
+  if (raw && typeof raw === "object" && COLLAB_TOKEN_RE.test(String(raw.token || "").trim())) {
+    const shareUrl = String(raw.share_url || "").trim();
     return {
       token: String(raw.token).trim().toLowerCase(),
       title: String(raw.title || "").trim(),
-      share_url: String(raw.share_url || "").trim(),
+      share_url: shareUrl,
       host_name: String(raw.host_name || "").trim(),
       host_node: formatDisplayAddress(raw.host_node || m?.envelope?.from || ""),
-      host_relay: String(raw.host_relay || "").trim().toLowerCase(),
+      host_relay: pickBestRelayHint(raw.host_relay, shareUrl),
       guest_mirror: Boolean(raw.guest_mirror),
       assistant_name: String(raw.assistant_name || "").trim(),
     };
@@ -197,22 +255,20 @@ function extractCollabRoomFromMessage(m, bodyText, summaryText) {
   for (const txt of [bodyText, summaryText]) {
     const match = COLLAB_ROOM_URL_RE.exec(String(txt || ""));
     if (match) {
-      const tok = match[1].toLowerCase();
-      let relayHint = String(match[2] || "").trim().toLowerCase();
-      const matchedUrl = match[0];
-      if (!relayHint && /^https?:\/\//i.test(matchedUrl)) {
-        relayHint = getRelayApexDomain(matchedUrl);
+      const matchedUrl = match[0].replace(/[.,;:!?)]+$/, "");
+      const parsed = parseCollabRoomLink(matchedUrl);
+      if (parsed) {
+        return {
+          token: parsed.token,
+          title: "",
+          share_url: parsed.share_url,
+          host_name: "",
+          host_node: formatDisplayAddress(m?.envelope?.from || ""),
+          host_relay: parsed.host_relay,
+          guest_mirror: false,
+          assistant_name: "",
+        };
       }
-      return {
-        token: tok,
-        title: "",
-        share_url: /^https?:\/\//i.test(matchedUrl) ? matchedUrl : "",
-        host_name: "",
-        host_node: formatDisplayAddress(m?.envelope?.from || ""),
-        host_relay: relayHint,
-        guest_mirror: false,
-        assistant_name: "",
-      };
     }
   }
   return null;
@@ -305,20 +361,16 @@ export function A2AMailModal({
     const anchor = e.target?.closest?.("a[href]");
     if (anchor && onOpenCollabRoom) {
       const href = anchor.getAttribute("href") || "";
-      const m = COLLAB_ROOM_URL_RE.exec(href);
-      if (m) {
+      const parsed = parseCollabRoomLink(href);
+      if (parsed) {
         e.preventDefault();
         e.stopPropagation();
-        let relayHint = String(m[2] || "").trim().toLowerCase();
-        if (!relayHint && /^https?:\/\//i.test(href)) {
-          relayHint = getRelayApexDomain(href);
-        }
         onOpenCollabRoom({
-          token: m[1].toLowerCase(),
+          token: parsed.token,
           title: "",
-          share_url: /^https?:\/\//i.test(href) ? href : "",
+          share_url: parsed.share_url,
           host_node: formatDisplayAddress(activeThread?.peer_address || ""),
-          host_relay: relayHint,
+          host_relay: parsed.host_relay,
         });
       }
     }
@@ -1889,7 +1941,7 @@ export function A2AMailModal({
           )}
 
           {tab === "activity" && (
-            <div className="a2a-list-stack" onClick={handleExternalMailClick}>
+            <div className="a2a-list-stack" onClick={handleMailAreaClick}>
               {activityLog.length === 0 ? (
                 <div className="a2a-empty-box">{tr("暂无处理记录。", "No activity logs yet.")}</div>
               ) : (

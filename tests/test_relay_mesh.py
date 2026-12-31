@@ -452,6 +452,134 @@ def test_resolve_collab_room_peer_url_and_apex_hint():
     # Unconfirmed token with ambiguous multi-shard apex hint stays None (no wrong routing)
     assert mesh.resolve_collab_room_peer("rm_9999999999999999", hint_relay="smucloud.com") is None
 
+    # Candidate resolution handles multi-shard apex/gateway hints and returns bounded ordered peers
+    cands_apex = mesh.resolve_collab_room_candidates("rm_9999999999999999", hint_relay="smucloud.com")
+    assert [p.relay_id for p in cands_apex] == ["r1-shard", "r2-shard"]
+    cands_gw = mesh.resolve_collab_room_candidates("rm_9999999999999999", hint_relay="v.smucloud.com")
+    assert [p.relay_id for p in cands_gw] == ["r1-shard", "r2-shard"]
+
+
+def test_cluster_collab_room_probe_without_gossip_and_login_hint_preserve(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    st_a, st_b, st_c, transport = _build_3_relay_cluster(tmp_path, monkeypatch)
+
+    # Host alice creates a brand-new room on relay-c; gossip has NOT synced yet!
+    st_c.upsert_collab_room(
+        "carol",
+        token="rm_0011223344556677",
+        work_id="work-c",
+        title="未同步房间",
+        allowed_nodes=["bob@relay-b"],
+    )
+    st_c.tunnels["carol"] = _NodeTunnel(node_id="carol", ws=_FakeWebSocket(), hostname="carol-pc")  # type: ignore[arg-type]
+
+    async def fake_forward_tunnel(
+        node_id: str,
+        method: str,
+        path: str,
+        query: str = "",
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+        timeout: float = 30.0,
+    ):
+        if node_id == "carol" and method == "GET" and path == "/api/collab/room/work-c/state":
+            return 200, {}, json.dumps({"work_id": "work-c", "title": "未同步房间", "messages": []}).encode("utf-8")
+        if node_id == "carol" and method == "POST" and path == "/api/collab/room/work-c/send":
+            return 200, {}, json.dumps({"ok": True}).encode("utf-8")
+        if node_id == "bob" and method == "GET" and path == "/":
+            return 426, {"content-type": "application/json"}, b'{"detail":"strict e2ee","e2ee_required":true}'
+        return 404, {}, b'{"detail":"not found"}'
+
+    monkeypatch.setattr(relay_mod, "_forward_http_via_tunnel", fake_forward_tunnel)
+
+    async def scenario():
+        # Ensure relay-b knows both relay-a and relay-c as cluster peers, WITHOUT relay-c's room in gossip!
+        await st_a.mesh.sync_once()
+        await st_b.mesh.sync_once()
+        await st_c.mesh.sync_once()
+        await st_b.mesh.sync_once()
+        st_b.mesh._peers["relay-c"].collab_rooms.clear()
+
+        async with httpx.AsyncClient(transport=transport) as client:
+            # 1) Unauthenticated visit to /room/{tok} on relay-c preserves host relay hint in /login?next=...
+            r_unauth = await client.get("http://relay-c.local/room/rm_0011223344556677", follow_redirects=False)
+            assert r_unauth.status_code == 302
+            assert "/login?next=" in r_unauth.headers["location"]
+            assert "rm_0011223344556677" in r_unauth.headers["location"]
+            assert "relay%3D" in r_unauth.headers["location"]
+
+            # 2) Unauthenticated visit to /?collab_room=... preserves query in /login?next=...
+            r_root_unauth = await client.get(
+                "http://relay-b.local/?collab_room=rm_0011223344556677&relay=relay-c",
+                follow_redirects=False,
+            )
+            assert r_root_unauth.status_code == 302
+            assert "collab_room%3Drm_0011223344556677" in r_root_unauth.headers["location"]
+
+            # 3) Bob on relay-b opens room with NO hint before gossip: probes cluster shards past 410 -> finds relay-c!
+            bob_headers = {"X-Zhongling-Node-Id": "bob", "X-Zhongling-Tunnel-Secret": "pw-bob"}
+            r_state = await client.get(
+                "http://relay-b.local/api/room/rm_0011223344556677/state",
+                headers=bob_headers,
+            )
+            assert r_state.status_code == 200, r_state.text
+            assert r_state.json()["title"] == "未同步房间"
+            # Learned peer cache on relay-b now records this room token on relay-c
+            assert "rm_0011223344556677" in st_b.mesh._peers["relay-c"].collab_rooms
+
+            r_send = await client.post(
+                "http://relay-b.local/api/room/rm_0011223344556677/send",
+                headers=bob_headers,
+                json={"prompt": "hi carol", "sender": "Bob"},
+            )
+            assert r_send.status_code == 200, r_send.text
+
+            # 4) Unauthorized user dup on relay-b still gets 403
+            dup_headers = {"X-Zhongling-Node-Id": "dup", "X-Zhongling-Tunnel-Secret": "pw-dupb"}
+            r_denied = await client.get(
+                "http://relay-b.local/api/room/rm_0011223344556677/state",
+                headers=dup_headers,
+            )
+            assert r_denied.status_code == 403
+
+            # 5) Strict-E2EE visitor hitting /?collab_room=... clears stale cached index, marks strict E2EE,
+            #    and serves relay-fallback + relay-local /static/* without redundant 426 tunnel hits!
+            st_b.tunnels["bob"] = _NodeTunnel(node_id="bob", ws=_FakeWebSocket(), hostname="bob-pc")  # type: ignore[arg-type]
+            st_b.dist_cache = {}
+            st_b.index_cache = {}
+            st_b.strict_e2ee_nodes = {}
+            st_b.put_cached_index("bob", "text/html", b"<html>stale</html>")
+            bob_cookie = st_b.sign_session_token("bob")
+            r_idx = await client.get(
+                "http://relay-b.local/?collab_room=rm_0011223344556677&fresh=1",
+                headers={"Cookie": f"{relay_mod.COOKIE_NAME}={bob_cookie}"},
+            )
+            assert r_idx.status_code == 200
+            assert r_idx.headers.get("x-zhongling-frontend-source") == "relay-fallback"
+            assert st_b.get_cached_index("bob") is None
+            assert st_b.is_strict_e2ee_node("bob") is True
+
+            # Subsequent /static/styles.css skips tunnel (0 extra 426 hits) and serves relay-local directly
+            r_css = await client.get(
+                "http://relay-b.local/static/styles.css",
+                headers={"Cookie": f"{relay_mod.COOKIE_NAME}={bob_cookie}"},
+            )
+            assert r_css.status_code == 200
+            assert r_css.headers.get("x-zhongling-frontend-source") == "relay-local"
+
+            # 6) Legacy Strict-E2EE host returning 426 on /api/collab/room/... gets rewritten with clear host message
+            async def fake_legacy_host_426(*args, **kwargs):
+                return 426, {"content-type": "application/json"}, b'{"detail":"plain blocked","e2ee_required":true}'
+
+            monkeypatch.setattr(relay_mod, "_forward_http_via_tunnel", fake_legacy_host_426)
+            r_426 = await client.get(
+                "http://relay-b.local/api/room/rm_0011223344556677/state",
+                headers=bob_headers,
+            )
+            assert r_426.status_code == 426
+            assert "房主节点已开启强制全加密模式" in r_426.json()["detail"]
+
+    asyncio.run(scenario())
+
 
 def test_p2p_s2s_security_replay_skew_loop_and_pairwise_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     st_a, st_b, _st_c, transport = _build_3_relay_cluster(tmp_path, monkeypatch)

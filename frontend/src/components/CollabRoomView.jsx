@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "./Icons";
-import { api, appUrl } from "../api";
+import { appUrl } from "../api";
+import { isTrustedE2eeShell } from "../e2ee";
 import { useIsMobile } from "../hooks/useMediaQuery";
 import { useI18n } from "../i18n";
 import { MessageList } from "./MessageList";
@@ -28,6 +29,36 @@ function normalizeRelayHint(raw) {
 function isGenericNotFoundDetail(detail) {
   const s = String(detail || "").trim().toLowerCase();
   return !s || s === "not found" || s === "404 not found" || s === "http 404";
+}
+
+function isLocalUiOrigin() {
+  try {
+    const h = String(window.location.hostname || "").trim().toLowerCase();
+    return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+  } catch (_) {
+    return false;
+  }
+}
+
+function resolveBestRelayHint(candidates, shareUrl) {
+  let picked = "";
+  for (const raw of candidates) {
+    const norm = normalizeRelayHint(raw);
+    if (norm) {
+      picked = norm;
+      break;
+    }
+  }
+  const shareHost = normalizeRelayHint(shareUrl);
+  if (!picked) return shareHost;
+  if (shareHost && shareHost !== picked) {
+    const shareHostname = shareHost.split(":")[0];
+    const pickedHostname = picked.split(":")[0];
+    if (shareHostname.endsWith(`.${pickedHostname}`)) {
+      return shareHost;
+    }
+  }
+  return picked;
 }
 
 function getValidHttpUrl(raw) {
@@ -113,7 +144,8 @@ export default function CollabRoomView({
         document.documentElement.setAttribute("data-theme", cached);
       }
     } catch (_) {}
-    api("/api/preferences")
+    fetch(appUrl("/api/preferences"), { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
       .then((prefs) => {
         if (prefs?.theme === "light" || prefs?.theme === "dark") {
           document.documentElement.setAttribute("data-theme", prefs.theme);
@@ -132,12 +164,9 @@ export default function CollabRoomView({
       return "";
     }
   })();
-  const relayHint = normalizeRelayHint(
-    relay ||
-      initialRoom?.host_relay ||
-      initialRoom?.host_relay_id ||
-      initialRoom?.relay ||
-      urlRelayHint
+  const relayHint = resolveBestRelayHint(
+    [relay, initialRoom?.host_relay, initialRoom?.host_relay_id, initialRoom?.relay, urlRelayHint],
+    initialRoom?.share_url || ""
   );
   const relayQuerySuffix = relayHint ? `&relay=${encodeURIComponent(relayHint)}` : "";
   const relaySendQuery = relayHint ? `?relay=${encodeURIComponent(relayHint)}` : "";
@@ -166,7 +195,29 @@ export default function CollabRoomView({
         if (effectCancelled || !mountedRef.current) return;
         const body = await res.json().catch(() => ({}));
         if (res.status === 401) {
-          window.location.href = appUrl(`/login?next=room/${encodeURIComponent(token)}`);
+          if (isTrustedE2eeShell() || isLocalUiOrigin()) {
+            setErrMsg(
+              body?.detail ||
+                trRef.current(
+                  "中继鉴权失败（HTTP 401），请检查本机 relay.json 凭证，或点击右侧直接打开房主原链接",
+                  "Relay authentication failed (HTTP 401). Check local relay.json credentials or open the host link directly."
+                )
+            );
+            pollTimerRef.current = setTimeout(poll, 10000);
+            return;
+          }
+          const nextTarget = `/room/${encodeURIComponent(token)}${relaySendQuery}`;
+          window.location.href = appUrl(`/login?next=${encodeURIComponent(nextTarget)}`);
+          return;
+        }
+        if (res.status === 426) {
+          setErrMsg(
+            trRef.current(
+              "房主节点已开启强制全加密模式（Strict E2EE），其本机桥接版本暂未放行协作房间通道（HTTP 426），请提醒房主更新并重启 Swarmunity 后重试",
+              "Host node has Strict E2EE enabled and its local bridge has not yet allowlisted the collab room channel (HTTP 426). Ask the host to update and restart Swarmunity."
+            )
+          );
+          pollTimerRef.current = setTimeout(poll, 10000);
           return;
         }
         if (res.status === 404 && isGenericNotFoundDetail(body?.detail)) {
@@ -331,10 +382,28 @@ export default function CollabRoomView({
       });
       const body = await res.json().catch(() => ({}));
       if (res.status === 401) {
-        window.location.href = appUrl(`/login?next=room/${encodeURIComponent(token)}`);
+        if (isTrustedE2eeShell() || isLocalUiOrigin()) {
+          throw new Error(
+            body?.detail ||
+              tr(
+                "中继鉴权失败（HTTP 401），请检查本机 relay.json 凭证，或直接打开房主原链接",
+                "Relay authentication failed (HTTP 401). Check local relay.json credentials or open the host link directly."
+              )
+          );
+        }
+        const nextTarget = `/room/${encodeURIComponent(token)}${relaySendQuery}`;
+        window.location.href = appUrl(`/login?next=${encodeURIComponent(nextTarget)}`);
         return;
       }
       if (!res.ok) {
+        if (res.status === 426) {
+          throw new Error(
+            tr(
+              "房主节点已开启强制全加密模式（Strict E2EE），其本机桥接版本暂未放行协作房间通道（HTTP 426），请提醒房主更新并重启 Swarmunity",
+              "Host node has Strict E2EE enabled and its local bridge has not yet allowlisted the collab room channel (HTTP 426). Ask the host to update and restart Swarmunity."
+            )
+          );
+        }
         if (res.status === 404 && isGenericNotFoundDetail(body?.detail)) {
           throw new Error(
             tr(
