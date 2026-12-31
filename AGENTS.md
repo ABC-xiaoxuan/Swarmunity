@@ -100,3 +100,4 @@ python scripts\publish_release.py --build --notes "本次更新说明"
 - Leave `SWARMUNITY_OTA_REQUIRE_SIGNATURE` disabled until all active clients have verifier-capable code and a signed release has been confirmed. Follow `docs/OTA_SIGNATURE_ROLLOUT.md`.
 
 - E2EE replay admission: retain IDs for at least 240 seconds across processes/restarts; a single SQLite transaction prunes expired IDs and enforces a global 8192-ID budget across key rotations. Storage failures return 503 before dispatch. Handoff tokens bind the exact password-update epoch; see `docs/E2EE_SECURITY.md` for upgrade/rollback limits.
+- Cross-relay A2A attachment downloads must enforce the protocol attachment byte maximum while streaming the S2S response; do not buffer an untrusted peer response and only check size afterwards. Oversize replies are rejected and closed.

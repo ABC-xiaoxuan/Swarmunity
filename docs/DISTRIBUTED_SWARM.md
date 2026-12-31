@@ -53,3 +53,8 @@
 用同一组不含私有信息的任务，对照直接指定一位成员、并行会审、先提出反例再复核三种流程。为每组记录从提问到可用决策的时间、模型轮数、人类介入次数、可追溯结论比例和遗漏的反例数。故障测试另计重复发布次数、失效指令被接受次数、越权操作次数和未审核草稿跨节点出现次数，后四项应为零。若额外参与者只增加消息量，保留单人处理路径。
 
 当前优先保留单一房间协调者，执行分布在各节点。后续若要支持跨中继联邦，先约定每间房谁有最终写入权、断网期间哪些操作只能存为草稿、重新连接后怎样合并，以及如何跨域撤权。直接让多个中继同时批准同一项任务会引入重复执行风险。
+
+
+### A2A attachment response bounds
+
+Relay-to-relay A2A attachment downloads use a streamed response cap equal to the protocol attachment limit (8 MiB). The receiving relay stops reading and closes an oversized S2S response before buffering or returning it. Uploads retain their existing bounded request-body handling.

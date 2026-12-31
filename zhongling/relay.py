@@ -2800,6 +2800,7 @@ async def relay_a2a_attachment_download(att_id: str, request: Request):
                         f"/s2s/a2a/attachments/{quote(att_id.strip(), safe='')}",
                         query=f"requester={quote(nid, safe='')}",
                         timeout=60.0,
+                        max_response_bytes=MAX_ATTACHMENT_BYTES,
                     )
                     if resp.status_code == 200:
                         out_headers = {"Cache-Control": "private, max-age=3600"}

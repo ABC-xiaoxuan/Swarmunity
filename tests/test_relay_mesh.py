@@ -18,6 +18,35 @@ from zhongling.relay_mesh import RelayMesh, sign_s2s_headers
 _ACTIVE_STATE: contextvars.ContextVar[_RelayState] = contextvars.ContextVar("active_relay_state")
 
 
+def test_s2s_request_can_enforce_response_stream_cap():
+    async def _run() -> None:
+        read_chunks: list[bytes] = []
+
+        class _OversizedStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for chunk in (b"1234", b"5", b"must-not-be-read"):
+                    read_chunks.append(chunk)
+                    yield chunk
+
+        transport = httpx.MockTransport(
+            lambda req: httpx.Response(200, stream=_OversizedStream(), request=req)
+        )
+        mesh = RelayMesh(http_client_factory=lambda timeout: httpx.AsyncClient(transport=transport, timeout=timeout))
+        mesh.relay_id = "local"
+        mesh.advertise_url = "https://local.example"
+        peer = relay_mod.PeerRecord(
+            relay_id="peer", url="https://peer.example", secret="test-secret", trust_scope="peer",
+        )
+        response = await mesh.send_s2s_request(
+            peer, "GET", "/s2s/a2a/attachments/test", max_response_bytes=4,
+        )
+        assert response.status_code == 413
+        assert response.content == b"S2S response exceeds configured limit"
+        assert read_chunks == [b"1234", b"5"]
+
+    asyncio.run(_run())
+
+
 class _ContextRelayStateProxy:
     """Routes all attribute reads/writes on `relay.relay_state` to the per-coroutine relay instance."""
 

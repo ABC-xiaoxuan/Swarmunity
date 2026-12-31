@@ -779,6 +779,7 @@ class RelayMesh:
         body: bytes = b"",
         content_type: str = "",
         timeout: float = 15.0,
+        max_response_bytes: int | None = None,
     ) -> httpx.Response:
         with self._lock:
             secret = peer.effective_secret(self.cluster_secret)
@@ -802,7 +803,32 @@ class RelayMesh:
 
         target_url = f"{peer.url}{path_and_query}"
         async with self._new_client(timeout) as client:
-            return await client.request(method.upper(), target_url, content=body, headers=headers)
+            if max_response_bytes is None:
+                return await client.request(method.upper(), target_url, content=body, headers=headers)
+            cap = max(0, int(max_response_bytes))
+            req = client.build_request(method.upper(), target_url, content=body, headers=headers)
+            resp = await client.send(req, stream=True)
+            chunks: list[bytes] = []
+            total = 0
+            try:
+                async for chunk in resp.aiter_bytes():
+                    total += len(chunk)
+                    if total > cap:
+                        return httpx.Response(
+                            status_code=413,
+                            headers={"content-type": "text/plain"},
+                            content=b"S2S response exceeds configured limit",
+                            request=req,
+                        )
+                    chunks.append(chunk)
+                return httpx.Response(
+                    status_code=resp.status_code,
+                    headers=resp.headers,
+                    content=b"".join(chunks),
+                    request=req,
+                )
+            finally:
+                await resp.aclose()
 
     async def _gossip_with_url(self, target_url: str, *, peer: PeerRecord | None = None) -> None:
         with self._lock:
