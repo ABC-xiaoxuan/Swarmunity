@@ -25,6 +25,18 @@ def test_has_user_notes_ignores_auto_recaps_and_handoff_banners() -> None:
         "current_status_note": "🔁 已交接至新会话「PGG3D」(5e7b9a05)",
         "ideas": [{"text": "已发出的旧消息", "status": "sent"}],
     }) is False
+    assert _has_user_notes({
+        "current_status_note": "🔀 跨引擎接棒：Codex → agy · wuyou→本机 · 来源「LightSamplerUpgrade」(01a2c5f8)",
+        "ideas": [],
+    }) is False
+    assert _has_user_notes({
+        "current_status_note": "🔀 已跨引擎交接：Codex → agy · 新会话「LightSamplerUpgrade」(aebdc52d)",
+        "ideas": [],
+    }) is False
+    assert _has_user_notes({
+        "current_status_note": "🌐 跨环境接棒：wuyou→本机 · 来源「LightSamplerUpgrade」(01a2c5f8)",
+        "ideas": [],
+    }) is False
 
 
 def test_has_user_notes_detects_real_user_notes_and_drafts() -> None:

@@ -800,7 +800,15 @@ def _dedup_append_str(existing: list[str], additions: list[str], limit: int = 30
     return out[-limit:]
 
 
-_AUTO_NOTE_PREFIXES = ("🔁 接棒自", "🔁 已交接至", "交接启动报错：")
+_AUTO_NOTE_PREFIXES = (
+    "🔁 接棒自",
+    "🔁 已交接至",
+    "🔀 跨引擎接棒",
+    "🔀 已跨引擎交接",
+    "🌐 跨环境接棒",
+    "🌐 已跨环境交接",
+    "交接启动报错：",
+)
 
 
 def _has_user_notes(mem: dict[str, Any] | None) -> bool:
@@ -1688,8 +1696,10 @@ class StyleMemoryManager:
                 notes_parts.append(f"- 一句话前情：{mem['recap_one_line']}")
             if mem.get("recap_paragraph"):
                 notes_parts.append(f"- 详细前情：{str(mem['recap_paragraph'])[:320]}")
-            if mem.get("current_status_note"):
-                notes_parts.append(f"- 用户现状笔记：{str(mem['current_status_note'])[:240]}")
+            status_note = str(mem.get("current_status_note") or "").strip()
+            if status_note:
+                note_label = "交接来源" if status_note.startswith(_AUTO_NOTE_PREFIXES) else "用户现状笔记"
+                notes_parts.append(f"- {note_label}：{status_note[:240]}")
             if mem.get("suggested_next"):
                 notes_parts.append(f"- 用户记录的计划下一步：{str(mem['suggested_next'])[:200]}")
             if drafts:
@@ -1877,7 +1887,9 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
             # Piggyback auto-recap back onto the session card (NEVER overwrites a manually authored user memo!)
             # Note: Handoff starter placeholders ("接棒自..."/"已接棒...") are system-generated and must stay auto-updatable.
             existing_recap = str(mem.get("recap_one_line") or "").strip()
-            is_auto_handoff_recap = existing_recap.startswith(("接棒自", "已接棒", "Handed off from"))
+            is_auto_handoff_recap = existing_recap.startswith(
+                ("接棒自", "已接棒", "已跨环境接棒", "跨引擎接棒", "跨环境接棒", "Handed off from")
+            )
             is_manual_memo = (
                 bool(existing_recap)
                 and not is_auto_handoff_recap
@@ -2938,6 +2950,13 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                                     busy = wid in self._predicting_ids
                                     fail_until = self._predict_fail_until.get(wid, 0.0)
                                 if cached and cached.get("turn_key") == tkey:
+                                    actual_has_notes = _has_user_notes(it.get("memory"))
+                                    if bool(cached.get("based_on_notes")) != actual_has_notes:
+                                        with self._lock:
+                                            cur = self._predictions.get(wid)
+                                            if cur is not None and cur.get("turn_key") == tkey:
+                                                cur["based_on_notes"] = actual_has_notes
+                                                self._save_predictions()
                                     continue
                                 if busy or time.monotonic() < fail_until:
                                     continue
