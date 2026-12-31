@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from zhongling.style_memory import _has_user_notes
+from zhongling.engine_base import ALL_ENGINE_NAMES
+from zhongling.style_memory import _has_user_notes, _is_style_memory_engine
 
 
 def test_has_user_notes_ignores_auto_recaps_and_handoff_banners() -> None:
@@ -43,3 +44,14 @@ def test_has_user_notes_detects_real_user_notes_and_drafts() -> None:
     assert _has_user_notes({"ideas": [{"text": "记得补收敛曲线", "status": "draft"}]}) is True
     assert _has_user_notes({"suggested_next": "先跑16k GT"}) is True
     assert _has_user_notes({"current_status_note": "今天优先把表4修完"}) is True
+
+
+def test_style_memory_supports_all_registered_engines() -> None:
+    for engine in ALL_ENGINE_NAMES:
+        assert _is_style_memory_engine(engine) is True
+        assert _is_style_memory_engine(engine.upper()) is True
+    assert _is_style_memory_engine("opencode") is True
+    assert _is_style_memory_engine("kiro") is True
+    assert _is_style_memory_engine("manual") is False
+    assert _is_style_memory_engine("") is False
+    assert _is_style_memory_engine(None) is False

@@ -31,7 +31,7 @@ Swarmunity 将本机 **`agy` (Antigravity)**、**`Codex`**、**`OpenCode`** 与 
 - **常驻多引擎助理（`agy` / `Codex` / `OpenCode`）与语音通话**：像聊天搭档一样自然对话、按需查状态/派活、挂载零 Token 消耗的后台盯盘（`ctl watch`）；语音通话支持挂断后统一合并派活，说再长也不会中途抢跑。
 - **可插拔角色包（`.swarmpack.zip`）**：核心仓库纯净无预设角色立绘；助理名字、透明底立绘、头像、卧底办公皮肤、说话风格与 TTS 音色全部私有保存在 `data/`，支持一键导出/导入分享（自动剔除密钥与聊天记录）。
 - **OTA 安全的社区插件（`.swarmplugin.zip`）**（[docs/PLUGIN_GUIDE.md](docs/PLUGIN_GUIDE.md)）：无需改动内核、零 Node 构建即可扩展顶栏按钮、弹窗、设置面板与 `3721` 隔离后端路由；插件可在 `plugin.json` 中声明 `assistant` 字段，动态把新能力增量同步给常驻助理并通过通用 `ctl plugins` / `ctl plugin-call` 调用（未变更时 0 多余 Token，停用即自动撤销）。
-- **思维镜像与静默预判**：长期沉淀个人偏好，按前缀缓存优化静默预判下一步高价值回复，并自动维护外层卡片的一句话战报。
+- **思维镜像与「猜你会说」全引擎静默预判**：持续从你的真实历史会话中蒸馏个人决策偏好与验收标准，为全部托管引擎（`agy` / `Codex` / `OpenCode` / `Kiro`）的等待中会话按前缀缓存静默预判高命中下一步回复（提供「直接打穿」与「升维换招」双路线，手机端可一键直发或填入微调），并顺手自动维护外层卡片的一句话战报；无需打扰时自动静默跳过。
 - **图形、Markdown 与大文件远程预览**：电脑和手机端均可直接浏览 PNG/JPG/WebP、HDR/EXR/PFM（实时 ACES/Reinhard/伪彩 Tonemapping + EV 曝光滑块）、A/B 差分热力图、HTML 报告、2MB Range 分片大 PDF、视频，以及专属纸白/暗色 **Markdown 阅读屏**（支持代码复制与站内本地链接跳转）。
 - **零端口反向隧道中继 + 邀请码审批后台（`bridge.py` ↔ `relay.py`）**：主动出站 WSS 穿透外网，支持邀请码自助注册（`/register`）、管理员审批与发码后台（`/admin`，按 `admin_nodes` 鉴权）、按节点自供前端（零跨节点版本错配）、自助改密与单会话协作房间路由。
 - **无中心纯 P2P 多中继联邦网络**（[docs/RELAY_MESH.md](docs/RELAY_MESH.md)）：多台对等中继可按共享 `cluster_secret` + 软状态 Gossip（含可选局域网 HMAC UDP 自动发现）组成局域网集群，或按成对密钥跨组织联邦互通，透明支持跨中继 A2A 站内信、附件、节点发现与多人协作 Session 代理。

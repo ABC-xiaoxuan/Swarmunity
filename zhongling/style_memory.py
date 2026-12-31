@@ -30,6 +30,7 @@ import httpx
 
 from .agentic import _has_agy_exe, _try_parse_json_str, _unwrap_payload, run_structured_llm
 from .config import DAEMON_URL, DATA_DIR, DEFAULT_AGENTIC_MODEL, ensure_data_dirs
+from .engine_base import ALL_ENGINE_NAMES
 from .lang import get_effective_lang, is_english
 
 STYLE_DIR = DATA_DIR / "style_memory"
@@ -809,6 +810,11 @@ _AUTO_NOTE_PREFIXES = (
     "🌐 已跨环境交接",
     "交接启动报错：",
 )
+
+
+def _is_style_memory_engine(source_type: Any) -> bool:
+    """Return True for any managed agent engine (driven by engine_base.ALL_ENGINE_NAMES)."""
+    return str(source_type or "").strip().lower() in ALL_ENGINE_NAMES
 
 
 def _has_user_notes(mem: dict[str, Any] | None) -> bool:
@@ -1674,7 +1680,7 @@ class StyleMemoryManager:
                     return
                 snap = snap_r.json()
                 item = next((i for i in (snap.get("items") or []) if i.get("work_id") == work_id), None)
-                if not item or item.get("source_type") not in ("agy", "codex"):
+                if not item or not _is_style_memory_engine(item.get("source_type")):
                     return
                 tkey = _turn_key_for_item(item)
                 with self._lock:
@@ -1977,7 +1983,7 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
 
             for it in items:
                 wid = str(it.get("work_id") or "")
-                if not wid or it.get("source_type") not in ("agy", "codex"):
+                if not wid or not _is_style_memory_engine(it.get("source_type")):
                     continue
                 if (it.get("memory") or {}).get("guest_mirror"):
                     continue
@@ -2925,7 +2931,7 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                             for it in items:
                                 if self._stop_evt.is_set():
                                     break
-                                if it.get("source_type") not in ("agy", "codex"):
+                                if not _is_style_memory_engine(it.get("source_type")):
                                     continue
                                 if (it.get("memory") or {}).get("user_stage", "active") != "active":
                                     continue
