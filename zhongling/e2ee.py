@@ -39,6 +39,9 @@ E2EE_MIN_PASSPHRASE_LEN = 8
 E2EE_MAX_PASSPHRASE_LEN = 256
 E2EE_MAX_CLOCK_SKEW_SEC = 120
 E2EE_NONCE_TTL_SEC = 180
+# A timestamp accepted 120 seconds ahead remains acceptable for 240 seconds
+# after receipt. Retain its ID throughout that complete admission window.
+E2EE_REPLAY_RETENTION_SEC = max(E2EE_NONCE_TTL_SEC, 2 * E2EE_MAX_CLOCK_SKEW_SEC)
 E2EE_MAX_NONCE_CACHE = 8192
 E2EE_HEADER_STRUCT = struct.Struct(">I")
 E2EE_MAX_INNER_HEADER_BYTES = 256 * 1024
@@ -50,6 +53,10 @@ E2EE_TOTP_MAX_FAILS = 5
 E2EE_TOTP_LOCKOUT_SEC = 300
 
 E2EE_CONFIG_FILE = DATA_DIR / "e2ee.json"
+
+
+class E2EEReplayStoreError(RuntimeError):
+    """Replay admission could not be persisted; do not dispatch this request."""
 
 
 def generate_totp_secret() -> str:
@@ -523,9 +530,14 @@ class E2EEManager:
             if self._subkeys is None:
                 raise RuntimeError("E2EE key is unavailable")
             key_id = str(self._subkeys["key_id"])
-            self._replay_db_file.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(self._replay_db_file, timeout=2.0)
+            conn = None
             try:
+                self._replay_db_file.parent.mkdir(parents=True, exist_ok=True)
+                # O_CREAT without O_TRUNC preserves existing state and applies
+                # restrictive POSIX permissions from the moment of creation.
+                fd = os.open(self._replay_db_file, os.O_CREAT | os.O_RDWR, 0o600)
+                os.close(fd)
+                conn = sqlite3.connect(self._replay_db_file, timeout=2.0)
                 conn.execute("PRAGMA busy_timeout = 2000")
                 try:
                     os.chmod(self._replay_db_file, 0o600)
@@ -536,12 +548,16 @@ class E2EEManager:
                     "key_id TEXT NOT NULL, request_id TEXT NOT NULL, seen_at REAL NOT NULL, "
                     "PRIMARY KEY(key_id, request_id))"
                 )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS e2ee_seen_request_ids_time "
+                    "ON e2ee_seen_request_ids(seen_at)"
+                )
                 try:
                     os.chmod(self._replay_db_file, 0o600)
                 except OSError:
                     pass
                 conn.execute("BEGIN IMMEDIATE")
-                cutoff = now - E2EE_NONCE_TTL_SEC
+                cutoff = now - E2EE_REPLAY_RETENTION_SEC
                 conn.execute("DELETE FROM e2ee_seen_request_ids WHERE seen_at < ?", (cutoff,))
                 exists = conn.execute(
                     "SELECT 1 FROM e2ee_seen_request_ids WHERE key_id = ? AND request_id = ?",
@@ -551,8 +567,7 @@ class E2EEManager:
                     raise PermissionError("检测到重放的 E2EE 请求，已拦截")
                 count = int(
                     conn.execute(
-                        "SELECT COUNT(*) FROM e2ee_seen_request_ids WHERE key_id = ?",
-                        (key_id,),
+                        "SELECT COUNT(*) FROM e2ee_seen_request_ids",
                     ).fetchone()[0]
                 )
                 if count >= E2EE_MAX_NONCE_CACHE:
@@ -562,25 +577,35 @@ class E2EEManager:
                     (key_id, clean_id, now),
                 )
                 conn.commit()
+            except PermissionError:
+                if conn is not None:
+                    conn.rollback()
+                raise
+            except (sqlite3.Error, OSError) as exc:
+                if conn is not None:
+                    conn.rollback()
+                raise E2EEReplayStoreError("E2EE replay storage is unavailable") from exc
             except Exception:
-                conn.rollback()
+                if conn is not None:
+                    conn.rollback()
                 raise
             finally:
-                conn.close()
+                if conn is not None:
+                    conn.close()
 
     def decrypt_rpc_request(self, packet: bytes) -> tuple[dict[str, Any], bytes]:
         with self._lock:
             if not (self._enabled and self._subkeys is not None):
                 raise RuntimeError("本机尚未开启 E2EE 全加密模式")
             c2s_key = self._subkeys["c2s"]
-        plain = decrypt_packet(c2s_key, packet, aad=b"swarmunity-e2ee-v1:c2s")
-        hdr, body = unpack_inner_frame(plain)
-        req_id = str(hdr.get("id") or "")
-        try:
-            ts = int(hdr.get("ts") or 0)
-        except Exception as exc:
-            raise ValueError("无效的 E2EE 时间戳") from exc
-        self._check_and_record_req_id(req_id, ts)
+            plain = decrypt_packet(c2s_key, packet, aad=b"swarmunity-e2ee-v1:c2s")
+            hdr, body = unpack_inner_frame(plain)
+            req_id = str(hdr.get("id") or "")
+            try:
+                ts = int(hdr.get("ts") or 0)
+            except Exception as exc:
+                raise ValueError("无效的 E2EE 时间戳") from exc
+            self._check_and_record_req_id(req_id, ts)
         return hdr, body
 
     def encrypt_rpc_response(

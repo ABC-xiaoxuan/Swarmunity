@@ -948,10 +948,9 @@ class _RelayState:
         """Mint a short-lived bearer token restricted to the E2EE transport endpoints."""
         base_ts = int(issued_at) if issued_at is not None else int(time.time())
         cred = self.nodes.get(node_id)
-        if cred is not None and cred.password_updated_at > 0 and base_ts <= cred.password_updated_at:
-            base_ts = cred.password_updated_at + 1
+        epoch = int(cred.password_updated_at) if cred is not None else 0
         exp = base_ts + self.e2ee_handoff_ttl_sec
-        payload = f"e2ee1|{node_id}|{exp}"
+        payload = f"e2ee1|{node_id}|{exp}|{epoch}"
         sig = hmac.new(self.cookie_secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
         return base64.urlsafe_b64encode(f"{payload}|{sig}".encode("utf-8")).decode("ascii")
 
@@ -960,22 +959,21 @@ class _RelayState:
             return None
         try:
             decoded = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
-            version, node_id, exp_s, sig = decoded.split("|", 3)
+            version, node_id, exp_s, epoch_s, sig = decoded.split("|")
             exp = int(exp_s)
-            if version != "e2ee1" or exp < int(time.time()):
+            if version != "e2ee1" or exp <= int(time.time()):
                 return None
             cred = self.nodes.get(node_id)
             if cred is None:
                 return None
             expected = hmac.new(
                 self.cookie_secret,
-                f"{version}|{node_id}|{exp}".encode("utf-8"),
+                f"{version}|{node_id}|{exp}|{epoch_s}".encode("utf-8"),
                 hashlib.sha256,
             ).hexdigest()
             if not hmac.compare_digest(expected, sig):
                 return None
-            issued_at = exp - self.e2ee_handoff_ttl_sec
-            if cred.password_updated_at > 0 and issued_at < cred.password_updated_at:
+            if int(epoch_s) != int(cred.password_updated_at):
                 return None
             return node_id
         except Exception:

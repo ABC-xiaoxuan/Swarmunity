@@ -98,3 +98,5 @@ python scripts\publish_release.py --build --notes "本次更新说明"
 - Use only an owner-provisioned Ed25519 public trust key on portal, relays, and clients; production private keys stay on an offline publisher and must never enter this checkout.
 - Set `SWARMUNITY_OTA_SIGNING_KEY_FILE` and `SWARMUNITY_OTA_SIGNING_KEY_ID` for the publisher. Keep `SWARMUNITY_OTA_TRUSTED_PUBLIC_KEYS_JSON` synchronized across verifiers, overlap keys during rotation, and publish revocations to all verifiers.
 - Leave `SWARMUNITY_OTA_REQUIRE_SIGNATURE` disabled until all active clients have verifier-capable code and a signed release has been confirmed. Follow `docs/OTA_SIGNATURE_ROLLOUT.md`.
+
+- E2EE replay admission: retain IDs for at least 240 seconds across processes/restarts; a single SQLite transaction prunes expired IDs and enforces a global 8192-ID budget across key rotations. Storage failures return 503 before dispatch. Handoff tokens bind the exact password-update epoch; see `docs/E2EE_SECURITY.md` for upgrade/rollback limits.

@@ -174,7 +174,10 @@ class WorkSessionFilesSecurityAndDispatchTests(unittest.TestCase):
                 ]:
                     captured: list[list[dict]] = []
 
-                    def fake_run_turn(session_id, prompt_blocks, mode, model, group_turn=None):
+                    def fake_run_turn(
+                        session_id, prompt_blocks, mode, model, group_turn=None,
+                        reasoning_effort=None, turn_gen=None,
+                    ):
                         captured.append(prompt_blocks)
 
                     with mock.patch.object(mgr, "_run_prompt_turn", side_effect=fake_run_turn):

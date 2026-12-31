@@ -201,6 +201,17 @@ def test_e2ee_rpc_body_limits_stop_streaming_at_configured_cap(monkeypatch: pyte
 
             request, _ = make_request([b"12", b"34"])
             assert await read_bounded(request) == b"1234"
+            request, received = make_request([b"123", b"45", b"must-not-read"], b"1")
+            with pytest.raises(HTTPException) as exc:
+                await read_bounded(request)
+            assert exc.value.status_code == 413
+            assert received() == 2
+            for declared in (b"-1", b"invalid"):
+                request, received = make_request([b"must-not-read"], declared)
+                with pytest.raises(HTTPException) as exc:
+                    await read_bounded(request)
+                assert exc.value.status_code == 400
+                assert received() == 0
 
     import asyncio
 

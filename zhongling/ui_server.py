@@ -78,7 +78,7 @@ from .models import ChatMessage, DashboardSnapshot, ManagedRecord, ManagedWorkSn
 import posixpath
 from .a2a_proto import format_address, normalize_node_address, normalize_node_address_list, to_apex_domain
 from .collab import CollabManager
-from .e2ee import E2EEManager
+from .e2ee import E2EEManager, E2EEReplayStoreError
 from .engine_settings import EngineSettingsManager
 from .chatgroup_node import ChatgroupNode
 from .group_assistant import GroupAssistant
@@ -4678,6 +4678,8 @@ async def api_e2ee_rpc(request: Request):
     raw = await _read_bounded_e2ee_rpc_body(request)
     try:
         hdr, inner_body = mgr.decrypt_rpc_request(raw)
+    except E2EEReplayStoreError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except PermissionError as exc:
