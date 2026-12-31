@@ -1442,14 +1442,44 @@ select:focus {
   display: flex;
   flex-direction: column;
 }
-.drawer-header.is-ultra-slim {
-  padding: 4px 14px 4px 12px;
-  min-height: 40px;
-  align-items: center;
-  border-bottom: 1px solid var(--border);
+.drawer.is-chromeless .session-chat-scroll {
+  padding-top: 14px;
 }
-.drawer-header.is-ultra-slim .dtab {
-  padding: 7px 10px;
+.drawer.is-chromeless .drawer-body {
+  padding-top: 56px;
+}
+.drawer-float-corner {
+  position: absolute;
+  top: 10px;
+  right: 16px;
+  z-index: 28;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 5px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg-elev) 82%, transparent);
+  backdrop-filter: blur(12px);
+  border: 1px solid color-mix(in srgb, var(--border-strong) 80%, transparent);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.14);
+}
+[data-theme="light"] .drawer-float-corner {
+  background: rgba(253, 251, 247, 0.86);
+  box-shadow: 0 4px 14px rgba(24, 29, 38, 0.1);
+}
+.drawer-float-corner .btn {
+  min-height: 26px;
+  padding: 3px 8px;
+}
+.drawer-float-corner .btn-icon {
+  width: 28px;
+  height: 26px;
+  padding: 0;
+}
+.drawer-goal-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 .chat-drawer {
   width: min(600px, 95vw);
