@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import mimetypes
@@ -158,6 +159,7 @@ class PluginManager:
         self._unload_hooks: dict[str, list[Callable[[], Any]]] = {}
         self._wake_conflict_handlers: dict[str, list[Callable[..., Any]]] = {}
         self._dashboard_client_listeners: dict[str, list[Callable[[int], Any]]] = {}
+        self._bootstrap_digest_providers: dict[str, list[Callable[..., Any]]] = {}
         self._load_state()
         self.reload()
 
@@ -202,6 +204,7 @@ class PluginManager:
     def _run_unload_hooks_locked(self, pid: str) -> None:
         self._wake_conflict_handlers.pop(pid, None)
         self._dashboard_client_listeners.pop(pid, None)
+        self._bootstrap_digest_providers.pop(pid, None)
         hooks = self._unload_hooks.pop(pid, None)
         if not hooks:
             return
@@ -216,6 +219,7 @@ class PluginManager:
             set(self._unload_hooks.keys())
             | set(self._wake_conflict_handlers.keys())
             | set(self._dashboard_client_listeners.keys())
+            | set(self._bootstrap_digest_providers.keys())
         ):
             self._run_unload_hooks_locked(pid)
 
@@ -282,6 +286,11 @@ class PluginManager:
                 with self._lock:
                     self._dashboard_client_listeners.setdefault(pid, []).append(fn)
 
+        def _register_bootstrap_digest(fn: Callable[..., Any]) -> None:
+            if callable(fn):
+                with self._lock:
+                    self._bootstrap_digest_providers.setdefault(pid, []).append(fn)
+
         def _get_dashboard_count() -> int:
             try:
                 return max(0, int(self._dashboard_client_count_getter()))
@@ -299,7 +308,95 @@ class PluginManager:
             "register_wake_conflict_handler": _register_wake_conflict,
             "get_dashboard_client_count": _get_dashboard_count,
             "on_dashboard_clients_change": _register_dashboard_listener,
+            "register_bootstrap_digest": _register_bootstrap_digest,
         }
+
+    @staticmethod
+    def _invoke_bootstrap_digest_provider(fn: Callable[..., Any], max_chars: int) -> str:
+        try:
+            sig = inspect.signature(fn)
+            params = list(sig.parameters.values())
+            accepts_max_chars = any(
+                p.name == "max_chars"
+                and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                for p in params
+            )
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+            has_pos = any(
+                p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.VAR_POSITIONAL,
+                )
+                for p in params
+            )
+            if accepts_max_chars or has_var_kw:
+                res = fn(max_chars=max_chars)
+            elif has_pos:
+                res = fn(max_chars)
+            else:
+                res = fn()
+        except (TypeError, ValueError):
+            try:
+                res = fn(max_chars)
+            except TypeError:
+                res = fn()
+        return res.strip() if isinstance(res, str) else ""
+
+    def build_assistant_bootstrap_digests(
+        self,
+        max_per_plugin: int = 1200,
+        max_total_chars: int = 2400,
+    ) -> str:
+        """Collect compact cross-slim/startup state digests from enabled plugins (fail-open, strictly bounded)."""
+        per_limit = int(max_per_plugin or 0)
+        total_limit = int(max_total_chars or 0)
+        if per_limit <= 0 or total_limit <= 0:
+            return ""
+
+        with self._lock:
+            snapshot: list[tuple[str, list[Callable[..., Any]]]] = []
+            for pid in sorted(self._bootstrap_digest_providers.keys()):
+                if not self._enabled_map.get(pid, True):
+                    continue
+                providers = list(self._bootstrap_digest_providers.get(pid) or [])
+                if providers:
+                    snapshot.append((pid, providers))
+
+        if not snapshot:
+            return ""
+
+        sections: list[str] = []
+        used = 0
+        for pid, providers in snapshot:
+            chunks: list[str] = []
+            for fn in providers:
+                try:
+                    txt = self._invoke_bootstrap_digest_provider(fn, per_limit)
+                except Exception:
+                    continue
+                if txt:
+                    chunks.append(txt)
+            if not chunks:
+                continue
+            body = "\n".join(chunks).strip()
+            if len(body) > per_limit:
+                body = (body[: per_limit - 1].rstrip() + "…") if per_limit > 1 else "…"
+            section = f"[{pid}]\n{body}"
+            sep = "\n\n" if sections else ""
+            if used + len(sep) + len(section) > total_limit:
+                rem = total_limit - used - len(sep)
+                if rem <= len(f"[{pid}]\n") + 1:
+                    break
+                section = section[: rem - 1].rstrip() + "…"
+                sections.append(section)
+                used += len(sep) + len(section)
+                break
+            sections.append(section)
+            used += len(sep) + len(section)
+
+        return "\n\n".join(sections)
 
     def _load_backend_locked(self, pid: str, plugin_dir: Path, backend_rel: str) -> None:
         self._run_unload_hooks_locked(pid)

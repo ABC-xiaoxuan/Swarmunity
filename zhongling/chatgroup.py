@@ -25,9 +25,9 @@ TOKEN = re.compile(r"cg_[0-9a-f]{24}")
 ENGINES = {"codex", "agy", "kiro", "opencode"}
 LIVE = {"running", "steering"}
 QUEUED = "排队中，等待所属节点接收"
-PENDING = "外部请求，等待 Agent 主人确认"
-DEVELOPMENT = "开发任务，等待所属节点主人确认本次工作区写入"
-UPGRADED = "旧收件箱任务，等待主人逐条确认是否运行"
+PENDING = "外部请求，等待 Agent 所有者确认"
+DEVELOPMENT = "开发任务，等待所属节点所有者确认本次工作区写入"
+UPGRADED = "旧收件箱任务，等待用户逐条确认是否运行"
 DEFAULT_TTL = 3600
 MAX_PENDING = 80
 ROUND_END = {"done", "stopped", "expired"}
@@ -406,7 +406,7 @@ class Room:
 
     def control(self, body):
         d = self._delivery(body)
-        require(self.can_control(d), "仅房主、指派人或 Agent 主人可控制该投递", 403)
+        require(self.can_control(d), "仅房主、指派人或 Agent 所有者可控制该投递", 403)
         state, action = d["state"], body.get("action")
         d["revision"] += 1  # Fences all callbacks from earlier turns, even on pause.
         d.pop("approved_revision", None)
@@ -415,7 +415,7 @@ class Room:
         elif action == "pause" and state not in ("paused", "approval"):
             _change(d, "paused", "已冻结投递，引擎可能仍在结束中，恢复时将重新派单")
         elif action == "approve" and state == "approval":
-            require(self.owns(d), "仅 Agent 主人可确认执行", 403)
+            require(self.owns(d), "仅 Agent 所有者可确认执行", 403)
             d.pop("approved_via", None)
             if d["revision"] == 2 and not d.get("manual_upgrade"):
                 d["initial_approval"] = True
@@ -465,13 +465,13 @@ class Room:
             d["revision"] += 1
             d.pop("approved_via")
             d.pop("approved_revision", None)
-            _change(d, "approval", "原审批已失效，等待主人确认")
+            _change(d, "approval", "原审批已失效，等待人工确认")
             return
         require(mode in ("auto", "assistant") and body.get("freeze_revision") == self.freeze_revision
                 and body.get("policy_revision") == self.member(d["target"]).get("policy_revision", 0),
                 "审批授权已变化", 409)
         require(not any(d.get(k) for k in ("attachment_count", "manual_upgrade", "proactive", "dispatched_by", "round_id"))
-                and d["sender"] == d["director"], "需主人亲自处理", 409)
+                and d["sender"] == d["director"], "需用户亲自处理", 409)
         if stage == "results":
             require(not d.get("development") and (d["revision"] == 1 or
                     (d["revision"] == 2 and d.get("initial_approval"))), "结果需人工审核", 409)
@@ -481,7 +481,7 @@ class Room:
             require(stage == ("development" if d.get("development") else "requests")
                     and d["revision"] == 1 and d["state"] == "approval", "请求需人工审批", 409)
             if d.get("development"):
-                require(d["sender"] == self.me, "开发任务须由本机主人派发", 403)
+                require(d["sender"] == self.me, "开发任务须由本机用户派发", 403)
             self.control(dict(delivery=d["id"], revision=d["revision"], action="approve",
                               development=bool(d.get("development"))))
             d["approved_via"] = mode
@@ -501,7 +501,7 @@ class Room:
                 require(body.get("development") is True, "请更新本机节点后再领取开发任务", 409)
             require(d.get("approved_revision") == d["revision"] and
                     self.member(d["target"]).get("policy", {}).get("allow_development"),
-                    "本次开发请求尚未获得主人确认", 409)
+                    "本次开发请求尚未获得本机确认", 409)
         if event == "claim" and state == "queued":
             require(not any(other["state"] in LIVE and other["target"] == d["target"]
                             for other in self.room["deliveries"]), "已有投递处理中", 409)
@@ -522,7 +522,7 @@ class Room:
         elif event == "review" and state in ("running", "inbox"):
             if d.get("image_ids") and state == "running":
                 d["vision_submitted"] = True
-            _change(d, "review", "结果仅本机可见，等待主人发布")
+            _change(d, "review", "结果仅本机可见，等待用户发布")
         elif event == "failed" and state in LIVE:
             _change(d, "failed", "执行失败或轮次状态不明，未自动重发")
         else:

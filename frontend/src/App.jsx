@@ -219,6 +219,7 @@ export default function App() {
   const [engineSettings, setEngineSettings] = useState(null);
   const [engineDiagnostics, setEngineDiagnostics] = useState(null);
   const [engineSettingsLoading, setEngineSettingsLoading] = useState(false);
+  const [sshHosts, setSshHosts] = useState([]);
   const [reloadingUi, setReloadingUi] = useState(false);
 
   const [selectedWorkId, setSelectedWorkId] = useState(null);
@@ -958,6 +959,11 @@ export default function App() {
           }
         })
         .catch(() => {});
+      api("/api/ssh/hosts")
+        .then((sh) => {
+          if (!cancelled && Array.isArray(sh?.hosts)) setSshHosts(sh.hosts);
+        })
+        .catch(() => {});
       void healthPromise;
       void prefsPromise;
       const cid = sseClientIdRef.current;
@@ -1014,6 +1020,11 @@ export default function App() {
           triggerE2eeBlocked(st?.detail || "");
         } catch (_) {
           triggerE2eeBlocked("");
+        }
+      });
+      es.addEventListener("chat_refresh", () => {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("swarmunity:chat-refresh"));
         }
       });
       es.onerror = () => setConnected(false);
@@ -1270,6 +1281,19 @@ export default function App() {
     setChatStatusDetail(data.status_detail || "");
     prevChatBusyRef.current = running;
   }, []);
+
+  useEffect(() => {
+    const onChatRefresh = () => {
+      if (chatSendingRef.current) return;
+      api("/api/chat")
+        .then((d) => {
+          if (mountedRef.current) applyChatState(d);
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("swarmunity:chat-refresh", onChatRefresh);
+    return () => window.removeEventListener("swarmunity:chat-refresh", onChatRefresh);
+  }, [applyChatState]);
 
   const refreshWatchers = useCallback(async () => {
     try {
@@ -1759,6 +1783,24 @@ export default function App() {
       applyChatState(res);
     } catch (err) {
       toast(`取消排队失败: ${err.message}`, "warn");
+    }
+  };
+
+  const handleSteerChatQueue = async (queueId) => {
+    if (!queueId) return;
+    try {
+      const res = await api(`/api/chat/queue/${encodeURIComponent(queueId)}/steer`, { method: "POST" });
+      applyChatState(res);
+      const mode = res?.delivery_mode;
+      if (mode === "sent") {
+        toast("已立即发送", "ok");
+      } else if (mode === "queued_interrupt") {
+        toast("⚡ 正在打断当前轮次并插话…", "info");
+      } else {
+        toast("⚡ 已插话到当前轮次", "ok");
+      }
+    } catch (err) {
+      toast(`插话失败: ${err.message}`, "warn");
     }
   };
 
@@ -2362,6 +2404,35 @@ export default function App() {
     toast("↩ 已撤回为草稿");
   };
 
+  const handleSteerQueuedIdea = async (workId, ideaId) => {
+    if (!workId || !ideaId) return;
+    try {
+      const res = await api(`/api/managed/${encodeURIComponent(workId)}/steer`, {
+        method: "POST",
+        body: JSON.stringify({ idea_id: ideaId }),
+      });
+      await refreshSnapshot();
+      if (selectedWorkIdRef.current === workId) {
+        fetchSessionMessages(workId, { quiet: true });
+      }
+      const mode = res?.delivery_mode;
+      if (mode === "sent") {
+        toast("已立即发送", "ok");
+      } else if (mode === "queued_interrupt") {
+        toast("⚡ 正在打断当前轮次并插话…", "info");
+      } else {
+        toast("⚡ 已插话到当前轮次", "ok");
+      }
+    } catch (err) {
+      const msg = String(err?.message || "");
+      if (msg.includes("404") || msg.includes("Not Found") || msg.includes("405")) {
+        toast("后台(3722)尚未重启，重启后即可使用工作卡插话", "warn");
+      } else {
+        toast(`插话失败: ${msg}`, "warn");
+      }
+    }
+  };
+
   const handleDeleteIdea = async (workId, ideaId) => {
     await api(`/api/managed/${encodeURIComponent(workId)}/ideas/${encodeURIComponent(ideaId)}`, { method: "DELETE" });
     await refreshSnapshot();
@@ -2419,6 +2490,16 @@ export default function App() {
       toast(`切换失败: ${err.message}`, "warn");
     }
   };
+
+  const refreshSshHosts = useCallback(async () => {
+    try {
+      const res = await api("/api/ssh/hosts");
+      if (Array.isArray(res?.hosts)) setSshHosts(res.hosts);
+      return res?.hosts || [];
+    } catch (_) {
+      return [];
+    }
+  }, []);
 
   const refreshEngineSettings = useCallback(async (forceProbe = false) => {
     setEngineSettingsLoading(true);
@@ -2886,6 +2967,7 @@ export default function App() {
         tab: "fresh",
         prefill: {
           cwd: it.cwd,
+          ssh_host: it.ssh_host || "",
           project: it.project || "",
           engine: eng,
           model: it.model || "",
@@ -2983,6 +3065,7 @@ export default function App() {
     onQueuePrompt: handleQueuePrompt,
     onPushDraftToQueue: handlePushDraftToQueue,
     onRecallQueued: handleRecallQueued,
+    onSteerQueuedIdea: handleSteerQueuedIdea,
     onDeleteIdea: handleDeleteIdea,
     chatOpen,
     chatMessages,
@@ -3007,6 +3090,7 @@ export default function App() {
     onSendChat: handleSendChat,
     onAnswerChatQuestion: handleAnswerChatQuestion,
     onRemoveChatQueue: handleRemoveChatQueue,
+    onSteerChatQueue: handleSteerChatQueue,
     onCancelChat: handleCancelChat,
     onUploadChatFile: handleUploadChatFile,
     onUploadSessionFile: handleUploadSessionFile,
@@ -3353,6 +3437,7 @@ export default function App() {
         snapshot={snapshot}
         defaultModes={defaultModes}
         engineSettings={engineSettings}
+        sshHosts={sshHosts}
         chatgroupLocalOnly={chatgroupLocalOnly}
         contacts={a2aState?.contacts || []}
         relayUrl={a2aState?.relay_url || ""}
@@ -3425,6 +3510,8 @@ export default function App() {
         engineSettingsLoading={engineSettingsLoading}
         onRefreshEngineSettings={refreshEngineSettings}
         onUpdateEngineSettings={handleUpdateEngineSettings}
+        sshHosts={sshHosts}
+        onRefreshSshHosts={refreshSshHosts}
         assistantEngineCfg={assistantEngineCfg}
         onChangeAssistantEngine={handleChangeAssistantEngine}
         opencodeModels={mergedOpenCodeModels}
@@ -3551,8 +3638,10 @@ export default function App() {
               setActiveExternalCollab({
                 token: tok,
                 title: room.title || "",
+                share_url: room.share_url || "",
                 host_node_id: room.host_node || "",
-                host_relay_id: room.host_relay || "",
+                host_relay: room.host_relay || "",
+                host_relay_id: room.host_relay_id || room.host_relay || "",
                 guest_mirror: Boolean(room.guest_mirror),
                 assistant_name: room.assistant_name || "",
               });

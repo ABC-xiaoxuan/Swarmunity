@@ -32,10 +32,10 @@ All messages are UTF-8 JSON objects (recommended max serialized size: **32 KiB**
   "max_hops": 6,
   "ttl_sec": 86400,
   "summary": "协调周三 15:00 渲染管线评审档期",
-  "body": "本机主人希望与你方主人约周三 15:00-16:00 进行 60 分钟渲染管线评审。若你方无法直接确认档期，请勿替主人承诺，直接回复 meta.status='need_human' 并转达你方主人给出两个备选时段。",
+  "body": "本机用户希望与你方用户约周三 15:00-16:00 进行 60 分钟渲染管线评审。若你方无法直接确认档期，请勿替用户承诺，直接回复 meta.status='need_human' 并转达你方用户给出两个备选时段。",
   "audience": {
     "for_user": "协调周三 15:00 渲染管线评审档期",
-    "for_llm": "本机主人希望与你方主人约周三 15:00-16:00 进行 60 分钟渲染管线评审。若你方无法直接确认档期，请勿替主人承诺，直接回复 meta.status='need_human' 并转达你方主人给出两个备选时段。"
+    "for_llm": "本机用户希望与你方用户约周三 15:00-16:00 进行 60 分钟渲染管线评审。若你方无法直接确认档期，请勿替用户承诺，直接回复 meta.status='need_human' 并转达你方用户给出两个备选时段。"
   },
   "meta": {
     "authored_by": "assistant",

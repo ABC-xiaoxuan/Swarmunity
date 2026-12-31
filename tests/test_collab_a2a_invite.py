@@ -128,12 +128,12 @@ def test_send_collab_a2a_invites_skips_self_and_handles_partial_failure(monkeypa
 def test_collab_external_room_forwards_relay_hint(tmp_path: Path, monkeypatch):
     rc_path = tmp_path / "relay.json"
     rc_path.write_text(
-        '{"enabled": true, "relay_url": "https://r1.example.com", "node_id": "bob", "tunnel_secret": "sec"}',
+        '{"enabled": true, "relay_url": "wss://r1.example.com/tunnel/ws", "node_id": "bob", "tunnel_secret": "sec"}',
         encoding="utf-8",
     )
     mgr = CollabManager(state_file=tmp_path / "collab.json", relay_cfg_path=rc_path)
 
-    captured: list[tuple[str, dict]] = []
+    captured: list[tuple[str, str, dict]] = []
 
     class FakeResp:
         status_code = 200
@@ -153,19 +153,32 @@ def test_collab_external_room_forwards_relay_hint(tmp_path: Path, monkeypatch):
             return False
 
         def get(self, url, params=None, headers=None):
-            captured.append(("GET", dict(params or {})))
+            captured.append(("GET", url, dict(params or {})))
             return FakeResp()
 
         def post(self, url, params=None, headers=None, json=None):
-            captured.append(("POST", dict(params or {})))
+            captured.append(("POST", url, dict(params or {})))
             return FakeResp()
 
     monkeypatch.setattr("zhongling.collab.httpx.Client", FakeClient)
 
     st, _ = mgr.fetch_external_room_state("rm_1122334455667788", limit=80, relay_hint="studio.org")
     assert st == 200
-    assert captured[-1] == ("GET", {"limit": 80, "relay": "studio.org"})
+    assert captured[-1] == ("GET", "https://r1.example.com/api/room/rm_1122334455667788/state", {"limit": 80, "relay": "studio.org"})
 
     st2, _ = mgr.send_external_room_message("rm_1122334455667788", "hi", sender="Bob", relay_hint="studio.org")
     assert st2 == 200
-    assert captured[-1] == ("POST", {"relay": "studio.org"})
+    assert captured[-1] == ("POST", "https://r1.example.com/api/room/rm_1122334455667788/send", {"relay": "studio.org"})
+
+    # Full URL relay hints should normalize cleanly to host[:port]
+    st3, _ = mgr.fetch_external_room_state(
+        "rm_1122334455667788", limit=80, relay_hint="https://r1.studio.org/room/rm_1122334455667788"
+    )
+    assert st3 == 200
+    assert captured[-1] == ("GET", "https://r1.example.com/api/room/rm_1122334455667788/state", {"limit": 80, "relay": "r1.studio.org"})
+
+    st4, _ = mgr.send_external_room_message(
+        "rm_1122334455667788", "hi", sender="Bob", relay_hint="https://r1.studio.org:8443/room/rm_1122334455667788"
+    )
+    assert st4 == 200
+    assert captured[-1] == ("POST", "https://r1.example.com/api/room/rm_1122334455667788/send", {"relay": "r1.studio.org:8443"})

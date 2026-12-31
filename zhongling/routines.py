@@ -212,7 +212,7 @@ def _wrap_routine_assistant_prompt(title: str, prompt_text: str, en: bool) -> st
         f"[定时例程自动触发 · 默认只读安全约束]\n"
         f"例程名称：{title}\n"
         f"安全红线：本轮由后台定时例程自动触发，仅允许执行只读状态巡检、汇总或提醒；"
-        f"严禁未经主人当面确认擅自发送站内信（a2a-send）、删除会话、修改源码或执行破坏性写操作。\n\n"
+        f"严禁未经用户当面确认擅自发送站内信（a2a-send）、删除会话、修改源码或执行破坏性写操作。\n\n"
         f"预设任务：\n{prompt_text}"
     )
 

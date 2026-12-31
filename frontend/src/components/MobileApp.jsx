@@ -32,6 +32,7 @@ import { AssistantChatComposer, AssistantChatTimeline, WatchersStrip } from "./A
 import { MessageList } from "./MessageList";
 import { ActivityText } from "./ActivityText";
 import { PredictionBar } from "./PredictionBar";
+import { CodexGoalBar } from "./CodexGoalBar";
 import { SessionMemoryPanel } from "./SessionMemoryPanel";
 import { formatUsagePillText, formatUsagePillTitle } from "./UsageModal";
 
@@ -54,6 +55,7 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
   onPopDraft,
   onPushDraftToQueue,
   onRecallQueued,
+  onSteerQueuedIdea,
   onDeleteIdea,
   onPatchMemory,
   onHibernate,
@@ -68,6 +70,7 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
   const [pendingFiles, setPendingFiles] = useState([]);
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(null);
+  const [steeringIdeaId, setSteeringIdeaId] = useState("");
   const uploadAbortRef = useRef(null);
   const [sending, setSending] = useState(false);
   const [showOptSheet, setShowOptSheet] = useState(false);
@@ -389,6 +392,26 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
                     : `[图片×${(q.images || []).length}]`)}
               </span>
               <div className="queue-row-btns">
+                {isRun && selectedItem.worker?.status !== "waiting_permission" && onSteerQueuedIdea && (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-primary"
+                    disabled={steeringIdeaId === q.id}
+                    title={tr("立即把这条排队消息插进当前轮次", "Interject into active turn")}
+                    onClick={async () => {
+                      if (steeringIdeaId === q.id) return;
+                      setSteeringIdeaId(q.id);
+                      try {
+                        onBumpScrollBottom?.();
+                        await onSteerQueuedIdea(selectedItem.work_id, q.id);
+                      } finally {
+                        setSteeringIdeaId("");
+                      }
+                    }}
+                  >
+                    <Icon name="bolt" size={12} /> {steeringIdeaId === q.id ? "…" : tr("插话", "Steer")}
+                  </button>
+                )}
                 {!isRun && (
                   <button
                     type="button"
@@ -694,6 +717,7 @@ export function MobileApp({
   onQueuePrompt,
   onPushDraftToQueue,
   onRecallQueued,
+  onSteerQueuedIdea,
   onDeleteIdea,
   chatMessages,
   chatBusy,
@@ -707,6 +731,7 @@ export function MobileApp({
   onSendChat,
   onAnswerChatQuestion,
   onRemoveChatQueue,
+  onSteerChatQueue,
   onCancelChat,
   onUploadChatFile,
   onUploadSessionFile,
@@ -727,7 +752,7 @@ export function MobileApp({
       onOpenChatTab?.();
     }
   }, [jumpAssistantSeq]);
-  const [filterTab, setFilterTab] = useState("all"); // "attention" | "all" | "running" | "hibernated" | "ideas"
+  const [filterTab, setFilterTab] = useState("attention"); // "attention" | "all" | "running" | "hibernated" | "ideas"
   const [search, setSearch] = useState("");
   const [showManual, setShowManual] = useState(() => {
     try {
@@ -995,7 +1020,15 @@ export function MobileApp({
               <span>{selectedItem.title}</span>
             </div>
             <div className="m-chat-sub">
-              {selectedItem.source_type === "codex" ? "Codex" : selectedItem.source_type === "opencode" ? "OpenCode" : selectedItem.source_type === "kiro" ? "Kiro" : selectedItem.source_type === "agy" ? "agy" : tr("手动", "Manual")} ·{" "}
+              {selectedItem.source_type === "codex" ? "Codex" : selectedItem.source_type === "opencode" ? "OpenCode" : selectedItem.source_type === "kiro" ? "Kiro" : selectedItem.source_type === "agy" ? "agy" : tr("手动", "Manual")}
+              {selectedItem.ssh_host ? (
+                <>
+                  {" · "}
+                  <span className="m-ssh-inline">
+                    <Icon name="remote-host" size={11} /> {selectedItem.ssh_label || selectedItem.ssh_host}
+                  </span>
+                </>
+              ) : null}{" · "}
               {statusText}
             </div>
           </div>
@@ -1004,7 +1037,13 @@ export function MobileApp({
               <button
                 type="button"
                 className="m-icon-btn"
-                onClick={() => onPreviewMedia?.(selectedItem.cwd)}
+                onClick={() => {
+                  const browseTarget =
+                    selectedItem.ssh_host && String(selectedItem.cwd).startsWith("/")
+                      ? `ssh://${selectedItem.ssh_host}${selectedItem.cwd}`
+                      : selectedItem.cwd;
+                  onPreviewMedia?.(browseTarget);
+                }}
                 title={tr("浏览目录结果画廊（图片/EXR/HTML）", "Browse media gallery")}
                 aria-label={tr("结果画廊", "Gallery")}
               >
@@ -1095,6 +1134,15 @@ export function MobileApp({
           </div>
         )}
 
+        {/* Codex Goal Mode Strip (Mobile) */}
+        {selectedItem.source_type === "codex" && (
+          <CodexGoalBar
+            workId={selectedItem.work_id}
+            goal={w?.goal || null}
+            compact={true}
+          />
+        )}
+
         {/* Interactive Permission Prompt or Codex User-Input Choice Card */}
         {w?.pending_permission && (
           w.pending_permission.kind === "user_input" ? (
@@ -1165,6 +1213,8 @@ export function MobileApp({
         ) : (
           <MessageList
             workId={selectedItem.work_id}
+            sessionCwd={selectedItem.cwd || ""}
+            sshHost={selectedItem.ssh_host || ""}
             messages={sessionDetail?.messages || EMPTY_MESSAGES}
             hasMoreOlder={Boolean(sessionDetail?.has_more)}
             totalMessages={Number(sessionDetail?.total_messages || 0)}
@@ -1213,6 +1263,7 @@ export function MobileApp({
             onPopDraft={onPopDraft}
             onPushDraftToQueue={onPushDraftToQueue}
             onRecallQueued={onRecallQueued}
+            onSteerQueuedIdea={onSteerQueuedIdea}
             onDeleteIdea={onDeleteIdea}
             onPatchMemory={onPatchMemory}
             onHibernate={onHibernate}
@@ -1358,7 +1409,11 @@ export function MobileApp({
                           className="btn btn-primary"
                           onClick={() => {
                             setShowMoreSheet(false);
-                            onPreviewMedia?.(selectedItem.cwd);
+                            const browseTarget =
+                              selectedItem.ssh_host && String(selectedItem.cwd).startsWith("/")
+                                ? `ssh://${selectedItem.ssh_host}${selectedItem.cwd}`
+                                : selectedItem.cwd;
+                            onPreviewMedia?.(browseTarget);
                           }}
                         >
                           <Icon name="image" size={14} /> {tr("查看目录文件", "Browse Files")}
@@ -1631,6 +1686,7 @@ export function MobileApp({
           onSendChat={submitChatMessage}
           onCancelChat={onCancelChat}
           onRemoveChatQueue={onRemoveChatQueue}
+          onSteerChatQueue={onSteerChatQueue}
           onUploadChatFile={onUploadChatFile}
           toast={toast}
         />
@@ -1951,8 +2007,8 @@ export function MobileApp({
       {/* Clean single-row filter pills */}
       <div className="m-filter-bar">
         {[
-          ["attention", "bell", tr(`待处理${visibleAttnCount ? ` (${visibleAttnCount})` : ""}`, `Waiting${visibleAttnCount ? ` (${visibleAttnCount})` : ""}`)],
           ["all", "", tr(`活跃 (${activeCount})`, `Active (${activeCount})`)],
+          ["attention", "bell", tr(`待处理${visibleAttnCount ? ` (${visibleAttnCount})` : ""}`, `Waiting${visibleAttnCount ? ` (${visibleAttnCount})` : ""}`)],
           ["running", "bolt", tr(`运行中${counts.running ? ` (${counts.running})` : ""}`, `Running${counts.running ? ` (${counts.running})` : ""}`)],
           ["collab", "users", tr(`多人${collabCount ? ` (${collabCount})` : ""}`, `Collab${collabCount ? ` (${collabCount})` : ""}`)],
           ["ideas", "bulb", tr("有草稿", "Drafts")],
@@ -2083,6 +2139,11 @@ export function MobileApp({
                     <span className={`m-eng-tag ${it.source_type === "codex" ? "codex" : it.source_type === "opencode" ? "opencode" : it.source_type === "kiro" ? "kiro" : "agy"}`}>
                       {it.source_type === "codex" ? "Codex" : it.source_type === "opencode" ? "OpenCode" : it.source_type === "kiro" ? "Kiro" : it.source_type === "agy" ? "agy" : tr("手动", "Manual")}
                     </span>
+                    {it.ssh_host ? (
+                      <span className="m-ssh-tag" title={`SSH · ${it.ssh_label || it.ssh_host}`}>
+                        <Icon name="remote-host" size={11} /> {it.ssh_label || it.ssh_host}
+                      </span>
+                    ) : null}
                     <span className="m-proj-name">{it.project}</span>
                     <span className="m-state-txt">· {STATE_LABELS[displayState] || displayState}</span>
                   </div>

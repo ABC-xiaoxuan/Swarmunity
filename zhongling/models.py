@@ -52,6 +52,8 @@ class ManagedRecord(BaseModel):
     title: str = ""
     project: str = ""
     cwd: str = ""
+    ssh_host: str = ""
+    ssh_label: str = ""
     model: str | None = None
     mode: str = "auto"
     reasoning_effort: str | None = None
@@ -77,6 +79,7 @@ class SwarmWorkerState(BaseModel):
     session_id: str
     engine: Literal["agy", "codex", "opencode", "kiro"] = "agy"
     cwd: str
+    ssh_host: str = ""
     connected: bool = False
     status: Literal["idle", "running", "waiting_permission", "error", "hibernated"] = "hibernated"
     status_detail: str = ""
@@ -98,6 +101,7 @@ class SwarmWorkerState(BaseModel):
     last_error: str | None = None
     live_plan: list[dict[str, Any]] = Field(default_factory=list)
     pending_permission: dict[str, Any] | None = None
+    goal: dict[str, Any] | None = None
     # Active in-flight turn (rendered live in the chat timeline)
     streaming_message: ChatMessage | None = None
 
@@ -108,6 +112,8 @@ class ManagedWorkSnapshot(BaseModel):
     title: str
     project: str
     cwd: str = ""
+    ssh_host: str = ""
+    ssh_label: str = ""
     state: WorkState = "hibernated"
     needs_attention: bool = False
     attention_reason: str = ""

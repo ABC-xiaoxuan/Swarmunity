@@ -291,6 +291,9 @@ def test_ui_server_e2ee_rpc_and_bridge_isolation(tmp_path: Path, monkeypatch):
     # Bridge strict path allowlist helper
     assert bridge_mod._is_path_allowed_in_strict_e2ee("/api/e2ee/status") is True
     assert bridge_mod._is_path_allowed_in_strict_e2ee("/api/e2ee/rpc") is True
+    assert bridge_mod._is_path_allowed_in_strict_e2ee("/api/collab/room/abc-123/state") is True
+    assert bridge_mod._is_path_allowed_in_strict_e2ee("/api/collab/room/abc-123/send") is True
+    assert bridge_mod._is_path_allowed_in_strict_e2ee("/api/collab/room/../snapshot") is False
     assert bridge_mod._is_path_allowed_in_strict_e2ee("/api/snapshot") is False
     assert bridge_mod._is_path_allowed_in_strict_e2ee("/api/e2ee/config") is False
     assert bridge_mod._is_path_allowed_in_strict_e2ee("/api/e2ee/../snapshot") is False

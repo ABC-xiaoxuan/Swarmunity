@@ -33,6 +33,7 @@ import { AssistantChatComposer, AssistantChatTimeline, WatchersStrip } from "./A
 import { MessageList } from "./MessageList";
 import { ActivityText } from "./ActivityText";
 import { PredictionBar } from "./PredictionBar";
+import { CodexGoalBar } from "./CodexGoalBar";
 import { SessionMemoryPanel } from "./SessionMemoryPanel";
 
 const CollabRoomView = React.lazy(() => import("./CollabRoomView"));
@@ -106,10 +107,20 @@ const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isColla
     >
       <div className="card-top">
         <h3 className="card-title">{it.title}</h3>
-        <span className={`state-badge state-${displayState}`}>
-          {stateLabel}
-          {waitStr}
-        </span>
+        <div className="card-top-right">
+          {it.ssh_host ? (
+            <span
+              className="card-remote-corner"
+              title={tr(`远程 SSH 会话 · ${it.ssh_label || it.ssh_host}`, `Remote SSH session · ${it.ssh_label || it.ssh_host}`)}
+            >
+              <Icon name="remote-host" size={13} />
+            </span>
+          ) : null}
+          <span className={`state-badge state-${displayState}`}>
+            {stateLabel}
+            {waitStr}
+          </span>
+        </div>
       </div>
       <div className="card-meta-tags">
         {it.source_type === "opencode" ? (
@@ -123,6 +134,11 @@ const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isColla
         ) : (
           <span className="tag-chip"><Icon name="file-text" size={13} /> {tr("手动", "Manual")}</span>
         )}
+        {it.ssh_host ? (
+          <span className="tag-chip tag-ssh" title={`SSH · ${it.ssh_label || it.ssh_host}`}>
+            <Icon name="remote-host" size={12} /> {it.ssh_label || it.ssh_host}
+          </span>
+        ) : null}
         <span className="tag-chip">{it.project}</span>
         {isCollab ? <span className="tag-chip collab-chip"><Icon name="users" size={13} /> {tr("协作", "Collab")}</span> : null}
         {it.connected && !hibernated ? (
@@ -236,6 +252,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
   onPopDraft,
   onPushDraftToQueue,
   onRecallQueued,
+  onSteerQueuedIdea,
   onDeleteIdea,
   onPatchMemory,
   onHibernate,
@@ -253,6 +270,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
   const [pendingFiles, setPendingFiles] = useState(() => initDraft?.files || []);
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(null);
+  const [steeringIdeaId, setSteeringIdeaId] = useState("");
   const uploadAbortRef = useRef(null);
   const [sending, setSending] = useState(false);
   const [dragOver, setDragOver] = useState(false);
@@ -615,6 +633,26 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
                     : `[图片×${(q.images || []).length}]`)}
               </span>
               <div className="queue-row-btns">
+                {isSelectedRunning && selectedItem.worker?.status !== "waiting_permission" && onSteerQueuedIdea && (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-primary"
+                    disabled={steeringIdeaId === q.id}
+                    title={tr("立即把这条排队消息插进正在执行的这一轮", "Interject this queued message into the active turn")}
+                    onClick={async () => {
+                      if (steeringIdeaId === q.id) return;
+                      setSteeringIdeaId(q.id);
+                      try {
+                        onBumpScrollBottom?.();
+                        await onSteerQueuedIdea(selectedItem.work_id, q.id);
+                      } finally {
+                        setSteeringIdeaId("");
+                      }
+                    }}
+                  >
+                    <Icon name="bolt" size={12} /> {steeringIdeaId === q.id ? tr("插话中…", "Steering…") : tr("插话", "Steer")}
+                  </button>
+                )}
                 {!isSelectedRunning && (
                   <button
                     type="button"
@@ -993,6 +1031,7 @@ export function DesktopApp({
   onQueuePrompt,
   onPushDraftToQueue,
   onRecallQueued,
+  onSteerQueuedIdea,
   onDeleteIdea,
   chatOpen,
   chatMessages,
@@ -1008,6 +1047,7 @@ export function DesktopApp({
   onSendChat,
   onAnswerChatQuestion,
   onRemoveChatQueue,
+  onSteerChatQueue,
   onCancelChat,
   onUploadChatFile,
   onUploadSessionFile,
@@ -1020,8 +1060,7 @@ export function DesktopApp({
   toast,
 }) {
   const { lang, toggleLang, tr } = useI18n();
-  const [activeTab, setActiveTab] = useState("active");
-  const [selectedProject, setSelectedProject] = useState("__ALL__");
+  const [activeTab, setActiveTab] = useState("attention");
   const [search, setSearch] = useState("");
   const [showManual, setShowManual] = useState(() => {
     try {
@@ -1041,6 +1080,7 @@ export function DesktopApp({
   // Session Drawer local UI state (typing state isolated inside DesktopSessionComposer)
   const [drawerTab, setDrawerTab] = useState("session");
   const [recapOpen, setRecapOpen] = useState(false);
+  const [goalEditorOpen, setGoalEditorOpen] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
   const [drawerMenuOpen, setDrawerMenuOpen] = useState(false);
   const drawerMenuRef = useRef(null);
@@ -1110,6 +1150,7 @@ export function DesktopApp({
   useEffect(() => {
     setDrawerTab("session");
     setRecapOpen(false);
+    setGoalEditorOpen(false);
     setConfirmDel(false);
     setDrawerMenuOpen(false);
     sessionDraftRef.current = {
@@ -1244,7 +1285,6 @@ export function DesktopApp({
 
   const visibleExternalCollab = useMemo(() => {
     if (!(activeTab === "all" || activeTab === "active" || activeTab === "collab")) return [];
-    if (selectedProject !== "__ALL__" && activeTab !== "collab") return [];
     const q = search.trim().toLowerCase();
     return (joinedCollabRooms || []).filter((rm) => {
       if (!q) return true;
@@ -1253,11 +1293,10 @@ export function DesktopApp({
         String(rm.host_node_id || "").toLowerCase().includes(q)
       );
     });
-  }, [activeTab, selectedProject, search, joinedCollabRooms]);
+  }, [activeTab, search, joinedCollabRooms]);
 
   const visibleChatgroupRooms = useMemo(() => {
     if (!(activeTab === "all" || activeTab === "active" || activeTab === "collab")) return [];
-    if (selectedProject !== "__ALL__" && activeTab !== "collab") return [];
     const q = search.trim().toLowerCase();
     return (chatgroupRooms || []).filter((rm) => {
       if (!q) return true;
@@ -1267,7 +1306,7 @@ export function DesktopApp({
         String(rm.token || "").toLowerCase().includes(q)
       );
     });
-  }, [activeTab, selectedProject, search, chatgroupRooms]);
+  }, [activeTab, search, chatgroupRooms]);
 
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -1279,7 +1318,6 @@ export function DesktopApp({
       if (activeTab === "collab" && collabMap?.[it.work_id]?.mode !== "collab") return false;
       if (activeTab === "hibernated" && !hibernated) return false;
       if (activeTab === "ideas" && !(it.memory?.ideas || []).some((x) => x.status === "draft" || x.status === "ready")) return false;
-      if (selectedProject !== "__ALL__" && it.project !== selectedProject) return false;
       if (q) {
         const hay = [it.title, it.project, it.cwd, it.memory?.recap_one_line, it.last_agent_preview, it.last_user_preview]
           .filter(Boolean)
@@ -1292,7 +1330,7 @@ export function DesktopApp({
     if (activeTab === "attention") return sortAttentionItems(list);
     if (activeTab === "running") return sortRunningItems(list);
     return sortStableItems(list);
-  }, [visiblePool, activeTab, selectedProject, search, collabMap]);
+  }, [visiblePool, activeTab, search, collabMap]);
 
   const handlePopDraftFromMemory = async (idea) => {
     if (!selectedItem) return;
@@ -1694,20 +1732,6 @@ export function DesktopApp({
                 </div>
               </section>
 
-              {/* Project Pills */}
-              <div className="project-pills">
-                {["__ALL__", ...(snapshot?.projects || [])].map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    className={`proj-pill ${selectedProject === p ? "active" : ""}`}
-                    onClick={() => setSelectedProject(p)}
-                  >
-                    {p === "__ALL__" ? tr("全部项目", "All Projects") : p}
-                  </button>
-                ))}
-              </div>
-
               {/* Stable-Ordered Work Cards Grid */}
               <section className="work-grid">
                 {visibleChatgroupRooms.map((rm) => (
@@ -1879,6 +1903,11 @@ export function DesktopApp({
                 ) : (
                   <span className="tag-chip"><Icon name="file-text" size={13} /> 手动</span>
                 )}
+                {selectedItem.ssh_host ? (
+                  <span className="tag-chip tag-ssh" title={`SSH · ${selectedItem.ssh_label || selectedItem.ssh_host}`}>
+                    <Icon name="remote-host" size={12} /> {selectedItem.ssh_label || selectedItem.ssh_host}
+                  </span>
+                ) : null}
                 <span className={`state-badge state-${isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state}`}>
                   {STATE_LABELS[isHibernatedItem(selectedItem) ? "hibernated" : selectedItem.state] || selectedItem.state}
                 </span>
@@ -2066,7 +2095,11 @@ export function DesktopApp({
                         className="topbar-menu-item"
                         onClick={() => {
                           setDrawerMenuOpen(false);
-                          onPreviewMedia?.(selectedItem.cwd);
+                          const browseTarget =
+                            selectedItem.ssh_host && String(selectedItem.cwd).startsWith("/")
+                              ? `ssh://${selectedItem.ssh_host}${selectedItem.cwd}`
+                              : selectedItem.cwd;
+                          onPreviewMedia?.(browseTarget);
                         }}
                       >
                         <Icon name="image" size={14} />
@@ -2132,6 +2165,20 @@ export function DesktopApp({
             <button type="button" className={`dtab ${drawerTab === "memory" ? "active" : ""}`} onClick={() => setDrawerTab("memory")}>
               <Icon name="brain" size={14} /> {tr("记忆 & 草稿箱", "Memory & Drafts")}
             </button>
+            {selectedItem.source_type === "codex" && (
+              <button
+                type="button"
+                className={`dtab dtab-goal ${w?.goal ? "has-goal" : ""}`}
+                onClick={() => {
+                  setDrawerTab("session");
+                  setGoalEditorOpen((v) => !v);
+                }}
+                title={tr("Codex Goal 目标长跑模式", "Codex Goal Mode")}
+              >
+                <span className={`goal-dot ${w?.goal?.status === "active" ? "is-active" : w?.goal ? "is-paused" : ""}`} />
+                {w?.goal ? tr("Goal 目标", "Goal") : tr("+ Goal", "+ Goal")}
+              </button>
+            )}
           </div>
 
           {drawerTab === "session" ? (
@@ -2167,6 +2214,16 @@ export function DesktopApp({
                     )}
                   </div>
                 </div>
+              )}
+
+              {/* Codex Goal Mode Bar */}
+              {selectedItem.source_type === "codex" && (
+                <CodexGoalBar
+                  workId={selectedItem.work_id}
+                  goal={w?.goal || null}
+                  editorOpen={goalEditorOpen}
+                  onCloseEditor={() => setGoalEditorOpen(false)}
+                />
               )}
 
               {/* Permission Approval Prompt or Codex User-Input Choice Card */}
@@ -2234,6 +2291,8 @@ export function DesktopApp({
               ) : (
                 <MessageList
                   workId={selectedItem.work_id}
+                  sessionCwd={selectedItem.cwd || ""}
+                  sshHost={selectedItem.ssh_host || ""}
                   messages={sessionDetail?.messages || EMPTY_MESSAGES}
                   hasMoreOlder={Boolean(sessionDetail?.has_more)}
                   totalMessages={Number(sessionDetail?.total_messages || 0)}
@@ -2289,6 +2348,7 @@ export function DesktopApp({
                   onPopDraft={onPopDraft}
                   onPushDraftToQueue={onPushDraftToQueue}
                   onRecallQueued={onRecallQueued}
+                  onSteerQueuedIdea={onSteerQueuedIdea}
                   onDeleteIdea={onDeleteIdea}
                   onPatchMemory={onPatchMemory}
                   onHibernate={onHibernate}
@@ -2557,6 +2617,7 @@ export function DesktopApp({
             onSendChat={submitChatMessage}
             onCancelChat={onCancelChat}
             onRemoveChatQueue={onRemoveChatQueue}
+            onSteerChatQueue={onSteerChatQueue}
             onUploadChatFile={onUploadChatFile}
             toast={toast}
           />

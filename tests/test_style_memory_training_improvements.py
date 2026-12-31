@@ -67,7 +67,7 @@ def test_turn_origin_detection_and_registry(isolated_style_mgr):
     )
     assert (
         sm.detect_non_user_turn_origin(
-            "项老师的助理 Nova 刚发来一份补丁。主人交代：先转给你分析。\n### 严格边界\n1. 只读分析"
+            "项老师的助理 Nova 刚发来一份补丁。用户交代：先转给你分析。\n### 严格边界\n1. 只读分析"
         )
         == "assistant"
     )
@@ -192,7 +192,7 @@ def test_learn_worker_separates_injections_and_applies_semantic_calibration(isol
             "engine": "agy",
             "note": "",
             "pairs": [
-                {"origin": "assistant", "prev_agent": "", "text": "主人交代：帮我查一下日志### 严格边界"},
+                {"origin": "assistant", "prev_agent": "", "text": "用户交代：帮我查一下日志### 严格边界"},
                 {"origin": "handoff", "prev_agent": "", "text": "这是从上一个较长会话交接过来的新会话"},
             ],
         },
@@ -203,7 +203,7 @@ def test_learn_worker_separates_injections_and_applies_semantic_calibration(isol
             "engine": "agy",
             "note": "",
             "pairs": [
-                {"origin": "assistant", "prev_agent": "", "text": "项老师的助理发来补丁，主人交代先分析"},
+                {"origin": "assistant", "prev_agent": "", "text": "项老师的助理发来补丁，用户交代先分析"},
                 {"origin": "user", "prev_agent": "已分析完毕，有4处小隐患", "text": "合入并修掉那4处小问题，测完推送发OTA"},
             ],
         },
@@ -227,7 +227,7 @@ def test_learn_worker_separates_injections_and_applies_semantic_calibration(isol
                 # Attempted quote of an assistant-injected brief -> must be rejected by guard!
                 {
                     "context": "转交",
-                    "user_quote": "主人交代：先转给你分析。### 严格边界",
+                    "user_quote": "用户交代：先转给你分析。### 严格边界",
                     "takeaway": "不应收录",
                 },
                 {
@@ -262,3 +262,64 @@ def test_learn_worker_separates_injections_and_applies_semantic_calibration(isol
     assert snap["metrics"]["intent_hit_rate"] == 100.0
     listed = mgr.list_feedback(outcome="manual_aligned")
     assert listed["total"] == 1 and listed["items"][0]["effective_alignment"] == "aligned"
+
+
+def test_progressive_auto_learn_thresholds_and_noop_version_stability(isolated_style_mgr, monkeypatch):
+    # 1) Progressive XP curve: higher version & fuller rulebook -> higher surprise threshold and longer cooldown
+    b0, c0 = sm.compute_auto_learn_thresholds(0, 0)
+    assert (b0, c0) == (0.0, 0.0)
+    b1, c1 = sm.compute_auto_learn_thresholds(1, 5)
+    b25, c25 = sm.compute_auto_learn_thresholds(25, 30)
+    b200, c200 = sm.compute_auto_learn_thresholds(200, 55)
+    assert b1 < b25 < b200 <= sm.AUTO_LEARN_MAX_SURPRISE_BITS
+    assert c1 < c25 < c200 == sm.AUTO_LEARN_MAX_COOLDOWN_SEC
+
+    # 2) No-op learn review must NOT bump version (preserves KV prefix cache) and records kind="noop"
+    mgr = isolated_style_mgr
+    mgr._profile["version"] = 207
+    mgr._profile["identity_summary"] = "已有画像"
+    mgr._profile["rules"] = [
+        {
+            "id": "r-1",
+            "category": "沟通",
+            "trigger": "日常汇报",
+            "pattern": "直给结论",
+            "confidence": 0.8,
+            "alpha": 8.0,
+            "beta": 2.0,
+            "evidence_count": 6,
+            "locked": False,
+        }
+    ]
+    fake_sessions = [
+        {
+            "work_id": "w-noop",
+            "title": "Routine",
+            "project": "P",
+            "engine": "agy",
+            "note": "",
+            "pairs": [{"origin": "user", "prev_agent": "汇报", "text": "继续推进"}],
+        }
+    ]
+    monkeypatch.setattr(mgr, "_collect_delta_batches", lambda force_full: (fake_sessions, {"w-noop": 1}, 1))
+    monkeypatch.setattr(
+        sm,
+        "run_structured_llm",
+        lambda *a, **kw: {
+            "identity_summary": "",
+            "learn_summary": "现有画像已覆盖，无需升版",
+            "hits_analysis": "符合已有规律",
+            "misses_analysis": "无",
+            "session_updates": [],
+            "upsert_rules": [],
+            "merge_rules": [],
+            "weaken_rule_ids": [],
+            "new_exemplars": [],
+            "manual_alignments": [],
+        },
+    )
+    mgr._learn_worker(force_full=False)
+    assert mgr._profile["version"] == 207
+    assert "保持 v207" in mgr._learn_status
+    revs = mgr._read_review_lines()
+    assert revs and revs[-1]["kind"] == "noop" and revs[-1]["version"] == 207

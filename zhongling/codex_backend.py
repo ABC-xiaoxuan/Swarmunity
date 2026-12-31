@@ -390,6 +390,48 @@ def _turns_to_messages(turns: list[dict[str, Any]], limit: int = 80) -> list[Cha
     return messages[-limit:]
 
 
+VALID_CODEX_GOAL_STATUSES: set[str] = {
+    "active",
+    "paused",
+    "blocked",
+    "usageLimited",
+    "budgetLimited",
+    "complete",
+}
+
+
+def _normalize_thread_goal(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    objective = str(raw.get("objective") or "").strip()
+    status = str(raw.get("status") or "").strip() or "active"
+    if not objective and status not in VALID_CODEX_GOAL_STATUSES:
+        return None
+    budget_raw = raw.get("tokenBudget", raw.get("token_budget"))
+    token_budget: int | None = None
+    if budget_raw is not None and str(budget_raw).strip() != "":
+        try:
+            bval = int(budget_raw)
+            if bval > 0:
+                token_budget = bval
+        except Exception:
+            token_budget = None
+    def _safe_int(val: Any) -> int:
+        try:
+            return max(0, int(val or 0))
+        except Exception:
+            return 0
+    return {
+        "objective": objective,
+        "status": status,
+        "token_budget": token_budget,
+        "tokens_used": _safe_int(raw.get("tokensUsed", raw.get("tokens_used"))),
+        "time_used_seconds": _safe_int(raw.get("timeUsedSeconds", raw.get("time_used_seconds"))),
+        "created_at": _safe_int(raw.get("createdAt", raw.get("created_at"))),
+        "updated_at": _safe_int(raw.get("updatedAt", raw.get("updated_at"))),
+    }
+
+
 class _CodexWorkerRuntime:
     def __init__(self, thread_id: str, cwd: str, rec: ManagedRecord) -> None:
         self.session_id = thread_id
@@ -409,6 +451,7 @@ class _CodexWorkerRuntime:
         self.used_tokens: int = 0
         self.context_size: int = 0
         self.pending_permission: dict[str, Any] | None = None
+        self.goal: dict[str, Any] | None = None
         self.active_turn_id: str | None = None
         self.group_turn: GroupTurn | None = None
         self.messages: list[ChatMessage] = []
@@ -439,6 +482,7 @@ class _CodexWorkerRuntime:
             used_tokens=self.used_tokens,
             context_size=self.context_size,
             pending_permission=self.pending_permission,
+            goal=dict(self.goal) if self.goal else None,
             streaming_message=self.streaming_message.model_copy(deep=True) if self.streaming_message else None,
             # Full capabilities appear once in DashboardSnapshot.codex_models.
             available_models=[
@@ -451,12 +495,21 @@ class _CodexWorkerRuntime:
 class CodexSwarmBackend:
     """Persistent `codex app-server --stdio` backend for Zhongling."""
 
+    _ssh_host_cfg: dict[str, Any] | None = None
+    _ssh_host_id: str = ""
+    _ssh_label: str = ""
+
     def __init__(
         self,
         store: ManagedStore,
         on_update: Callable[[], None] | None = None,
         on_alert: Callable[[str, str, str, str], None] | None = None,
+        *,
+        ssh_host_cfg: dict[str, Any] | None = None,
     ) -> None:
+        self._ssh_host_cfg = dict(ssh_host_cfg) if isinstance(ssh_host_cfg, dict) and ssh_host_cfg.get("target") else None
+        self._ssh_host_id = str(self._ssh_host_cfg.get("id") or "").strip().lower() if self._ssh_host_cfg else ""
+        self._ssh_label = str(self._ssh_host_cfg.get("label") or self._ssh_host_id) if self._ssh_host_cfg else ""
         self._store = store
         self._on_update = on_update
         self._on_alert = on_alert
@@ -481,7 +534,7 @@ class CodexSwarmBackend:
 
         # Pre-populate persisted managed Codex sessions in hibernated state (instant startup)
         for rec in self._store.list_managed():
-            if rec.source_type == "codex":
+            if rec.source_type == "codex" and str(rec.ssh_host or "").strip().lower() == self._ssh_host_id:
                 self._workers[rec.work_id] = _CodexWorkerRuntime(rec.work_id, rec.cwd, rec)
 
     def is_alive(self) -> bool:
@@ -642,12 +695,17 @@ class CodexSwarmBackend:
 
     def _start_process_locked(self) -> None:
         self._cleanup_process_locked()
-        codex, extra_args, extra_env = resolve_codex_runtime()
-        raw_env_args = os.environ.get("SWARMUNITY_CODEX_EXTRA_ARGS", "").strip()
-        env_cli_args = shlex.split(raw_env_args) if raw_env_args else []
-        cmd = [codex, *extra_args, *env_cli_args, "app-server", "--stdio"]
         env = os.environ.copy()
-        env.update(extra_env)
+        if self._ssh_host_cfg:
+            from .ssh_hosts import build_remote_engine_command
+
+            cmd = build_remote_engine_command(self._ssh_host_cfg, "codex")
+        else:
+            codex, extra_args, extra_env = resolve_codex_runtime()
+            raw_env_args = os.environ.get("SWARMUNITY_CODEX_EXTRA_ARGS", "").strip()
+            env_cli_args = shlex.split(raw_env_args) if raw_env_args else []
+            cmd = [codex, *extra_args, *env_cli_args, "app-server", "--stdio"]
+            env.update(extra_env)
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -946,6 +1004,10 @@ class CodexSwarmBackend:
             if isinstance(th, dict):
                 tid = str(th.get("id") or "")
         if not tid:
+            goal_obj = params.get("goal")
+            if isinstance(goal_obj, dict):
+                tid = str(goal_obj.get("threadId") or "")
+        if not tid:
             return
 
         should_force = False
@@ -993,6 +1055,14 @@ class CodexSwarmBackend:
                 ctx_w = tu.get("modelContextWindow")
                 if ctx_w:
                     w.context_size = int(ctx_w)
+
+            elif method == "thread/goal/updated":
+                w.goal = _normalize_thread_goal(params.get("goal"))
+                should_force = True
+
+            elif method == "thread/goal/cleared":
+                w.goal = None
+                should_force = True
 
             elif method == "turn/started":
                 turn = params.get("turn") or {}
@@ -1374,9 +1444,14 @@ class CodexSwarmBackend:
         reasoning_effort: str | None = None,
         service_tier: str = '',
     ) -> ManagedRecord:
-        run_cwd = cwd.strip() if cwd.strip() else str(Path.home())
-        if not Path(run_cwd).is_dir():
-            raise ValueError(f"工作目录不存在：{run_cwd}")
+        if self._ssh_host_cfg:
+            run_cwd = cwd.strip() or str(self._ssh_host_cfg.get("default_cwd") or "").strip() or "."
+            cwd_leaf = run_cwd.rstrip("/\\").rsplit("/", 1)[-1].rsplit("\\", 1)[-1] or self._ssh_label or "remote"
+        else:
+            run_cwd = cwd.strip() if cwd.strip() else str(Path.home())
+            if not Path(run_cwd).is_dir():
+                raise ValueError(f"工作目录不存在：{run_cwd}")
+            cwd_leaf = Path(run_cwd).name
 
         self.ensure_started()
         params: dict[str, Any] = {
@@ -1387,7 +1462,7 @@ class CodexSwarmBackend:
         if model and model.strip():
             params["model"] = model.strip()
 
-        res = self._rpc_call("thread/start", params, timeout=30.0)
+        res = self._rpc_call("thread/start", params, timeout=40.0 if self._ssh_host_cfg else 30.0)
         th = res.get("thread") or {}
         tid = str(th.get("id") or "")
         if not tid:
@@ -1397,7 +1472,7 @@ class CodexSwarmBackend:
         rec = self._store.register_managed(
             work_id=tid,
             cwd=run_cwd,
-            title=title.strip() or f"Codex · {Path(run_cwd).name}",
+            title=title.strip() or f"Codex · {cwd_leaf}",
             project=project.strip(),
             mode=mode or "auto",
             model=model.strip() or str(res.get("model") or ""),
@@ -1405,6 +1480,8 @@ class CodexSwarmBackend:
             auto_approve=auto_approve,
             source_type="codex",
             service_tier=service_tier,
+            ssh_host=self._ssh_host_id,
+            ssh_label=self._ssh_label,
         )
         w = _CodexWorkerRuntime(tid, run_cwd, rec)
         w.connected = True
@@ -1443,7 +1520,7 @@ class CodexSwarmBackend:
             "approvalPolicy": "on-request",
             "sandbox": _mode_to_sandbox(mode),
         }
-        if cwd and Path(cwd.strip()).is_dir():
+        if cwd and (self._ssh_host_cfg or Path(cwd.strip()).is_dir()):
             params["cwd"] = cwd.strip()
 
         res = self._rpc_call("thread/resume", params, timeout=30.0)
@@ -1474,6 +1551,7 @@ class CodexSwarmBackend:
         with self._lock:
             self._workers[session_id] = w
 
+        self._refresh_worker_goal_quiet(session_id)
         self._store.log_journal(f"[Codex] 接管历史会话 {session_id[:8]} ({run_cwd})")
         self._notify(force=True)
         return self._store.get(session_id) or rec
@@ -1496,7 +1574,7 @@ class CodexSwarmBackend:
             "approvalPolicy": "on-request",
             "sandbox": _mode_to_sandbox(eff_mode),
         }
-        if cwd and Path(cwd.strip()).is_dir():
+        if cwd and (self._ssh_host_cfg or Path(cwd.strip()).is_dir()):
             params["cwd"] = cwd.strip()
 
         res = self._rpc_call("thread/fork", params, timeout=30.0)
@@ -1555,7 +1633,7 @@ class CodexSwarmBackend:
             "approvalPolicy": "on-request",
             "sandbox": _mode_to_sandbox(w.mode),
         }
-        if w.cwd and Path(w.cwd).is_dir():
+        if w.cwd and (self._ssh_host_cfg or Path(w.cwd).is_dir()):
             params["cwd"] = w.cwd
         try:
             res = self._rpc_call("thread/resume", params, timeout=30.0)
@@ -1586,7 +1664,80 @@ class CodexSwarmBackend:
                 w.history_loaded = True
             if res.get("model") and not w.model:
                 w.model = str(res["model"])
+        self._refresh_worker_goal_quiet(session_id)
         return w
+
+    def _refresh_worker_goal_quiet(self, session_id: str) -> dict[str, Any] | None:
+        """Best-effort sync of Codex thread goal (silently no-op on older Codex versions)."""
+        try:
+            res = self._rpc_call("thread/goal/get", {"threadId": session_id}, timeout=8.0)
+        except Exception:
+            return None
+        goal = _normalize_thread_goal(res.get("goal") if isinstance(res, dict) else None)
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is not None:
+                w.goal = goal
+        return goal
+
+    def get_goal(self, session_id: str) -> dict[str, Any] | None:
+        self._ensure_worker_connected(session_id)
+        res = self._rpc_call("thread/goal/get", {"threadId": session_id}, timeout=12.0)
+        goal = _normalize_thread_goal(res.get("goal") if isinstance(res, dict) else None)
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is not None:
+                w.goal = goal
+        self._notify(force=True)
+        return goal
+
+    def set_goal(
+        self,
+        session_id: str,
+        *,
+        objective: str | None = None,
+        status: str | None = None,
+        token_budget: int | None = None,
+        clear_token_budget: bool = False,
+    ) -> dict[str, Any] | None:
+        self._ensure_worker_connected(session_id)
+        params: dict[str, Any] = {"threadId": session_id, "origin": "user"}
+        if objective is not None:
+            clean_obj = objective.strip()
+            if not clean_obj:
+                raise ValueError("Goal 目标描述不能为空")
+            params["objective"] = clean_obj
+        if status is not None:
+            clean_status = status.strip()
+            if clean_status not in VALID_CODEX_GOAL_STATUSES:
+                raise ValueError(f"不支持的 Goal 状态：{clean_status}")
+            params["status"] = clean_status
+        if clear_token_budget:
+            params["tokenBudget"] = None
+        elif token_budget is not None:
+            bval = int(token_budget)
+            if bval <= 0:
+                raise ValueError("Token 预算必须是正整数")
+            params["tokenBudget"] = bval
+        if len(params) <= 2:
+            raise ValueError("请提供要设置的 Goal 目标、状态或 Token 预算")
+        res = self._rpc_call("thread/goal/set", params, timeout=15.0)
+        goal = _normalize_thread_goal(res.get("goal") if isinstance(res, dict) else None)
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is not None:
+                w.goal = goal
+        self._notify(force=True)
+        return goal
+
+    def clear_goal(self, session_id: str) -> None:
+        self._ensure_worker_connected(session_id)
+        self._rpc_call("thread/goal/clear", {"threadId": session_id, "origin": "user"}, timeout=15.0)
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is not None:
+                w.goal = None
+        self._notify(force=True)
 
     def wake_worker(self, session_id: str) -> SwarmWorkerState:
         with self._lock:
@@ -1740,6 +1891,139 @@ class CodexSwarmBackend:
         ).start()
         return st
 
+    def steer_prompt(
+        self,
+        session_id: str,
+        prompt: str = "",
+        idea_id: str | None = None,
+        images: list[dict[str, str]] | None = None,
+        files: list[dict[str, Any]] | None = None,
+    ) -> tuple[SwarmWorkerState, str]:
+        """Interject a prompt into a running Codex turn via native `turn/steer` RPC.
+
+        If the worker has already become idle, falls back seamlessly to `send_prompt`.
+        Returns `(state, delivery_mode)` where `delivery_mode` is `"steered"` or `"sent"`.
+        """
+        clean_prompt = (prompt or "").strip()
+        ui_images, codex_image_blocks = self._save_uploaded_images(images or [])
+        ui_files, resolved_files = resolve_session_files(files, uploads_dir=DATA_DIR / "uploads")
+        if not clean_prompt and not codex_image_blocks and not ui_files:
+            raise ValueError("插话内容、图片与文件不能同时为空")
+
+        rec = self._store.get(session_id)
+        if rec is None:
+            raise ValueError("该 Codex 会话尚未加入 Swarmunity 管理列表")
+
+        now = _utc_now_iso()
+        input_blocks: list[dict[str, Any]] = []
+        file_prompt_block = format_files_prompt_block(resolved_files)
+        text_parts: list[str] = []
+        if file_prompt_block:
+            text_parts.append(file_prompt_block)
+        if clean_prompt:
+            text_parts.append(clean_prompt)
+        elif file_prompt_block and not codex_image_blocks:
+            text_parts.append("请查看并处理以上附带的本地文件。")
+        if text_parts:
+            input_blocks.append({"type": "text", "text": "\n\n".join(text_parts)})
+        input_blocks.extend(codex_image_blocks)
+
+        with self._lock:
+            w = self._workers.get(session_id)
+            if session_id in self._development or (w and w.group_turn):
+                raise WorkerBusy("群聊任务进行中，暂不支持插话")
+            if w is None or w.status not in ("running", "waiting_permission"):
+                turn_id = ""
+                need_fallback = True
+            elif w.status == "waiting_permission":
+                raise WorkerBusy("当前正在等待权限确认，请先处理权限卡片")
+            else:
+                turn_id = str(w.active_turn_id or "")
+                need_fallback = False
+                is_live = bool(w.connected and self.is_alive())
+
+        if need_fallback:
+            st = self.send_prompt(
+                session_id,
+                clean_prompt,
+                idea_id=idea_id,
+                images=images,
+                files=files,
+            )
+            return st, "sent"
+
+        if not is_live or not turn_id:
+            raise WorkerBusy("当前轮次刚启动尚未就绪，请 1 秒后再点插话")
+
+        try:
+            res = self._rpc_call(
+                "turn/steer",
+                {
+                    "threadId": session_id,
+                    "expectedTurnId": turn_id,
+                    "input": input_blocks,
+                },
+                timeout=10.0,
+            )
+            if res.get("turnId") and str(res.get("turnId")) != turn_id:
+                raise WorkerBusy("当前轮次已切换，请稍后重试")
+        except Exception as exc:
+            # If the turn completed right while steer was in flight, seamlessly send as a fresh turn!
+            with self._lock:
+                w_after = self._workers.get(session_id)
+                now_idle = bool(w_after is None or w_after.status not in ("running", "waiting_permission"))
+            if now_idle:
+                st = self.send_prompt(
+                    session_id,
+                    clean_prompt,
+                    idea_id=idea_id,
+                    images=images,
+                    files=files,
+                )
+                return st, "sent"
+            if isinstance(exc, WorkerBusy):
+                raise
+            raise WorkerBusy(f"Codex 插话失败：{exc}") from exc
+
+        with self._lock:
+            w2 = self._workers.get(session_id)
+            if w2 is not None:
+                if w2.streaming_message is not None:
+                    if (
+                        w2.streaming_message.text.strip()
+                        or w2.streaming_message.tools
+                        or w2.streaming_message.thinking.strip()
+                    ):
+                        w2.streaming_message.streaming = False
+                        w2.messages.append(w2.streaming_message)
+                w2.messages.append(
+                    ChatMessage(
+                        id=f"u-{uuid.uuid4().hex[:8]}",
+                        role="user",
+                        text=clean_prompt,
+                        images=ui_images,
+                        files=ui_files,
+                        created_at=now,
+                    )
+                )
+                w2.streaming_message = ChatMessage(
+                    id=f"a-{uuid.uuid4().hex[:8]}",
+                    role="assistant",
+                    text="",
+                    created_at=now,
+                    streaming=True,
+                )
+                w2.status_detail = "⚡ 已插话，Codex 实时调整中…"
+                w2.last_active_at = now
+                st = w2.to_state(list(self._available_models), list(self._available_modes))
+            else:
+                st = SwarmWorkerState(session_id=session_id, engine="codex")
+
+        if idea_id:
+            self._store.update_idea(session_id, idea_id, status="sent")
+        self._notify(force=True)
+        return st, "steered"
+
     def _run_turn_start(
         self,
         session_id: str,
@@ -1794,7 +2078,7 @@ class CodexSwarmBackend:
                 if service_tier and any(isinstance(t, dict) and t.get('id') == service_tier for t in tiers):
                     params['serviceTierForTurn'] = service_tier
 
-            if w.cwd and Path(w.cwd).is_dir():
+            if w.cwd and (self._ssh_host_cfg or Path(w.cwd).is_dir()):
                 params["cwd"] = w.cwd
 
             if group_turn:

@@ -1455,6 +1455,8 @@ class _WorkerRuntime:
         self._transcript_sig: tuple[int, int] = _transcript_signature(session_id) if self.engine == "agy" else (0, 0)
         self.streaming_message: ChatMessage | None = None
         self._in_prompt_turn: bool = False
+        self._turn_gen: int = 0
+        self._pending_steer: dict[str, Any] | None = None
         self._last_stream_mono: float = 0.0
         self._auto_reconciling: bool = False
         self._auto_reconcile_reason: str = ""
@@ -1502,14 +1504,22 @@ class _WorkerRuntime:
 class SwarmManager:
     """Persistent ACP Swarm Manager owning all Zhongling-managed sessions."""
 
+    _ssh_host_cfg: dict[str, Any] | None = None
+    _ssh_host_id: str = ""
+    _ssh_label: str = ""
+
     def __init__(
         self,
         store: ManagedStore,
         on_update: Callable[[], None] | None = None,
         on_alert: Callable[[str, str, str, str], None] | None = None,
         engine: str = "agy",
+        ssh_host_cfg: dict[str, Any] | None = None,
     ) -> None:
         self.engine = engine if engine in ("agy", "opencode", "kiro") else "agy"
+        self._ssh_host_cfg = dict(ssh_host_cfg) if isinstance(ssh_host_cfg, dict) and ssh_host_cfg.get("target") else None
+        self._ssh_host_id = str(self._ssh_host_cfg.get("id") or "").strip().lower() if self._ssh_host_cfg else ""
+        self._ssh_label = str(self._ssh_host_cfg.get("label") or self._ssh_host_id) if self._ssh_host_cfg else ""
         self._store = store
         self._on_update = on_update
         self._on_alert = on_alert
@@ -1551,10 +1561,10 @@ class SwarmManager:
 
         # Pre-populate persisted managed sessions in hibernated state (instant startup, 0 processes spawned!)
         for rec in self._store.list_managed():
-            if rec.source_type == self.engine:
+            if rec.source_type == self.engine and str(rec.ssh_host or "").strip().lower() == self._ssh_host_id:
                 self._workers[rec.work_id] = _WorkerRuntime(rec.work_id, rec.cwd, rec)
 
-        if self.engine == "agy":
+        if self.engine == "agy" and not self._ssh_host_id:
             self._watchdog_thread = threading.Thread(
                 target=self._stale_running_watchdog_loop,
                 name="agy-stale-running-watchdog",
@@ -1628,7 +1638,7 @@ class SwarmManager:
 
     def _sync_transcript_if_disconnected_locked(self, w: _WorkerRuntime) -> None:
         """Refresh hibernated/disconnected worker messages when transcript.jsonl advances on disk."""
-        if self.engine != "agy":
+        if self.engine != "agy" or self._ssh_host_id:
             return
         if w.connected and self.is_alive():
             return
@@ -1645,7 +1655,7 @@ class SwarmManager:
         with self._lock:
             w = self._workers.get(session_id)
             if w is None:
-                return load_messages_from_transcript(session_id) if self.engine == "agy" else []
+                return load_messages_from_transcript(session_id) if (self.engine == "agy" and not self._ssh_host_id) else []
             self._sync_transcript_if_disconnected_locked(w)
             msgs = [m.model_copy(deep=True) for m in w.messages]
             if w.streaming_message is not None:
@@ -1712,7 +1722,11 @@ class SwarmManager:
 
     def _start_process_locked(self) -> None:
         self._cleanup_process_locked()
-        if self.engine == "opencode":
+        if self._ssh_host_cfg:
+            from .ssh_hosts import build_remote_engine_command
+
+            cmd = build_remote_engine_command(self._ssh_host_cfg, self.engine)
+        elif self.engine == "opencode":
             exe = _find_opencode_exe()
             if not exe:
                 raise RuntimeError("本机未检测到 OpenCode CLI，请确认 opencode 已加入 PATH")
@@ -2858,14 +2872,17 @@ class SwarmManager:
         auto_approve: bool = True,
         reasoning_effort: str | None = None,
     ) -> ManagedRecord:
-        run_cwd = cwd.strip() if cwd.strip() else str(Path.home())
-        if self.engine in ("opencode", "kiro") and run_cwd and Path(run_cwd).is_dir():
-            run_cwd = str(Path(run_cwd).resolve())
-        if not Path(run_cwd).is_dir():
-            raise ValueError(f"工作目录不存在：{run_cwd}")
+        if self._ssh_host_cfg:
+            run_cwd = cwd.strip() or str(self._ssh_host_cfg.get("default_cwd") or "").strip() or "."
+        else:
+            run_cwd = cwd.strip() if cwd.strip() else str(Path.home())
+            if self.engine in ("opencode", "kiro") and run_cwd and Path(run_cwd).is_dir():
+                run_cwd = str(Path(run_cwd).resolve())
+            if not Path(run_cwd).is_dir():
+                raise ValueError(f"工作目录不存在：{run_cwd}")
 
         self.ensure_started()
-        res = self._rpc_call("session/new", {"cwd": run_cwd, "mcpServers": []}, timeout=25.0)
+        res = self._rpc_call("session/new", {"cwd": run_cwd, "mcpServers": []}, timeout=35.0 if self._ssh_host_cfg else 25.0)
         sid = str(res.get("sessionId") or "")
         if not sid:
             raise RuntimeError("ACP session/new 未返回 sessionId")
@@ -2881,6 +2898,8 @@ class SwarmManager:
             reasoning_effort=clean_effort,
             auto_approve=auto_approve,
             source_type=self.engine,
+            ssh_host=self._ssh_host_id,
+            ssh_label=self._ssh_label,
         )
         w = _WorkerRuntime(sid, run_cwd, rec)
         w.connected = True
@@ -3087,7 +3106,10 @@ class SwarmManager:
 
         # Transparently reconnect hibernated worker via session/resume (with session/load fallback)
         self.ensure_started()
-        run_cwd = w.cwd if (w.cwd and Path(w.cwd).is_dir()) else str(Path.home())
+        if self._ssh_host_cfg:
+            run_cwd = w.cwd.strip() or str(self._ssh_host_cfg.get("default_cwd") or "").strip() or "."
+        else:
+            run_cwd = w.cwd if (w.cwd and Path(w.cwd).is_dir()) else str(Path.home())
         try:
             res = self._resume_session_rpc(session_id, run_cwd)
         except Exception:
@@ -3269,6 +3291,9 @@ class SwarmManager:
             w._last_stream_mono = time.monotonic()
             w._auto_reconciling = False
             w._auto_reconcile_reason = ""
+            w._pending_steer = None
+            w._turn_gen += 1
+            my_turn_gen = w._turn_gen
             w.messages.append(
                 ChatMessage(
                     id=f"u-{uuid.uuid4().hex[:8]}",
@@ -3304,10 +3329,147 @@ class SwarmManager:
 
         threading.Thread(
             target=self._run_prompt_turn,
-            args=(session_id, prompt_blocks, mode, eff_model, group_turn),
+            args=(session_id, prompt_blocks, mode, eff_model, group_turn, eff_effort, my_turn_gen),
             daemon=True,
         ).start()
         return st
+
+    def steer_prompt(
+        self,
+        session_id: str,
+        prompt: str = "",
+        idea_id: str | None = None,
+        images: list[dict[str, str]] | None = None,
+        files: list[dict[str, Any]] | None = None,
+    ) -> tuple[SwarmWorkerState, str]:
+        """Interject a message into an active turn (native concurrent ACP prompt for `agy`, cancel-and-resume for others).
+
+        If the worker has already become idle by the time this runs, falls back seamlessly to `send_prompt`.
+        Returns `(state, delivery_mode)` where `delivery_mode` is `"steered"`, `"queued_interrupt"`, or `"sent"`.
+        """
+        clean_prompt = (prompt or "").strip()
+        ui_images, acp_image_blocks = self._save_uploaded_images(images or [])
+        ui_files, resolved_files = resolve_session_files(files, uploads_dir=DATA_DIR / "uploads")
+        if not clean_prompt and not acp_image_blocks and not ui_files:
+            raise ValueError("插话内容、图片与文件不能同时为空")
+
+        rec = self._store.get(session_id)
+        if rec is None:
+            raise ValueError("该会话尚未加入 Swarmunity 管理列表")
+
+        now = _utc_now_iso()
+        prompt_blocks: list[dict[str, Any]] = []
+        file_prompt_block = format_files_prompt_block(resolved_files)
+        text_parts: list[str] = []
+        if file_prompt_block:
+            text_parts.append(file_prompt_block)
+        if clean_prompt:
+            text_parts.append(clean_prompt)
+        elif file_prompt_block and not acp_image_blocks:
+            text_parts.append("请查看并处理以上附带的本地文件。")
+        if text_parts:
+            prompt_blocks.append({"type": "text", "text": "\n\n".join(text_parts)})
+        prompt_blocks.extend(acp_image_blocks)
+
+        need_fallback_send = False
+        need_cancel_interrupt = False
+        my_turn_gen = 0
+        eff_mode: str | None = None
+        eff_model: str | None = None
+        eff_effort: str | None = None
+
+        with self._lock:
+            w = self._workers.get(session_id)
+            if w is None or w.status not in ("running", "waiting_permission"):
+                need_fallback_send = True
+            elif w.group_turn:
+                raise WorkerBusy("群聊投递进行中，暂不支持插话")
+            elif w.status == "waiting_permission":
+                raise WorkerBusy("当前正在等待权限确认，请先处理权限卡片")
+            elif self.engine == "agy" and w.connected and self.is_alive():
+                # Native agy ACP interjection: concurrent session/prompt smoothly supersedes the active turn
+                w._turn_gen += 1
+                my_turn_gen = w._turn_gen
+                w._in_prompt_turn = True
+                w._pending_steer = None
+                w._last_stream_mono = time.monotonic()
+                w._auto_reconciling = False
+                w._auto_reconcile_reason = ""
+                if w.streaming_message is not None:
+                    if w.streaming_message.text or w.streaming_message.tools or w.streaming_message.thinking:
+                        w.streaming_message.streaming = False
+                        w.messages.append(w.streaming_message)
+                w.messages.append(
+                    ChatMessage(
+                        id=f"u-{uuid.uuid4().hex[:8]}",
+                        role="user",
+                        text=clean_prompt,
+                        images=ui_images,
+                        files=ui_files,
+                        created_at=now,
+                    )
+                )
+                w.streaming_message = ChatMessage(
+                    id=f"a-{uuid.uuid4().hex[:8]}",
+                    role="assistant",
+                    text="",
+                    created_at=now,
+                    streaming=True,
+                )
+                w.status = "running"
+                w.status_detail = "⚡ 已插话，正在同步给 Agent…"
+                w.last_error = None
+                w.last_active_at = now
+                eff_mode = w.mode
+                eff_model = w.model
+                eff_effort = w.reasoning_effort
+                st = w.to_state()
+            elif w.connected and self.is_alive():
+                # Non-agy ACP engines (opencode / kiro): cancel current turn and immediately launch this steer message
+                w._pending_steer = {
+                    "prompt": clean_prompt,
+                    "idea_id": idea_id,
+                    "images": list(images or []),
+                    "files": list(files or []),
+                }
+                w.status_detail = "⚡ 正在打断当前轮次并插话…"
+                need_cancel_interrupt = True
+                st = w.to_state()
+            else:
+                raise WorkerBusy("当前会话正在唤醒中，请稍候 1 秒后再点插话")
+
+        if need_fallback_send:
+            st = self.send_prompt(
+                session_id,
+                clean_prompt,
+                idea_id=idea_id,
+                images=images,
+                files=files,
+            )
+            return st, "sent"
+
+        if need_cancel_interrupt:
+            try:
+                self._rpc_notify("session/cancel", {"sessionId": session_id})
+            except Exception:
+                with self._lock:
+                    w_c = self._workers.get(session_id)
+                    if w_c:
+                        w_c._pending_steer = None
+                raise
+            self._notify(force=True)
+            return st, "queued_interrupt"
+
+        if idea_id:
+            self._store.update_idea(session_id, idea_id, status="sent")
+        self._notify(force=True)
+
+        threading.Thread(
+            target=self._run_prompt_turn,
+            args=(session_id, prompt_blocks, eff_mode, eff_model, None, eff_effort, my_turn_gen),
+            daemon=True,
+        ).start()
+        return st, "steered"
 
     def _run_prompt_turn(
         self,
@@ -3317,10 +3479,13 @@ class SwarmManager:
         model: str | None,
         group_turn: GroupTurn | None = None,
         reasoning_effort: str | None = None,
+        turn_gen: int | None = None,
     ) -> None:
         with self._lock:
             w0 = self._workers.get(session_id)
             if w0 is not None:
+                if turn_gen is None:
+                    turn_gen = w0._turn_gen
                 w0._in_prompt_turn = True
                 if reasoning_effort is None:
                     reasoning_effort = getattr(w0, "reasoning_effort", None)
@@ -3401,9 +3566,13 @@ class SwarmManager:
             should_auto_next = False
             alert_title = ""
             alert_reason = ""
+            pending_steer: dict[str, Any] | None = None
 
             with self._lock:
                 w = self._workers.get(session_id)
+                if w and turn_gen is not None and w._turn_gen != turn_gen:
+                    # Superseded by a newer concurrent steer prompt; let the newer turn own completion & state.
+                    return
                 auto_reconcile_reason = ""
                 if w and stop_reason == "cancelled" and w._auto_reconciling:
                     auto_reconcile_reason = w._auto_reconcile_reason or "已回复完成（自动同步结束状态）"
@@ -3422,6 +3591,8 @@ class SwarmManager:
                     w.group_turn = None
                     w.pending_permission = None
                 if w:
+                    pending_steer = w._pending_steer
+                    w._pending_steer = None
                     w.connected = True
                     w.turn_count += 1
                     w.last_error = None
@@ -3436,20 +3607,24 @@ class SwarmManager:
                     w._in_prompt_turn = False
                     w.status = "idle"
                     w.status_detail = (
-                        auto_reconcile_reason
-                        if auto_reconcile_reason
+                        "⚡ 正在发送插话…"
+                        if pending_steer
                         else (
-                            "已打断，等你下一步输入"
-                            if stop_reason == "cancelled"
-                            else "已回复完成，等你下一步输入"
+                            auto_reconcile_reason
+                            if auto_reconcile_reason
+                            else (
+                                "已打断，等你下一步输入"
+                                if stop_reason == "cancelled"
+                                else "已回复完成，等你下一步输入"
+                            )
                         )
                     )
-                    should_auto_next = stop_reason != "cancelled"
+                    should_auto_next = (stop_reason != "cancelled") and not pending_steer
                     rec = self._store.get(session_id)
                     alert_title = (rec.title if rec else "") or w.auto_title or session_id[:8]
                     alert_reason = w.status_detail
 
-            if stop_reason == "cancelled":
+            if stop_reason == "cancelled" and not pending_steer:
                 self._store.revert_ready_ideas_to_draft(session_id)
 
             queued_next = None
@@ -3458,7 +3633,15 @@ class SwarmManager:
                 queued_next = next((i for i in (rec.ideas if rec else []) if i.status == "ready"), None)
 
             self._notify(force=True)
-            if queued_next:
+            if pending_steer:
+                self.send_prompt(
+                    session_id,
+                    str(pending_steer.get("prompt") or ""),
+                    idea_id=pending_steer.get("idea_id"),
+                    images=list(pending_steer.get("images") or []),
+                    files=list(pending_steer.get("files") or []),
+                )
+            elif queued_next:
                 self.send_prompt(
                     session_id,
                     queued_next.text,
@@ -3471,6 +3654,10 @@ class SwarmManager:
 
         except Exception as exc:
             err_msg = str(exc).strip() or type(exc).__name__
+            with self._lock:
+                w_chk = self._workers.get(session_id)
+                if w_chk and turn_gen is not None and w_chk._turn_gen != turn_gen:
+                    return
             self._store.log_journal(f"[Swarm ERROR] {session_id[:8]}: {err_msg[:300]}")
             self._store.revert_ready_ideas_to_draft(session_id)
             with self._lock:
@@ -3482,6 +3669,7 @@ class SwarmManager:
                     group_turn.finish("unknown" if group_turn.sent else "failed")
                     w.group_turn = None
                 if w:
+                    w._pending_steer = None
                     if w.streaming_message is not None:
                         w.streaming_message.streaming = False
                         if w.streaming_message.text or w.streaming_message.tools:
@@ -3506,7 +3694,7 @@ class SwarmManager:
         finally:
             with self._lock:
                 w_end = self._workers.get(session_id)
-                if w_end is not None:
+                if w_end is not None and (turn_gen is None or w_end._turn_gen == turn_gen):
                     w_end._in_prompt_turn = False
 
     def control_group_turn(self, group: GroupTurn, req: GroupTurnRequest) -> str:
@@ -3624,15 +3812,17 @@ class OpenCodeSwarmBackend(SwarmManager):
         on_alert: Callable[[str, str, str, str], None] | None = None,
         *,
         cache_path: Path | None = None,
+        ssh_host_cfg: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__(store, on_update=on_update, on_alert=on_alert, engine="opencode")
+        super().__init__(store, on_update=on_update, on_alert=on_alert, engine="opencode", ssh_host_cfg=ssh_host_cfg)
         self._models_cache_path = cache_path
         self._model_probe_lock = threading.Lock()
         self._last_model_probe_ts = 0.0
         self._model_probing = False
-        cached = load_opencode_models_cache(self._models_cache_path)
-        if cached:
-            self._available_models = cached
+        if not self._ssh_host_cfg:
+            cached = load_opencode_models_cache(self._models_cache_path)
+            if cached:
+                self._available_models = cached
 
     def refresh_models(self, *, force: bool = False, timeout: float = 8.0) -> list[dict[str, str]]:
         """Probe `opencode models` via CLI (non-fatal) and refresh in-memory catalog + disk cache."""
@@ -3817,12 +4007,14 @@ class KiroSwarmBackend(SwarmManager):
         on_alert: Callable[[str, str, str, str], None] | None = None,
         *,
         cache_path: Path | None = None,
+        ssh_host_cfg: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__(store, on_update=on_update, on_alert=on_alert, engine="kiro")
+        super().__init__(store, on_update=on_update, on_alert=on_alert, engine="kiro", ssh_host_cfg=ssh_host_cfg)
         self._models_cache_path = cache_path
-        cached = load_kiro_models_cache(self._models_cache_path)
-        if cached:
-            self._available_models = cached
+        if not self._ssh_host_cfg:
+            cached = load_kiro_models_cache(self._models_cache_path)
+            if cached:
+                self._available_models = cached
 
     def is_available(self) -> bool:
         """Non-blocking passive probe: returns False cleanly when kiro-cli is not installed."""

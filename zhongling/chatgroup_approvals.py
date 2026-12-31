@@ -42,7 +42,7 @@ def _validate(rules, b, mid, state):
         require(b["engine"] == "codex" and not b.get("assistant") and policy.get("allow_development"),
                 "需先为本机托管 Codex 开放开发申请", 403)
         require(any(p["id"] == rules.get("project_id") and not p["archived"] and p["author"] == state["me"]
-                    for p in state["projects"]), "请选择本机主人创建且未归档的项目")
+                    for p in state["projects"]), "请选择本机用户创建且未归档的项目")
     else:
         require("project_id" not in rules, "项目范围仅用于开发审批")
 
