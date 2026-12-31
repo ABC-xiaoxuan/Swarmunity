@@ -72,6 +72,14 @@ export function mediaRawUrl(path, opts = {}) {
   return appUrl(`/api/media/raw?${qs.toString()}`);
 }
 
+function normPathKey(rawPath) {
+  const s = String(rawPath || "").trim().replaceAll("\\", "/");
+  if (/^ssh:\/\//i.test(s)) {
+    return "ssh://" + s.slice(6).replace(/\/{2,}/g, "/").toLowerCase();
+  }
+  return s.replace(/\/{2,}/g, "/").toLowerCase();
+}
+
 export function mediaDownloadUrl(path) {
   return appUrl(`/api/media/raw?path=${encodeURIComponent(String(path || ""))}&download=1`);
 }
@@ -341,13 +349,21 @@ export function ResultViewerModal({
       name: ep.split(/[\\/]/).pop() || ep,
       kind: /\.(exr|hdr|pfm)$/i.test(ep) ? "hdr" : "image",
     }));
-    const seen = new Set();
+    const indexByKey = new Map();
     const merged = [];
     for (const item of [...extras, ...raw]) {
       if (item.kind !== "hdr" && item.kind !== "image") continue;
-      const k = item.path.toLowerCase();
-      if (seen.has(k)) continue;
-      seen.add(k);
+      const k = normPathKey(item.path);
+      if (!k) continue;
+      if (indexByKey.has(k)) {
+        // Enrich extraPaths stub with canonical metadata (mtime/size) from backend siblings
+        const existingIdx = indexByKey.get(k);
+        if (!merged[existingIdx].mtime && item.mtime) {
+          merged[existingIdx] = { ...merged[existingIdx], mtime: item.mtime, size: item.size };
+        }
+        continue;
+      }
+      indexByKey.set(k, merged.length);
       merged.push(item);
     }
     return merged;
@@ -453,8 +469,8 @@ export function ResultViewerModal({
     if (!viewer?.open || compareMode || pixelMode || !isImageLike || !info?.path || imageSiblings.length < 2) {
       return;
     }
-    const curLower = String(info.path).toLowerCase();
-    const idx = imageSiblings.findIndex((s) => String(s.path || "").toLowerCase() === curLower);
+    const curKey = normPathKey(info.path);
+    const idx = imageSiblings.findIndex((s) => normPathKey(s.path) === curKey);
     if (idx < 0) return;
     const neighbors = [];
     if (idx + 1 < imageSiblings.length) neighbors.push(imageSiblings[idx + 1]);
@@ -493,7 +509,8 @@ export function ResultViewerModal({
 
   const enterCompare = () => {
     const a = info?.path || curPath;
-    const other = imageSiblings.find((s) => s.path.toLowerCase() !== a.toLowerCase());
+    const aKey = normPathKey(a);
+    const other = imageSiblings.find((s) => normPathKey(s.path) !== aKey);
     setPathA(a);
     setPathB(other?.path || a);
     setCompareMode(true);
@@ -1281,10 +1298,10 @@ export function ResultViewerModal({
         {isImageLike && !compareMode && imageSiblings.length > 1 && (
           <div className="rv-filmstrip">
             {imageSiblings.map((s) => {
-              const active = s.path.toLowerCase() === (info?.path || curPath).toLowerCase();
+              const active = normPathKey(s.path) === normPathKey(info?.path || curPath);
               return (
                 <button
-                  key={s.path}
+                  key={normPathKey(s.path)}
                   type="button"
                   className={`rv-film-item ${active ? "active" : ""}`}
                   onClick={() => openSibling(s.path)}
