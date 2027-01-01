@@ -4641,6 +4641,23 @@ async def api_patch_engine_settings(body: dict[str, Any]):
     raw_engines = body.get("engines") if isinstance(body.get("engines"), dict) else body
     cur_settings = mgr.get_settings().get("engines") or {}
 
+    # Anti-RCE atomic pre-check: reject forbidden command-override keys BEFORE calling 3722
+    # so a malformed PATCH can never side-effect engine lifecycle state before returning 400.
+    from .engine_base import FORBIDDEN_COMMAND_OVERRIDE_KEYS
+
+    for eng_key, updates in raw_engines.items():
+        if not isinstance(updates, dict):
+            continue
+        k = str(eng_key or "").strip().lower()
+        if k not in cur_settings:
+            continue
+        bad_keys = [str(uk) for uk in updates.keys() if str(uk or "").strip().lower() in FORBIDDEN_COMMAND_OVERRIDE_KEYS]
+        if bad_keys:
+            raise HTTPException(
+                status_code=400,
+                detail=f"安全限制：不允许通过配置覆盖引擎可执行命令字段（{', '.join(bad_keys)}）",
+            )
+
     # Dynamic enable/disable lifecycle: coordinate with 3722 Daemon FIRST so any running-session
     # guard (HTTP 409) refuses cleanly before `data/engine_settings.json` is mutated.
     enabled_changes: list[tuple[str, bool]] = []

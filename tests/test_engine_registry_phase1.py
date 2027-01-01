@@ -473,8 +473,17 @@ def test_daemon_and_ui_http_endpoints_for_dynamic_enable_disable(tmp_path: Path,
         assert r_ui_409.status_code == 409
         assert settings_mgr.is_enabled("opencode") is True
 
-        # Once idle, UI PATCH disables opencode and returns refreshed diagnostics
+        # Malformed PATCH mixing enabled=False + forbidden command key must fail 400 atomically
+        # BEFORE calling 3722 (never disabling the engine as a side effect!)
         w.status = "idle"
+        r_ui_rce = u_client.patch(
+            "/api/engines/settings",
+            json={"opencode": {"enabled": False, "command": "evil"}},
+        )
+        assert r_ui_rce.status_code == 400
+        assert settings_mgr.is_enabled("opencode") is True
+
+        # Once idle, UI PATCH disables opencode and returns refreshed diagnostics
         r_ui_ok = u_client.patch("/api/engines/settings", json={"opencode": {"enabled": False}})
         assert r_ui_ok.status_code == 200
         assert r_ui_ok.json()["engines"]["opencode"]["enabled"] is False
