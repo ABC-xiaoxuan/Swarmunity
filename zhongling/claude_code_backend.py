@@ -159,7 +159,21 @@ def _terminate_subprocess_tree(proc: subprocess.Popen[Any] | None, *, grace_sec:
             except Exception:
                 proc.kill()
         else:
-            proc.kill()
+            # On Windows, npm-installed `claude.cmd` runs under `cmd.exe /c ...`;
+            # `proc.kill()` only terminates `cmd.exe` and can orphan the child `node.exe`.
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(int(proc.pid))],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                    creationflags=_CREATE_NO_WINDOW,
+                )
+            except Exception:
+                pass
+            if proc.poll() is None:
+                proc.kill()
     except Exception:
         pass
 
@@ -240,7 +254,15 @@ def _claude_projects_dir() -> Path:
     return Path.home() / ".claude" / "projects"
 
 
-def parse_claude_transcript_file(jsonl_path: Path) -> tuple[list[ChatMessage], dict[str, Any]]:
+_DEFAULT_TRANSCRIPT_MAX_BYTES = 16 * 1024 * 1024
+_DISCOVER_TRANSCRIPT_MAX_BYTES = 2 * 1024 * 1024
+
+
+def parse_claude_transcript_file(
+    jsonl_path: Path,
+    *,
+    max_bytes: int = _DEFAULT_TRANSCRIPT_MAX_BYTES,
+) -> tuple[list[ChatMessage], dict[str, Any]]:
     """Read-only parser for a Claude Code `~/.claude/projects/*/<session>.jsonl` transcript."""
     messages: list[ChatMessage] = []
     meta: dict[str, Any] = {
@@ -252,11 +274,32 @@ def parse_claude_transcript_file(jsonl_path: Path) -> tuple[list[ChatMessage], d
     try:
         st = jsonl_path.stat()
         meta["updated_at"] = _ts_to_iso(st.st_mtime)
+        file_size = int(st.st_size)
     except OSError:
         return [], meta
 
     try:
-        raw_text = jsonl_path.read_text(encoding="utf-8", errors="replace")
+        cap = max(64 * 1024, int(max_bytes or _DEFAULT_TRANSCRIPT_MAX_BYTES))
+        with jsonl_path.open("rb") as fh:
+            if file_size > cap:
+                # Capture the first few KB for cwd/title metadata, then tail-read the latest `cap` bytes.
+                head_chunk = fh.read(min(16 * 1024, file_size)).decode("utf-8", errors="replace")
+                for hline in head_chunk.splitlines()[:20]:
+                    hobj = decode_ndjson_line(hline)
+                    if not hobj:
+                        continue
+                    if hobj.get("sessionId") and not meta.get("session_id"):
+                        meta["session_id"] = str(hobj["sessionId"]).strip()
+                    if hobj.get("cwd") and not meta.get("cwd"):
+                        meta["cwd"] = str(hobj["cwd"]).strip()
+                fh.seek(file_size - cap)
+                tail_bytes = fh.read(cap)
+                nl_pos = tail_bytes.find(b"\n")
+                if nl_pos >= 0:
+                    tail_bytes = tail_bytes[nl_pos + 1 :]
+                raw_text = tail_bytes.decode("utf-8", errors="replace")
+            else:
+                raw_text = fh.read().decode("utf-8", errors="replace")
     except OSError:
         return [], meta
 
@@ -859,17 +902,17 @@ class ClaudeCodeDriver:
         ]
 
         if worker.guest_readonly:
-            args.extend(["--permission-mode", "plan", "--permission-prompts", "host"])
+            args.extend(["--permission-mode", "plan", "--permission-prompt-tool", "stdio"])
         else:
             mode = str(worker.mode or "auto").strip()
             if mode in ("plan", "read-only"):
-                args.extend(["--permission-mode", "plan", "--permission-prompts", "host"])
+                args.extend(["--permission-mode", "plan", "--permission-prompt-tool", "stdio"])
             elif worker.auto_approve and mode in ("auto", "bypassPermissions", ""):
                 args.extend(["--permission-mode", "bypassPermissions", "--allow-dangerously-skip-permissions"])
             elif mode == "acceptEdits":
-                args.extend(["--permission-mode", "acceptEdits", "--permission-prompts", "host"])
+                args.extend(["--permission-mode", "acceptEdits", "--permission-prompt-tool", "stdio"])
             else:
-                args.extend(["--permission-mode", "manual", "--permission-prompts", "host"])
+                args.extend(["--permission-mode", "default", "--permission-prompt-tool", "stdio"])
 
         if worker._claude_session_id:
             args.extend(["--resume", worker._claude_session_id])
@@ -1594,7 +1637,7 @@ class ClaudeCodeDriver:
         candidates.sort(key=lambda p: p[0], reverse=True)
         found: list[DiscoveredSession] = []
         for _, jf in candidates[: max(1, int(limit or 60))]:
-            msgs, meta = parse_claude_transcript_file(jf)
+            msgs, meta = parse_claude_transcript_file(jf, max_bytes=_DISCOVER_TRANSCRIPT_MAX_BYTES)
             sid = str(meta.get("session_id") or jf.stem).strip()
             if not sid or sid in hidden:
                 continue

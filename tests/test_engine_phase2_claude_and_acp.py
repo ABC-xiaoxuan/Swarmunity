@@ -590,3 +590,94 @@ def test_ui_engine_settings_get_and_patch_409_running_claude(tmp_path: Path, mon
     r_rce = client.patch("/api/engines/settings", json={"claude": {"binary_path": "/bin/sh"}})
     assert r_rce.status_code == 400
 
+
+def test_claude_cli_permission_flags_windows_tree_kill_and_bounded_transcript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from zhongling import claude_code_backend as cb
+
+    store = _make_store(tmp_path, monkeypatch)
+    driver = ClaudeCodeDriver(store, projects_dir=tmp_path / "claude_projects")
+    monkeypatch.setattr("zhongling.claude_code_backend.find_claude_exe", lambda: "/usr/local/bin/claude")
+
+    # 1) Interactive approval modes use universal `--permission-prompt-tool stdio` & `--permission-mode default`
+    rec_manual = driver.create_managed(str(tmp_path), title="Manual", mode="manual", auto_approve=False)
+    cmd_manual = driver.build_turn_command(driver._ensure_worker(rec_manual.work_id))
+    assert "--permission-prompt-tool" in cmd_manual
+    assert cmd_manual[cmd_manual.index("--permission-prompt-tool") + 1] == "stdio"
+    assert cmd_manual[cmd_manual.index("--permission-mode") + 1] == "default"
+
+    rec_auto = driver.create_managed(str(tmp_path), title="Auto", mode="auto", auto_approve=True)
+    cmd_auto = driver.build_turn_command(driver._ensure_worker(rec_auto.work_id))
+    assert cmd_auto[cmd_auto.index("--permission-mode") + 1] == "bypassPermissions"
+    assert "--allow-dangerously-skip-permissions" in cmd_auto
+
+    rec_guest = driver.fork_existing_managed(rec_auto.work_id, title="Guest", guest_readonly=True)
+    cmd_guest = driver.build_turn_command(driver._ensure_worker(rec_guest.work_id))
+    assert cmd_guest[cmd_guest.index("--permission-mode") + 1] == "plan"
+    assert cmd_guest[cmd_guest.index("--permission-prompt-tool") + 1] == "stdio"
+
+    # 2) Windows force-kill uses `taskkill /F /T /PID` with CREATE_NO_WINDOW (never orphans cmd.exe children)
+    tk_calls: list[tuple[list[str], dict]] = []
+
+    class _StubbornProc:
+        pid = 43210
+        stdin = None
+
+        def __init__(self) -> None:
+            self.killed = False
+
+        def poll(self):
+            return 1 if self.killed else None
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            self.killed = True
+
+    def _fake_run(argv, **kwargs):
+        tk_calls.append((list(argv), dict(kwargs)))
+        stubborn.killed = True
+
+    stubborn = _StubbornProc()
+    monkeypatch.setattr(cb.os, "name", "nt")
+    monkeypatch.setattr(cb.subprocess, "run", _fake_run)
+    cb._terminate_subprocess_tree(stubborn, grace_sec=0.1)
+    assert len(tk_calls) == 1
+    assert tk_calls[0][0] == ["taskkill", "/F", "/T", "/PID", "43210"]
+    assert tk_calls[0][1].get("creationflags") == cb._CREATE_NO_WINDOW
+
+    # 3) Bounded tail-read parses oversized Claude JSONL transcripts safely without mid-line failure
+    big_jsonl = tmp_path / "huge-session.jsonl"
+    first_entry = json.dumps(
+        {
+            "type": "user",
+            "sessionId": "huge-session",
+            "cwd": str(tmp_path),
+            "timestamp": "2027-01-01T00:00:00Z",
+            "message": {"role": "user", "content": "开场白"},
+        },
+        ensure_ascii=False,
+    )
+    filler_entry = json.dumps(
+        {
+            "type": "assistant",
+            "timestamp": "2027-01-01T00:01:00Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "x" * 2000}]},
+        }
+    )
+    tail_entry = json.dumps(
+        {
+            "type": "assistant",
+            "timestamp": "2027-01-01T00:05:00Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "最新收尾回复"}]},
+        },
+        ensure_ascii=False,
+    )
+    big_jsonl.write_text("\n".join([first_entry] + [filler_entry] * 60 + [tail_entry]) + "\n", encoding="utf-8")
+    msgs, meta = cb.parse_claude_transcript_file(big_jsonl, max_bytes=64 * 1024)
+    assert meta["cwd"] == str(tmp_path)
+    assert msgs[-1].text == "最新收尾回复"
+
+

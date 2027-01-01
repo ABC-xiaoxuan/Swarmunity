@@ -4781,13 +4781,13 @@ async def api_dispatch_engine_install_assist(body: dict[str, Any]):
         st = await asyncio.to_thread(
             assistant_mgr.send_message,
             prompt_text,
-            [],
-            model,
-            False,
-            False,
-            "",
-            None,
-            False,
+            attachments=[],
+            model=model,
+            voice_mode=False,
+            interrupt_if_running=False,
+            display_content="",
+            handoff_meta=None,
+            quiet_trigger=False,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
