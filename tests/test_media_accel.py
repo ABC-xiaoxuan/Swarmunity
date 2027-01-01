@@ -317,10 +317,17 @@ def test_relay_api_proxy_media_cache_hit_304_and_isolation():
     relay_state.media_cache.clear_node("node-x")
     relay_state.media_cache.clear_node("node-y")
     try:
+        # Unversioned media requests MUST NOT hit the 600s VPS media cache (edited files would serve stale!)
+        assert relay._is_cacheable_media_request("GET", "media/raw", "path=paper.pdf") is False
+        assert relay._is_cacheable_media_request("GET", "media/render", "path=test.png&max_dim=1440") is False
+        assert relay._is_cacheable_media_request("GET", "media/raw", "path=paper.pdf&v=1000_200&download=1") is False
+        assert relay._is_cacheable_media_request("GET", "media/raw", "path=paper.pdf&v=1000_200") is True
+        assert relay._is_cacheable_media_request("GET", "media/render", "path=test.png&max_dim=1440&v=1000_200") is True
+
         relay_state.media_cache.put(
             "node-x",
             "/api/media/render",
-            "path=test.png&max_dim=1440",
+            "path=test.png&max_dim=1440&v=1000_200",
             "",
             200,
             {"content-type": "image/webp", "etag": 'W/"etag-x"', "cache-control": "private, max-age=300"},
@@ -328,9 +335,9 @@ def test_relay_api_proxy_media_cache_hit_304_and_isolation():
         )
         client = TestClient(relay.app, raise_server_exceptions=False)
 
-        # node-x hits cache directly with zero tunnel call
+        # node-x hits cache directly with zero tunnel call when content-versioned (`v=...`)
         with mock.patch.object(relay, "_require_authed_node", return_value="node-x"):
-            r1 = client.get("/api/media/render", params={"path": "test.png", "max_dim": "1440"})
+            r1 = client.get("/api/media/render", params={"path": "test.png", "max_dim": "1440", "v": "1000_200"})
             assert r1.status_code == 200
             assert r1.content == b"WEBP-BYTES-NODE-X"
             assert r1.headers.get("x-swarmunity-media-cache") == "hit"
@@ -338,18 +345,49 @@ def test_relay_api_proxy_media_cache_hit_304_and_isolation():
 
             r304 = client.get(
                 "/api/media/render",
-                params={"path": "test.png", "max_dim": "1440"},
+                params={"path": "test.png", "max_dim": "1440", "v": "1000_200"},
                 headers={"If-None-Match": 'W/"etag-x"'},
             )
             assert r304.status_code == 304
 
+            # Unversioned request bypasses media_cache (falls through to offline tunnel 503 instead of stale hit)
+            r_unver = client.get("/api/media/render", params={"path": "test.png", "max_dim": "1440"})
+            assert r_unver.status_code == 503
+
         # node-y MUST NOT hit node-x's cache (falls through to offline tunnel 503)
         with mock.patch.object(relay, "_require_authed_node", return_value="node-y"):
-            ry = client.get("/api/media/render", params={"path": "test.png", "max_dim": "1440"})
+            ry = client.get("/api/media/render", params={"path": "test.png", "max_dim": "1440", "v": "1000_200"})
             assert ry.status_code == 503
     finally:
         relay_state.media_cache.clear_node("node-x")
         relay_state.media_cache.clear_node("node-y")
+
+
+def test_ui_media_cache_headers_and_fresh_read_after_edit(tmp_path):
+    from zhongling import ui_server
+
+    f = tmp_path / "draft.txt"
+    f.write_text("version-1", encoding="utf-8")
+    client = TestClient(ui_server.app)
+
+    r_insp = client.get("/api/media/inspect", params={"path": str(f)})
+    assert r_insp.status_code == 200
+    assert "no-store" in (r_insp.headers.get("cache-control") or "")
+
+    r_unver = client.get("/api/media/raw", params={"path": str(f)})
+    assert r_unver.status_code == 200
+    assert r_unver.text == "version-1"
+    assert "no-cache" in (r_unver.headers.get("cache-control") or "")
+
+    r_ver = client.get("/api/media/raw", params={"path": str(f), "v": "1000_9"})
+    assert r_ver.status_code == 200
+    assert "max-age=300" in (r_ver.headers.get("cache-control") or "")
+
+    # Edit file in place -> unversioned and new-versioned reads must return updated bytes immediately
+    f.write_text("version-2-updated", encoding="utf-8")
+    r_after = client.get("/api/media/raw", params={"path": str(f)})
+    assert r_after.status_code == 200
+    assert r_after.text == "version-2-updated"
 
 
 def test_video_preview_real_ffmpeg_faststart_and_cache_hit():

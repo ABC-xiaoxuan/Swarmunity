@@ -36,7 +36,7 @@ function fmtNum(v) {
   return n.toFixed(4);
 }
 
-export function mediaRenderUrl(path, { ev = 0, tm = "aces", maxDim = 1440, fmt = "webp", quality = 82, v = "" } = {}) {
+export function mediaRenderUrl(path, { ev = 0, tm = "aces", maxDim = 1440, fmt = "webp", quality = 82, v = "", m = "" } = {}) {
   const qs = new URLSearchParams({
     path: String(path || ""),
     ev: String(ev),
@@ -46,10 +46,11 @@ export function mediaRenderUrl(path, { ev = 0, tm = "aces", maxDim = 1440, fmt =
     quality: String(quality),
   });
   if (v) qs.set("v", String(v));
+  if (m) qs.set("m", String(m));
   return appUrl(`/api/media/render?${qs.toString()}`);
 }
 
-export function mediaDiffUrl(pathA, pathB, { ev = 0, gain = 4, mode = "abs", maxDim = 1440, fmt = "webp" } = {}) {
+export function mediaDiffUrl(pathA, pathB, { ev = 0, gain = 4, mode = "abs", maxDim = 1440, fmt = "webp", v = "" } = {}) {
   const qs = new URLSearchParams({
     path_a: String(pathA || ""),
     path_b: String(pathB || ""),
@@ -59,6 +60,7 @@ export function mediaDiffUrl(pathA, pathB, { ev = 0, gain = 4, mode = "abs", max
     max_dim: String(maxDim),
     fmt: String(fmt),
   });
+  if (v) qs.set("v", String(v));
   return appUrl(`/api/media/diff?${qs.toString()}`);
 }
 
@@ -72,6 +74,11 @@ export function mediaRawUrl(path, opts = {}) {
   return appUrl(`/api/media/raw?${qs.toString()}`);
 }
 
+function mediaVerOf(meta) {
+  if (!meta?.mtime) return "";
+  return `${Math.round(Number(meta.mtime) * 1000)}_${Number(meta.size || 0)}`;
+}
+
 function normPathKey(rawPath) {
   const s = String(rawPath || "").trim().replaceAll("\\", "/");
   if (/^ssh:\/\//i.test(s)) {
@@ -80,8 +87,10 @@ function normPathKey(rawPath) {
   return s.replace(/\/{2,}/g, "/").toLowerCase();
 }
 
-export function mediaDownloadUrl(path) {
-  return appUrl(`/api/media/raw?path=${encodeURIComponent(String(path || ""))}&download=1`);
+export function mediaDownloadUrl(path, v = "") {
+  const qs = new URLSearchParams({ path: String(path || ""), download: "1" });
+  if (v) qs.set("v", String(v));
+  return appUrl(`/api/media/raw?${qs.toString()}`);
 }
 
 function teardownVideoElement(el) {
@@ -271,7 +280,7 @@ export function ResultViewerModal({
     setMdRawMode(false);
     if (mdScrollRef.current) mdScrollRef.current.scrollTop = 0;
     try {
-      const data = await api(`/api/media/inspect?path=${encodeURIComponent(targetPath)}`);
+      const data = await api(`/api/media/inspect?path=${encodeURIComponent(targetPath)}`, { cache: "no-store" });
       if (seq !== loadSeqRef.current) return;
       setInfo(data);
       if (data.kind === "video") {
@@ -287,7 +296,8 @@ export function ResultViewerModal({
         setVideoBuffering(false);
       }
       if (data.kind === "text") {
-        const res = await fetch(mediaRawUrl(data.path));
+        const dataVer = mediaVerOf(data);
+        const res = await fetch(mediaRawUrl(data.path, { v: dataVer }), { cache: "no-store" });
         if (seq !== loadSeqRef.current) return;
         if (res.ok) {
           const txt = await res.text();
@@ -462,7 +472,7 @@ export function ResultViewerModal({
   const videoPreviewHeight = remoteMode && isCompactViewport ? 540 : 720;
   const imgFmt = pixelMode ? "png" : "webp";
   const effTm = isHdr || showLdrControls || tm !== "aces" ? tm : "none";
-  const fileVer = info?.mtime ? `${Math.round(Number(info.mtime) * 1000)}_${Number(info.size || 0)}` : "";
+  const fileVer = mediaVerOf(info);
 
   // Quietly prefetch immediate prev/next image siblings so Next/Prev flips hit VPS LRU cache (~4ms)
   useEffect(() => {
@@ -637,11 +647,21 @@ export function ResultViewerModal({
           v: fileVer,
         })
       : "";
-  const urlA = compareMode && pathA ? mediaRenderUrl(pathA, { ev: evApplied, tm: effTm, maxDim, fmt: imgFmt, quality: imgQuality }) : "";
-  const urlB = compareMode && pathB ? mediaRenderUrl(pathB, { ev: evApplied, tm: effTm, maxDim, fmt: imgFmt, quality: imgQuality }) : "";
+  const verForPath = (p) => {
+    if (!p) return "";
+    const pk = normPathKey(p);
+    if (info?.path && normPathKey(info.path) === pk) return fileVer;
+    const hit = imageSiblings.find((s) => normPathKey(s.path) === pk);
+    return mediaVerOf(hit);
+  };
+  const verA = compareMode ? verForPath(pathA) : "";
+  const verB = compareMode ? verForPath(pathB) : "";
+  const verDiff = verA || verB ? `${verA}_${verB}` : "";
+  const urlA = compareMode && pathA ? mediaRenderUrl(pathA, { ev: evApplied, tm: effTm, maxDim, fmt: imgFmt, quality: imgQuality, v: verA }) : "";
+  const urlB = compareMode && pathB ? mediaRenderUrl(pathB, { ev: evApplied, tm: effTm, maxDim, fmt: imgFmt, quality: imgQuality, v: verB }) : "";
   const urlDiff =
     compareMode && compareSub === "diff" && pathA && pathB
-      ? mediaDiffUrl(pathA, pathB, { ev: evApplied, gain: diffGain, mode: diffMode, maxDim, fmt: imgFmt })
+      ? mediaDiffUrl(pathA, pathB, { ev: evApplied, gain: diffGain, mode: diffMode, maxDim, fmt: imgFmt, v: verDiff })
       : "";
 
   const stats = info?.stats;
@@ -757,7 +777,7 @@ export function ResultViewerModal({
             )}
             {kind !== "dir" && info?.path && (
               <a
-                href={mediaDownloadUrl(info.path)}
+                href={mediaDownloadUrl(info.path, fileVer)}
                 download={info.name || ""}
                 className="btn btn-xs btn-primary"
                 style={{ textDecoration: "none" }}
@@ -798,7 +818,7 @@ export function ResultViewerModal({
             )}
             {kind === "video" && info?.path && (
               <a
-                href={videoSrc || mediaRawUrl(info.path)}
+                href={videoSrc || mediaRawUrl(info.path, { v: fileVer })}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="btn btn-xs btn-ghost"
@@ -1143,7 +1163,7 @@ export function ResultViewerModal({
                         <div className="rv-gal-thumb">
                           {isMediaImg ? (
                             <img
-                              src={mediaRenderUrl(f.path, { maxDim: 420, tm: f.kind === "hdr" ? "aces" : "none" })}
+                              src={mediaRenderUrl(f.path, { maxDim: 420, tm: f.kind === "hdr" ? "aces" : "none", v: mediaVerOf(f) })}
                               alt={f.name}
                               loading="lazy"
                             />
@@ -1168,6 +1188,7 @@ export function ResultViewerModal({
             </div>
           ) : kind === "html" && info?.site_url ? (
             <iframe
+              key={`${info.path}:${fileVer}:${info.site_url}`}
               src={appUrl(info.site_url)}
               title={info.name}
               className="rv-iframe"
@@ -1200,10 +1221,15 @@ export function ResultViewerModal({
             </div>
           ) : kind === "svg" ? (
             <div className="rv-image-stage">
-              <img src={mediaRawUrl(info.path)} alt={info.name} className="rv-stage-img" />
+              <img src={mediaRawUrl(info.path, { v: fileVer })} alt={info.name} className="rv-stage-img" />
             </div>
           ) : kind === "pdf" ? (
-            <iframe src={mediaRawUrl(info.path)} title={info.name} className="rv-iframe" />
+            <iframe
+              key={`${info.path}:${fileVer}`}
+              src={mediaRawUrl(info.path, { v: fileVer })}
+              title={info.name}
+              className="rv-iframe"
+            />
           ) : isMdReaderView ? (
             <div ref={mdScrollRef} className="rv-md-scroll">
               {textContent ? (
@@ -1231,7 +1257,7 @@ export function ResultViewerModal({
               <div style={{ display: "flex", gap: 8, justifyContent: "center", flexWrap: "wrap", marginTop: 12 }}>
                 {info?.path && (
                   <a
-                    href={mediaDownloadUrl(info.path)}
+                    href={mediaDownloadUrl(info.path, fileVer)}
                     download={info.name || ""}
                     className="btn btn-sm btn-primary"
                     style={{ textDecoration: "none" }}
@@ -1308,7 +1334,7 @@ export function ResultViewerModal({
                   title={s.name}
                 >
                   <img
-                    src={mediaRenderUrl(s.path, { maxDim: 160, tm: s.kind === "hdr" ? "aces" : "none" })}
+                    src={mediaRenderUrl(s.path, { maxDim: 160, tm: s.kind === "hdr" ? "aces" : "none", v: mediaVerOf(s) })}
                     alt={s.name}
                     loading="lazy"
                   />

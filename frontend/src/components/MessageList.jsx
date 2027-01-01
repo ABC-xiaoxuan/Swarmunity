@@ -154,7 +154,7 @@ function extractResultPaths(rawText, { cwd = "", sshHost = "" } = {}) {
   return out;
 }
 
-const ResultStrip = React.memo(function ResultStrip({ items, onPreviewMedia }) {
+const ResultStrip = React.memo(function ResultStrip({ items, onPreviewMedia, msgKey = "" }) {
   const [hidden, setHidden] = useState({});
   const visible = items.filter((it) => !hidden[it.path]);
   if (visible.length === 0 || !onPreviewMedia) return null;
@@ -177,7 +177,7 @@ const ResultStrip = React.memo(function ResultStrip({ items, onPreviewMedia }) {
             {isImg ? (
               <div className="msg-res-thumb">
                 <img
-                  src={mediaRenderUrl(it.path, { maxDim: 360, tm: it.kind === "hdr" ? "aces" : "none" })}
+                  src={mediaRenderUrl(it.path, { maxDim: 360, tm: it.kind === "hdr" ? "aces" : "none", m: msgKey })}
                   alt={it.name}
                   loading="lazy"
                   onError={() => setHidden((prev) => ({ ...prev, [it.path]: true }))}
@@ -607,7 +607,7 @@ export const SingleMessage = React.memo(function SingleMessage({
             <Icon name="bolt" size={13} /> {tr("正在思考并生成回复…", "Thinking and generating reply…")}
           </div>
         ) : null}
-        {resultItems.length > 0 && <ResultStrip items={resultItems} onPreviewMedia={onPreviewMedia} />}
+        {resultItems.length > 0 && <ResultStrip items={resultItems} onPreviewMedia={onPreviewMedia} msgKey={msg.id || msg.created_at || ""} />}
       </div>
     </div>
   );

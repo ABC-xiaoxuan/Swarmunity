@@ -37,7 +37,7 @@ from email.parser import BytesParser
 from email.policy import default as email_default_policy
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -4839,10 +4839,12 @@ def _is_cacheable_media_request(method: str, path: str, query: str) -> bool:
         return False
     if not path.startswith(("media/render", "media/diff", "media/raw")):
         return False
-    q_low = (query or "").lower()
-    if "download=1" in q_low or "download=true" in q_low:
+    params = parse_qs(query or "", keep_blank_values=False)
+    if any(str(v).strip().lower() in ("1", "true") for v in params.get("download", [])):
         return False
-    return True
+    # Only cache content-versioned media URLs (carrying a non-empty `v=<mtime>_<size>` token);
+    # unversioned mutable paths must bypass the 600s VPS LRU cache so edited files update immediately.
+    return any(str(v).strip() for v in params.get("v", []))
 
 
 # --- Thin Internal Management Plane (`/internal/mgmt/*`) ---

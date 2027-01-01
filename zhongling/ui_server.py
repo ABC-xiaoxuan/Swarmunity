@@ -3640,7 +3640,8 @@ def _resolve_media_path_maybe_remote(raw_path: str, ssh_host: str = "") -> tuple
 
 
 @app.get("/api/media/inspect")
-async def api_media_inspect(path: str, ssh_host: str = ""):
+async def api_media_inspect(response: Response, path: str, ssh_host: str = ""):
+    response.headers["Cache-Control"] = "private, no-store"
     try:
         from .ssh_hosts import get_ssh_hosts_manager, list_remote_media_dir, parse_ssh_media_uri
 
@@ -3731,6 +3732,7 @@ async def api_media_render(
     fmt: str = "webp",
     quality: int = 82,
     ssh_host: str = "",
+    v: str = "",
 ):
     t0 = time.perf_counter()
     try:
@@ -3740,8 +3742,9 @@ async def api_media_render(
         )
         dur_ms = (time.perf_counter() - t0) * 1000.0
         inm = (request.headers.get("if-none-match") or "").strip()
+        cc = "private, max-age=300" if v.strip() else "private, no-cache"
         base_hdrs = {
-            "Cache-Control": "private, max-age=300",
+            "Cache-Control": cc,
             "ETag": etag,
             "X-Swarmunity-Media-Cache": "hit" if cache_hit else "miss",
             "Server-Timing": f'render;dur={dur_ms:.1f};desc="{"hit" if cache_hit else "encode"}"',
@@ -3768,12 +3771,14 @@ async def api_media_diff(
     fmt: str = "webp",
     ssh_host_a: str = "",
     ssh_host_b: str = "",
+    v: str = "",
 ):
     try:
         local_a, _ = await asyncio.to_thread(_resolve_media_path_maybe_remote, path_a, ssh_host_a)
         local_b, _ = await asyncio.to_thread(_resolve_media_path_maybe_remote, path_b, ssh_host_b)
         data, mime = await asyncio.to_thread(render_diff_image, local_a, local_b, ev, gain, mode, max_dim, fmt)
-        return Response(content=data, media_type=mime, headers={"Cache-Control": "private, max-age=15"})
+        cc = "private, max-age=60" if v.strip() else "private, no-cache"
+        return Response(content=data, media_type=mime, headers={"Cache-Control": cc})
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -3818,11 +3823,13 @@ async def api_media_raw(
     preview: bool = False,
     max_height: int = 720,
     ssh_host: str = "",
+    v: str = "",
 ):
     t0 = time.perf_counter()
     try:
         range_hdr = request.headers.get("range")
         head_only = request.method == "HEAD"
+        cc = "private, max-age=300" if (v.strip() and not download) else "private, no-cache"
         local_path, _ = await asyncio.to_thread(_resolve_media_path_maybe_remote, path, ssh_host)
         orig_p = await asyncio.to_thread(parse_media_path, local_path)
         serve_path = str(orig_p)
@@ -3834,7 +3841,7 @@ async def api_media_raw(
         if not range_hdr and not head_only:
             sp = Path(serve_path)
             if sp.is_file() and sp.stat().st_size > 16 * 1024 * 1024:
-                resp_headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, max-age=300"}
+                resp_headers = {"Accept-Ranges": "bytes", "Cache-Control": cc}
                 if download:
                     resp_headers["Content-Disposition"] = _attachment_disposition(orig_p.name)
                 if preview_tag:
@@ -3846,6 +3853,7 @@ async def api_media_raw(
             read_raw_media_range, serve_path, range_hdr, head_only
         )
         headers = dict(headers)
+        headers["Cache-Control"] = cc
         if preview_tag:
             headers["X-Swarmunity-Preview"] = preview_tag
             headers["Server-Timing"] = f'video_preview;dur={(time.perf_counter() - t0) * 1000.0:.1f};desc="{preview_tag}"'
@@ -3854,7 +3862,7 @@ async def api_media_raw(
         inm = (request.headers.get("if-none-match") or "").strip()
         etag = headers.get("ETag") or ""
         if not range_hdr and not download and inm and etag and inm == etag:
-            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": headers.get("Cache-Control", "private, max-age=300")})
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": cc})
         return Response(content=data, status_code=status_code, media_type=mime, headers=headers)
     except RangeNotSatisfiableError as exc:
         return Response(
