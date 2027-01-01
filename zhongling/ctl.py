@@ -22,6 +22,8 @@ from uuid import uuid4
 
 import httpx
 
+from .engine_base import ASSISTANT_ENGINES, is_valid_engine_id, registered_engine_ids
+
 
 BASE_URL = os.environ.get("ZHONGLING_UI_URL", "http://127.0.0.1:3721").rstrip("/")
 
@@ -135,7 +137,7 @@ def _cmd_preview(args: argparse.Namespace) -> None:
             wid, eng = _resolve_work_entry(raw_sid, snap.get("items") or [])
             if wid:
                 resolved_sid = wid
-            if not resolved_engine and eng in ("agy", "codex", "opencode", "kiro"):
+            if not resolved_engine and is_valid_engine_id(eng):
                 resolved_engine = eng
         except Exception:
             pass
@@ -1285,7 +1287,8 @@ def _add_room_commands(sub: argparse._SubParsersAction) -> None:
     policy = command("policy", "替换本机成员在该群的授权，未指定的开关全部关闭，限制恢复默认值")
     policy.add_argument("member", type=identifier, help="本机 Agent 或助理的成员 ID")
     policy.add_argument("--revision", type=int, required=True, help="成员的 policy_revision，初始为 0")
-    policy.add_argument("--engine", choices=["codex", "inbox", "agy", "opencode", "kiro"], required=True,
+    engine_choices = list(registered_engine_ids())
+    policy.add_argument("--engine", choices=["inbox", *engine_choices], required=True,
                         help="托管成员须填当前引擎，助理可在 inbox 和 codex 之间切换")
     for parser in (assistant, policy):
         parser.add_argument("--trust-remote", action="store_true", help="仅隔离 Codex 助理，外部讨论免逐条批准")
@@ -1418,14 +1421,15 @@ def main() -> None:
     sub.add_parser("usage").set_defaults(func=_cmd_usage)
     _add_room_commands(sub)
 
+    work_engines = list(registered_engine_ids())
     u = sub.add_parser("unmanaged")
     u.add_argument("--limit", type=int, default=25)
-    u.add_argument("--engine", default="all", choices=["all", "agy", "codex", "opencode", "kiro"])
+    u.add_argument("--engine", default="all", choices=["all", *work_engines])
     u.set_defaults(func=_cmd_unmanaged)
 
     pv = sub.add_parser("preview")
     pv.add_argument("session_id")
-    pv.add_argument("--engine", default="", choices=["", "agy", "codex", "opencode", "kiro"])
+    pv.add_argument("--engine", default="", choices=["", *work_engines])
     pv.add_argument("--limit", type=int, default=20)
     pv.set_defaults(func=_cmd_preview)
 
@@ -1443,7 +1447,7 @@ def main() -> None:
 
     cr = sub.add_parser("create")
     cr.add_argument("--cwd", required=True)
-    cr.add_argument("--engine", default="agy", choices=["agy", "codex", "opencode", "kiro"])
+    cr.add_argument("--engine", default="agy", choices=work_engines)
     cr.add_argument("--title", default="")
     cr.add_argument("--project", default="")
     cr.add_argument("--model", default="")
@@ -1455,7 +1459,7 @@ def main() -> None:
     ho.add_argument("work_id")
     ho.add_argument("--next", default="", help="交代给新会话的下一步重点")
     ho.add_argument("--title", default="", help="新会话标题（留空沿用原标题）")
-    ho.add_argument("--engine", default="", choices=["", "agy", "codex", "opencode", "kiro"], help="目标接棒引擎（留空沿用原引擎）")
+    ho.add_argument("--engine", default="", choices=["", *work_engines], help="目标接棒引擎（留空沿用原引擎）")
     ho.add_argument("--model", default="", help="目标引擎指定模型（跨引擎留空则走目标引擎默认模型）")
     ho.add_argument("--effort", default="", help="目标思考强度（如 low / medium / high / xhigh，留空走默认）")
     ho.add_argument("--direct-fallback", action="store_true", help="跳过旧会话总结，直接基于本地历史提取生成交接文档")
@@ -1499,7 +1503,7 @@ def main() -> None:
     for act in ("adopt", "fork"):
         af = sub.add_parser(act)
         af.add_argument("session_id")
-        af.add_argument("--engine", default="agy", choices=["agy", "codex", "opencode", "kiro"])
+        af.add_argument("--engine", default="agy", choices=work_engines)
         af.add_argument("--cwd", default="")
         af.add_argument("--title", default="")
         af.add_argument("--project", default="")
@@ -1509,7 +1513,7 @@ def main() -> None:
 
     dl = sub.add_parser("delete")
     dl.add_argument("session_id")
-    dl.add_argument("--engine", default="", choices=["", "agy", "codex", "opencode", "kiro"])
+    dl.add_argument("--engine", default="", choices=["", *work_engines])
     dl.set_defaults(func=_cmd_delete)
 
     id_p = sub.add_parser("idea")
@@ -1598,7 +1602,7 @@ def main() -> None:
     pi.set_defaults(func=_cmd_pack)
 
     ae = sub.add_parser("assistant-engine")
-    ae.add_argument("engine", nargs="?", choices=["auto", "agy", "codex", "opencode"], default=None)
+    ae.add_argument("engine", nargs="?", choices=["auto", *ASSISTANT_ENGINES], default=None)
     ae.add_argument("--codex-model", dest="codex_model", default=None)
     ae.add_argument("--codex-effort", dest="codex_effort", default=None)
     ae.add_argument("--opencode-model", dest="opencode_model", default=None)

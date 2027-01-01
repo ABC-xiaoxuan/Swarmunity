@@ -1,27 +1,72 @@
-"""Unified Engine Backend Contract, Capability Declarations, and Registry.
+"""Unified Engine Backend Contract, Capability Declarations, Security Whitelist, and Registry.
 
 Provides a lightweight, zero-ceremony abstraction across all managed engines
-(`agy`, `codex`, `opencode`, `kiro`) so:
+(`agy`, `codex`, `opencode`, `kiro`, and future Phase 2 ACP CLIs) so:
 1. `daemon.py` dispatches by `EngineRegistry` instead of ad-hoc `if/elif` chains.
-2. Each engine declares its exact runtime capabilities & transparent user-facing
-   behavior (e.g. native vs. handoff-replay rollback, steer mode, goal support).
-3. Contract tests (`tests/test_engine_contract.py`) verify all backends stay in
-   sync whenever a new method or capability is introduced.
+2. Each engine declares its exact runtime capabilities, role boundaries
+   (work-session vs. persistent assistant vs. usage monitor), and transparent
+   user-facing behavior without flattening Codex-native features (`thread/fork`,
+   `Goal`, `Fast tier`).
+3. Executable CLI binaries are strictly restricted to code-defined whitelists
+   (anti-RCE), and single-engine failures are isolated from 3722 startup and
+   other healthy engines.
+4. Contract tests (`tests/test_engine_contract.py`, `tests/test_engine_registry_phase1.py`)
+   verify all backends stay in sync whenever a new method or capability is added.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+from pathlib import Path
 import re
+import shutil
 import threading
+import time
 from typing import Any, Callable, Literal, Protocol, runtime_checkable
 
 from .models import ChatMessage, ManagedRecord, SwarmWorkerState
 
 SteerMode = Literal["native_rpc", "concurrent_prompt", "cancel_and_resume", "none"]
 RollbackMode = Literal["native_turn_fork", "handoff_replay", "none"]
+EngineProtocol = Literal["acp", "codex_app_server"]
 
 ALL_ENGINE_NAMES: tuple[str, ...] = ("agy", "codex", "opencode", "kiro")
+
+# Keys that MUST NEVER be accepted via Web/JSON engine settings (anti-RCE whitelist enforcement).
+FORBIDDEN_COMMAND_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {
+        "command",
+        "cmd",
+        "binary",
+        "binary_path",
+        "cli_path",
+        "cli_command",
+        "executable",
+        "exec",
+        "argv",
+        "args",
+        "shell",
+        "launch_cmd",
+        "launch_command",
+        "spawn_cmd",
+    }
+)
+
+_UNSAFE_CMD_CHARS_RE = re.compile(r"[\r\n\x00|&;`$<>]")
+_WINDOWS_EXECUTABLE_EXTS = (".exe", ".cmd", ".bat")
+
+
+class EngineDisabledError(ValueError):
+    """Raised when attempting to run/start an engine that is currently disabled."""
+
+
+class EngineInUseError(ValueError):
+    """Raised when attempting to disable an engine that still has running sessions."""
+
+    def __init__(self, message: str, *, running_session_ids: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.running_session_ids: list[str] = list(running_session_ids or [])
 
 
 @dataclass(frozen=True)
@@ -62,6 +107,114 @@ class EngineCapabilities:
             "rollback_details_zh": list(self.rollback_details_zh),
             "rollback_details_en": list(self.rollback_details_en),
         }
+
+
+@dataclass(frozen=True)
+class EngineSpec:
+    """Code-defined static specification and executable whitelist for an engine."""
+
+    id: str
+    name: str
+    protocol: EngineProtocol
+    cli_binaries: tuple[str, ...]
+    process_names: tuple[str, ...]
+    default_mode: str
+    icon: str
+    desc_zh: str
+    desc_en: str
+    supports_assistant: bool = False
+    supports_usage_monitor: bool = False
+    auto_discover_on_all: bool = False
+    requires_installed_for_picker: bool = False
+
+    def to_meta_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "protocol": self.protocol,
+            "default_mode": self.default_mode,
+            "icon": self.icon,
+            "desc_zh": self.desc_zh,
+            "desc_en": self.desc_en,
+            "supports_work_session": True,
+            "supports_assistant": self.supports_assistant,
+            "supports_usage_monitor": self.supports_usage_monitor,
+            "requires_installed_for_picker": self.requires_installed_for_picker,
+        }
+
+
+_ENGINE_SPECS: dict[str, EngineSpec] = {
+    "agy": EngineSpec(
+        id="agy",
+        name="agy",
+        protocol="acp",
+        cli_binaries=("agy",),
+        process_names=("agy.exe", "agy"),
+        default_mode="auto",
+        icon="sparkle",
+        desc_zh="Antigravity ACP 常驻引擎，支持多模态与直传音频",
+        desc_en="Antigravity ACP engine with native audio & multimodal support",
+        supports_assistant=True,
+        supports_usage_monitor=True,
+        auto_discover_on_all=True,
+        requires_installed_for_picker=False,
+    ),
+    "codex": EngineSpec(
+        id="codex",
+        name="Codex",
+        protocol="codex_app_server",
+        cli_binaries=("codex",),
+        process_names=("codex.exe", "codex"),
+        default_mode="auto",
+        icon="bolt",
+        desc_zh="OpenAI Codex app-server，支持精细推理强度、Fast、Goal 与原生 thread/fork",
+        desc_en="OpenAI Codex app-server with effort, Fast tier, Goal & native thread/fork",
+        supports_assistant=True,
+        supports_usage_monitor=True,
+        auto_discover_on_all=True,
+        requires_installed_for_picker=False,
+    ),
+    "opencode": EngineSpec(
+        id="opencode",
+        name="OpenCode",
+        protocol="acp",
+        cli_binaries=("opencode",),
+        process_names=("opencode.exe", "opencode"),
+        default_mode="build",
+        icon="plug",
+        desc_zh="OpenCode ACP 引擎，接入多厂商模型生态",
+        desc_en="OpenCode ACP engine with multi-provider model ecosystem",
+        supports_assistant=True,
+        supports_usage_monitor=False,
+        auto_discover_on_all=False,
+        requires_installed_for_picker=False,
+    ),
+    "kiro": EngineSpec(
+        id="kiro",
+        name="Kiro",
+        protocol="acp",
+        cli_binaries=("kiro-cli", "kiro"),
+        process_names=("kiro-cli.exe", "kiro-cli", "kiro.exe", "kiro"),
+        default_mode="vibe",
+        icon="ghost",
+        desc_zh="Kiro CLI ACP 引擎（检测到本机安装后自动启用）",
+        desc_en="Kiro CLI ACP engine (auto-enabled when installed locally)",
+        supports_assistant=False,
+        supports_usage_monitor=False,
+        auto_discover_on_all=False,
+        requires_installed_for_picker=True,
+    ),
+}
+
+# Explicit role-scope projections so callers never conflate work-session engines
+# with persistent assistant engines or usage-monitoring engines.
+WORK_SESSION_ENGINES: tuple[str, ...] = tuple(_ENGINE_SPECS.keys())
+ASSISTANT_ENGINES: tuple[str, ...] = tuple(
+    eid for eid, spec in _ENGINE_SPECS.items() if spec.supports_assistant
+)
+USAGE_MONITOR_ENGINES: tuple[str, ...] = tuple(
+    eid for eid, spec in _ENGINE_SPECS.items() if spec.supports_usage_monitor
+)
 
 
 _ENGINE_CAPABILITIES: dict[str, EngineCapabilities] = {
@@ -170,6 +323,137 @@ _ENGINE_CAPABILITIES: dict[str, EngineCapabilities] = {
         ),
     ),
 }
+
+
+def registered_engine_ids() -> tuple[str, ...]:
+    """Return all code-registered work-session engine IDs in declaration order."""
+    return tuple(_ENGINE_SPECS.keys())
+
+
+def is_valid_engine_id(engine: str) -> bool:
+    return str(engine or "").strip().lower() in _ENGINE_SPECS
+
+
+def validate_engine_id(engine: str) -> str:
+    eng = str(engine or "").strip().lower()
+    if eng not in _ENGINE_SPECS:
+        allowed = " / ".join(_ENGINE_SPECS.keys())
+        raise ValueError(f"不支持的引擎：{engine}（仅支持 {allowed}）")
+    return eng
+
+
+def engine_spec_for(engine: str) -> EngineSpec | None:
+    return _ENGINE_SPECS.get(str(engine or "").strip().lower())
+
+
+def all_engine_specs() -> dict[str, EngineSpec]:
+    return dict(_ENGINE_SPECS)
+
+
+def engine_display_name(engine: str) -> str:
+    eng = str(engine or "agy").strip().lower()
+    spec = _ENGINE_SPECS.get(eng)
+    if spec is not None:
+        return spec.name
+    return eng or "agy"
+
+
+def default_mode_for_engine(engine: str) -> str:
+    spec = engine_spec_for(engine)
+    return spec.default_mode if spec is not None else "auto"
+
+
+def register_engine_spec(
+    spec: EngineSpec,
+    capabilities: EngineCapabilities | None = None,
+) -> None:
+    """Register an engine spec (and optional capabilities) in code for Phase 2+ extensibility."""
+    global ALL_ENGINE_NAMES, WORK_SESSION_ENGINES, ASSISTANT_ENGINES, USAGE_MONITOR_ENGINES
+    eng = str(spec.id or "").strip().lower()
+    if not eng or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", eng):
+        raise ValueError(f"非法的引擎标识：{spec.id!r}")
+    if not spec.cli_binaries:
+        raise ValueError(f"引擎 {eng} 必须声明代码内白名单 cli_binaries")
+    for b in spec.cli_binaries:
+        if not b or "/" in b or "\\" in b or _UNSAFE_CMD_CHARS_RE.search(b):
+            raise ValueError(f"引擎 {eng} 的白名单可执行名非法：{b!r}")
+    _ENGINE_SPECS[eng] = spec
+    if capabilities is not None:
+        _ENGINE_CAPABILITIES[eng] = capabilities
+    elif eng not in _ENGINE_CAPABILITIES:
+        _ENGINE_CAPABILITIES[eng] = EngineCapabilities(
+            engine=eng,
+            label=spec.name,
+            steer_mode="cancel_and_resume",
+            rollback_mode="handoff_replay",
+            supports_rollback=True,
+            supports_fork=True,
+            supports_goal=False,
+            supports_effort=False,
+            supports_fast_mode=False,
+            supports_ssh_remote=False,
+            rollback_badge_zh="上下文软回滚",
+            rollback_badge_en="Context Rollback",
+            rollback_summary_zh=f"新开 {spec.name} 会话并在下条消息时带入截断历史；仅撤回对话不改本地文件，原会话保留在历史中。",
+            rollback_summary_en=f"Opens a fresh {spec.name} session and replays truncated history on your next message. Local files untouched.",
+            rollback_details_zh=(
+                f"新开 {spec.name} 会话，发送下条消息时带入截断历史；",
+                "仅撤回对话上下文，不撤销本地文件修改；",
+                "原完整会话保留在本地历史中。",
+            ),
+            rollback_details_en=(
+                f"Opens a fresh {spec.name} session and injects truncated history on your next message.",
+                "Conversation context only; local file edits are not reverted.",
+                "Original session stays in local history.",
+            ),
+        )
+    ALL_ENGINE_NAMES = tuple(_ENGINE_SPECS.keys())
+    WORK_SESSION_ENGINES = ALL_ENGINE_NAMES
+    ASSISTANT_ENGINES = tuple(eid for eid, s in _ENGINE_SPECS.items() if s.supports_assistant)
+    USAGE_MONITOR_ENGINES = tuple(eid for eid, s in _ENGINE_SPECS.items() if s.supports_usage_monitor)
+
+
+def validate_cli_binary(engine: str, binary_path: str) -> str:
+    """Validate that a resolved CLI binary belongs to the engine's code-defined whitelist (anti-RCE).
+
+    Rejects empty strings, shell metacharacters, and any executable whose basename does not
+    match `EngineSpec.cli_binaries` (allowing `.exe`/`.cmd`/`.bat` suffixes for Windows shims).
+    """
+    eng = validate_engine_id(engine)
+    spec = _ENGINE_SPECS[eng]
+    raw = str(binary_path or "").strip()
+    if not raw or _UNSAFE_CMD_CHARS_RE.search(raw):
+        raise ValueError(f"引擎 {eng} 的可执行路径包含非法字符，已拒绝执行")
+
+    # Handle both POSIX and Windows separators regardless of host OS (important for cross-OS tests).
+    basename = raw.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if not basename:
+        raise ValueError(f"引擎 {eng} 的可执行文件名无效")
+
+    allowed_exact: set[str] = set()
+    for bin_name in spec.cli_binaries:
+        bn = bin_name.strip().lower()
+        allowed_exact.add(bn)
+        for ext in _WINDOWS_EXECUTABLE_EXTS:
+            allowed_exact.add(bn + ext)
+
+    if basename not in allowed_exact:
+        raise ValueError(
+            f"安全拦截：可执行文件 {basename!r} 不在引擎 {eng} 的白名单 {list(spec.cli_binaries)} 内"
+        )
+    return raw
+
+
+def resolve_whitelisted_cli(engine: str) -> str | None:
+    """Resolve the first installed CLI binary from the code-defined whitelist for `engine`."""
+    spec = engine_spec_for(engine)
+    if spec is None:
+        return None
+    for candidate in spec.cli_binaries:
+        found = shutil.which(candidate)
+        if found:
+            return validate_cli_binary(spec.id, found)
+    return None
 
 
 def engine_capabilities_for(engine: str) -> EngineCapabilities:
@@ -392,25 +676,258 @@ class EngineBackend(Protocol):
     def delete_session_permanently(self, session_id: str) -> dict[str, Any]: ...
 
 
+def _backend_pid(backend: Any) -> int | None:
+    if backend is None:
+        return None
+    for attr in ("get_pid", "get_acp_pid"):
+        fn = getattr(backend, attr, None)
+        if callable(fn):
+            try:
+                val = fn()
+                if isinstance(val, int) and not isinstance(val, bool):
+                    return val
+            except Exception:
+                continue
+    return None
+
+
+def _backend_running_sessions(backend: Any) -> list[str]:
+    """Inspect a backend for currently running sessions without spawning processes."""
+    if backend is None:
+        return []
+    fn = getattr(backend, "running_session_ids", None)
+    if callable(fn):
+        try:
+            return list(fn())
+        except Exception:
+            return []
+    running: list[str] = []
+    lock = getattr(backend, "_lock", None)
+    workers = getattr(backend, "_workers", None)
+    dev_map = getattr(backend, "_development", None)
+    if lock is not None:
+        with lock:
+            if isinstance(workers, dict):
+                for sid, w in workers.items():
+                    if getattr(w, "status", "") == "running" or getattr(w, "_in_prompt_turn", False):
+                        running.append(str(sid))
+            if isinstance(dev_map, dict):
+                for sid in dev_map:
+                    if str(sid) not in running:
+                        running.append(str(sid))
+    elif isinstance(workers, dict):
+        for sid, w in workers.items():
+            if getattr(w, "status", "") == "running" or getattr(w, "_in_prompt_turn", False):
+                running.append(str(sid))
+    return running
+
+
 class EngineRegistry:
-    """Centralized registry & dispatcher for local and remote SSH engine backends."""
+    """Centralized, fault-isolated registry & dispatcher for local and remote SSH engine backends.
+
+    Supports:
+    - Table-driven registration & lookup (zero hardcoded if/elif dispatch in daemon.py)
+    - Strict lazy loading + dynamic enable/disable without restarting 3722
+    - Safety check rejecting disable while any session under that engine is `running`
+    - Per-engine fault isolation (errors recorded per engine, never crashing startup/snapshot)
+    - Structured `/api/snapshot` `engines` dictionary generation
+    """
+
+    _INSTALLED_CACHE_TTL_SEC = 30.0
 
     def __init__(
         self,
         local_backends: dict[str, Any],
         remote_factory: Callable[[str, dict[str, Any]], Any] | None = None,
+        *,
+        remote_factories: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
+        settings_mgr: Any = None,
     ) -> None:
+        self._lock = threading.RLock()
         self._local: dict[str, Any] = {str(k).strip().lower(): v for k, v in local_backends.items()}
         self._remote_factory = remote_factory
+        self._remote_factories: dict[str, Callable[[dict[str, Any]], Any]] = {
+            str(k).strip().lower(): v for k, v in (remote_factories or {}).items()
+        }
+        self._settings_mgr = settings_mgr
+        self._enabled_overrides: dict[str, bool] = {}
+        self._errors: dict[str, str] = {}
+        self._installed_cache: dict[str, tuple[float, bool]] = {}
         self._remote_lock = threading.RLock()
         self._remote: dict[tuple[str, str], Any] = {}
 
+    def engine_ids(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(self._local.keys())
+
+    def has_engine(self, engine: str) -> bool:
+        eng = str(engine or "").strip().lower()
+        with self._lock:
+            return eng in self._local
+
+    def register(
+        self,
+        engine_id: str,
+        backend_or_factory: Any,
+        *,
+        remote_factory: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> None:
+        eng = str(engine_id or "").strip().lower()
+        if not eng:
+            raise ValueError("engine_id 不能为空")
+        with self._lock:
+            self._local[eng] = backend_or_factory
+            if remote_factory is not None:
+                self._remote_factories[eng] = remote_factory
+
+    def record_error(self, engine: str, error: Any) -> None:
+        eng = str(engine or "").strip().lower()
+        msg = str(error or "").strip()[:300]
+        if eng:
+            with self._lock:
+                self._errors[eng] = msg
+
+    def clear_error(self, engine: str) -> None:
+        eng = str(engine or "").strip().lower()
+        if eng:
+            with self._lock:
+                self._errors.pop(eng, None)
+
+    def get_error(self, engine: str) -> str:
+        eng = str(engine or "").strip().lower()
+        with self._lock:
+            return self._errors.get(eng, "")
+
+    def is_enabled(self, engine: str) -> bool:
+        eng = str(engine or "agy").strip().lower()
+        if self._settings_mgr is not None:
+            try:
+                return bool(self._settings_mgr.is_enabled(eng))
+            except Exception as exc:
+                self.record_error(eng, f"读取引擎启用配置失败：{exc}")
+        with self._lock:
+            return bool(self._enabled_overrides.get(eng, True))
+
+    def ensure_enabled(self, engine: str) -> None:
+        eng = str(engine or "agy").strip().lower()
+        if not self.is_enabled(eng):
+            label = engine_display_name(eng)
+            raise EngineDisabledError(
+                f"引擎 {label} 当前已停用，请先在「设置 → 引擎」中重新启用后再执行此操作。"
+            )
+
+    def running_sessions_for(self, engine: str) -> list[str]:
+        eng = str(engine or "").strip().lower()
+        running: list[str] = []
+        backend = self._resolve_local_safe(eng)
+        if backend is not None:
+            running.extend(_backend_running_sessions(backend))
+        with self._remote_lock:
+            remotes = [b for (_host, e), b in self._remote.items() if e == eng]
+        for rb in remotes:
+            for sid in _backend_running_sessions(rb):
+                if sid not in running:
+                    running.append(sid)
+        return running
+
+    def set_engine_enabled(
+        self,
+        engine: str,
+        enabled: bool,
+        *,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        """Dynamically enable or disable an engine at runtime without restarting 3722.
+
+        Disabling:
+        1. Refuses with `EngineInUseError` if any session under this engine is currently `running`.
+        2. Shuts down the engine's resident local & remote processes to free memory.
+        3. Preserves all persisted records/history for read-only preview.
+
+        Enabling:
+        1. Marks the engine enabled and resets backend stop flags.
+        2. Strictly lazy: does NOT eagerly spawn any subprocess.
+        """
+        eng = validate_engine_id(engine)
+        target = bool(enabled)
+        label = engine_display_name(eng)
+
+        if not target:
+            running_ids = self.running_sessions_for(eng)
+            if running_ids:
+                raise EngineInUseError(
+                    f"无法停用 {label}：当前仍有 {len(running_ids)} 个运行中会话，请等待完成或先打断后再停用。",
+                    running_session_ids=running_ids,
+                )
+            # Shut down resident processes for this engine (local + remote) to free memory
+            backend = self._resolve_local_safe(eng)
+            if backend is not None:
+                try:
+                    backend.shutdown()
+                except Exception as exc:
+                    self.record_error(eng, f"停用释放进程异常：{exc}")
+            with self._remote_lock:
+                remote_keys = [k for k in self._remote if k[1] == eng]
+                remotes = [self._remote.pop(k) for k in remote_keys]
+            for rb in remotes:
+                try:
+                    rb.shutdown()
+                except Exception as exc:
+                    self.record_error(eng, f"停用远程进程异常：{exc}")
+        else:
+            # Re-enable cleanly without eagerly launching any process (lazy on demand)
+            backend = self._resolve_local_safe(eng)
+            if backend is not None:
+                prep = getattr(backend, "prepare_enable", None)
+                if callable(prep):
+                    try:
+                        prep()
+                    except Exception as exc:
+                        self.record_error(eng, f"重新启用准备异常：{exc}")
+            self.clear_error(eng)
+
+        with self._lock:
+            self._enabled_overrides[eng] = target
+            self._installed_cache.pop(eng, None)
+
+        if persist and self._settings_mgr is not None:
+            try:
+                self._settings_mgr.set_enabled(eng, target)
+            except Exception as exc:
+                self.record_error(eng, f"持久化启停状态失败：{exc}")
+
+        return {
+            "engine": eng,
+            "name": label,
+            "enabled": target,
+            "alive": self.is_engine_alive(eng),
+            "pid": self.get_engine_pid(eng),
+        }
+
     def _resolve_local(self, eng: str) -> Any:
-        entry = self._local.get(eng) or self._local["agy"]
+        with self._lock:
+            entry = self._local.get(eng)
+            if entry is None:
+                entry = self._local.get("agy")
+        if entry is None:
+            raise ValueError(f"未注册引擎：{eng}")
         return entry() if callable(entry) else entry
 
-    def get(self, engine: str, ssh_host: str = "") -> Any:
+    def _resolve_local_safe(self, eng: str) -> Any | None:
+        with self._lock:
+            entry = self._local.get(eng)
+        if entry is None:
+            return None
+        try:
+            return entry() if callable(entry) else entry
+        except Exception as exc:
+            self.record_error(eng, f"引擎初始化失败：{exc}")
+            return None
+
+    def get(self, engine: str, ssh_host: str = "", *, require_enabled: bool = False) -> Any:
         eng = str(engine or "agy").strip().lower()
+        if require_enabled:
+            self.ensure_enabled(eng)
         clean_ssh = str(ssh_host or "").strip().lower()
         if not clean_ssh:
             return self._resolve_local(eng)
@@ -428,14 +945,31 @@ class EngineRegistry:
                 existing._ssh_host_cfg = dict(host_cfg)
                 existing._ssh_label = str(host_cfg.get("label") or clean_ssh)
                 return existing
-            if self._remote_factory is None:
+            per_eng_factory = self._remote_factories.get(eng)
+            if per_eng_factory is not None:
+                backend = per_eng_factory(host_cfg)
+            elif self._remote_factory is not None:
+                backend = self._remote_factory(eng, host_cfg)
+            else:
                 raise ValueError(f"未配置远程引擎工厂：{eng}@{clean_ssh}")
-            backend = self._remote_factory(eng, host_cfg)
             self._remote[key] = backend
             return backend
 
     def local_backends(self) -> tuple[Any, ...]:
-        return tuple(self._resolve_local(k) for k in self._local)
+        out: list[Any] = []
+        for eng in self.engine_ids():
+            b = self._resolve_local_safe(eng)
+            if b is not None:
+                out.append(b)
+        return tuple(out)
+
+    def local_items(self) -> list[tuple[str, Any]]:
+        out: list[tuple[str, Any]] = []
+        for eng in self.engine_ids():
+            b = self._resolve_local_safe(eng)
+            if b is not None:
+                out.append((eng, b))
+        return out
 
     def remote_backends(self) -> list[Any]:
         with self._remote_lock:
@@ -444,17 +978,167 @@ class EngineRegistry:
     def all_live_backends(self) -> list[Any]:
         return [*self.local_backends(), *self.remote_backends()]
 
+    def is_engine_alive(self, engine: str) -> bool:
+        eng = str(engine or "").strip().lower()
+        b = self._resolve_local_safe(eng)
+        if b is None:
+            return False
+        try:
+            return bool(b.is_alive())
+        except Exception as exc:
+            self.record_error(eng, exc)
+            return False
+
+    def get_engine_pid(self, engine: str) -> int | None:
+        eng = str(engine or "").strip().lower()
+        b = self._resolve_local_safe(eng)
+        return _backend_pid(b)
+
+    def is_engine_installed(self, engine: str, *, force: bool = False) -> bool:
+        """Non-blocking passive CLI presence check with short TTL cache (never spawns subprocesses)."""
+        eng = str(engine or "").strip().lower()
+        now = time.monotonic()
+        if not force:
+            with self._lock:
+                cached = self._installed_cache.get(eng)
+                if cached is not None and (now - cached[0]) < self._INSTALLED_CACHE_TTL_SEC:
+                    return cached[1]
+        installed = False
+        b = self._resolve_local_safe(eng)
+        try:
+            is_avail_fn = getattr(b, "is_available", None) if b is not None else None
+            if callable(is_avail_fn):
+                installed = bool(is_avail_fn())
+            else:
+                installed = bool(resolve_whitelisted_cli(eng))
+        except Exception as exc:
+            self.record_error(eng, f"探测 CLI 异常：{exc}")
+            installed = False
+        with self._lock:
+            self._installed_cache[eng] = (now, installed)
+        return installed
+
+    def get_engine_catalog(self, engine: str) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[dict[str, str]]]:
+        """Fault-isolated retrieval of `(models, modes, efforts)` for an engine."""
+        eng = str(engine or "").strip().lower()
+        b = self._resolve_local_safe(eng)
+        if b is None:
+            return [], [], []
+        models: list[dict[str, Any]] = []
+        modes: list[dict[str, str]] = []
+        efforts: list[dict[str, str]] = []
+        try:
+            get_cat = getattr(b, "get_catalog", None)
+            if callable(get_cat):
+                m_list, mode_list = get_cat()
+                if isinstance(m_list, list):
+                    models = list(m_list)
+                if isinstance(mode_list, list):
+                    modes = list(mode_list)
+        except Exception as exc:
+            self.record_error(eng, f"读取模型目录异常：{exc}")
+        try:
+            get_eff = getattr(b, "get_efforts_catalog", None)
+            if callable(get_eff):
+                e_list = get_eff()
+                if isinstance(e_list, list):
+                    efforts = list(e_list)
+        except Exception as exc:
+            self.record_error(eng, f"读取推理强度目录异常：{exc}")
+        return models, modes, efforts
+
     def capabilities_map(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
-        for eng in self._local:
-            backend = self._resolve_local(eng)
-            cap_fn = getattr(backend, "capabilities", None)
-            cap = cap_fn() if callable(cap_fn) else None
+        for eng in self.engine_ids():
+            backend = self._resolve_local_safe(eng)
+            cap = None
+            if backend is not None:
+                try:
+                    cap_fn = getattr(backend, "capabilities", None)
+                    cap = cap_fn() if callable(cap_fn) else None
+                except Exception as exc:
+                    self.record_error(eng, exc)
             if isinstance(cap, EngineCapabilities):
                 out[eng] = cap.to_dict()
             else:
                 out[eng] = engine_capabilities_for(eng).to_dict()
         return out
+
+    def build_engines_snapshot(
+        self,
+        items: list[Any] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Build the structured `/api/snapshot` `engines` dictionary with full fault isolation."""
+        session_stats: dict[str, dict[str, int]] = {}
+        for it in items or []:
+            src = (
+                getattr(it, "source_type", None)
+                if not isinstance(it, dict)
+                else it.get("source_type")
+            )
+            eng = str(src or "").strip().lower()
+            if not eng or eng == "manual":
+                continue
+            st = session_stats.setdefault(eng, {"total": 0, "active": 0, "running": 0})
+            st["total"] += 1
+            state = getattr(it, "state", None) if not isinstance(it, dict) else it.get("state")
+            worker = getattr(it, "worker", None) if not isinstance(it, dict) else it.get("worker")
+            w_status = (
+                getattr(worker, "status", None)
+                if worker is not None and not isinstance(worker, dict)
+                else (worker.get("status") if isinstance(worker, dict) else None)
+            )
+            if state != "hibernated":
+                st["active"] += 1
+            if state == "running" or w_status == "running":
+                st["running"] += 1
+
+        caps = self.capabilities_map()
+        out: dict[str, dict[str, Any]] = {}
+        for eng in self.engine_ids():
+            spec = engine_spec_for(eng)
+            enabled = self.is_enabled(eng)
+            alive = self.is_engine_alive(eng)
+            pid = self.get_engine_pid(eng)
+            installed = self.is_engine_installed(eng)
+            available = bool(enabled and (installed or alive))
+            models, modes, efforts = self.get_engine_catalog(eng)
+            err = self.get_error(eng)
+            stats = session_stats.get(eng, {"total": 0, "active": 0, "running": 0})
+            out[eng] = {
+                "id": eng,
+                "name": spec.name if spec else engine_display_name(eng),
+                "protocol": spec.protocol if spec else "acp",
+                "enabled": enabled,
+                "installed": installed,
+                "available": available,
+                "alive": alive,
+                "pid": pid,
+                "error": err,
+                "default_mode": spec.default_mode if spec else "auto",
+                "icon": spec.icon if spec else "plug",
+                "desc_zh": spec.desc_zh if spec else "",
+                "desc_en": spec.desc_en if spec else "",
+                "supports_work_session": True,
+                "supports_assistant": bool(spec.supports_assistant) if spec else False,
+                "supports_usage_monitor": bool(spec.supports_usage_monitor) if spec else False,
+                "requires_installed_for_picker": bool(spec.requires_installed_for_picker) if spec else False,
+                "models": models,
+                "modes": modes,
+                "efforts": efforts,
+                "capabilities": caps.get(eng, engine_capabilities_for(eng).to_dict()),
+                "sessions": dict(stats),
+            }
+        return out
+
+    def shutdown_all(self) -> None:
+        """Fault-isolated shutdown of every registered local and remote backend."""
+        for eng, b in self.local_items():
+            try:
+                b.shutdown()
+            except Exception as exc:
+                self.record_error(eng, exc)
+        self.shutdown_remote()
 
     def shutdown_remote(self) -> None:
         with self._remote_lock:

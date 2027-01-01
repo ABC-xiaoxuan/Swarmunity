@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 WorkState = Literal[
@@ -16,6 +17,17 @@ WorkState = Literal[
 ]
 
 UserStage = Literal["active", "paused", "done", "archived"]
+
+_ENGINE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def _validate_engine_field(val: Any, *, allow_manual: bool = False) -> str:
+    s = str(val or "").strip().lower()
+    if allow_manual and s == "manual":
+        return "manual"
+    if not s or not _ENGINE_ID_RE.fullmatch(s):
+        raise ValueError(f"非法的引擎标识：{val!r}")
+    return s
 
 
 class ChatMessage(BaseModel):
@@ -49,7 +61,7 @@ class ManagedRecord(BaseModel):
     """Persisted metadata & memory for a session explicitly managed by Zhongling."""
 
     work_id: str
-    source_type: Literal["agy", "codex", "opencode", "kiro", "manual"] = "agy"
+    source_type: str = "agy"
     title: str = ""
     project: str = ""
     cwd: str = ""
@@ -75,10 +87,15 @@ class ManagedRecord(BaseModel):
     updated_at: str = ""
     last_distilled_at: str | None = None
 
+    @field_validator("source_type", mode="before")
+    @classmethod
+    def _v_source_type(cls, v: Any) -> str:
+        return _validate_engine_field(v, allow_manual=True)
+
 
 class SwarmWorkerState(BaseModel):
     session_id: str
-    engine: Literal["agy", "codex", "opencode", "kiro"] = "agy"
+    engine: str = "agy"
     cwd: str
     ssh_host: str = ""
     connected: bool = False
@@ -106,10 +123,15 @@ class SwarmWorkerState(BaseModel):
     # Active in-flight turn (rendered live in the chat timeline)
     streaming_message: ChatMessage | None = None
 
+    @field_validator("engine", mode="before")
+    @classmethod
+    def _v_engine(cls, v: Any) -> str:
+        return _validate_engine_field(v, allow_manual=False)
+
 
 class ManagedWorkSnapshot(BaseModel):
     work_id: str
-    source_type: Literal["agy", "codex", "opencode", "kiro", "manual"] = "agy"
+    source_type: str = "agy"
     title: str
     project: str
     cwd: str = ""
@@ -130,6 +152,11 @@ class ManagedWorkSnapshot(BaseModel):
     message_count: int = 0
     worker: SwarmWorkerState | None = None
     memory: ManagedRecord
+
+    @field_validator("source_type", mode="before")
+    @classmethod
+    def _v_source_type(cls, v: Any) -> str:
+        return _validate_engine_field(v, allow_manual=True)
 
 
 class DashboardSnapshot(BaseModel):
@@ -159,11 +186,12 @@ class DashboardSnapshot(BaseModel):
     projects: list[str]
     recent_alerts: list[dict[str, Any]] = Field(default_factory=list)
     engine_capabilities: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    engines: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
 class DiscoveredSession(BaseModel):
     session_id: str
-    engine: Literal["agy", "codex", "opencode", "kiro"] = "agy"
+    engine: str = "agy"
     title: str
     project: str
     cwd: str = ""
@@ -176,3 +204,8 @@ class DiscoveredSession(BaseModel):
     external_pid: int | None = None
     external_active: bool = False
     external_children: list[str] = Field(default_factory=list)
+
+    @field_validator("engine", mode="before")
+    @classmethod
+    def _v_engine(cls, v: Any) -> str:
+        return _validate_engine_field(v, allow_manual=False)

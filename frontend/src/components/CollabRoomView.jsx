@@ -1,16 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "./Icons";
-import { appUrl } from "../api";
+import { appUrl, engineDisplayName } from "../api";
 import { isTrustedE2eeShell } from "../e2ee";
 import { useIsMobile } from "../hooks/useMediaQuery";
 import { useI18n } from "../i18n";
 import { MessageList } from "./MessageList";
 
 function engineDisplay(src) {
-  if (src === "codex") return "Codex";
-  if (src === "opencode") return "OpenCode";
-  if (src === "kiro") return "Kiro";
-  return "agy";
+  return engineDisplayName(src);
 }
 
 function normalizeRelayHint(raw) {

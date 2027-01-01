@@ -37,10 +37,14 @@ from .engine_base import (
     EngineCapabilities,
     build_rollback_replay_context,
     engine_capabilities_for,
+    engine_spec_for,
     expand_rollback_context_messages,
     parse_rollback_context_block,
+    resolve_whitelisted_cli,
     strip_rollback_context,
+    validate_cli_binary,
 )
+from .engine_settings import EngineSecretStore
 from .group_turns import GroupTurn, GroupTurnRequest, WorkerBusy
 from .models import ChatMessage, DiscoveredSession, ManagedRecord, SwarmWorkerState
 from .store import ManagedStore
@@ -1441,10 +1445,458 @@ def discover_existing_sessions(
     return [s for s, _ in raw_items]
 
 
+class ACPBaseDriver:
+    """Declarative & hook-based driver for standard ACP stdio engines.
+
+    Subclasses (built-in `agy` / `opencode` / `kiro` and future Phase 2 CLIs such
+    as Gemini CLI / Qwen Code) override only their genuine protocol differences,
+    eliminating hardcoded `if self.engine == ...` branches in `SwarmManager`.
+    """
+
+    engine_id: str = "agy"
+    acp_args: tuple[str, ...] = ("acp",)
+    default_models: tuple[dict[str, str], ...] = ()
+    default_modes: tuple[dict[str, str], ...] = ()
+    supports_local_transcript: bool = False
+    supports_stale_watchdog: bool = False
+    supports_concurrent_steer: bool = False
+    supports_group_turn_images: bool = False
+    resolve_cwd_paths: bool = True
+    accepts_live_user_message_chunks: bool = True
+    prefer_models_field_over_config: bool = False
+    override_model_on_init: bool = False
+    override_mode_on_init: bool = False
+    override_mode_from_modes_obj: bool = True
+
+    def initial_models(self) -> list[dict[str, str]]:
+        return [dict(m) for m in self.default_models]
+
+    def initial_modes(self) -> list[dict[str, str]]:
+        return [dict(m) for m in self.default_modes]
+
+    def initial_efforts(self) -> list[dict[str, str]]:
+        return []
+
+    def allowed_external_process_names(self) -> tuple[str, ...]:
+        spec = engine_spec_for(self.engine_id)
+        if spec is not None and spec.process_names:
+            return spec.process_names
+        return (f"{self.engine_id}.exe", self.engine_id)
+
+    def find_executable(self) -> str | None:
+        return resolve_whitelisted_cli(self.engine_id)
+
+    def is_installed(self) -> bool:
+        try:
+            return bool(self.find_executable())
+        except Exception:
+            return False
+
+    def build_local_acp_command(self) -> list[str]:
+        exe = self.find_executable()
+        if not exe:
+            raise RuntimeError(f"本机未检测到 {self.engine_id} CLI，请确认已安装并加入 PATH")
+        safe_exe = validate_cli_binary(self.engine_id, exe)
+        return _build_opencode_cli_command(safe_exe, *self.acp_args)
+
+    def load_initial_messages(self, session_id: str) -> list[ChatMessage]:
+        return []
+
+    def transcript_signature(self, session_id: str) -> tuple[int, int]:
+        return (0, 0)
+
+    def on_models_catalog_updated(self, manager: SwarmManager, parsed_models: list[dict[str, str]]) -> None:
+        return None
+
+    def on_config_options_without_effort(self, manager: SwarmManager, w: _WorkerRuntime) -> bool:
+        return False
+
+    def on_models_field_captured(self, manager: SwarmManager, w: _WorkerRuntime, has_config_models: bool) -> None:
+        return None
+
+    def on_session_meta_extra(self, manager: SwarmManager, w: _WorkerRuntime, res: dict[str, Any]) -> None:
+        return None
+
+    def normalize_mode_for_apply(self, mode: str | None, available_mode_ids: set[str]) -> str | None:
+        return mode
+
+    def apply_mode_rpc(self, manager: SwarmManager, w: _WorkerRuntime, target_mode: str) -> None:
+        try:
+            manager._rpc_call("session/set_mode", {"sessionId": w.session_id, "modeId": target_mode}, timeout=5.0)
+            w._applied_mode = target_mode
+            w.mode = target_mode
+        except Exception:
+            pass
+
+    def apply_model_rpc(
+        self,
+        manager: SwarmManager,
+        w: _WorkerRuntime,
+        target_model: str | None,
+        valid_models: set[str],
+    ) -> None:
+        if not target_model or target_model == w._applied_model:
+            return
+        if valid_models and target_model not in valid_models:
+            return
+        try:
+            res = manager._rpc_call(
+                "session/set_config_option",
+                {
+                    "sessionId": w.session_id,
+                    "configId": getattr(w, "_model_config_id", None) or "model",
+                    "value": target_model,
+                },
+                timeout=5.0,
+            )
+            w._applied_model = target_model
+            w.model = target_model
+            if isinstance(res, dict) and res.get("configOptions"):
+                manager._apply_config_update_safe(w, res.get("configOptions"))
+        except Exception:
+            try:
+                manager._rpc_call(
+                    "session/set_model",
+                    {"sessionId": w.session_id, "modelId": target_model},
+                    timeout=5.0,
+                )
+                w._applied_model = target_model
+                w.model = target_model
+            except Exception:
+                pass
+
+    def select_initial_model_and_effort(
+        self,
+        manager: SwarmManager,
+        w: _WorkerRuntime,
+        requested_model: str | None,
+        requested_effort: str | None,
+        known_avail_models: list[dict[str, str]],
+        known_avail_efforts: list[dict[str, str]],
+    ) -> tuple[str | None, str | None]:
+        return (requested_model or w.model), (requested_effort or w.reasoning_effort)
+
+    def load_fork_fallback_messages(self, manager: SwarmManager, parent_session_id: str) -> list[ChatMessage]:
+        with manager._lock:
+            parent_w = manager._workers.get(parent_session_id)
+            if parent_w and parent_w.messages:
+                return [m.model_copy(deep=True) for m in parent_w.messages]
+        return []
+
+
+class AgyACPDriver(ACPBaseDriver):
+    engine_id = "agy"
+    acp_args = ("acp", "--stdio", "--process-per-session", "--dangerously-skip-permissions")
+    supports_local_transcript = True
+    supports_stale_watchdog = True
+    supports_concurrent_steer = True
+    supports_group_turn_images = True
+    resolve_cwd_paths = False
+    accepts_live_user_message_chunks = False
+    override_mode_from_modes_obj = False
+
+    def initial_models(self) -> list[dict[str, str]]:
+        return list(DEFAULT_AVAILABLE_MODELS)
+
+    def initial_modes(self) -> list[dict[str, str]]:
+        return list(DEFAULT_AVAILABLE_MODES)
+
+    def find_executable(self) -> str | None:
+        found = shutil.which("agy") or shutil.which("agy.exe")
+        if found:
+            return found
+        fallback = Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe"
+        if fallback.exists():
+            return str(fallback)
+        return None
+
+    def build_local_acp_command(self) -> list[str]:
+        agy = validate_cli_binary("agy", _find_agy_exe())
+        return [agy, *self.acp_args]
+
+    def load_initial_messages(self, session_id: str) -> list[ChatMessage]:
+        return load_messages_from_transcript(session_id)
+
+    def transcript_signature(self, session_id: str) -> tuple[int, int]:
+        return _transcript_signature(session_id)
+
+    def on_config_options_without_effort(self, manager: SwarmManager, w: _WorkerRuntime) -> bool:
+        # Legacy agy advertising suffixed model IDs without thought_level: keep catalog empty
+        if any(
+            str(m.get("id") or "").lower().endswith(_LEGACY_EFFORT_SUFFIXES)
+            for m in (getattr(w, "available_models", None) or [])
+        ):
+            if getattr(manager, "_available_efforts", None):
+                manager._available_efforts = []
+                return True
+        return False
+
+    def on_models_field_captured(self, manager: SwarmManager, w: _WorkerRuntime, has_config_models: bool) -> None:
+        # Legacy agy (< 1.6.4) reports only models.availableModels without ACP configOptions thought_level
+        if (
+            not has_config_models
+            and not getattr(w, "_effort_config_id", None)
+            and not getattr(w, "available_efforts", None)
+        ):
+            w.available_efforts = []
+            w._effort_config_id = None
+            w._applied_effort = None
+            manager._available_efforts = []
+
+    def apply_mode_rpc(self, manager: SwarmManager, w: _WorkerRuntime, target_mode: str) -> None:
+        try:
+            manager._rpc_call("session/set_mode", {"sessionId": w.session_id, "modeId": target_mode}, timeout=3.0)
+            w._applied_mode = target_mode
+            w.mode = target_mode
+        except Exception:
+            pass
+
+    def apply_model_rpc(
+        self,
+        manager: SwarmManager,
+        w: _WorkerRuntime,
+        target_model: str | None,
+        valid_models: set[str],
+    ) -> None:
+        if not target_model or target_model == w._applied_model:
+            return
+        if valid_models and target_model not in valid_models:
+            return
+        applied_via_config = False
+        model_cfg_id = getattr(w, "_model_config_id", None)
+        # On agy >= 1.6.4, session/load of an older session may omit configOptions (leaving _model_config_id=None).
+        # Try session/set_config_option("model") whenever _model_config_id is set OR worker metadata was empty
+        # OR the manager already observed ACP thought_level support, then gracefully fall back to session/set_model.
+        should_try_config_opt = bool(
+            model_cfg_id
+            or not valid_models
+            or getattr(manager, "_available_efforts", None)
+        )
+        if should_try_config_opt:
+            try:
+                res = manager._rpc_call(
+                    "session/set_config_option",
+                    {"sessionId": w.session_id, "configId": model_cfg_id or "model", "value": target_model},
+                    timeout=5.0,
+                )
+                w._applied_model = target_model
+                w.model = target_model
+                if not w._model_config_id:
+                    w._model_config_id = model_cfg_id or "model"
+                if isinstance(res, dict) and res.get("configOptions"):
+                    manager._apply_config_update_safe(w, res.get("configOptions"))
+                applied_via_config = True
+            except Exception:
+                applied_via_config = False
+        if not applied_via_config:
+            try:
+                manager._rpc_call("session/set_model", {"sessionId": w.session_id, "modelId": target_model}, timeout=3.0)
+                w._applied_model = target_model
+                w.model = target_model
+            except Exception:
+                pass
+
+    def select_initial_model_and_effort(
+        self,
+        manager: SwarmManager,
+        w: _WorkerRuntime,
+        requested_model: str | None,
+        requested_effort: str | None,
+        known_avail_models: list[dict[str, str]],
+        known_avail_efforts: list[dict[str, str]],
+    ) -> tuple[str | None, str | None]:
+        eff_model = requested_model or w.model
+        eff_effort = requested_effort or w.reasoning_effort
+        if known_avail_models:
+            valid_ids = {m["id"] for m in known_avail_models if isinstance(m, dict) and m.get("id")}
+            if eff_model and valid_ids and eff_model not in valid_ids:
+                base_m, legacy_e = split_legacy_model_effort(eff_model, valid_ids)
+                if base_m and base_m in valid_ids:
+                    eff_model = base_m
+                    if legacy_e and not eff_effort:
+                        eff_effort = legacy_e
+            if not eff_model or (valid_ids and eff_model not in valid_ids):
+                eff_model = (
+                    "gemini-4-neon"
+                    if "gemini-4-neon" in valid_ids
+                    else str(known_avail_models[0].get("id") or "")
+                ) or eff_model
+                if not eff_effort and any(
+                    isinstance(e, dict) and e.get("id") == "high" for e in known_avail_efforts
+                ):
+                    eff_effort = "high"
+        return eff_model, eff_effort
+
+    def load_fork_fallback_messages(self, manager: SwarmManager, parent_session_id: str) -> list[ChatMessage]:
+        return load_messages_from_transcript(parent_session_id)
+
+
+class OpenCodeACPDriver(ACPBaseDriver):
+    engine_id = "opencode"
+    acp_args = ("acp",)
+    default_modes = (
+        {"id": "build", "name": "Build"},
+        {"id": "plan", "name": "Plan"},
+    )
+    override_model_on_init = True
+    override_mode_on_init = True
+
+    def find_executable(self) -> str | None:
+        return _find_opencode_exe()
+
+    def build_local_acp_command(self) -> list[str]:
+        exe = _find_opencode_exe()
+        if not exe:
+            raise RuntimeError("本机未检测到 OpenCode CLI，请确认 opencode 已加入 PATH")
+        safe_exe = validate_cli_binary("opencode", exe)
+        return _build_opencode_acp_command(safe_exe)
+
+    def on_models_catalog_updated(self, manager: SwarmManager, parsed_models: list[dict[str, str]]) -> None:
+        save_opencode_models_cache(
+            parsed_models,
+            cache_path=getattr(manager, "_models_cache_path", None),
+        )
+
+    def normalize_mode_for_apply(self, mode: str | None, available_mode_ids: set[str]) -> str | None:
+        if mode == "auto":
+            return "build"
+        if mode in ("read-only", "plan") and "plan" in available_mode_ids:
+            return "plan"
+        return mode
+
+    def apply_model_rpc(
+        self,
+        manager: SwarmManager,
+        w: _WorkerRuntime,
+        target_model: str | None,
+        valid_models: set[str],
+    ) -> None:
+        if not target_model or target_model == w._applied_model:
+            return
+        if valid_models and target_model not in valid_models:
+            return
+        try:
+            res = manager._rpc_call(
+                "session/set_config_option",
+                {
+                    "sessionId": w.session_id,
+                    "configId": getattr(w, "_model_config_id", None) or "model",
+                    "value": target_model,
+                },
+                timeout=5.0,
+            )
+            w._applied_model = target_model
+            w.model = target_model
+            if isinstance(res, dict) and res.get("configOptions"):
+                manager._apply_config_update_safe(w, res.get("configOptions"))
+        except Exception:
+            pass
+
+
+class KiroACPDriver(ACPBaseDriver):
+    engine_id = "kiro"
+    acp_args = ("acp",)
+    default_modes = (
+        {"id": "vibe", "name": "Default"},
+        {"id": "spec", "name": "Spec"},
+        {"id": "plan", "name": "Plan"},
+        {"id": "autonomous", "name": "Autonomous"},
+    )
+    prefer_models_field_over_config = True
+
+    def find_executable(self) -> str | None:
+        return find_kiro_exe()
+
+    def build_local_acp_command(self) -> list[str]:
+        exe = find_kiro_exe()
+        if not exe:
+            raise RuntimeError("本机未检测到 Kiro CLI，请确认 kiro-cli 已安装并加入 PATH")
+        safe_exe = validate_cli_binary("kiro", exe)
+        return _build_kiro_acp_command(safe_exe)
+
+    def on_models_catalog_updated(self, manager: SwarmManager, parsed_models: list[dict[str, str]]) -> None:
+        save_kiro_models_cache(
+            parsed_models,
+            cache_path=getattr(manager, "_models_cache_path", None),
+        )
+
+    def on_session_meta_extra(self, manager: SwarmManager, w: _WorkerRuntime, res: dict[str, Any]) -> None:
+        meta = res.get("_meta") or {}
+        if isinstance(meta, dict):
+            ctx_usage = meta.get("contextUsage")
+            if isinstance(ctx_usage, dict):
+                manager._apply_kiro_context_usage_locked(w, ctx_usage)
+
+    def normalize_mode_for_apply(self, mode: str | None, available_mode_ids: set[str]) -> str | None:
+        if mode in ("auto", "accept-edits", "default"):
+            if not available_mode_ids or "vibe" in available_mode_ids:
+                return "vibe"
+        elif mode == "read-only" and (not available_mode_ids or "plan" in available_mode_ids):
+            return "plan"
+        return mode
+
+    def apply_mode_rpc(self, manager: SwarmManager, w: _WorkerRuntime, target_mode: str) -> None:
+        try:
+            manager._rpc_call("session/set_mode", {"sessionId": w.session_id, "modeId": target_mode}, timeout=5.0)
+            w._applied_mode = target_mode
+            w.mode = target_mode
+        except Exception:
+            try:
+                res = manager._rpc_call(
+                    "session/set_config_option",
+                    {
+                        "sessionId": w.session_id,
+                        "configId": getattr(w, "_mode_config_id", None) or "mode",
+                        "value": target_mode,
+                    },
+                    timeout=5.0,
+                )
+                w._applied_mode = target_mode
+                w.mode = target_mode
+                if isinstance(res, dict) and res.get("configOptions"):
+                    manager._apply_config_update_safe(w, res.get("configOptions"))
+            except Exception:
+                pass
+
+    def apply_model_rpc(
+        self,
+        manager: SwarmManager,
+        w: _WorkerRuntime,
+        target_model: str | None,
+        valid_models: set[str],
+    ) -> None:
+        super().apply_model_rpc(manager, w, target_model or w.model, valid_models)
+
+
+_ACP_DRIVERS: dict[str, ACPBaseDriver] = {
+    "agy": AgyACPDriver(),
+    "opencode": OpenCodeACPDriver(),
+    "kiro": KiroACPDriver(),
+}
+
+
+def register_acp_driver(driver: ACPBaseDriver) -> None:
+    """Register an ACP driver instance (for Phase 2+ standard ACP CLIs)."""
+    key = str(driver.engine_id or "").strip().lower()
+    if not key:
+        raise ValueError("ACP driver engine_id 不能为空")
+    _ACP_DRIVERS[key] = driver
+
+
+def get_acp_driver(engine: str) -> ACPBaseDriver:
+    key = str(engine or "agy").strip().lower()
+    return _ACP_DRIVERS.get(key) or _ACP_DRIVERS["agy"]
+
+
+def all_acp_drivers() -> dict[str, ACPBaseDriver]:
+    return dict(_ACP_DRIVERS)
+
+
 class _WorkerRuntime:
-    def __init__(self, session_id: str, cwd: str, rec: ManagedRecord) -> None:
+    def __init__(self, session_id: str, cwd: str, rec: ManagedRecord, *, driver: ACPBaseDriver | None = None) -> None:
         self.session_id = session_id
-        self.engine = rec.source_type if rec.source_type in ("agy", "opencode", "kiro") else "agy"
+        resolved_driver = driver or get_acp_driver(rec.source_type)
+        self.engine = resolved_driver.engine_id
         self.cwd = cwd
         self.connected = False
         self.status: str = "hibernated"  # idle | running | waiting_permission | error | hibernated
@@ -1467,8 +1919,8 @@ class _WorkerRuntime:
         self.live_plan: list[dict[str, Any]] = []
         self.pending_permission: dict[str, Any] | None = None
         # Conversation messages shown like a real chat session!
-        self.messages: list[ChatMessage] = load_messages_from_transcript(session_id) if self.engine == "agy" else []
-        self._transcript_sig: tuple[int, int] = _transcript_signature(session_id) if self.engine == "agy" else (0, 0)
+        self.messages: list[ChatMessage] = resolved_driver.load_initial_messages(session_id)
+        self._transcript_sig: tuple[int, int] = resolved_driver.transcript_signature(session_id)
         self.streaming_message: ChatMessage | None = None
         self._in_prompt_turn: bool = False
         self._turn_gen: int = 0
@@ -1532,8 +1984,12 @@ class SwarmManager:
         on_alert: Callable[[str, str, str, str], None] | None = None,
         engine: str = "agy",
         ssh_host_cfg: dict[str, Any] | None = None,
+        driver: ACPBaseDriver | None = None,
+        secret_store: EngineSecretStore | None = None,
     ) -> None:
-        self.engine = engine if engine in ("agy", "opencode", "kiro") else "agy"
+        self._driver: ACPBaseDriver = driver or get_acp_driver(engine)
+        self.engine = self._driver.engine_id
+        self._secret_store: EngineSecretStore | None = secret_store
         self._ssh_host_cfg = dict(ssh_host_cfg) if isinstance(ssh_host_cfg, dict) and ssh_host_cfg.get("target") else None
         self._ssh_host_id = str(self._ssh_host_cfg.get("id") or "").strip().lower() if self._ssh_host_cfg else ""
         self._ssh_label = str(self._ssh_host_cfg.get("label") or self._ssh_host_id) if self._ssh_host_cfg else ""
@@ -1549,45 +2005,59 @@ class SwarmManager:
         self._pending_perm_rpc: dict[str, int] = {}
         self._workers: dict[str, _WorkerRuntime] = {}
         self._initialized = False
-        if self.engine == "opencode":
-            self._available_models: list[dict[str, str]] = []
-            self._available_modes: list[dict[str, str]] = [
-                {"id": "build", "name": "Build"},
-                {"id": "plan", "name": "Plan"},
-            ]
-            self._available_efforts: list[dict[str, str]] = []
-        elif self.engine == "kiro":
-            self._available_models = []
-            self._available_modes = [
-                {"id": "vibe", "name": "Default"},
-                {"id": "spec", "name": "Spec"},
-                {"id": "plan", "name": "Plan"},
-                {"id": "autonomous", "name": "Autonomous"},
-            ]
-            self._available_efforts = []
-        else:
-            self._available_models = list(DEFAULT_AVAILABLE_MODELS)
-            self._available_modes = list(DEFAULT_AVAILABLE_MODES)
-            # Strictly adaptive: only expose thought_level/efforts once ACP actually advertises it,
-            # so legacy agy (< 1.6.4, suffixed models without thought_level) never shows an invalid effort dropdown.
-            self._available_efforts = []
+        self._available_models: list[dict[str, str]] = self._driver.initial_models()
+        self._available_modes: list[dict[str, str]] = self._driver.initial_modes()
+        self._available_efforts: list[dict[str, str]] = self._driver.initial_efforts()
         self._last_stderr: list[str] = []
         self._last_notify_ts = 0.0
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
 
-        # Pre-populate persisted managed sessions in hibernated state (instant startup, 0 processes spawned!)
+        # Pre-populate persisted managed sessions in hibernated state (instant startup, 0 processes & 0 threads spawned!)
         for rec in self._store.list_managed():
             if rec.source_type == self.engine and str(rec.ssh_host or "").strip().lower() == self._ssh_host_id:
-                self._workers[rec.work_id] = _WorkerRuntime(rec.work_id, rec.cwd, rec)
+                self._workers[rec.work_id] = _WorkerRuntime(rec.work_id, rec.cwd, rec, driver=self._driver)
 
-        if self.engine == "agy" and not self._ssh_host_id:
+    def _get_driver(self) -> ACPBaseDriver:
+        """Resolve the active ACP driver (also supports tests using `object.__new__(SwarmManager)`)."""
+        drv = getattr(self, "_driver", None)
+        eng = str(getattr(self, "engine", "agy") or "agy").strip().lower()
+        if isinstance(drv, ACPBaseDriver) and drv.engine_id == eng:
+            return drv
+        drv = get_acp_driver(eng)
+        self._driver = drv
+        return drv
+
+    def _ensure_watchdog_started(self) -> None:
+        driver = self._get_driver()
+        if not driver.supports_stale_watchdog or self._ssh_host_id:
+            return
+        with self._lock:
+            if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+                return
+            self._watchdog_stop.clear()
             self._watchdog_thread = threading.Thread(
                 target=self._stale_running_watchdog_loop,
-                name="agy-stale-running-watchdog",
+                name=f"{self.engine}-stale-running-watchdog",
                 daemon=True,
             )
             self._watchdog_thread.start()
+
+    def is_available(self) -> bool:
+        """Non-blocking passive probe for CLI availability."""
+        return self._get_driver().is_installed()
+
+    def prepare_enable(self) -> None:
+        """Reset stop signals so the engine can lazily start again after dynamic disable."""
+        self._watchdog_stop.clear()
+
+    def running_session_ids(self) -> list[str]:
+        with self._lock:
+            return [
+                sid
+                for sid, w in self._workers.items()
+                if w.status == "running" or w._in_prompt_turn
+            ]
 
     def is_alive(self) -> bool:
         # Lock-free read so `/daemon/health` never blocks behind transcript disk reads holding `self._lock`.
@@ -1599,6 +2069,9 @@ class SwarmManager:
         if proc is not None and proc.poll() is None:
             return proc.pid
         return None
+
+    def get_pid(self) -> int | None:
+        return self.get_acp_pid()
 
     def get_owned_pids(self) -> set[int]:
         """Return PIDs of our own ACP front process and all its isolated worker children."""
@@ -1621,12 +2094,7 @@ class SwarmManager:
             return False
         try:
             proc = psutil.Process(pid)
-            if self.engine == "opencode":
-                allowed_names = ("opencode.exe", "opencode")
-            elif self.engine == "kiro":
-                allowed_names = ("kiro-cli.exe", "kiro-cli")
-            else:
-                allowed_names = ("agy.exe", "agy")
+            allowed_names = self._get_driver().allowed_external_process_names()
             if (proc.name() or "").lower() not in allowed_names:
                 return False
             proc.terminate()
@@ -1655,15 +2123,16 @@ class SwarmManager:
 
     def _sync_transcript_if_disconnected_locked(self, w: _WorkerRuntime) -> None:
         """Refresh hibernated/disconnected worker messages when transcript.jsonl advances on disk."""
-        if self.engine != "agy" or self._ssh_host_id:
+        driver = self._get_driver()
+        if not driver.supports_local_transcript or self._ssh_host_id:
             return
         if w.connected and self.is_alive():
             return
         if w.status == "running" or w._in_prompt_turn:
             return
-        sig = _transcript_signature(w.session_id)
+        sig = driver.transcript_signature(w.session_id)
         if sig != w._transcript_sig and sig != (0, 0):
-            w.messages = load_messages_from_transcript(w.session_id)
+            w.messages = driver.load_initial_messages(w.session_id)
             w._transcript_sig = sig
             if w.messages and w.messages[-1].created_at:
                 w.last_active_at = max(w.last_active_at, w.messages[-1].created_at)
@@ -1672,7 +2141,7 @@ class SwarmManager:
         with self._lock:
             w = self._workers.get(session_id)
             if w is None:
-                return load_messages_from_transcript(session_id) if (self.engine == "agy" and not self._ssh_host_id) else []
+                return self._get_driver().load_initial_messages(session_id) if not self._ssh_host_id else []
             self._sync_transcript_if_disconnected_locked(w)
             msgs = [m.model_copy(deep=True) for m in w.messages]
             if w.streaming_message is not None:
@@ -1735,7 +2204,16 @@ class SwarmManager:
             )
             with self._lock:
                 self._initialized = True
+        self._ensure_watchdog_started()
         self._notify(force=True)
+
+    def _build_subprocess_env(self) -> dict[str, str] | None:
+        store = getattr(self, "_secret_store", None)
+        if store is None or self._ssh_host_cfg:
+            return None
+        if not store.has_secrets(self.engine):
+            return None
+        return store.build_subprocess_env(self.engine)
 
     def _start_process_locked(self) -> None:
         self._cleanup_process_locked()
@@ -1743,37 +2221,23 @@ class SwarmManager:
             from .ssh_hosts import build_remote_engine_command
 
             cmd = build_remote_engine_command(self._ssh_host_cfg, self.engine)
-        elif self.engine == "opencode":
-            exe = _find_opencode_exe()
-            if not exe:
-                raise RuntimeError("本机未检测到 OpenCode CLI，请确认 opencode 已加入 PATH")
-            cmd = _build_opencode_acp_command(exe)
-        elif self.engine == "kiro":
-            exe = find_kiro_exe()
-            if not exe:
-                raise RuntimeError("本机未检测到 Kiro CLI，请确认 kiro-cli 已安装并加入 PATH")
-            cmd = _build_kiro_acp_command(exe)
         else:
-            agy = _find_agy_exe()
-            cmd = [
-                agy,
-                "acp",
-                "--stdio",
-                "--process-per-session",
-                "--dangerously-skip-permissions",
-            ]
-        self._proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=str(get_neutral_worker_cwd()),
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-        )
+            cmd = self._get_driver().build_local_acp_command()
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "cwd": str(get_neutral_worker_cwd()),
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        }
+        secret_env = self._build_subprocess_env()
+        if secret_env is not None:
+            popen_kwargs["env"] = secret_env
+        self._proc = subprocess.Popen(cmd, **popen_kwargs)
         self._initialized = False
         threading.Thread(target=self._stdout_reader_loop, args=(self._proc,), daemon=True).start()
         threading.Thread(target=self._stderr_reader_loop, args=(self._proc,), daemon=True).start()
@@ -1829,7 +2293,7 @@ class SwarmManager:
         brain_dir: Path | None = None,
     ) -> list[str]:
         """Detect agy turns that already finished replying but are held open by a hung RPC or zombie background task."""
-        if self.engine != "agy":
+        if not self._get_driver().supports_stale_watchdog:
             return []
         cur_mono = time.monotonic() if now_mono is None else float(now_mono)
         candidates: list[tuple[str, float, bool]] = []
@@ -2251,6 +2715,7 @@ class SwarmManager:
     ) -> bool:
         if not isinstance(config_options, list) or not config_options:
             return False
+        driver = self._get_driver()
         changed = False
         saw_model_option = False
         saw_effort_option = False
@@ -2276,21 +2741,12 @@ class SwarmManager:
                     changed = True
                 w.available_models = parsed
                 self._available_models = parsed
-                if self.engine == "opencode":
-                    save_opencode_models_cache(
-                        parsed,
-                        cache_path=getattr(self, "_models_cache_path", None),
-                    )
-                elif self.engine == "kiro":
-                    save_kiro_models_cache(
-                        parsed,
-                        cache_path=getattr(self, "_models_cache_path", None),
-                    )
+                driver.on_models_catalog_updated(self, parsed)
                 current = config.get("currentValue")
                 if current:
                     cur_s = str(current)
                     w._applied_model = cur_s
-                    if not from_session_init or not w.model or self.engine == "opencode":
+                    if not from_session_init or not w.model or driver.override_model_on_init:
                         if w.model != cur_s:
                             changed = True
                         w.model = cur_s
@@ -2329,7 +2785,7 @@ class SwarmManager:
                 if current:
                     cur_s = str(current)
                     w._applied_mode = cur_s
-                    if not from_session_init or not w.mode or w.mode == "auto" or self.engine == "opencode":
+                    if not from_session_init or not w.mode or w.mode == "auto" or driver.override_mode_on_init:
                         if w.mode != cur_s:
                             changed = True
                         w.mode = cur_s
@@ -2347,18 +2803,13 @@ class SwarmManager:
                 if not from_session_init:
                     w.reasoning_effort = None
                 changed = True
-            # Legacy agy advertising suffixed model IDs without thought_level: keep catalog empty
-            if self.engine == "agy" and any(
-                str(m.get("id") or "").lower().endswith(_LEGACY_EFFORT_SUFFIXES)
-                for m in (getattr(w, "available_models", None) or [])
-            ):
-                if getattr(self, "_available_efforts", None):
-                    self._available_efforts = []
-                    changed = True
+            if driver.on_config_options_without_effort(self, w):
+                changed = True
 
         return changed
 
     def _capture_session_meta(self, w: _WorkerRuntime, res: dict[str, Any]) -> None:
+        driver = self._get_driver()
         had_explicit_effort = bool(getattr(w, "reasoning_effort", None))
         config_options = res.get("configOptions") or []
         if config_options:
@@ -2366,7 +2817,7 @@ class SwarmManager:
 
         has_config_models = bool(getattr(w, "_model_config_id", None) and getattr(w, "available_models", None))
         models = (res.get("models") or {}).get("availableModels") or []
-        if models and (not has_config_models or self.engine == "kiro"):
+        if models and (not has_config_models or driver.prefer_models_field_over_config):
             parsed_models = [
                 {"id": str(m.get("modelId") or ""), "name": str(m.get("name") or m.get("modelId") or "")}
                 for m in models
@@ -2375,27 +2826,13 @@ class SwarmManager:
             if parsed_models:
                 w.available_models = parsed_models
                 self._available_models = parsed_models
-                if self.engine == "kiro":
-                    save_kiro_models_cache(
-                        parsed_models,
-                        cache_path=getattr(self, "_models_cache_path", None),
-                    )
+                driver.on_models_catalog_updated(self, parsed_models)
                 cur_m = (res.get("models") or {}).get("currentModelId")
                 if cur_m:
                     w._applied_model = str(cur_m)
                     if not w.model:
                         w.model = str(cur_m)
-                # Legacy agy (< 1.6.4) reports only models.availableModels without ACP configOptions thought_level
-                if (
-                    self.engine == "agy"
-                    and not has_config_models
-                    and not getattr(w, "_effort_config_id", None)
-                    and not getattr(w, "available_efforts", None)
-                ):
-                    w.available_efforts = []
-                    w._effort_config_id = None
-                    w._applied_effort = None
-                    self._available_efforts = []
+                driver.on_models_field_captured(self, w, has_config_models)
 
         # Normalize persisted legacy suffixed model IDs (e.g. 'gemini-4-neon-high') when engine uses base models + thought_level
         if has_config_models and w.model:
@@ -2419,15 +2856,10 @@ class SwarmManager:
                 if modes_obj.get("currentModeId"):
                     cur_mode = str(modes_obj["currentModeId"])
                     w._applied_mode = cur_mode
-                    if self.engine in ("opencode", "kiro") and (not w.mode or w.mode == "auto"):
+                    if driver.override_mode_from_modes_obj and (not w.mode or w.mode == "auto"):
                         w.mode = cur_mode
 
-        if self.engine == "kiro":
-            meta = res.get("_meta") or {}
-            if isinstance(meta, dict):
-                ctx_usage = meta.get("contextUsage")
-                if isinstance(ctx_usage, dict):
-                    self._apply_kiro_context_usage_locked(w, ctx_usage)
+        driver.on_session_meta_extra(self, w, res)
 
     def _handle_session_update(self, params: dict[str, Any]) -> None:
         sid = str(params.get("sessionId") or "")
@@ -2497,7 +2929,7 @@ class SwarmManager:
             elif utype == "user_message_chunk":
                 content = upd.get("content") or {}
                 txt = content.get("text") if isinstance(content, dict) else str(content)
-                if txt and (replaying or meta_kiro.get("replay") or self.engine in ("kiro", "opencode")):
+                if txt and (replaying or meta_kiro.get("replay") or self._get_driver().accepts_live_user_message_chunks):
                     target_list = w._replay_messages if replaying else w.messages
                     if w.streaming_message is not None:
                         w.streaming_message.streaming = False
@@ -2688,9 +3120,11 @@ class SwarmManager:
         model: str | None,
         reasoning_effort: str | None = None,
     ) -> None:
+        driver = self._get_driver()
         avail_models = getattr(w, "available_models", None) or []
         avail_modes = getattr(w, "available_modes", None) or []
         valid_models = {entry["id"] for entry in avail_models}
+        available_mode_ids = {entry["id"] for entry in avail_modes}
         target_model = model
         target_effort = (reasoning_effort.strip() or None) if isinstance(reasoning_effort, str) else None
         if target_model:
@@ -2700,148 +3134,11 @@ class SwarmManager:
                 if not target_effort and legacy_eff:
                     target_effort = legacy_eff
 
-        if self.engine == "opencode":
-            opencode_mode = mode
-            available_mode_ids = {entry["id"] for entry in avail_modes}
-            if opencode_mode == "auto":
-                opencode_mode = "build"
-            elif opencode_mode in ("read-only", "plan") and "plan" in available_mode_ids:
-                opencode_mode = "plan"
-            if opencode_mode and opencode_mode != w._applied_mode and (not available_mode_ids or opencode_mode in available_mode_ids):
-                try:
-                    self._rpc_call(
-                        "session/set_mode",
-                        {"sessionId": w.session_id, "modeId": opencode_mode},
-                        timeout=5.0,
-                    )
-                    w._applied_mode = opencode_mode
-                    w.mode = opencode_mode
-                except Exception:
-                    pass
-            if target_model and target_model != w._applied_model and (not valid_models or target_model in valid_models):
-                try:
-                    res = self._rpc_call(
-                        "session/set_config_option",
-                        {
-                            "sessionId": w.session_id,
-                            "configId": getattr(w, "_model_config_id", None) or "model",
-                            "value": target_model,
-                        },
-                        timeout=5.0,
-                    )
-                    w._applied_model = target_model
-                    w.model = target_model
-                    if isinstance(res, dict) and res.get("configOptions"):
-                        self._apply_config_update_safe(w, res.get("configOptions"))
-                except Exception:
-                    pass
-            self._apply_effort_if_needed(w, target_effort)
-            return
+        eff_mode = driver.normalize_mode_for_apply(mode, available_mode_ids)
+        if eff_mode and eff_mode != w._applied_mode and (not available_mode_ids or eff_mode in available_mode_ids):
+            driver.apply_mode_rpc(self, w, eff_mode)
 
-        if self.engine == "kiro":
-            kiro_mode = mode
-            available_mode_ids = {entry["id"] for entry in avail_modes}
-            if kiro_mode in ("auto", "accept-edits", "default"):
-                if not available_mode_ids or "vibe" in available_mode_ids:
-                    kiro_mode = "vibe"
-            elif kiro_mode == "read-only" and (not available_mode_ids or "plan" in available_mode_ids):
-                kiro_mode = "plan"
-
-            if kiro_mode and kiro_mode != w._applied_mode and (not available_mode_ids or kiro_mode in available_mode_ids):
-                try:
-                    self._rpc_call("session/set_mode", {"sessionId": w.session_id, "modeId": kiro_mode}, timeout=5.0)
-                    w._applied_mode = kiro_mode
-                    w.mode = kiro_mode
-                except Exception:
-                    try:
-                        res = self._rpc_call(
-                            "session/set_config_option",
-                            {
-                                "sessionId": w.session_id,
-                                "configId": getattr(w, "_mode_config_id", None) or "mode",
-                                "value": kiro_mode,
-                            },
-                            timeout=5.0,
-                        )
-                        w._applied_mode = kiro_mode
-                        w.mode = kiro_mode
-                        if isinstance(res, dict) and res.get("configOptions"):
-                            self._apply_config_update_safe(w, res.get("configOptions"))
-                    except Exception:
-                        pass
-
-            kiro_model = target_model or w.model
-            if kiro_model and kiro_model != w._applied_model and (not valid_models or kiro_model in valid_models):
-                try:
-                    res = self._rpc_call(
-                        "session/set_config_option",
-                        {
-                            "sessionId": w.session_id,
-                            "configId": getattr(w, "_model_config_id", None) or "model",
-                            "value": kiro_model,
-                        },
-                        timeout=5.0,
-                    )
-                    w._applied_model = kiro_model
-                    w.model = kiro_model
-                    if isinstance(res, dict) and res.get("configOptions"):
-                        self._apply_config_update_safe(w, res.get("configOptions"))
-                except Exception:
-                    try:
-                        self._rpc_call(
-                            "session/set_model",
-                            {"sessionId": w.session_id, "modelId": kiro_model},
-                            timeout=5.0,
-                        )
-                        w._applied_model = kiro_model
-                        w.model = kiro_model
-                    except Exception:
-                        pass
-            self._apply_effort_if_needed(w, target_effort)
-            return
-
-        valid_modes = {m["id"] for m in avail_modes}
-        if mode and mode != w._applied_mode and (not valid_modes or mode in valid_modes):
-            try:
-                self._rpc_call("session/set_mode", {"sessionId": w.session_id, "modeId": mode}, timeout=3.0)
-                w._applied_mode = mode
-                w.mode = mode
-            except Exception:
-                pass
-        if target_model and target_model != w._applied_model and (not valid_models or target_model in valid_models):
-            applied_via_config = False
-            model_cfg_id = getattr(w, "_model_config_id", None)
-            # On agy >= 1.6.4, session/load of an older session may omit configOptions (leaving _model_config_id=None).
-            # Try session/set_config_option("model") whenever _model_config_id is set OR worker metadata was empty
-            # OR the manager already observed ACP thought_level support, then gracefully fall back to session/set_model.
-            should_try_config_opt = bool(
-                model_cfg_id
-                or not valid_models
-                or getattr(self, "_available_efforts", None)
-            )
-            if should_try_config_opt:
-                try:
-                    res = self._rpc_call(
-                        "session/set_config_option",
-                        {"sessionId": w.session_id, "configId": model_cfg_id or "model", "value": target_model},
-                        timeout=5.0,
-                    )
-                    w._applied_model = target_model
-                    w.model = target_model
-                    if not w._model_config_id:
-                        w._model_config_id = model_cfg_id or "model"
-                    if isinstance(res, dict) and res.get("configOptions"):
-                        self._apply_config_update_safe(w, res.get("configOptions"))
-                    applied_via_config = True
-                except Exception:
-                    applied_via_config = False
-            if not applied_via_config:
-                try:
-                    self._rpc_call("session/set_model", {"sessionId": w.session_id, "modelId": target_model}, timeout=3.0)
-                    w._applied_model = target_model
-                    w.model = target_model
-                except Exception:
-                    pass
+        driver.apply_model_rpc(self, w, target_model, valid_models)
         self._apply_effort_if_needed(w, target_effort)
 
     def update_worker_config(
@@ -2926,11 +3223,12 @@ class SwarmManager:
         auto_approve: bool = True,
         reasoning_effort: str | None = None,
     ) -> ManagedRecord:
+        driver = self._get_driver()
         if self._ssh_host_cfg:
             run_cwd = cwd.strip() or str(self._ssh_host_cfg.get("default_cwd") or "").strip() or "."
         else:
             run_cwd = cwd.strip() if cwd.strip() else str(Path.home())
-            if self.engine in ("opencode", "kiro") and run_cwd and Path(run_cwd).is_dir():
+            if driver.resolve_cwd_paths and run_cwd and Path(run_cwd).is_dir():
                 run_cwd = str(Path(run_cwd).resolve())
             if not Path(run_cwd).is_dir():
                 raise ValueError(f"工作目录不存在：{run_cwd}")
@@ -2955,7 +3253,7 @@ class SwarmManager:
             ssh_host=self._ssh_host_id,
             ssh_label=self._ssh_label,
         )
-        w = _WorkerRuntime(sid, run_cwd, rec)
+        w = _WorkerRuntime(sid, run_cwd, rec, driver=driver)
         w.connected = True
         w.status = "idle"
         w.status_detail = "已就绪，可以直接发消息"
@@ -2966,26 +3264,14 @@ class SwarmManager:
             known_avail_efforts = list(w.available_efforts or self._available_efforts or [])
 
         requested_model = (model or "").strip() or None
-        eff_model = requested_model or w.model
-        eff_effort = clean_effort or w.reasoning_effort
-        if self.engine == "agy" and known_avail_models:
-            valid_ids = {m["id"] for m in known_avail_models if isinstance(m, dict) and m.get("id")}
-            if eff_model and valid_ids and eff_model not in valid_ids:
-                base_m, legacy_e = split_legacy_model_effort(eff_model, valid_ids)
-                if base_m and base_m in valid_ids:
-                    eff_model = base_m
-                    if legacy_e and not eff_effort:
-                        eff_effort = legacy_e
-            if not eff_model or (valid_ids and eff_model not in valid_ids):
-                eff_model = (
-                    "gemini-4-neon"
-                    if "gemini-4-neon" in valid_ids
-                    else str(known_avail_models[0].get("id") or "")
-                ) or eff_model
-                if not eff_effort and any(
-                    isinstance(e, dict) and e.get("id") == "high" for e in known_avail_efforts
-                ):
-                    eff_effort = "high"
+        eff_model, eff_effort = driver.select_initial_model_and_effort(
+            self,
+            w,
+            requested_model,
+            clean_effort,
+            known_avail_models,
+            known_avail_efforts,
+        )
 
         self._apply_mode_model_if_needed(w, mode, eff_model, reasoning_effort=eff_effort)
         if hasattr(self._store, "patch_record"):
@@ -3025,8 +3311,9 @@ class SwarmManager:
             self.terminate_external_pid(release_pid)
             self._store.log_journal(f"[Swarm] 已关闭外部旧终端 PID {release_pid}，准备接管 {session_id[:8]}")
 
+        driver = self._get_driver()
         run_cwd = cwd.strip() if (cwd and Path(cwd.strip()).is_dir()) else str(Path.home())
-        if self.engine in ("opencode", "kiro"):
+        if driver.resolve_cwd_paths:
             run_cwd = str(Path(run_cwd).resolve())
         self.ensure_started()
 
@@ -3081,8 +3368,9 @@ class SwarmManager:
         guest_readonly: bool = False,
     ) -> ManagedRecord:
         """Fork an existing session via ACP `session/fork` without disturbing any running external terminal."""
+        driver = self._get_driver()
         run_cwd = cwd.strip() if (cwd and Path(cwd.strip()).is_dir()) else str(Path.home())
-        if self.engine in ("opencode", "kiro"):
+        if driver.resolve_cwd_paths:
             run_cwd = str(Path(run_cwd).resolve())
         self.ensure_started()
 
@@ -3111,16 +3399,9 @@ class SwarmManager:
             guest_readonly=guest_readonly,
             source_type=self.engine,
         )
-        w = _WorkerRuntime(new_sid, run_cwd, rec)
+        w = _WorkerRuntime(new_sid, run_cwd, rec, driver=driver)
         if not w.messages:
-            if self.engine in ("opencode", "kiro"):
-                with self._lock:
-                    parent_w = self._workers.get(session_id)
-                    if parent_w and parent_w.messages:
-                        w.messages = [m.model_copy(deep=True) for m in parent_w.messages]
-            else:
-                # Show parent conversation history cleanly if fork transcript isn't flushed yet
-                w.messages = load_messages_from_transcript(session_id)
+            w.messages = driver.load_fork_fallback_messages(self, session_id)
         w.connected = True
         w.status = "idle"
         w.status_detail = f"已从 {session_id[:8]} 分叉独立会话，不干扰原终端"
@@ -3176,7 +3457,7 @@ class SwarmManager:
             run_cwd = rec.cwd.strip() or str(self._ssh_host_cfg.get("default_cwd") or "").strip() or "."
         else:
             run_cwd = rec.cwd.strip() if (rec.cwd and Path(rec.cwd.strip()).is_dir()) else str(Path.home())
-            if self.engine in ("opencode", "kiro") and Path(run_cwd).is_dir():
+            if self._get_driver().resolve_cwd_paths and Path(run_cwd).is_dir():
                 run_cwd = str(Path(run_cwd).resolve())
 
         self.ensure_started()
@@ -3458,7 +3739,7 @@ class SwarmManager:
             # Busy attempts are retried. Persist only once the worker accepts
             # this validated batch and never submit a partial visual prompt.
             if group_turn and images:
-                if self.engine != "agy" or any("url" in image for image in images):
+                if not self._get_driver().supports_group_turn_images or any("url" in image for image in images):
                     raise ValueError("仅 agy 可接收本轮上传的群聊图片")
                 ui_images, acp_image_blocks = self._save_uploaded_images(images)
                 if len(acp_image_blocks) != len(images):
@@ -3584,7 +3865,7 @@ class SwarmManager:
                 raise WorkerBusy("群聊投递进行中，暂不支持插话")
             elif w.status == "waiting_permission":
                 raise WorkerBusy("当前正在等待权限确认，请先处理权限卡片")
-            elif self.engine == "agy" and w.connected and self.is_alive():
+            elif self._get_driver().supports_concurrent_steer and w.connected and self.is_alive():
                 # Native agy ACP interjection: concurrent session/prompt smoothly supersedes the active turn
                 w._turn_gen += 1
                 my_turn_gen = w._turn_gen
@@ -4018,8 +4299,16 @@ class OpenCodeSwarmBackend(SwarmManager):
         *,
         cache_path: Path | None = None,
         ssh_host_cfg: dict[str, Any] | None = None,
+        secret_store: EngineSecretStore | None = None,
     ) -> None:
-        super().__init__(store, on_update=on_update, on_alert=on_alert, engine="opencode", ssh_host_cfg=ssh_host_cfg)
+        super().__init__(
+            store,
+            on_update=on_update,
+            on_alert=on_alert,
+            engine="opencode",
+            ssh_host_cfg=ssh_host_cfg,
+            secret_store=secret_store,
+        )
         self._models_cache_path = cache_path
         self._model_probe_lock = threading.Lock()
         self._last_model_probe_ts = 0.0
@@ -4215,8 +4504,16 @@ class KiroSwarmBackend(SwarmManager):
         *,
         cache_path: Path | None = None,
         ssh_host_cfg: dict[str, Any] | None = None,
+        secret_store: EngineSecretStore | None = None,
     ) -> None:
-        super().__init__(store, on_update=on_update, on_alert=on_alert, engine="kiro", ssh_host_cfg=ssh_host_cfg)
+        super().__init__(
+            store,
+            on_update=on_update,
+            on_alert=on_alert,
+            engine="kiro",
+            ssh_host_cfg=ssh_host_cfg,
+            secret_store=secret_store,
+        )
         self._models_cache_path = cache_path
         if not self._ssh_host_cfg:
             cached = load_kiro_models_cache(self._models_cache_path)

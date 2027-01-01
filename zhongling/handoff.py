@@ -435,13 +435,15 @@ def classify_bloated_sessions(
         "compact_count": len(compact_candidates),
     }
 
-VALID_HANDOFF_ENGINES: tuple[str, ...] = ("agy", "codex", "opencode", "kiro")
-_ENGINE_DISPLAY_NAMES: dict[str, str] = {
-    "agy": "agy",
-    "codex": "Codex",
-    "opencode": "OpenCode",
-    "kiro": "Kiro",
-}
+from .engine_base import (
+    ALL_ENGINE_NAMES,
+    default_mode_for_engine as _base_default_mode_for_engine,
+    engine_display_name as _base_engine_display_name,
+    is_valid_engine_id,
+    registered_engine_ids,
+)
+
+VALID_HANDOFF_ENGINES: tuple[str, ...] = ALL_ENGINE_NAMES
 _CODEX_SYSTEM_PREFIXES: tuple[str, ...] = (
     "<environment_context>",
     "<permissions",
@@ -452,8 +454,7 @@ _CODEX_SYSTEM_PREFIXES: tuple[str, ...] = (
 
 
 def engine_display_name(engine: str) -> str:
-    norm = str(engine or "").strip().lower()
-    return _ENGINE_DISPLAY_NAMES.get(norm, norm or "agy")
+    return _base_engine_display_name(engine)
 
 
 def normalize_target_engine(target_engine: str, source_engine: str) -> str:
@@ -461,17 +462,14 @@ def normalize_target_engine(target_engine: str, source_engine: str) -> str:
     raw = str(target_engine or "").strip().lower()
     if not raw:
         return src
-    if raw not in VALID_HANDOFF_ENGINES:
-        raise ValueError(f"不支持的目标引擎：{target_engine}（仅支持 agy / codex / opencode / kiro）")
+    if not is_valid_engine_id(raw):
+        allowed = " / ".join(registered_engine_ids())
+        raise ValueError(f"不支持的目标引擎：{target_engine}（仅支持 {allowed}）")
     return raw
 
 
 def _default_mode_for_engine(engine: str) -> str:
-    if engine == "opencode":
-        return "build"
-    if engine == "kiro":
-        return "vibe"
-    return "auto"
+    return _base_default_mode_for_engine(engine)
 
 
 _LEGACY_EFFORT_SUFFIXES: tuple[str, ...] = ("-xhigh", "-high", "-medium", "-low")
