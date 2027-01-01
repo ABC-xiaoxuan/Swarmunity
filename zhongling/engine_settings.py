@@ -53,6 +53,18 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def mask_secret_value(value: str | None) -> str:
+    """Return a safe masked tail representation (e.g. `****abcd`), never the full secret."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if len(raw) >= 8:
+        return f"****{raw[-4:]}"
+    if len(raw) >= 4:
+        return f"****{raw[-2:]}"
+    return "****"
+
+
 def _active_engine_ids() -> tuple[str, ...]:
     return registered_engine_ids()
 
@@ -216,6 +228,31 @@ class EngineSecretStore:
     def has_secrets(self, engine: str) -> bool:
         return bool(self.list_secret_keys(engine))
 
+    def get_secret_status(self, engine: str, env_var: str) -> dict[str, Any]:
+        """Return ONLY non-sensitive key presence and masked tail (never plaintext)."""
+        eng = str(engine or "").strip().lower()
+        key = str(env_var or "").strip()
+        with self._lock:
+            self._reload_if_changed_locked()
+            val = (self._secrets.get(eng) or {}).get(key, "")
+            return {
+                "has_key": bool(val),
+                "masked_key": mask_secret_value(val),
+            }
+
+    def get_secret_value(self, engine: str, env_var: str) -> str | None:
+        """Internal backend-only accessor for outbound auth / env injection.
+
+        Callers MUST NEVER serialize the returned value into HTTP responses,
+        snapshots, SSE payloads, logs, or exported packs.
+        """
+        eng = str(engine or "").strip().lower()
+        key = str(env_var or "").strip()
+        with self._lock:
+            self._reload_if_changed_locked()
+            val = (self._secrets.get(eng) or {}).get(key, "")
+            return val if val else None
+
     def build_subprocess_env(
         self,
         engine: str,
@@ -239,6 +276,7 @@ class EngineSettingsManager:
         self._file = settings_file or ENGINE_SETTINGS_FILE
         self._lock = threading.RLock()
         self._engines: dict[str, dict[str, Any]] = {e: _default_engine_entry(e) for e in _active_engine_ids()}
+        self._opencode_providers: dict[str, dict[str, Any]] = {}
         self._updated_at: str = ""
         self._file_mtime: float = -1.0
         self._probe_cache: dict[str, dict[str, Any]] = {}
@@ -270,6 +308,7 @@ class EngineSettingsManager:
     def _load_locked(self) -> None:
         eids = _active_engine_ids()
         self._engines = {e: _default_engine_entry(e) for e in eids}
+        self._opencode_providers = {}
         self._file_mtime = self._current_mtime()
         if self._file_mtime < 0:
             return
@@ -298,6 +337,23 @@ class EngineSettingsManager:
                 if "default_cwd" in src:
                     base["default_cwd"] = str(src["default_cwd"] or "").strip()[:512]
                 self._engines[e] = base
+            raw_provs = raw.get("opencode_providers")
+            if isinstance(raw_provs, dict):
+                clean_provs: dict[str, dict[str, Any]] = {}
+                for pid, pdata in raw_provs.items():
+                    if not isinstance(pdata, dict):
+                        continue
+                    key = str(pid or "").strip().lower()
+                    if not key:
+                        continue
+                    # Defensive secret-stripping: never retain plaintext secret fields in settings JSON
+                    clean_entry = {
+                        str(k): v
+                        for k, v in pdata.items()
+                        if str(k or "").strip().lower() not in ("api_key", "apikey", "secret", "token")
+                    }
+                    clean_provs[key] = clean_entry
+                self._opencode_providers = clean_provs
             self._updated_at = str(raw.get("updated_at") or "")
         except Exception:
             pass
@@ -305,15 +361,47 @@ class EngineSettingsManager:
     def _save_locked(self) -> None:
         ensure_data_dirs()
         self._file.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
+        payload: dict[str, Any] = {
             "version": 1,
             "engines": self._engines,
             "updated_at": self._updated_at,
         }
+        if self._opencode_providers:
+            payload["opencode_providers"] = self._opencode_providers
         tmp = self._file.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, self._file)
         self._file_mtime = self._current_mtime()
+
+    def get_opencode_providers_raw(self) -> tuple[dict[str, dict[str, Any]], str]:
+        """Return stored non-secret OpenCode provider metadata and updated_at timestamp."""
+        with self._lock:
+            self._reload_if_changed_locked()
+            return (
+                {k: dict(v) for k, v in self._opencode_providers.items()},
+                self._updated_at,
+            )
+
+    def save_opencode_providers_raw(self, providers: dict[str, dict[str, Any]]) -> str:
+        """Atomically persist non-secret OpenCode provider metadata in `engine_settings.json`."""
+        clean_provs: dict[str, dict[str, Any]] = {}
+        for pid, pdata in (providers or {}).items():
+            if not isinstance(pdata, dict):
+                continue
+            key = str(pid or "").strip().lower()
+            if not key:
+                continue
+            clean_provs[key] = {
+                str(k): v
+                for k, v in pdata.items()
+                if str(k or "").strip().lower() not in ("api_key", "apikey", "secret", "token")
+            }
+        with self._lock:
+            self._reload_if_changed_locked()
+            self._opencode_providers = clean_provs
+            self._updated_at = _utc_now_iso()
+            self._save_locked()
+            return self._updated_at
 
     def is_enabled(self, eng: str) -> bool:
         key = str(eng or "agy").strip().lower()

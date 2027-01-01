@@ -736,12 +736,21 @@ def probe_opencode_models_cli(
     cache_path: Path | None = None,
     write_cache: bool = True,
     existing_models: list[dict[str, str]] | None = None,
+    env: dict[str, str] | None = None,
+    prefer_standalone: bool = False,
 ) -> list[dict[str, str]]:
-    """Run `opencode models` with short timeout & no console window; silently returns [] on failure."""
+    """Run `opencode models` with short timeout & no console window; silently returns [] on failure.
+
+    When custom providers are injected via `OPENCODE_CONFIG_CONTENT` (or `prefer_standalone=True`),
+    tries `opencode models --standalone` first so OpenCode v2+ evaluates our child env instead of
+    talking to an unrelated background service, and seamlessly falls back to `opencode models`
+    for older OpenCode CLIs that do not recognize `--standalone`.
+    """
     exe = _find_opencode_exe()
     if not exe:
         return []
-    cmd = _build_opencode_cli_command(exe, "models")
+    use_standalone = bool(prefer_standalone or (env and env.get("OPENCODE_CONFIG_CONTENT")))
+    arg_sets: list[tuple[str, ...]] = [("models", "--standalone"), ("models",)] if use_standalone else [("models",)]
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "capture_output": True,
@@ -751,15 +760,23 @@ def probe_opencode_models_cli(
         "cwd": str(get_neutral_worker_cwd()),
         "timeout": max(1.0, float(timeout or 8.0)),
     }
+    if env is not None:
+        kwargs["env"] = env
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     else:
         kwargs["start_new_session"] = True
-    try:
-        proc = subprocess.run(cmd, **kwargs)
-    except Exception:
-        return []
-    if proc.returncode != 0:
+    proc = None
+    for args in arg_sets:
+        cmd = _build_opencode_cli_command(exe, *args)
+        try:
+            attempt = subprocess.run(cmd, **kwargs)
+        except Exception:
+            attempt = None
+        if attempt is not None and attempt.returncode == 0:
+            proc = attempt
+            break
+    if proc is None or proc.returncode != 0:
         return []
     parsed = parse_opencode_models_output(proc.stdout or "")
     if not parsed:
@@ -4354,6 +4371,7 @@ class OpenCodeSwarmBackend(SwarmManager):
         cache_path: Path | None = None,
         ssh_host_cfg: dict[str, Any] | None = None,
         secret_store: EngineSecretStore | None = None,
+        settings_mgr: Any = None,
     ) -> None:
         super().__init__(
             store,
@@ -4363,6 +4381,7 @@ class OpenCodeSwarmBackend(SwarmManager):
             ssh_host_cfg=ssh_host_cfg,
             secret_store=secret_store,
         )
+        self._settings_mgr = settings_mgr
         self._models_cache_path = cache_path
         self._model_probe_lock = threading.Lock()
         self._last_model_probe_ts = 0.0
@@ -4371,6 +4390,26 @@ class OpenCodeSwarmBackend(SwarmManager):
             cached = load_opencode_models_cache(self._models_cache_path)
             if cached:
                 self._available_models = cached
+
+    def _get_provider_manager(self):
+        from .opencode_providers import OpenCodeProviderManager
+
+        return OpenCodeProviderManager(
+            settings_mgr=self._settings_mgr,
+            secret_store=self._secret_store,
+        )
+
+    def _build_subprocess_env(self) -> dict[str, str] | None:
+        """Build child env with custom provider config + isolated secrets (never via argv)."""
+        if self._ssh_host_cfg:
+            return None
+        try:
+            env = self._get_provider_manager().build_subprocess_env()
+            if env is not None:
+                return env
+        except Exception:
+            pass
+        return super()._build_subprocess_env()
 
     def refresh_models(self, *, force: bool = False, timeout: float = 8.0) -> list[dict[str, str]]:
         """Probe `opencode models` via CLI (non-fatal) and refresh in-memory catalog + disk cache."""
@@ -4382,11 +4421,19 @@ class OpenCodeSwarmBackend(SwarmManager):
             if not force and self._last_model_probe_ts > 0 and (now - self._last_model_probe_ts) < cooldown:
                 return existing
             self._last_model_probe_ts = now
+            provider_env = self._build_subprocess_env()
+            friendly_seed = list(existing)
+            try:
+                friendly_seed.extend(self._get_provider_manager().configured_model_entries())
+            except Exception:
+                pass
             probed = probe_opencode_models_cli(
                 timeout=timeout,
                 cache_path=self._models_cache_path,
                 write_cache=True,
-                existing_models=existing,
+                existing_models=friendly_seed,
+                env=provider_env,
+                prefer_standalone=bool(provider_env and provider_env.get("OPENCODE_CONFIG_CONTENT")),
             )
             if probed:
                 changed = probed != existing
@@ -4396,6 +4443,52 @@ class OpenCodeSwarmBackend(SwarmManager):
                     self._notify(force=True)
                 return list(probed)
             return existing
+
+    def reload_providers_if_idle(self, *, refresh_models: bool = True) -> dict[str, Any]:
+        """Apply updated OpenCode provider env safely without interrupting running sessions."""
+        running_ids = self.running_session_ids()
+        running_count = len(running_ids)
+        was_alive = self.is_alive()
+        installed = self.is_available()
+
+        if running_count > 0:
+            models = self.refresh_models(force=True) if (refresh_models and installed) else list(self._available_models)
+            return {
+                "reloaded": False,
+                "deferred": True,
+                "running_sessions": running_count,
+                "installed": installed,
+                "models": models,
+                "message": (
+                    f"已保存厂商配置并刷新模型目录；当前有 {running_count} 个 OpenCode 会话正在运行，"
+                    "为避免打断任务，新配置将在本轮结束后或下次启动 OpenCode 时自动生效。"
+                ),
+            }
+
+        reloaded_proc = False
+        if was_alive:
+            try:
+                self.shutdown()
+                self.prepare_enable()
+                reloaded_proc = True
+            except Exception:
+                pass
+
+        models = self.refresh_models(force=True) if (refresh_models and installed) else list(self._available_models)
+        if not installed:
+            msg = "已保存厂商配置（本机尚未安装 OpenCode CLI，安装后将自动注入生效）。"
+        elif reloaded_proc:
+            msg = f"已保存配置、安全重载空闲 OpenCode 进程并刷新 {len(models)} 个可用模型。"
+        else:
+            msg = f"已保存配置并刷新 {len(models)} 个可用模型，新建 OpenCode 会话将即时生效。"
+        return {
+            "reloaded": True,
+            "deferred": False,
+            "running_sessions": 0,
+            "installed": installed,
+            "models": models,
+            "message": msg,
+        }
 
     def refresh_models_async(self, *, force: bool = False, timeout: float = 8.0) -> None:
         """Kick off a non-blocking background probe to warm/refresh OpenCode models."""

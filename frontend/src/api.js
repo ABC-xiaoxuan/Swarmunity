@@ -1193,3 +1193,35 @@ export function readImageFileToPending(file) {
     reader.readAsDataURL(file);
   });
 }
+
+/* OpenCode Custom API Provider Wizard APIs (all subpath-aware via api -> appUrl) */
+export async function fetchOpenCodeProviders() {
+  return api("/api/engines/opencode/providers");
+}
+
+export async function saveOpenCodeProvider(payload) {
+  return api("/api/engines/opencode/providers", {
+    method: "POST",
+    body: JSON.stringify(payload || {}),
+  });
+}
+
+export async function patchOpenCodeProvider(providerId, payload) {
+  return api(`/api/engines/opencode/providers/${encodeURIComponent(String(providerId || ""))}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload || {}),
+  });
+}
+
+export async function deleteOpenCodeProvider(providerId) {
+  return api(`/api/engines/opencode/providers/${encodeURIComponent(String(providerId || ""))}`, {
+    method: "DELETE",
+  });
+}
+
+export async function testOpenCodeProvider(payload) {
+  return api("/api/engines/opencode/providers/test", {
+    method: "POST",
+    body: JSON.stringify(payload || {}),
+  });
+}

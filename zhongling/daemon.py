@@ -283,6 +283,7 @@ class DaemonRuntime:
             on_update=self.schedule_broadcast,
             on_alert=self._push_alert,
             secret_store=self.secret_store,
+            settings_mgr=self.engine_settings,
         )
         self.kiro = KiroSwarmBackend(
             self.store,
@@ -1088,6 +1089,33 @@ async def set_engine_enabled_endpoint(engine_id: str, body: EngineEnabledReq):
 @app.get("/api/engines/capabilities")
 async def get_engines_capabilities():
     return {"ok": True, "engines": daemon_runtime._get_engines().capabilities_map()}
+
+
+@app.post("/api/engines/opencode/providers/reload")
+async def reload_opencode_providers():
+    """Safely reload idle OpenCode backend env and refresh model catalog after provider updates."""
+    reg = daemon_runtime._get_engines()
+    use_reg = isinstance(reg, EngineRegistry)
+    backend = reg.get("opencode") if use_reg else daemon_runtime.opencode
+    if use_reg and not reg.is_enabled("opencode"):
+        models, _ = backend.get_catalog()
+        return {
+            "ok": True,
+            "reloaded": False,
+            "deferred": False,
+            "disabled": True,
+            "running_sessions": 0,
+            "models": models,
+            "message": "已保存配置（OpenCode 引擎当前已停用，重新启用后将自动生效）。",
+        }
+    try:
+        res = await asyncio.to_thread(backend.reload_providers_if_idle, refresh_models=True)
+    except Exception as exc:
+        if use_reg:
+            reg.record_error("opencode", f"重载 OpenCode 自定义厂商配置异常：{exc}")
+        raise HTTPException(status_code=500, detail=f"重载 OpenCode 厂商配置失败：{exc}") from exc
+    daemon_runtime.broadcast_now()
+    return {"ok": True, **res}
 
 
 @app.post("/api/managed/new")

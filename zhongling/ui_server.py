@@ -80,7 +80,8 @@ import posixpath
 from .a2a_proto import format_address, normalize_node_address, normalize_node_address_list, to_apex_domain
 from .collab import CollabManager
 from .e2ee import E2EEManager, E2EEReplayStoreError
-from .engine_settings import EngineSettingsManager
+from .engine_settings import EngineSecretStore, EngineSettingsManager
+from .opencode_providers import OpenCodeProviderManager
 from .chatgroup_node import ChatgroupNode
 from .group_assistant import GroupAssistant
 from .persona import PersonaManager
@@ -913,6 +914,8 @@ def _adjust_dashboard_clients(delta: int) -> int:
 
 e2ee_mgr: E2EEManager | None = None
 engine_settings_mgr: EngineSettingsManager | None = None
+engine_secret_store: EngineSecretStore | None = None
+opencode_provider_mgr: OpenCodeProviderManager | None = None
 
 
 def _get_e2ee_mgr() -> E2EEManager:
@@ -929,12 +932,34 @@ def _get_engine_settings_mgr() -> EngineSettingsManager:
     return engine_settings_mgr
 
 
+def _get_engine_secret_store() -> EngineSecretStore:
+    global engine_secret_store
+    if engine_secret_store is None:
+        engine_secret_store = EngineSecretStore()
+    return engine_secret_store
+
+
+def _get_opencode_provider_mgr() -> OpenCodeProviderManager:
+    global opencode_provider_mgr
+    if opencode_provider_mgr is None:
+        opencode_provider_mgr = OpenCodeProviderManager(
+            settings_mgr=_get_engine_settings_mgr(),
+            secret_store=_get_engine_secret_store(),
+        )
+    return opencode_provider_mgr
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global http_client, style_mgr, memory_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, routine_mgr, brand_mgr, a2a_mgr, handoff_mgr, plugin_mgr, collab_mgr, node_updater, e2ee_mgr, engine_settings_mgr
+    global http_client, style_mgr, memory_mgr, persona_mgr, usage_mgr, drain_mgr, assistant_mgr, voice_mgr, watcher_mgr, routine_mgr, brand_mgr, a2a_mgr, handoff_mgr, plugin_mgr, collab_mgr, node_updater, e2ee_mgr, engine_settings_mgr, engine_secret_store, opencode_provider_mgr
     http_client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0), trust_env=False)
     e2ee_mgr = E2EEManager()
     engine_settings_mgr = EngineSettingsManager()
+    engine_secret_store = EngineSecretStore()
+    opencode_provider_mgr = OpenCodeProviderManager(
+        settings_mgr=engine_settings_mgr,
+        secret_store=engine_secret_store,
+    )
     handoff_mgr = HandoffManager(_get_daemon_url)
     plugin_mgr = PluginManager(
         daemon_url_getter=_get_daemon_url,
@@ -2365,7 +2390,21 @@ def _ui_fallback_opencode_models(refresh: bool = False) -> list[dict[str, str]]:
             if _opencode_ui_last_probe_ts > 0 and (now - _opencode_ui_last_probe_ts) < 5.0:
                 return []
         _opencode_ui_last_probe_ts = time.time()
-        probed = probe_opencode_models_cli(timeout=8.0, write_cache=True)
+        provider_env = None
+        friendly_seed = list(load_opencode_models_cache())
+        try:
+            pmgr = _get_opencode_provider_mgr()
+            provider_env = pmgr.build_subprocess_env()
+            friendly_seed.extend(pmgr.configured_model_entries())
+        except Exception:
+            provider_env = None
+        probed = probe_opencode_models_cli(
+            timeout=8.0,
+            write_cache=True,
+            existing_models=friendly_seed,
+            env=provider_env,
+            prefer_standalone=bool(provider_env and provider_env.get("OPENCODE_CONFIG_CONTENT")),
+        )
         if probed:
             return probed
         return load_opencode_models_cache()
@@ -4802,6 +4841,130 @@ async def api_dispatch_engine_install_assist(body: dict[str, Any]):
         "guide": guide,
         "chat": st,
     }
+
+
+async def _notify_daemon_opencode_providers_reload() -> dict[str, Any]:
+    """Coordinate safe OpenCode provider reload & model refresh with 3722 daemon."""
+    if http_client is not None and hasattr(http_client, "post"):
+        try:
+            dr = await http_client.post(
+                f"{_get_daemon_url()}/api/engines/opencode/providers/reload",
+                timeout=12.0,
+            )
+            if dr.status_code == 200:
+                data = dr.json()
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+    # Fallback when 3722 daemon is offline or pre-restart: refresh local cache silently
+    models = await asyncio.to_thread(_ui_fallback_opencode_models, True)
+    return {
+        "ok": True,
+        "reloaded": False,
+        "deferred": False,
+        "running_sessions": 0,
+        "models": models,
+        "message": "已保存厂商配置（底层引擎服务将在下次连接时自动加载最新配置）。",
+    }
+
+
+@app.get("/api/engines/opencode/providers")
+async def api_list_opencode_providers():
+    """Return official presets + configured OpenCode providers (strictly masked keys only)."""
+    pmgr = _get_opencode_provider_mgr()
+    smgr = _get_engine_settings_mgr()
+    diag = await asyncio.to_thread(smgr.get_diagnostics, snapshot=None, force_probe=False)
+    oc_diag = diag.get("opencode") if isinstance(diag, dict) else {}
+    providers = await asyncio.to_thread(pmgr.list_providers)
+    _, updated_at = smgr.get_opencode_providers_raw()
+    return {
+        "ok": True,
+        "presets": pmgr.list_presets(),
+        "providers": providers,
+        "opencode_installed": bool((oc_diag or {}).get("installed")),
+        "opencode_enabled": smgr.is_enabled("opencode"),
+        "updated_at": updated_at,
+    }
+
+
+@app.post("/api/engines/opencode/providers")
+async def api_upsert_opencode_provider(body: dict[str, Any]):
+    """Create or update an OpenCode custom API provider with isolated secret storage."""
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="请求格式无效")
+    pmgr = _get_opencode_provider_mgr()
+    try:
+        saved = await asyncio.to_thread(pmgr.upsert_provider, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    reload_info = await _notify_daemon_opencode_providers_reload()
+    providers = await asyncio.to_thread(pmgr.list_providers)
+    return {
+        "ok": True,
+        "provider": saved,
+        "providers": providers,
+        "reload": reload_info,
+        "models": list(reload_info.get("models") or []),
+    }
+
+
+@app.patch("/api/engines/opencode/providers/{provider_id}")
+async def api_patch_opencode_provider(provider_id: str, body: dict[str, Any]):
+    """Partially update or enable/disable an existing OpenCode custom API provider."""
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="请求格式无效")
+    pmgr = _get_opencode_provider_mgr()
+    try:
+        saved = await asyncio.to_thread(pmgr.patch_provider, provider_id, body)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    reload_info = await _notify_daemon_opencode_providers_reload()
+    providers = await asyncio.to_thread(pmgr.list_providers)
+    return {
+        "ok": True,
+        "provider": saved,
+        "providers": providers,
+        "reload": reload_info,
+        "models": list(reload_info.get("models") or []),
+    }
+
+
+@app.delete("/api/engines/opencode/providers/{provider_id}")
+async def api_delete_opencode_provider(provider_id: str):
+    """Delete an OpenCode custom API provider and scrub its isolated API key."""
+    pmgr = _get_opencode_provider_mgr()
+    try:
+        deleted = await asyncio.to_thread(pmgr.delete_provider, provider_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"未找到 OpenCode 自定义厂商：{provider_id}")
+    reload_info = await _notify_daemon_opencode_providers_reload()
+    providers = await asyncio.to_thread(pmgr.list_providers)
+    return {
+        "ok": True,
+        "deleted": True,
+        "provider_id": provider_id.strip().lower(),
+        "providers": providers,
+        "reload": reload_info,
+        "models": list(reload_info.get("models") or []),
+    }
+
+
+@app.post("/api/engines/opencode/providers/test")
+async def api_test_opencode_provider(body: dict[str, Any]):
+    """Safely test OpenAI-compatible `{base_url}/models` connectivity without leaking API keys."""
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="请求格式无效")
+    pmgr = _get_opencode_provider_mgr()
+    try:
+        result = await asyncio.to_thread(pmgr.test_connection, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return result
 
 
 @app.get("/api/ssh/hosts")
