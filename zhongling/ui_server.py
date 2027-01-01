@@ -4628,6 +4628,44 @@ async def api_get_engine_settings(probe: bool = False):
 @app.patch("/api/engines/settings")
 async def api_patch_engine_settings(body: dict[str, Any]):
     mgr = _get_engine_settings_mgr()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="配置格式无效")
+    raw_engines = body.get("engines") if isinstance(body.get("engines"), dict) else body
+    cur_settings = mgr.get_settings().get("engines") or {}
+
+    # Dynamic enable/disable lifecycle: coordinate with 3722 Daemon FIRST so any running-session
+    # guard (HTTP 409) refuses cleanly before `data/engine_settings.json` is mutated.
+    enabled_changes: list[tuple[str, bool]] = []
+    for eng_key, updates in raw_engines.items():
+        if not isinstance(updates, dict) or "enabled" not in updates or updates["enabled"] is None:
+            continue
+        k = str(eng_key or "").strip().lower()
+        if k not in cur_settings:
+            continue
+        target_enabled = bool(updates["enabled"])
+        if bool(cur_settings[k].get("enabled", True)) != target_enabled:
+            enabled_changes.append((k, target_enabled))
+
+    if enabled_changes and http_client is not None and hasattr(http_client, "post"):
+        for eng_id, target_enabled in enabled_changes:
+            try:
+                dr = await http_client.post(
+                    f"{_get_daemon_url()}/api/engines/{eng_id}/enabled",
+                    json={"enabled": target_enabled},
+                    timeout=10.0,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"通知底层服务切换引擎状态失败：{exc}") from exc
+            if dr.status_code >= 400:
+                detail = f"切换引擎 {eng_id} 状态失败（HTTP {dr.status_code}）"
+                try:
+                    j = dr.json()
+                    if isinstance(j, dict) and j.get("detail"):
+                        detail = str(j["detail"])
+                except Exception:
+                    pass
+                raise HTTPException(status_code=dr.status_code, detail=detail)
+
     try:
         st, changed_modes = await asyncio.to_thread(mgr.update_settings, body)
     except ValueError as exc:
@@ -4641,7 +4679,18 @@ async def api_patch_engine_settings(body: dict[str, Any]):
             )
         except Exception:
             pass
-    return {"ok": True, **st}
+    snap: dict[str, Any] = {}
+    if enabled_changes and http_client is not None:
+        try:
+            sr = await http_client.get(f"{_get_daemon_url()}/api/snapshot", timeout=5.0)
+            if sr.status_code == 200:
+                snap = sr.json()
+        except Exception:
+            snap = {}
+    out: dict[str, Any] = {"ok": True, **st}
+    if enabled_changes:
+        out["diagnostics"] = await asyncio.to_thread(mgr.get_diagnostics, snapshot=snap, force_probe=False)
+    return out
 
 
 @app.get("/api/ssh/hosts")

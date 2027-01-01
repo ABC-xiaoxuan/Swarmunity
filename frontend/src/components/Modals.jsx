@@ -1,7 +1,7 @@
 import CodexOptions from './CodexOptions';
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./Icons";
-import { api, appUrl, engineDisplayName, fmtRelative, getBrandAssets, getCodexEfforts, getEngineEfforts, getEngineModels, getEngineModes, hasKiroSupport } from "../api";
+import { api, appUrl, engineDisplayName, engineIconName, fmtRelative, getBrandAssets, getCodexEfforts, getEngineEfforts, getEngineModels, getEngineModes, getSnapshotEngines, hasKiroSupport, isEnginePickerVisible } from "../api";
 import { E2EE_GITHUB_PAGES_URL, setE2eeUnlockToken } from "../e2ee";
 import { EngineSettingsPanel } from "./EngineSettingsPanel";
 import { useBackdropClose } from "../hooks/useBackdropClose";
@@ -10,12 +10,14 @@ import { getForceRelayPref, setForceRelayPref } from "../localProbe";
 import { PluginErrorBoundary } from "../plugins";
 import { SingleMessage } from "./MessageList";
 
-function resolveEngineDefaultMode(eng, defaultModes, engineSettings = null) {
+function resolveEngineDefaultMode(eng, defaultModes, engineSettings = null, snapshot = null) {
   const key = String(eng || "agy").trim().toLowerCase();
   const perEng = engineSettings && typeof engineSettings === "object" ? String(engineSettings[key]?.default_mode || "").trim() : "";
   if (perEng) return perEng;
   const configured = defaultModes && typeof defaultModes === "object" ? String(defaultModes[key] || "").trim() : "";
   if (configured) return configured;
+  const snapDefault = String(snapshot?.engines?.[key]?.default_mode || "").trim();
+  if (snapDefault) return snapDefault;
   if (key === "opencode") return "build";
   if (key === "kiro") return "vibe";
   return "auto";
@@ -38,7 +40,7 @@ function resolveEngineDefaults(eng, engineSettings, defaultModes, snapshot) {
   const key = String(eng || "agy").trim().toLowerCase();
   const cfg = (engineSettings && typeof engineSettings === "object" ? engineSettings[key] : null) || {};
   const model = String(cfg.default_model || "").trim();
-  const mode = resolveEngineDefaultMode(key, defaultModes, engineSettings);
+  const mode = resolveEngineDefaultMode(key, defaultModes, engineSettings, snapshot);
   const effort = String(cfg.default_effort || "").trim();
   const autoApprove = cfg.default_auto_approve !== false;
   const cwd = String(cfg.default_cwd || "").trim();
@@ -256,11 +258,10 @@ export function NewSessionModal({
       setOptions(nextEng === "codex" && !prefill.model ? defs.options : {});
       setShowAdvanced(Boolean(prefill.engine && prefill.engine !== "agy"));
     } else {
-      const avail = ["agy", "codex", "opencode", ...(hasKiroSupport(snapshot) ? ["kiro"] : [])];
-      const nextEng =
-        avail.includes(engine) && engineSettings?.[engine]?.enabled !== false
-          ? engine
-          : avail.find((id) => engineSettings?.[id]?.enabled !== false) || avail[0] || "agy";
+      const entries = getSnapshotEngines(snapshot);
+      const visibleIds = entries.filter((item) => isEnginePickerVisible(item, snapshot, engineSettings)).map((item) => item.id);
+      const avail = visibleIds.length > 0 ? visibleIds : entries.map((item) => item.id);
+      const nextEng = avail.includes(engine) ? engine : avail[0] || "agy";
       const defs = resolveEngineDefaults(nextEng, engineSettings, defaultModes, snapshot);
       setTitle("");
       setProject("");
@@ -379,13 +380,9 @@ export function NewSessionModal({
       onClose();
       await onCreated(rec.work_id);
       toast(
-        engine === "codex"
- ? tr("Codex 新对话已就绪", "New Codex session ready")
-          : engine === "opencode"
- ? tr("OpenCode 新对话已就绪", "New OpenCode session ready")
-          : engine === "kiro"
- ? tr("Kiro 新对话已就绪", "New Kiro session ready")
- : tr("新对话已创建", "New session created")
+        engine === "agy"
+          ? tr("新对话已创建", "New session created")
+          : tr(`${engineDisplayName(engine, snapshot)} 新对话已就绪`, `New ${engineDisplayName(engine, snapshot)} session ready`)
       );
     } catch (err) {
       toast(tr(`创建失败: ${err.message}`, `Creation failed: ${err.message}`), "warn");
@@ -769,14 +766,17 @@ export function NewSessionModal({
                 <label className="field-label">{tr("AI 引擎", "AI Engine")}</label>
                 <div className="engine-switch-row">
                   {(() => {
-                    const allEngs = [
-                      { id: "agy", icon: "swarm", label: "agy" },
-                      { id: "codex", icon: "bolt", label: "Codex" },
-                      { id: "opencode", icon: "plug", label: "OpenCode" },
-                      ...(hasKiroSupport(snapshot) ? [{ id: "kiro", icon: "ghost", label: "Kiro" }] : []),
-                    ];
+                    const allEngs = getSnapshotEngines(snapshot).map((e) => ({
+                      id: e.id,
+                      icon: e.id === "agy" ? "swarm" : (e.icon || "plug"),
+                      label: e.name || engineDisplayName(e.id, snapshot),
+                      entry: e,
+                    }));
                     const filtered = allEngs.filter(
-                      (item) => engineSettings?.[item.id]?.enabled !== false || item.id === engine || item.id === prefill?.engine
+                      (item) =>
+                        isEnginePickerVisible(item.entry, snapshot, engineSettings) ||
+                        item.id === engine ||
+                        item.id === prefill?.engine
                     );
                     const list = filtered.length > 0 ? filtered : allEngs;
                     const switchEngine = (nextEng) => {
@@ -1023,10 +1023,13 @@ export function NewSessionModal({
               />
               <select value={discEngine} onChange={(e) => setDiscEngine(e.target.value)} style={{ width: "auto", minWidth: 108 }}>
                 <option value="all">{tr("全部引擎", "All Engines")}</option>
-                <option value="agy">agy</option>
-                <option value="codex">Codex</option>
-                <option value="opencode">OpenCode</option>
-                {hasKiroSupport(snapshot) && <option value="kiro">Kiro</option>}
+                {getSnapshotEngines(snapshot)
+                  .filter((e) => isEnginePickerVisible(e, snapshot, engineSettings))
+                  .map((e) => (
+                    <option key={e.id} value={e.id}>
+                      {e.name || engineDisplayName(e.id, snapshot)}
+                    </option>
+                  ))}
               </select>
               <button type="button" className="btn btn-sm btn-ghost" onClick={() => loadDiscovered(discEngine)}>
                 ↻
@@ -1046,8 +1049,8 @@ export function NewSessionModal({
                     <div key={s.session_id} className="discover-row">
                       <div className="discover-info">
                         <div className="discover-title">
-                          <span className={`tag-chip ${sEng === "codex" ? "engine-codex" : sEng === "opencode" ? "engine-opencode" : sEng === "kiro" ? "engine-kiro" : "engine-agy"}`}>
-                            {sEng === "codex" ? <><Icon name="bolt" size={12} /> Codex</> : sEng === "opencode" ? <><Icon name="plug" size={12} /> OpenCode</> : sEng === "kiro" ? <><Icon name="ghost" size={12} /> Kiro</> : <><Icon name="swarm" size={12} /> agy</>}
+                          <span className={`tag-chip engine-${sEng}`}>
+                            <Icon name={sEng === "agy" ? "swarm" : engineIconName(sEng, snapshot)} size={12} /> {engineDisplayName(sEng, snapshot)}
                           </span>
                           {s.is_subagent ? <span className="tag-chip"><Icon name="bot" size={14} /> {tr("子Agent", " Subagent")}</span> : null}
                           <span>{s.title}</span>
@@ -3042,15 +3045,14 @@ export function HandoffModal({
   const jobRunning = activeJob?.status === "running";
   const isCrossEngine = effectiveEngine !== sourceEngine;
 
-  const engineLabel = (eng) => engineDisplayName(eng);
-  const engineOptions = [
-    { value: "agy", icon: "swarm", label: "agy" },
-    { value: "codex", icon: "bolt", label: "Codex" },
-    { value: "opencode", icon: "plug", label: "OpenCode" },
-  ];
-  if (hasKiroSupport(snapshot) || sourceEngine === "kiro") {
-    engineOptions.push({ value: "kiro", icon: "ghost", label: "Kiro" });
-  }
+  const engineLabel = (eng) => engineDisplayName(eng, snapshot);
+  const engineOptions = getSnapshotEngines(snapshot)
+    .filter((e) => isEnginePickerVisible(e, snapshot) || e.id === sourceEngine)
+    .map((e) => ({
+      value: e.id,
+      icon: e.id === "agy" ? "swarm" : (e.icon || "plug"),
+      label: e.name || engineDisplayName(e.id, snapshot),
+    }));
 
   const availableTargetModels = getEngineModels(snapshot, effectiveEngine, null, ocModels);
   const targetEfforts = getEngineEfforts(snapshot, effectiveEngine, targetModel);

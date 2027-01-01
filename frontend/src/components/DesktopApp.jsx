@@ -5,6 +5,8 @@ import { useComposerPluginHooks } from "../chatPluginHooks";
 import {
   STATE_LABELS,
   appUrl,
+  engineDisplayName,
+  engineIconName,
   fileKindIcon,
   fmtDuration,
   fmtRelative,
@@ -125,14 +127,10 @@ const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isColla
         </div>
       </div>
       <div className="card-meta-tags">
-        {it.source_type === "opencode" ? (
-          <span className="tag-chip engine-opencode"><Icon name="plug" size={13} /> OpenCode</span>
-        ) : it.source_type === "kiro" ? (
-          <span className="tag-chip engine-kiro"><Icon name="ghost" size={13} /> Kiro</span>
-        ) : it.source_type === "codex" ? (
-          <span className="tag-chip engine-codex"><Icon name="bolt" size={13} /> Codex</span>
-        ) : it.source_type === "agy" ? (
-          <span className="tag-chip engine-agy"><Icon name="swarm" size={13} /> agy</span>
+        {isAgentSource(it) ? (
+          <span className={`tag-chip engine-${it.source_type}`}>
+            <Icon name={it.source_type === "agy" ? "swarm" : engineIconName(it.source_type)} size={13} /> {engineDisplayName(it.source_type)}
+          </span>
         ) : (
           <span className="tag-chip"><Icon name="file-text" size={13} /> {tr("手动", "Manual")}</span>
         )}
@@ -866,7 +864,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
             value={selectedItem.model || ""}
             onChange={(e) => onPatchMemory(selectedItem.work_id, { model: e.target.value })}
           >
-            <option value="">{tr(`默认（跟随 ${eng === "codex" ? "Codex" : eng === "opencode" ? "OpenCode" : eng === "kiro" ? "Kiro" : "agy"} 设置）`, `Default (${eng})`)}</option>
+            <option value="">{tr(`默认（跟随 ${engineDisplayName(eng, snapshot)} 设置）`, `Default (${engineDisplayName(eng, snapshot)})`)}</option>
             {selectedItem.model && !drawerModels.some((m) => m.id === selectedItem.model) && (
               <option value={selectedItem.model}>{selectedItem.model}</option>
             )}
@@ -1925,15 +1923,11 @@ export function DesktopApp({
         const isHib = isHibernatedItem(selectedItem);
         const isLive = Boolean(selectedItem.connected && !isHib);
         const engShort =
-          selectedItem.source_type === "codex"
-            ? "Codex"
+          selectedItem.source_type === "manual"
+            ? tr("手动", "NOTE")
             : selectedItem.source_type === "opencode"
             ? "OC"
-            : selectedItem.source_type === "kiro"
-            ? "Kiro"
-            : selectedItem.source_type === "agy"
-            ? "agy"
-            : tr("手动", "NOTE");
+            : engineDisplayName(selectedItem.source_type, snapshot);
         const stateText = isHib
           ? tr("已休眠", "SLEEP")
           : selectedItem.state === "running"
@@ -2354,14 +2348,10 @@ export function DesktopApp({
               </div>
               <div className="drawer-subbar">
                 <div className="drawer-badges-inline">
-                  {selectedItem.source_type === "opencode" ? (
-                    <span className="tag-chip engine-opencode"><Icon name="plug" size={11} /> OpenCode</span>
-                  ) : selectedItem.source_type === "kiro" ? (
-                    <span className="tag-chip engine-kiro"><Icon name="ghost" size={11} /> Kiro</span>
-                  ) : selectedItem.source_type === "codex" ? (
-                    <span className="tag-chip engine-codex"><Icon name="bolt" size={11} /> Codex</span>
-                  ) : selectedItem.source_type === "agy" ? (
-                    <span className="tag-chip engine-agy"><Icon name="swarm" size={11} /> agy</span>
+                  {isAgentSource(selectedItem) ? (
+                    <span className={`tag-chip engine-${selectedItem.source_type}`}>
+                      <Icon name={selectedItem.source_type === "agy" ? "swarm" : engineIconName(selectedItem.source_type, snapshot)} size={11} /> {engineDisplayName(selectedItem.source_type, snapshot)}
+                    </span>
                   ) : (
                     <span className="tag-chip"><Icon name="file-text" size={11} /> 手动</span>
                   )}

@@ -22,11 +22,12 @@ from pathlib import Path
 from typing import Any
 
 from .config import DATA_DIR, ensure_data_dirs
+from .engine_base import ALL_ENGINE_NAMES
 
 SSH_HOSTS_FILE = DATA_DIR / "ssh_hosts.json"
 _HOST_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _SAFE_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:\-\[\]]{0,190}$")
-_ENGINE_IDS = ("agy", "codex", "opencode", "kiro")
+_ENGINE_IDS = ALL_ENGINE_NAMES
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 _REMOTE_PATH_PREFIX = (

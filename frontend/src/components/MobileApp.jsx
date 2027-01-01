@@ -1051,7 +1051,7 @@ export function MobileApp({
               <span>{selectedItem.title}</span>
             </div>
             <div className="m-chat-sub">
-              {selectedItem.source_type === "codex" ? "Codex" : selectedItem.source_type === "opencode" ? "OpenCode" : selectedItem.source_type === "kiro" ? "Kiro" : selectedItem.source_type === "agy" ? "agy" : tr("手动", "Manual")}
+              {isAgentSource(selectedItem) ? engineDisplayName(selectedItem.source_type, snapshot) : tr("手动", "Manual")}
               {selectedItem.ssh_host ? (
                 <>
                   {" · "}
@@ -2222,8 +2222,8 @@ export function MobileApp({
                     </span>
                   </div>
                   <div className="m-inbox-meta">
-                    <span className={`m-eng-tag ${it.source_type === "codex" ? "codex" : it.source_type === "opencode" ? "opencode" : it.source_type === "kiro" ? "kiro" : "agy"}`}>
-                      {it.source_type === "codex" ? "Codex" : it.source_type === "opencode" ? "OpenCode" : it.source_type === "kiro" ? "Kiro" : it.source_type === "agy" ? "agy" : tr("手动", "Manual")}
+                    <span className={`m-eng-tag ${isAgentSource(it) ? it.source_type : "agy"}`}>
+                      {isAgentSource(it) ? engineDisplayName(it.source_type, snapshot) : tr("手动", "Manual")}
                     </span>
                     {it.ssh_host ? (
                       <span className="m-ssh-tag" title={`SSH · ${it.ssh_label || it.ssh_host}`}>

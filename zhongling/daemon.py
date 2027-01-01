@@ -34,7 +34,16 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .codex_backend import CodexSwarmBackend
-from .engine_base import EngineRegistry
+from .engine_base import (
+    EngineCapabilities,
+    EngineDisabledError,
+    EngineInUseError,
+    EngineRegistry,
+    engine_capabilities_for,
+    engine_spec_for,
+    is_valid_engine_id,
+)
+from .engine_settings import EngineSecretStore, EngineSettingsManager
 from .group_turns import GroupTurnRequest, GroupTurns, WorkerBusy, local_turn_transport
 from .config import DAEMON_HOST, DAEMON_PORT, DATA_DIR, ensure_data_dirs, image_ext_for_mime, sniff_image_mime
 from .media_viewer import RangeNotSatisfiableError, read_raw_media_range
@@ -222,6 +231,10 @@ class PrefsPatchReq(BaseModel):
     default_modes: dict[str, str] | None = None
 
 
+class EngineEnabledReq(BaseModel):
+    enabled: bool
+
+
 class DaemonRuntime:
     def __init__(self) -> None:
         ensure_data_dirs()
@@ -242,25 +255,31 @@ class DaemonRuntime:
         self._last_broadcast_digest: str = ""
         self._broadcast_timer: asyncio.TimerHandle | None = None
         self._broadcast_coalesce_sec: float = 0.45
+        self.engine_settings = EngineSettingsManager()
+        self.secret_store = EngineSecretStore()
         self.swarm = SwarmManager(
             self.store,
             on_update=self.schedule_broadcast,
             on_alert=self._push_alert,
+            secret_store=self.secret_store,
         )
         self.codex = CodexSwarmBackend(
             self.store,
             on_update=self.schedule_broadcast,
             on_alert=self._push_alert,
         )
+        self.codex._secret_store = self.secret_store
         self.opencode = OpenCodeSwarmBackend(
             self.store,
             on_update=self.schedule_broadcast,
             on_alert=self._push_alert,
+            secret_store=self.secret_store,
         )
         self.kiro = KiroSwarmBackend(
             self.store,
             on_update=self.schedule_broadcast,
             on_alert=self._push_alert,
+            secret_store=self.secret_store,
         )
         self.engines = EngineRegistry(
             local_backends={
@@ -269,38 +288,44 @@ class DaemonRuntime:
                 "opencode": lambda: self.opencode,
                 "kiro": lambda: self.kiro,
             },
+            remote_factories=self._build_remote_factories(),
             remote_factory=self._create_remote_backend,
+            settings_mgr=self.engine_settings,
         )
 
+    def _build_remote_factories(self) -> dict[str, Any]:
+        return {
+            "agy": lambda host_cfg: SwarmManager(
+                self.store,
+                on_update=self.schedule_broadcast,
+                on_alert=self._push_alert,
+                engine="agy",
+                ssh_host_cfg=host_cfg,
+            ),
+            "codex": lambda host_cfg: CodexSwarmBackend(
+                self.store,
+                on_update=self.schedule_broadcast,
+                on_alert=self._push_alert,
+                ssh_host_cfg=host_cfg,
+            ),
+            "opencode": lambda host_cfg: OpenCodeSwarmBackend(
+                self.store,
+                on_update=self.schedule_broadcast,
+                on_alert=self._push_alert,
+                ssh_host_cfg=host_cfg,
+            ),
+            "kiro": lambda host_cfg: KiroSwarmBackend(
+                self.store,
+                on_update=self.schedule_broadcast,
+                on_alert=self._push_alert,
+                ssh_host_cfg=host_cfg,
+            ),
+        }
+
     def _create_remote_backend(self, eng: str, host_cfg: dict[str, Any]):
-        if eng == "codex":
-            return CodexSwarmBackend(
-                self.store,
-                on_update=self.schedule_broadcast,
-                on_alert=self._push_alert,
-                ssh_host_cfg=host_cfg,
-            )
-        if eng == "opencode":
-            return OpenCodeSwarmBackend(
-                self.store,
-                on_update=self.schedule_broadcast,
-                on_alert=self._push_alert,
-                ssh_host_cfg=host_cfg,
-            )
-        if eng == "kiro":
-            return KiroSwarmBackend(
-                self.store,
-                on_update=self.schedule_broadcast,
-                on_alert=self._push_alert,
-                ssh_host_cfg=host_cfg,
-            )
-        return SwarmManager(
-            self.store,
-            on_update=self.schedule_broadcast,
-            on_alert=self._push_alert,
-            engine="agy",
-            ssh_host_cfg=host_cfg,
-        )
+        factories = self._build_remote_factories()
+        factory = factories.get(str(eng or "agy").strip().lower()) or factories["agy"]
+        return factory(host_cfg)
 
     def _get_engines(self) -> EngineRegistry:
         reg = getattr(self, "engines", None)
@@ -312,13 +337,15 @@ class DaemonRuntime:
                     "opencode": lambda: getattr(self, "opencode", None),
                     "kiro": lambda: getattr(self, "kiro", None),
                 },
+                remote_factories=self._build_remote_factories(),
                 remote_factory=self._create_remote_backend,
+                settings_mgr=getattr(self, "engine_settings", None),
             )
             self.engines = reg
         return reg
 
-    def get_backend(self, engine: str, ssh_host: str = ""):
-        return self._get_engines().get(engine, ssh_host=ssh_host)
+    def get_backend(self, engine: str, ssh_host: str = "", *, require_enabled: bool = False):
+        return self._get_engines().get(engine, ssh_host=ssh_host, require_enabled=require_enabled)
 
     def shutdown_remote_backends(self) -> None:
         self._get_engines().shutdown_remote()
@@ -329,13 +356,14 @@ class DaemonRuntime:
 
     def backend_for(self, work_id: str):
         rec = self.store.get(work_id)
+        reg = self._get_engines()
         if rec and rec.ssh_host:
             try:
-                return self._get_engines().get(rec.source_type, ssh_host=rec.ssh_host)
+                return reg.get(rec.source_type, ssh_host=rec.ssh_host)
             except ValueError:
                 pass
-        eng = rec.source_type if rec and rec.source_type in ("agy", "codex", "opencode", "kiro") else "agy"
-        return self._get_engines().get(eng)
+        eng = rec.source_type if (rec and (reg.has_engine(rec.source_type) or is_valid_engine_id(rec.source_type))) else "agy"
+        return reg.get(eng)
 
     def _push_alert(self, work_id: str, title: str, state: str, reason: str) -> None:
         self.recent_alerts.append(
@@ -354,8 +382,7 @@ class DaemonRuntime:
     def build_snapshot(self) -> DashboardSnapshot:
         now = time.time()
         records = self.store.list_managed()
-        models_cat, modes_cat = self.swarm.get_catalog()
-        codex_models, codex_modes = self.codex.get_catalog()
+        reg = self._get_engines()
         items: list[ManagedWorkSnapshot] = []
 
         for rec in records:
@@ -378,9 +405,14 @@ class DaemonRuntime:
                 )
                 continue
 
-            backend = self.backend_for(rec.work_id)
-            w = backend.get_worker_state(rec.work_id)
-            last_u, last_a, msg_count = backend.get_last_previews(rec.work_id)
+            w = None
+            last_u, last_a, msg_count = "", "", 0
+            try:
+                backend = self.backend_for(rec.work_id)
+                w = backend.get_worker_state(rec.work_id)
+                last_u, last_a, msg_count = backend.get_last_previews(rec.work_id)
+            except Exception as exc:
+                reg.record_error(rec.source_type, f"读取会话状态异常：{exc}")
             updated_at = max(
                 [t for t in (rec.updated_at, w.last_active_at if w else "") if t],
                 default=rec.created_at,
@@ -464,41 +496,41 @@ class DaemonRuntime:
         }
         projects = sorted({i.project for i in items if i.project})
 
-        def _safe_efforts(backend: Any) -> list[dict[str, str]]:
-            getter = getattr(backend, "get_efforts_catalog", None)
-            if callable(getter):
-                val = getter()
-                if isinstance(val, list):
-                    return val
-            return []
+        engines_snap = reg.build_engines_snapshot(items)
+        agy_e = engines_snap.get("agy") or {}
+        codex_e = engines_snap.get("codex") or {}
+        oc_e = engines_snap.get("opencode") or {}
+        kiro_e = engines_snap.get("kiro") or {}
+        caps_map = {eid: dict(info.get("capabilities") or {}) for eid, info in engines_snap.items()}
 
         return DashboardSnapshot(
             generated_at=_utc_now_iso(),
-            acp_alive=self.swarm.is_alive(),
-            acp_pid=self.swarm.get_acp_pid(),
-            codex_alive=self.codex.is_alive(),
-            codex_pid=self.codex.get_pid(),
-            opencode_alive=self.opencode.is_alive(),
-            opencode_pid=self.opencode.get_acp_pid(),
-            kiro_alive=self.kiro.is_alive(),
-            kiro_pid=self.kiro.get_acp_pid(),
-            kiro_available=self.kiro.is_available(),
-            available_models=models_cat,
-            available_modes=modes_cat,
-            available_efforts=_safe_efforts(self.swarm),
-            codex_models=codex_models,
-            codex_modes=codex_modes,
-            opencode_models=self.opencode.get_catalog()[0],
-            opencode_modes=self.opencode.get_catalog()[1],
-            opencode_efforts=_safe_efforts(self.opencode),
-            kiro_models=self.kiro.get_catalog()[0],
-            kiro_modes=self.kiro.get_catalog()[1],
-            kiro_efforts=_safe_efforts(self.kiro),
+            acp_alive=bool(agy_e.get("alive")),
+            acp_pid=agy_e.get("pid"),
+            codex_alive=bool(codex_e.get("alive")),
+            codex_pid=codex_e.get("pid"),
+            opencode_alive=bool(oc_e.get("alive")),
+            opencode_pid=oc_e.get("pid"),
+            kiro_alive=bool(kiro_e.get("alive")),
+            kiro_pid=kiro_e.get("pid"),
+            kiro_available=bool(kiro_e.get("available")),
+            available_models=list(agy_e.get("models") or []),
+            available_modes=list(agy_e.get("modes") or []),
+            available_efforts=list(agy_e.get("efforts") or []),
+            codex_models=list(codex_e.get("models") or []),
+            codex_modes=list(codex_e.get("modes") or []),
+            opencode_models=list(oc_e.get("models") or []),
+            opencode_modes=list(oc_e.get("modes") or []),
+            opencode_efforts=list(oc_e.get("efforts") or []),
+            kiro_models=list(kiro_e.get("models") or []),
+            kiro_modes=list(kiro_e.get("modes") or []),
+            kiro_efforts=list(kiro_e.get("efforts") or []),
             counts=counts,
             items=items,
             projects=projects,
             recent_alerts=self.recent_alerts[-15:],
-            engine_capabilities=self._get_engines().capabilities_map(),
+            engine_capabilities=caps_map,
+            engines=engines_snap,
         )
 
     def collect_awake_work_ids(self) -> list[str]:
@@ -667,22 +699,27 @@ class DaemonRuntime:
 
     async def start(self) -> None:
         self.loop = asyncio.get_running_loop()
-        # Non-blockingly warm/refresh OpenCode model catalog from CLI if installed
-        self.opencode.refresh_models_async()
+        reg = self._get_engines()
+        # Non-blockingly warm/refresh OpenCode model catalog ONLY when opencode is enabled (lazy + isolated)
+        if reg.is_enabled("opencode"):
+            try:
+                oc = reg.get("opencode")
+                if hasattr(oc, "refresh_models_async"):
+                    oc.refresh_models_async()
+            except Exception as exc:
+                reg.record_error("opencode", f"预热模型列表失败：{exc}")
         auto_wake = os.environ.get("SWARMUNITY_AUTO_WAKE", "1").strip().lower() not in ("0", "false", "no", "off")
         if auto_wake:
             exclude_raw = os.environ.get("SWARMUNITY_AUTO_WAKE_EXCLUDE", "")
             exclude_engines = {x.strip().lower() for x in exclude_raw.split(",") if x.strip()}
             saved = self.load_awake_snapshot()
-            if exclude_engines:
-                targets = []
-                for wid in saved:
-                    rec = self.store.get(wid)
-                    eng = (rec.source_type if rec is not None else "agy").strip().lower()
-                    if eng not in exclude_engines:
-                        targets.append(wid)
-            else:
-                targets = saved
+            targets = []
+            for wid in saved:
+                rec = self.store.get(wid)
+                eng = (rec.source_type if rec is not None else "agy").strip().lower()
+                if eng in exclude_engines or not reg.is_enabled(eng):
+                    continue
+                targets.append(wid)
             if targets:
                 self._restoring_awake = True
                 self._restore_pending = list(targets)
@@ -698,11 +735,7 @@ class DaemonRuntime:
             except (asyncio.CancelledError, Exception):
                 pass
         self._restore_task = None
-        await asyncio.to_thread(self.swarm.shutdown)
-        await asyncio.to_thread(self.codex.shutdown)
-        await asyncio.to_thread(self.opencode.shutdown)
-        await asyncio.to_thread(self.kiro.shutdown)
-        await asyncio.to_thread(self.shutdown_remote_backends)
+        await asyncio.to_thread(self._get_engines().shutdown_all)
 
 
 daemon_runtime = DaemonRuntime()
@@ -722,6 +755,16 @@ app = FastAPI(title="Swarmunity Swarm Daemon", version=__version__, lifespan=lif
 
 @app.get("/daemon/health")
 async def daemon_health():
+    reg = daemon_runtime._get_engines()
+    engines_health = {
+        eid: {
+            "enabled": reg.is_enabled(eid),
+            "alive": reg.is_engine_alive(eid),
+            "pid": reg.get_engine_pid(eid),
+            "error": reg.get_error(eid),
+        }
+        for eid in reg.engine_ids()
+    }
     payload = {
         "status": "shutting_down" if daemon_runtime.shutting_down else "ok",
         "shutting_down": bool(daemon_runtime.shutting_down),
@@ -731,15 +774,16 @@ async def daemon_health():
         "chatgroup_vision": 1,
         "pid": os.getpid(),
         "started_at": daemon_runtime.started_at,
-        "acp_alive": daemon_runtime.swarm.is_alive(),
-        "acp_pid": daemon_runtime.swarm.get_acp_pid(),
-        "codex_alive": daemon_runtime.codex.is_alive(),
-        "codex_pid": daemon_runtime.codex.get_pid(),
-        "opencode_alive": daemon_runtime.opencode.is_alive(),
-        "opencode_pid": daemon_runtime.opencode.get_acp_pid(),
-        "kiro_alive": daemon_runtime.kiro.is_alive(),
-        "kiro_pid": daemon_runtime.kiro.get_acp_pid(),
-        "kiro_available": daemon_runtime.kiro.is_available(),
+        "acp_alive": reg.is_engine_alive("agy"),
+        "acp_pid": reg.get_engine_pid("agy"),
+        "codex_alive": reg.is_engine_alive("codex"),
+        "codex_pid": reg.get_engine_pid("codex"),
+        "opencode_alive": reg.is_engine_alive("opencode"),
+        "opencode_pid": reg.get_engine_pid("opencode"),
+        "kiro_alive": reg.is_engine_alive("kiro"),
+        "kiro_pid": reg.get_engine_pid("kiro"),
+        "kiro_available": bool(reg.is_enabled("kiro") and (reg.is_engine_installed("kiro") or reg.is_engine_alive("kiro"))),
+        "engines": engines_health,
         "managed_count": len(daemon_runtime.store.list_managed()),
         "restoring_awake": len(daemon_runtime._restore_pending),
     }
@@ -760,17 +804,10 @@ async def daemon_shutdown():
     if not already_stopping:
         def _exit_soon() -> None:
             time.sleep(0.25)
-            for fn in (
-                daemon_runtime.swarm.shutdown,
-                daemon_runtime.codex.shutdown,
-                daemon_runtime.opencode.shutdown,
-                daemon_runtime.kiro.shutdown,
-                daemon_runtime.shutdown_remote_backends,
-            ):
-                try:
-                    fn()
-                except Exception:
-                    pass
+            try:
+                daemon_runtime._get_engines().shutdown_all()
+            except Exception:
+                pass
             os.kill(os.getpid(), signal.SIGTERM)
 
         threading.Thread(target=_exit_soon, daemon=True).start()
@@ -883,18 +920,27 @@ async def get_codex_models():
     Refresh the Codex catalog and publish changes to dashboard subscribers.
 
     Gracefully returns the last cached catalog with an `error` field if Codex
-    is not installed or temporarily unavailable.
+    is disabled, not installed, or temporarily unavailable.
 
     :return: dict, current model catalog
     """
+    reg = daemon_runtime._get_engines()
+    use_reg = isinstance(reg, EngineRegistry)
+    backend = reg.get("codex") if use_reg else daemon_runtime.codex
+    if use_reg and not reg.is_enabled("codex"):
+        models, _ = backend.get_catalog()
+        return {"models": models, "error": "Codex 引擎当前已停用，未自动拉起进程"}
     # Keep app-server startup and RPC off the event loop.
-    backend = daemon_runtime.codex
     err = ""
     try:
         await asyncio.to_thread(backend.ensure_started)
         await asyncio.to_thread(backend.refresh_models)
+        if use_reg:
+            reg.clear_error("codex")
     except Exception as exc:
         err = str(exc)
+        if use_reg:
+            reg.record_error("codex", err)
     models, _ = backend.get_catalog()
     res: dict[str, Any] = {'models': models}
     if err:
@@ -904,47 +950,94 @@ async def get_codex_models():
 
 @app.get("/api/opencode/models")
 async def get_opencode_models(refresh: bool = False):
-    models, modes = daemon_runtime.opencode.get_catalog()
+    reg = daemon_runtime._get_engines()
+    use_reg = isinstance(reg, EngineRegistry)
+    backend = reg.get("opencode") if use_reg else daemon_runtime.opencode
+    models, modes = backend.get_catalog()
+    if use_reg and not reg.is_enabled("opencode"):
+        return {
+            "ok": True,
+            "models": models,
+            "modes": modes,
+            "alive": False,
+            "disabled": True,
+        }
     if refresh or not models:
-        models = await asyncio.to_thread(daemon_runtime.opencode.refresh_models, force=refresh)
-        _, modes = daemon_runtime.opencode.get_catalog()
+        try:
+            models = await asyncio.to_thread(backend.refresh_models, force=refresh)
+            _, modes = backend.get_catalog()
+        except Exception as exc:
+            if use_reg:
+                reg.record_error("opencode", exc)
     return {
         "ok": True,
         "models": models,
         "modes": modes,
-        "alive": daemon_runtime.opencode.is_alive(),
+        "alive": backend.is_alive(),
     }
 
 
 @app.get("/api/discover/sessions")
 async def discover_sessions(limit: int = 60, engine: str = "all"):
     eng = (engine or "all").strip().lower()
+    reg = daemon_runtime._get_engines()
     managed_ids = {r.work_id for r in daemon_runtime.store.list_managed()}
     hidden_ids = daemon_runtime.store.get_internal_ids()
     combined = []
-    if eng in ("all", "agy"):
-        owned = daemon_runtime.swarm.get_owned_pids()
-        agy_items = await asyncio.to_thread(discover_existing_sessions, daemon_runtime.store, owned, limit)
-        combined.extend(agy_items)
-    if eng in ("all", "codex"):
-        codex_items = await asyncio.to_thread(
-            daemon_runtime.codex.discover_sessions, managed_ids, limit, hidden_ids
-        )
-        combined.extend(codex_items)
-    if eng == "opencode" or (eng == "all" and daemon_runtime.opencode.is_alive()):
-        opencode_items = await asyncio.to_thread(
-            daemon_runtime.opencode.discover_sessions, managed_ids, limit, hidden_ids
-        )
-        combined.extend(opencode_items)
-    if (eng == "kiro" and daemon_runtime.kiro.is_available()) or (
-        eng == "all" and daemon_runtime.kiro.is_alive()
-    ):
-        kiro_items = await asyncio.to_thread(
-            daemon_runtime.kiro.discover_sessions, managed_ids, limit, hidden_ids
-        )
-        combined.extend(kiro_items)
+
+    target_ids = list(reg.engine_ids()) if eng == "all" else ([eng] if reg.has_engine(eng) else [])
+    for eid in target_ids:
+        if not reg.is_enabled(eid):
+            continue
+        spec = engine_spec_for(eid)
+        try:
+            backend = reg.get(eid)
+            if eid == "agy":
+                owned = backend.get_owned_pids()
+                found = await asyncio.to_thread(discover_existing_sessions, daemon_runtime.store, owned, limit)
+                combined.extend(found)
+                continue
+            discover_fn = getattr(backend, "discover_sessions", None)
+            if not callable(discover_fn):
+                continue
+            auto_all = bool(spec.auto_discover_on_all) if spec else False
+            if eng == "all" and not auto_all and not reg.is_engine_alive(eid):
+                continue
+            if eng == eid and spec and spec.requires_installed_for_picker and not (
+                reg.is_engine_installed(eid) or reg.is_engine_alive(eid)
+            ):
+                continue
+            found = await asyncio.to_thread(discover_fn, managed_ids, limit, hidden_ids)
+            combined.extend(found)
+        except Exception as exc:
+            reg.record_error(eid, f"扫描历史会话异常：{exc}")
+
     combined.sort(key=lambda s: _parse_iso_ts(s.updated_at), reverse=True)
     return {"sessions": [s.model_dump() for s in combined[: limit * 2 if eng == "all" else limit]]}
+
+
+@app.get("/api/engines")
+async def list_engines():
+    engines = await asyncio.to_thread(daemon_runtime._get_engines().build_engines_snapshot)
+    return {"ok": True, "engines": engines}
+
+
+@app.post("/api/engines/{engine_id}/enabled")
+async def set_engine_enabled_endpoint(engine_id: str, body: EngineEnabledReq):
+    reg = daemon_runtime._get_engines()
+    try:
+        res = await asyncio.to_thread(reg.set_engine_enabled, engine_id, body.enabled)
+    except EngineInUseError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    daemon_runtime.broadcast_now()
+    return {"ok": True, **res}
 
 
 @app.get("/api/engines/capabilities")
@@ -954,9 +1047,15 @@ async def get_engines_capabilities():
 
 @app.post("/api/managed/new")
 async def create_managed_new(body: NewManagedReq):
+    reg = daemon_runtime._get_engines()
+    use_reg = isinstance(reg, EngineRegistry)
     try:
+        if use_reg:
+            reg.ensure_enabled(body.engine)
         backend = daemon_runtime.get_backend(body.engine, (body.ssh_host or "").strip())
-        extra_kwargs: dict[str, Any] = {"service_tier": body.service_tier} if body.engine == "codex" else {}
+        raw_cap = backend.capabilities() if callable(getattr(backend, "capabilities", None)) else None
+        cap = raw_cap if isinstance(raw_cap, EngineCapabilities) else engine_capabilities_for(body.engine)
+        extra_kwargs: dict[str, Any] = {"service_tier": body.service_tier} if cap.supports_fast_mode else {}
         rec = await asyncio.to_thread(
             backend.create_managed,
             body.cwd,
@@ -969,17 +1068,27 @@ async def create_managed_new(body: NewManagedReq):
             body.prompt or "",
             **extra_kwargs,
         )
+    except EngineDisabledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
+        if use_reg:
+            reg.record_error(body.engine, exc)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if use_reg:
+        reg.clear_error(body.engine)
     daemon_runtime.broadcast_now()
     return rec.model_dump()
 
 
 @app.post("/api/managed/adopt")
 async def adopt_managed_existing(body: AdoptManagedReq):
+    reg = daemon_runtime._get_engines()
+    use_reg = isinstance(reg, EngineRegistry)
     try:
+        if use_reg:
+            reg.ensure_enabled(body.engine)
         backend = daemon_runtime.get_backend(body.engine)
         rec = await asyncio.to_thread(
             backend.adopt_existing_managed,
@@ -991,15 +1100,25 @@ async def adopt_managed_existing(body: AdoptManagedReq):
             body.mode,
             body.release_pid,
         )
+    except EngineDisabledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
+        if use_reg:
+            reg.record_error(body.engine, exc)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if use_reg:
+        reg.clear_error(body.engine)
     daemon_runtime.broadcast_now()
     return rec.model_dump()
 
 
 @app.post("/api/managed/fork")
 async def fork_managed_existing(body: ForkManagedReq):
+    reg = daemon_runtime._get_engines()
+    use_reg = isinstance(reg, EngineRegistry)
     try:
+        if use_reg:
+            reg.ensure_enabled(body.engine)
         backend = daemon_runtime.get_backend(body.engine)
         rec = await asyncio.to_thread(
             backend.fork_existing_managed,
@@ -1011,8 +1130,14 @@ async def fork_managed_existing(body: ForkManagedReq):
             body.mode,
             guest_readonly=body.guest_readonly,
         )
+    except EngineDisabledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
+        if use_reg:
+            reg.record_error(body.engine, exc)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if use_reg:
+        reg.clear_error(body.engine)
     daemon_runtime.broadcast_now()
     return rec.model_dump()
 
@@ -1024,6 +1149,10 @@ async def rollback_managed_session(work_id: str, body: RollbackManagedReq):
         raise HTTPException(status_code=404, detail="未找到该托管项")
     if rec.source_type == "manual":
         raise HTTPException(status_code=400, detail="纯手动任务卡不支持对话回滚")
+    try:
+        daemon_runtime._get_engines().ensure_enabled(rec.source_type)
+    except EngineDisabledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     backend = daemon_runtime.backend_for(work_id)
     try:
         res = await asyncio.to_thread(
@@ -1063,55 +1192,61 @@ async def remove_managed(work_id: str):
 
 @app.get("/api/sessions/{session_id}/preview")
 async def preview_any_session(session_id: str, engine: str = "", limit: int = 30):
-    """Read-only preview of ANY managed or unmanaged agy/Codex session (for UI & Zhongling Assistant)."""
+    """Read-only preview of ANY managed or unmanaged session (table-driven via EngineRegistry)."""
     sid = session_id.strip()
     if not sid:
         raise HTTPException(status_code=400, detail="无效的 session_id")
+    reg = daemon_runtime._get_engines()
     eng = (engine or "").strip().lower()
     rec = daemon_runtime.store.get(sid)
-    if not eng and rec is not None and rec.source_type in ("agy", "codex", "opencode", "kiro"):
+    if not eng and rec is not None and (reg.has_engine(rec.source_type) or is_valid_engine_id(rec.source_type)):
         eng = rec.source_type
 
-    async def _try_agy() -> dict[str, Any]:
-        return await asyncio.to_thread(preview_agy_session, sid, limit)
-
-    async def _try_codex() -> dict[str, Any]:
-        return await asyncio.to_thread(daemon_runtime.codex.preview_session, sid, limit)
-
-    async def _try_opencode() -> dict[str, Any]:
-        return await asyncio.to_thread(daemon_runtime.opencode.preview_session, sid, limit)
-
-    async def _try_kiro() -> dict[str, Any]:
-        return await asyncio.to_thread(daemon_runtime.kiro.preview_session, sid, limit)
+    async def _preview_one(target_eng: str) -> dict[str, Any]:
+        # Disabled engine: strictly read-only without spawning its process
+        if not reg.is_enabled(target_eng) and not reg.is_engine_alive(target_eng):
+            if target_eng == "agy":
+                return await asyncio.to_thread(preview_agy_session, sid, limit)
+            if rec is not None and rec.source_type == target_eng:
+                backend = reg.get(target_eng)
+                msgs = await asyncio.to_thread(backend.get_messages, sid)
+                tail = msgs[-max(1, int(limit or 30)):]
+                return {
+                    "session_id": sid,
+                    "engine": target_eng,
+                    "title": rec.title,
+                    "project": rec.project,
+                    "cwd": rec.cwd,
+                    "messages": [m.model_dump() for m in tail],
+                    "message_count": len(msgs),
+                    "preview": next((m.text[:240] for m in reversed(msgs) if m.text), ""),
+                }
+            raise FileNotFoundError(f"引擎 {target_eng} 已停用且无本地缓存会话：{sid}")
+        if target_eng == "agy":
+            return await asyncio.to_thread(preview_agy_session, sid, limit)
+        backend = reg.get(target_eng)
+        return await asyncio.to_thread(backend.preview_session, sid, limit)
 
     try:
-        if eng == "codex":
-            data = await _try_codex()
-        elif eng == "agy":
-            data = await _try_agy()
-        elif eng == "opencode":
-            data = await _try_opencode()
-        elif eng == "kiro":
-            data = await _try_kiro()
+        if eng:
+            data = await _preview_one(eng)
         else:
-            try:
-                data = await _try_agy()
-            except FileNotFoundError:
+            data = None
+            last_nf: FileNotFoundError | None = None
+            for cand in reg.engine_ids():
+                spec = engine_spec_for(cand)
+                auto_all = bool(spec.auto_discover_on_all) if spec else False
+                if not auto_all and not reg.is_engine_alive(cand):
+                    continue
+                if not reg.is_enabled(cand) and cand != "agy":
+                    continue
                 try:
-                    data = await _try_codex()
-                except FileNotFoundError:
-                    if daemon_runtime.opencode.is_alive():
-                        try:
-                            data = await _try_opencode()
-                        except FileNotFoundError:
-                            if daemon_runtime.kiro.is_alive():
-                                data = await _try_kiro()
-                            else:
-                                raise
-                    elif daemon_runtime.kiro.is_alive():
-                        data = await _try_kiro()
-                    else:
-                        raise
+                    data = await _preview_one(cand)
+                    break
+                except FileNotFoundError as nf:
+                    last_nf = nf
+            if data is None:
+                raise last_nf or FileNotFoundError(f"未找到会话：{sid}")
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
@@ -1125,10 +1260,11 @@ async def preview_any_session(session_id: str, engine: str = "", limit: int = 30
 
 @app.delete("/api/sessions/{session_id}")
 async def delete_session_permanently(session_id: str, engine: str = ""):
+    reg = daemon_runtime._get_engines()
     eng = (engine or "").strip().lower()
     if not eng:
         rec = daemon_runtime.store.get(session_id)
-        eng = rec.source_type if rec and rec.source_type in ("codex", "opencode", "kiro") else "agy"
+        eng = rec.source_type if (rec and (reg.has_engine(rec.source_type) or is_valid_engine_id(rec.source_type))) else "agy"
     try:
         backend = daemon_runtime.get_backend(eng)
         res = await asyncio.to_thread(backend.delete_session_permanently, session_id)
@@ -1291,6 +1427,12 @@ async def chatgroup_turn(body: GroupTurnRequest, request: Request):
 
 @app.post("/api/managed/{work_id}/send")
 async def send_managed_prompt(work_id: str, body: SendPromptReq):
+    rec = daemon_runtime.store.get(work_id)
+    if rec is not None and rec.source_type != "manual":
+        try:
+            daemon_runtime._get_engines().ensure_enabled(rec.source_type)
+        except EngineDisabledError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     try:
         img_dicts = [i.model_dump() for i in body.images]
         file_dicts = [f.model_dump() for f in body.files]
@@ -1325,6 +1467,11 @@ async def steer_managed_prompt(work_id: str, body: SteerPromptReq):
     rec = daemon_runtime.store.get(work_id)
     if rec is None:
         raise HTTPException(status_code=404, detail="未找到该托管项")
+    if rec.source_type != "manual":
+        try:
+            daemon_runtime._get_engines().ensure_enabled(rec.source_type)
+        except EngineDisabledError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     prompt = str(body.prompt or "")
     img_dicts = [i.model_dump() for i in body.images]
     file_dicts = [f.model_dump() for f in body.files]
@@ -1372,6 +1519,11 @@ async def wake_managed(work_id: str):
         daemon_runtime.store.patch_record(work_id, {"user_stage": "active"})
         daemon_runtime.broadcast_now()
         return {"woken": True, "work_id": work_id}
+    if rec is not None:
+        try:
+            daemon_runtime._get_engines().ensure_enabled(rec.source_type)
+        except EngineDisabledError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     try:
         backend = daemon_runtime.backend_for(work_id)
         st = await asyncio.to_thread(backend.wake_worker, work_id)
@@ -1492,7 +1644,7 @@ async def patch_memory(work_id: str, body: MemoryPatchReq):
     rec = daemon_runtime.store.patch_record(work_id, patch)
     if rec is None:
         raise HTTPException(status_code=404, detail="未找到该托管项")
-    for live_backend in (daemon_runtime.swarm, daemon_runtime.codex, daemon_runtime.opencode, daemon_runtime.kiro):
+    for live_backend in daemon_runtime._get_engines().all_live_backends():
         with live_backend._lock:
             w = live_backend._workers.get(work_id)
             if w is not None:
@@ -1504,14 +1656,14 @@ async def patch_memory(work_id: str, body: MemoryPatchReq):
                     w.model = body.model
 
                     # Keep the live Codex worker aligned with the stored reset.
-                    if live_backend is daemon_runtime.codex:
+                    if getattr(live_backend, "engine_name", "") == "codex":
                         w.reasoning_effort = rec.reasoning_effort
 
                 if body.mode is not None:
                     w.mode = body.mode
                 if body.reasoning_effort is not None and hasattr(w, "reasoning_effort"):
                     w.reasoning_effort = body.reasoning_effort.strip() or None
-    if rec.source_type in ("agy", "opencode", "kiro") and (
+    if rec.source_type != "manual" and (
         body.model is not None or body.mode is not None or body.reasoning_effort is not None
     ):
         backend = daemon_runtime.backend_for(work_id)
@@ -1524,9 +1676,11 @@ async def patch_memory(work_id: str, body: MemoryPatchReq):
                 reasoning_effort=body.reasoning_effort,
             )
             rec = daemon_runtime.store.get(work_id) or rec
-    if rec.source_type == "codex" and {"cwd", "mode", "user_stage"}.intersection(patch):
-        if not await asyncio.to_thread(daemon_runtime.codex.recheck_development, work_id):
-            raise HTTPException(409, "会话已更新，尚未确认群聊开发任务停止")
+    if rec.source_type != "manual" and {"cwd", "mode", "user_stage"}.intersection(patch):
+        backend = daemon_runtime.backend_for(work_id)
+        if hasattr(backend, "recheck_development"):
+            if not await asyncio.to_thread(backend.recheck_development, work_id):
+                raise HTTPException(409, "会话已更新，尚未确认群聊开发任务停止")
     if body.user_stage in ("paused", "archived", "done") and rec.source_type != "manual":
         backend = daemon_runtime.backend_for(work_id)
         with backend._lock:

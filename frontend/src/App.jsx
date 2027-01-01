@@ -2627,6 +2627,7 @@ export default function App() {
           body: JSON.stringify({ [cleanEng]: patch }),
         });
         if (res?.engines) setEngineSettings(res.engines);
+        if (res?.diagnostics) setEngineDiagnostics(res.diagnostics);
         return true;
       } catch (err) {
         toast(`保存引擎配置失败: ${err.message}`, "warn");

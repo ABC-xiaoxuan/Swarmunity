@@ -1,14 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Icon } from "./Icons";
-import { api, engineDisplayName, getEngineEfforts, getEngineModels, getEngineModes } from "../api";
+import { api, engineDisplayName, getEngineEfforts, getEngineModels, getEngineModes, getSnapshotEngines } from "../api";
 import { useI18n } from "../i18n";
-
-const ENGINE_LIST = [
-  { id: "agy", icon: "sparkle", descZh: "Antigravity ACP 常驻引擎，支持多模态与直传音频", descEn: "Antigravity ACP engine with native audio & multimodal support" },
-  { id: "codex", icon: "bolt", descZh: "OpenAI Codex app-server，支持精细推理强度、Fast 与沙箱控制", descEn: "OpenAI Codex app-server with effort, Fast tier & sandbox controls" },
-  { id: "opencode", icon: "plug", descZh: "OpenCode ACP 引擎，接入多厂商模型生态", descEn: "OpenCode ACP engine with multi-provider model ecosystem" },
-  { id: "kiro", icon: "ghost", descZh: "Kiro CLI ACP 引擎（检测到本机安装后自动启用）", descEn: "Kiro CLI ACP engine (auto-enabled when installed locally)" },
-];
 
 export function EngineSettingsPanel({
   snapshot,
@@ -37,17 +30,23 @@ export function EngineSettingsPanel({
   const [sshProbes, setSshProbes] = useState({});
   const [testingHostId, setTestingHostId] = useState("");
 
+  const engineEntries = useMemo(() => getSnapshotEngines(snapshot), [snapshot]);
+  const meta = useMemo(
+    () => engineEntries.find((e) => e.id === activeEng) || engineEntries[0] || { id: "agy", icon: "sparkle", default_mode: "auto" },
+    [engineEntries, activeEng]
+  );
+
   const curCfg = engineSettings?.[activeEng] || {
-    enabled: true,
+    enabled: meta.enabled !== false,
     default_model: "",
-    default_mode: activeEng === "opencode" ? "build" : activeEng === "kiro" ? "vibe" : "auto",
+    default_mode: meta.default_mode || "auto",
     default_effort: "",
     default_fast: false,
     default_auto_approve: true,
     default_cwd: "",
   };
   const curDiag = diagnostics?.[activeEng] || {};
-  const meta = ENGINE_LIST.find((e) => e.id === activeEng) || ENGINE_LIST[0];
+  const engineError = String(curDiag.error || meta.error || "").trim();
 
   useEffect(() => {
     setCwdDraft(String(curCfg.default_cwd || ""));
@@ -190,86 +189,14 @@ export function EngineSettingsPanel({
   return (
     <div className="eng-panel">
       <div className="eng-tab-strip">
-        {ENGINE_LIST.map((e) => {
+        {engineEntries.map((e) => {
           const d = diagnostics?.[e.id] || {};
           const cfg = engineSettings?.[e.id];
-          const hidden = cfg && cfg.enabled === false;
-          const dotCls = d.alive ? "is-alive" : d.installed ? "is-ready" : "is-missing";
-          const handleLoadSshAliases = async () => {
-    setSshMsg({ ok: false, text: "" });
-    try {
-      const res = await api("/api/ssh/config-aliases");
-      const list = Array.isArray(res?.aliases) ? res.aliases : [];
-      setSshAliases(list);
-      setSshAliasesOpen(true);
-      if (list.length === 0) {
-        setSshMsg({ ok: false, text: tr("未在本机 ~/.ssh/config 找到可导入的 Host 别名", "No importable Host aliases found in ~/.ssh/config") });
-      }
-    } catch (err) {
-      setSshMsg({ ok: false, text: err?.message || tr("读取 ~/.ssh/config 失败", "Failed to read ~/.ssh/config") });
-    }
-  };
-
-  const handleSaveSshHost = async (e) => {
-    e?.preventDefault?.();
-    if (sshBusy) return;
-    setSshBusy(true);
-    setSshMsg({ ok: false, text: "" });
-    try {
-      await api("/api/ssh/hosts", {
-        method: "POST",
-        body: JSON.stringify({
-          id: sshDraft.id || "",
-          label: sshDraft.label.trim(),
-          target: sshDraft.target.trim(),
-          port: Number(sshDraft.port || 22) || 22,
-          default_cwd: sshDraft.default_cwd.trim(),
-          identity_file: sshDraft.identity_file.trim(),
-          proxy_jump: sshDraft.proxy_jump.trim(),
-        }),
-      });
-      await onRefreshSshHosts?.();
-      setSshFormOpen(false);
-      setSshAliasesOpen(false);
-      setSshDraft({ id: "", label: "", target: "", port: "22", default_cwd: "", identity_file: "", proxy_jump: "" });
-      setSshMsg({ ok: true, text: tr("远程主机已保存（新建对话可直接选择该环境）", "Remote SSH host saved") });
-    } catch (err) {
-      setSshMsg({ ok: false, text: err?.message || tr("保存失败", "Failed to save") });
-    } finally {
-      setSshBusy(false);
-    }
-  };
-
-  const handleDeleteSshHost = async (h) => {
-    if (!window.confirm(tr(`确定移除远程主机「${h.label || h.id}」吗？`, `Remove remote host "${h.label || h.id}"?`))) return;
-    setSshBusy(true);
-    setSshMsg({ ok: false, text: "" });
-    try {
-      await api(`/api/ssh/hosts/${encodeURIComponent(h.id)}`, { method: "DELETE" });
-      await onRefreshSshHosts?.();
-      setSshMsg({ ok: true, text: tr("已移除远程主机", "Remote host removed") });
-    } catch (err) {
-      setSshMsg({ ok: false, text: err?.message || tr("移除失败", "Failed to remove") });
-    } finally {
-      setSshBusy(false);
-    }
-  };
-
-  const handleTestSshHost = async (h) => {
-    if (testingHostId) return;
-    setTestingHostId(h.id);
-    setSshMsg({ ok: false, text: "" });
-    try {
-      const res = await api(`/api/ssh/hosts/${encodeURIComponent(h.id)}/test`, { method: "POST" });
-      setSshProbes((prev) => ({ ...prev, [h.id]: res }));
-    } catch (err) {
-      setSshProbes((prev) => ({ ...prev, [h.id]: { ok: false, error: err?.message || "连接测试失败" } }));
-    } finally {
-      setTestingHostId("");
-    }
-  };
-
-  return (
+          const hidden = (cfg && cfg.enabled === false) || e.enabled === false;
+          const isAlive = Boolean(d.alive ?? e.alive);
+          const isInstalled = Boolean(d.installed ?? e.installed);
+          const dotCls = hidden ? "is-missing" : isAlive ? "is-alive" : isInstalled ? "is-ready" : "is-missing";
+          return (
             <button
               key={e.id}
               type="button"
@@ -277,9 +204,9 @@ export function EngineSettingsPanel({
               onClick={() => setActiveEng(e.id)}
             >
               <span className={`eng-dot ${dotCls}`} />
-              <span>{engineDisplayName(e.id)}</span>
-              {Number(d.active_sessions || 0) > 0 && (
-                <span className="eng-count">{d.active_sessions}</span>
+              <span>{engineDisplayName(e.id, snapshot)}</span>
+              {Number(d.active_sessions ?? e.sessions?.active ?? 0) > 0 && (
+                <span className="eng-count">{d.active_sessions ?? e.sessions?.active}</span>
               )}
             </button>
           );
@@ -291,20 +218,30 @@ export function EngineSettingsPanel({
         <div className="eng-diag-head">
           <div>
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <Icon name={meta.icon} size={14} />
-              <strong>{engineDisplayName(activeEng)}</strong>
+              <Icon name={meta.icon || "plug"} size={14} />
+              <strong>{engineDisplayName(activeEng, snapshot)}</strong>
               <span className={`tag-chip ${curDiag.alive ? "swarm" : ""}`}>
-                {curDiag.alive
+                {curCfg.enabled === false
+                  ? tr("已停用 · 历史会话只读", "Disabled · History Read-Only")
+                  : curDiag.alive
                   ? tr(`常驻在线${curDiag.pid ? ` · PID ${curDiag.pid}` : ""}`, `Online${curDiag.pid ? ` · PID ${curDiag.pid}` : ""}`)
-                  : curDiag.installed
-                  ? tr("已安装 · 按需启动", "Installed · On-Demand")
+                  : curDiag.installed || meta.installed
+                  ? tr("已安装 · 按需懒加载", "Installed · Lazy On-Demand")
                   : tr("未检测到 CLI", "CLI Not Found")}
               </span>
+              <span className="tag-chip">{tr("工作会话", "Work Sessions")}</span>
+              {meta.supports_assistant && <span className="tag-chip">{tr("常驻助理", "Assistant")}</span>}
+              {meta.supports_usage_monitor && <span className="tag-chip">{tr("额度监控", "Usage")}</span>}
               {curDiag.version && <span className="tag-chip mono">{curDiag.version}</span>}
             </div>
             <div className="muted-sm" style={{ marginTop: 3 }}>
-              {tr(meta.descZh, meta.descEn)}
+              {tr(meta.desc_zh || "", meta.desc_en || "")}
             </div>
+            {engineError && (
+              <div className="muted-sm" style={{ marginTop: 4, color: "var(--coral)" }}>
+                <Icon name="alert" size={12} /> {engineError}
+              </div>
+            )}
           </div>
           <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
             {(activeEng === "codex" || activeEng === "opencode") && (
@@ -361,9 +298,12 @@ export function EngineSettingsPanel({
             onChange={(e) => patchCur({ enabled: e.target.checked })}
           />
           <div>
-            <div style={{ fontWeight: 500 }}>{tr("在「新建会话」中显示此引擎", "Show this engine in New Session")}</div>
+            <div style={{ fontWeight: 500 }}>{tr("启用此引擎（免重启即时生效）", "Enable this engine (takes effect immediately)")}</div>
             <div className="muted-sm">
-              {tr("关闭后可隐藏不常用的引擎，不影响已有会话。", "Hide unused engines from the New Session picker without affecting existing sessions.")}
+              {tr(
+                "停用将停止其常驻子进程释放内存并隐藏新建入口，历史休眠会话仍可只读预览；若当前有运行中会话会自动拒绝停用。",
+                "Disabling stops its resident subprocess to free RAM and hides it from New Session while keeping historical sessions read-only; refused if any session is running."
+              )}
             </div>
           </div>
         </label>

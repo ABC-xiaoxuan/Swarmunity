@@ -279,39 +279,181 @@ export async function apiConditional(url, etagRef) {
   return { notModified: false, data: await res.json() };
 }
 
+const DEFAULT_ENGINE_META = {
+  agy: {
+    id: "agy",
+    name: "agy",
+    icon: "sparkle",
+    default_mode: "auto",
+    desc_zh: "Antigravity ACP 常驻引擎，支持多模态与直传音频",
+    desc_en: "Antigravity ACP engine with native audio & multimodal support",
+    supports_work_session: true,
+    supports_assistant: true,
+    supports_usage_monitor: true,
+    requires_installed_for_picker: false,
+  },
+  codex: {
+    id: "codex",
+    name: "Codex",
+    icon: "bolt",
+    default_mode: "auto",
+    desc_zh: "OpenAI Codex app-server，支持精细推理强度、Fast、Goal 与原生 thread/fork",
+    desc_en: "OpenAI Codex app-server with effort, Fast tier, Goal & native thread/fork",
+    supports_work_session: true,
+    supports_assistant: true,
+    supports_usage_monitor: true,
+    requires_installed_for_picker: false,
+  },
+  opencode: {
+    id: "opencode",
+    name: "OpenCode",
+    icon: "plug",
+    default_mode: "build",
+    desc_zh: "OpenCode ACP 引擎，接入多厂商模型生态",
+    desc_en: "OpenCode ACP engine with multi-provider model ecosystem",
+    supports_work_session: true,
+    supports_assistant: true,
+    supports_usage_monitor: false,
+    requires_installed_for_picker: false,
+  },
+  kiro: {
+    id: "kiro",
+    name: "Kiro",
+    icon: "ghost",
+    default_mode: "vibe",
+    desc_zh: "Kiro CLI ACP 引擎（检测到本机安装后自动启用）",
+    desc_en: "Kiro CLI ACP engine (auto-enabled when installed locally)",
+    supports_work_session: true,
+    supports_assistant: false,
+    supports_usage_monitor: false,
+    requires_installed_for_picker: true,
+  },
+};
+
 export function isAgentSource(it) {
-  return Boolean(
-    it && (it.source_type === "agy" || it.source_type === "codex" || it.source_type === "opencode" || it.source_type === "kiro")
-  );
+  if (!it || !it.source_type) return false;
+  return String(it.source_type).trim().toLowerCase() !== "manual";
 }
 
-export function engineDisplayName(engine) {
+export function engineDisplayName(engine, snap = null) {
   const e = String(engine || "").trim().toLowerCase();
-  if (e === "codex") return "Codex";
-  if (e === "opencode") return "OpenCode";
-  if (e === "kiro") return "Kiro";
-  return "agy";
+  if (!e) return "agy";
+  const fromSnap = snap?.engines?.[e]?.name;
+  if (fromSnap) return String(fromSnap);
+  if (DEFAULT_ENGINE_META[e]?.name) return DEFAULT_ENGINE_META[e].name;
+  return e;
+}
+
+export function engineIconName(engine, snap = null) {
+  const e = String(engine || "").trim().toLowerCase();
+  const fromSnap = snap?.engines?.[e]?.icon;
+  if (fromSnap) return String(fromSnap);
+  if (DEFAULT_ENGINE_META[e]?.icon) return DEFAULT_ENGINE_META[e].icon;
+  return "plug";
+}
+
+export function getSnapshotEngines(snap = null) {
+  const raw = snap && typeof snap.engines === "object" && snap.engines ? snap.engines : null;
+  if (raw && Object.keys(raw).length > 0) {
+    return Object.entries(raw).map(([id, info]) => {
+      const key = String(id || info?.id || "").trim().toLowerCase();
+      const base = DEFAULT_ENGINE_META[key] || {
+        id: key,
+        name: key,
+        icon: "plug",
+        default_mode: "auto",
+        desc_zh: "",
+        desc_en: "",
+        supports_work_session: true,
+        supports_assistant: false,
+        supports_usage_monitor: false,
+        requires_installed_for_picker: false,
+      };
+      return { ...base, ...(info || {}), id: key };
+    });
+  }
+  return [
+    {
+      ...DEFAULT_ENGINE_META.agy,
+      enabled: true,
+      installed: Boolean(snap?.acp_alive),
+      available: true,
+      alive: Boolean(snap?.acp_alive),
+      pid: snap?.acp_pid ?? null,
+      models: snap?.available_models || [],
+      modes: snap?.available_modes || [],
+      efforts: snap?.available_efforts || [],
+      capabilities: snap?.engine_capabilities?.agy || {},
+    },
+    {
+      ...DEFAULT_ENGINE_META.codex,
+      enabled: true,
+      installed: Boolean(snap?.codex_alive),
+      available: true,
+      alive: Boolean(snap?.codex_alive),
+      pid: snap?.codex_pid ?? null,
+      models: snap?.codex_models || [],
+      modes: snap?.codex_modes || [],
+      efforts: [],
+      capabilities: snap?.engine_capabilities?.codex || {},
+    },
+    {
+      ...DEFAULT_ENGINE_META.opencode,
+      enabled: true,
+      installed: Boolean(snap?.opencode_alive),
+      available: true,
+      alive: Boolean(snap?.opencode_alive),
+      pid: snap?.opencode_pid ?? null,
+      models: snap?.opencode_models || [],
+      modes: snap?.opencode_modes || [],
+      efforts: snap?.opencode_efforts || [],
+      capabilities: snap?.engine_capabilities?.opencode || {},
+    },
+    {
+      ...DEFAULT_ENGINE_META.kiro,
+      enabled: true,
+      installed: Boolean(snap?.kiro_available || snap?.kiro_alive),
+      available: Boolean(snap?.kiro_available || snap?.kiro_alive),
+      alive: Boolean(snap?.kiro_alive),
+      pid: snap?.kiro_pid ?? null,
+      models: snap?.kiro_models || [],
+      modes: snap?.kiro_modes || [],
+      efforts: snap?.kiro_efforts || [],
+      capabilities: snap?.engine_capabilities?.kiro || {},
+    },
+  ];
 }
 
 export function hasKiroSupport(snap) {
   if (!snap) return false;
+  const k = snap.engines?.kiro;
+  if (k) {
+    if (k.enabled === false) return false;
+    if (k.available || k.alive || k.installed) return true;
+  }
   if (snap.kiro_available || snap.kiro_alive) return true;
   return Boolean((snap.items || []).some((it) => it?.source_type === "kiro"));
 }
 
-export function pickAlternativeEngine(sourceEngine, snap = null) {
+export function isEnginePickerVisible(entry, snap = null, engineSettings = null) {
+  if (!entry || !entry.id) return false;
+  const id = String(entry.id).trim().toLowerCase();
+  const settingEnabled = engineSettings?.[id]?.enabled;
+  if (settingEnabled === false || entry.enabled === false) return false;
+  if (entry.requires_installed_for_picker) {
+    const hasSession = Boolean((snap?.items || []).some((it) => it?.source_type === id));
+    return Boolean(entry.available || entry.installed || entry.alive || hasSession);
+  }
+  return true;
+}
+
+export function pickAlternativeEngine(sourceEngine, snap = null, engineSettings = null) {
   const src = String(sourceEngine || "agy").trim().toLowerCase();
-  const pool = ["agy", "codex", "opencode"];
-  if (hasKiroSupport(snap)) pool.push("kiro");
-  const candidates = pool.filter((e) => e !== src);
-  const aliveMap = {
-    agy: Boolean(snap?.acp_alive),
-    codex: Boolean(snap?.codex_alive),
-    opencode: Boolean(snap?.opencode_alive),
-    kiro: Boolean(snap?.kiro_alive),
-  };
-  const livePick = candidates.find((e) => aliveMap[e]);
-  return livePick || candidates[0] || "agy";
+  const entries = getSnapshotEngines(snap);
+  const visible = entries.filter((e) => e.id !== src && isEnginePickerVisible(e, snap, engineSettings));
+  const pool = visible.length > 0 ? visible : entries.filter((e) => e.id !== src);
+  const livePick = pool.find((e) => Boolean(e.alive));
+  return livePick?.id || pool[0]?.id || "agy";
 }
 
 /** Unified "放一放 / 已休眠" predicate: merges hibernated + paused/archived/done into one concept. */
@@ -345,7 +487,11 @@ function formatEffortEntry(item) {
 }
 
 export function getCodexEfforts(snap, modelId = "") {
-  const models = Array.isArray(snap?.codex_models) ? snap.codex_models : [];
+  const models = Array.isArray(snap?.engines?.codex?.models)
+    ? snap.engines.codex.models
+    : Array.isArray(snap?.codex_models)
+    ? snap.codex_models
+    : [];
   const wanted = String(modelId || "").trim();
   const matched =
     (wanted && models.find((m) => m?.id === wanted)) ||
@@ -382,14 +528,20 @@ export function getEngineEfforts(snap, engine, modelId = "", worker = null) {
   }
   // Legacy agy (< 1.6.4) exposes effort-suffixed model IDs directly in available_models; never stack a separate effort dropdown
   if (eng === "agy" && wanted && /-(xhigh|high|medium|low)$/.test(wanted)) {
-    const availModels = Array.isArray(snap?.available_models) ? snap.available_models : [];
+    const availModels = Array.isArray(snap?.engines?.agy?.models)
+      ? snap.engines.agy.models
+      : Array.isArray(snap?.available_models)
+      ? snap.available_models
+      : [];
     if (availModels.some((m) => String(m?.id || "").trim().toLowerCase() === wanted)) {
       return [];
     }
   }
 
   let raw = [];
-  if (eng === "opencode") {
+  if (Array.isArray(snap?.engines?.[eng]?.efforts)) {
+    raw = snap.engines[eng].efforts;
+  } else if (eng === "opencode") {
     raw = Array.isArray(snap?.opencode_efforts) ? snap.opencode_efforts : [];
   } else if (eng === "kiro") {
     raw = Array.isArray(snap?.kiro_efforts) ? snap.kiro_efforts : [];
@@ -405,25 +557,27 @@ export function getEngineModels(snap, engine, worker = null, opencodeModels = nu
     worker && worker.connected && Array.isArray(worker.available_models) && worker.available_models.length > 0
       ? worker.available_models
       : null;
-  if (eng === "codex") return snap?.codex_models || [];
+  const fromSnap = Array.isArray(snap?.engines?.[eng]?.models) ? snap.engines[eng].models : null;
+  if (eng === "codex") return fromSnap || snap?.codex_models || [];
   if (eng === "opencode") {
     if (Array.isArray(opencodeModels) && opencodeModels.length > 0) return opencodeModels;
     if (workerModels) return workerModels;
-    return snap?.opencode_models || [];
-  }
-  if (eng === "kiro") {
-    if (workerModels) return workerModels;
-    return snap?.kiro_models || [];
+    return fromSnap || snap?.opencode_models || [];
   }
   if (workerModels) return workerModels;
+  if (fromSnap) return fromSnap;
+  if (eng === "kiro") return snap?.kiro_models || [];
   return snap?.available_models || [];
 }
 
 export function getEngineModes(snap, engine) {
-  if (engine === "opencode") {
+  const eng = String(engine || "agy").trim().toLowerCase();
+  const fromSnap = snap?.engines?.[eng]?.modes;
+  if (Array.isArray(fromSnap) && fromSnap.length > 0) return fromSnap;
+  if (eng === "opencode") {
     return snap?.opencode_modes?.length ? snap.opencode_modes : [{ id: "build", name: "Build" }, { id: "plan", name: "Plan" }];
   }
-  if (engine === "kiro") {
+  if (eng === "kiro") {
     return snap?.kiro_modes?.length
       ? snap.kiro_modes
       : [
@@ -433,7 +587,7 @@ export function getEngineModes(snap, engine) {
           { id: "autonomous", name: "Autonomous" },
         ];
   }
-  if (engine === "codex") {
+  if (eng === "codex") {
     return snap?.codex_modes?.length
       ? snap.codex_modes
       : [

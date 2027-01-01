@@ -29,7 +29,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import BASE_DIR, DATA_DIR, get_neutral_worker_cwd, image_ext_for_mime, sniff_image_mime
-from .engine_base import EngineCapabilities, engine_capabilities_for
+from .engine_base import EngineCapabilities, engine_capabilities_for, validate_cli_binary
+from .engine_settings import EngineSecretStore
 from .group_turns import GroupTurn, GroupTurnRequest, WorkerBusy
 from .models import ChatMessage, DiscoveredSession, ManagedRecord, SwarmWorkerState
 from .store import ManagedStore
@@ -534,6 +535,7 @@ class CodexSwarmBackend:
         self._workers: dict[str, _CodexWorkerRuntime] = {}
         self._development: dict[str, _Development] = {}
         self._initialized = False
+        self._secret_store: EngineSecretStore | None = None
         self._available_models: list[dict[str, Any]] = list(DEFAULT_CODEX_MODELS)
         self._available_modes: list[dict[str, str]] = list(DEFAULT_CODEX_MODES)
         self._last_stderr: list[str] = []
@@ -543,6 +545,32 @@ class CodexSwarmBackend:
         for rec in self._store.list_managed():
             if rec.source_type == "codex" and str(rec.ssh_host or "").strip().lower() == self._ssh_host_id:
                 self._workers[rec.work_id] = _CodexWorkerRuntime(rec.work_id, rec.cwd, rec)
+
+    def is_available(self) -> bool:
+        """Non-blocking passive probe for local Codex CLI availability."""
+        if _find_windows_codex_app_resources() is not None:
+            return True
+        for candidate in ("codex.CMD", "codex.cmd", "codex.exe", "codex"):
+            if shutil.which(candidate):
+                return True
+        npm_cmd = Path.home() / "AppData" / "Roaming" / "npm" / "codex.CMD"
+        return npm_cmd.is_file()
+
+    def prepare_enable(self) -> None:
+        """Clear shutdown flag so Codex can lazily start again after dynamic disable."""
+        with self._lock:
+            self._stopping = False
+
+    def running_session_ids(self) -> list[str]:
+        with self._lock:
+            ids = [sid for sid, w in self._workers.items() if w.status == "running"]
+            for sid in self._development:
+                if sid not in ids:
+                    ids.append(sid)
+            return ids
+
+    def get_efforts_catalog(self) -> list[dict[str, str]]:
+        return [{"id": e, "name": e} for e in DEFAULT_CODEX_EFFORTS]
 
     def is_alive(self) -> bool:
         # Lock-free read so `/daemon/health` never blocks behind busy Codex lock holders.
@@ -709,10 +737,14 @@ class CodexSwarmBackend:
             cmd = build_remote_engine_command(self._ssh_host_cfg, "codex")
         else:
             codex, extra_args, extra_env = resolve_codex_runtime()
+            codex = validate_cli_binary("codex", codex)
             raw_env_args = os.environ.get("SWARMUNITY_CODEX_EXTRA_ARGS", "").strip()
             env_cli_args = shlex.split(raw_env_args) if raw_env_args else []
             cmd = [codex, *extra_args, *env_cli_args, "app-server", "--stdio"]
             env.update(extra_env)
+            secret_store = getattr(self, "_secret_store", None)
+            if secret_store is not None and secret_store.has_secrets("codex"):
+                env = secret_store.build_subprocess_env("codex", base_env=env)
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
