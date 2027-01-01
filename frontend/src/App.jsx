@@ -9,6 +9,7 @@ import {
   getBrandAssets,
   getBrowserNotificationPermission,
   getHandoffSuggestion,
+  getSnapshotEngines,
   loadCachedBrand,
   loadCachedSnapshot,
   notifyDesktop,
@@ -3052,7 +3053,10 @@ export default function App() {
     onOpenNewModal: (tab = "fresh", prefill = null) => setNewModal({ open: true, tab, prefill }),
     onNewInSameCwd: (it) => {
       if (!it?.cwd) return;
-      const eng = ["agy", "codex", "opencode", "kiro"].includes(it.source_type) ? it.source_type : "agy";
+      const entries = getSnapshotEngines(snapshot);
+      const src = String(it.source_type || "agy").trim().toLowerCase();
+      const matched = entries.find((e) => e.id === src);
+      const eng = matched ? matched.id : "agy";
       setNewModal({
         open: true,
         tab: "fresh",
@@ -3062,7 +3066,7 @@ export default function App() {
           project: it.project || "",
           engine: eng,
           model: it.model || "",
-          mode: it.mode || (eng === "opencode" ? "build" : eng === "kiro" ? "vibe" : "auto"),
+          mode: it.mode || matched?.default_mode || "auto",
           reasoning_effort: it.reasoning_effort || "",
           sameCwdFrom: it.title || it.cwd,
         },
@@ -3650,6 +3654,21 @@ export default function App() {
         engineSettingsLoading={engineSettingsLoading}
         onRefreshEngineSettings={refreshEngineSettings}
         onUpdateEngineSettings={handleUpdateEngineSettings}
+        onInstallAssistDispatched={(res) => {
+          if (res?.chat) {
+            lastChatMsgsSigRef.current = "";
+            applyChatState(res.chat);
+          }
+          toast(
+            tr(
+              `已向常驻助理发送 ${engineDisplayName(res?.engine_id, snapshot)} 安装指令`,
+              `Sent ${engineDisplayName(res?.engine_id, snapshot)} install instructions to assistant`
+            ),
+            "info"
+          );
+          setSettingsOpen(false);
+          setJumpAssistantSeq((s) => s + 1);
+        }}
         sshHosts={sshHosts}
         onRefreshSshHosts={refreshSshHosts}
         assistantEngineCfg={assistantEngineCfg}
@@ -3812,7 +3831,7 @@ export default function App() {
         const eng = String(rollbackTarget.item?.source_type || "agy").toLowerCase();
         const cap = snapshot?.engine_capabilities?.[eng] || null;
         const isCodexNative = (cap?.rollback_mode || (eng === "codex" ? "native_turn_fork" : "handoff_replay")) === "native_turn_fork";
-        const engLabel = cap?.label || (eng === "codex" ? "Codex" : eng === "opencode" ? "OpenCode" : eng === "kiro" ? "Kiro" : "agy");
+        const engLabel = cap?.label || engineDisplayName(eng, snapshot);
         const badgeText = isCodexNative
           ? tr("Codex 原生截断", "Codex Native Fork")
           : tr(`${engLabel} 软回滚`, `${engLabel} Context Rollback`);

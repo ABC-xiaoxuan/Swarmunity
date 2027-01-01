@@ -9840,6 +9840,10 @@ textarea[rows="1"]::placeholder,
 .eng-dot.is-ready {
   background: var(--amber);
 }
+.eng-dot.is-error {
+  background: var(--coral);
+  box-shadow: 0 0 0 3px var(--coral-bg, rgba(239, 68, 68, 0.16));
+}
 .eng-dot.is-missing {
   background: var(--text-muted);
   opacity: 0.5;
@@ -9865,6 +9869,66 @@ textarea[rows="1"]::placeholder,
   gap: 10px;
   flex-wrap: wrap;
 }
+.eng-diag-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.eng-role-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 5px;
+}
+.eng-diag-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.eng-proto-chip {
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.eng-proto-chip.is-claude_code {
+  border-color: var(--amber-border);
+  background: var(--amber-bg);
+  color: var(--text);
+}
+.eng-proto-chip.is-codex_app_server {
+  border-color: var(--indigo-border);
+  background: var(--indigo-bg);
+  color: var(--indigo);
+}
+.eng-status-error {
+  border-color: var(--coral-border, rgba(239, 68, 68, 0.4));
+  background: var(--coral-bg, rgba(239, 68, 68, 0.12));
+  color: var(--coral);
+}
+.eng-status-ready {
+  border-color: var(--amber-border);
+  background: var(--amber-bg);
+}
+.eng-status-disabled,
+.eng-status-missing {
+  opacity: 0.85;
+}
+.eng-error-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--coral-border, rgba(239, 68, 68, 0.35));
+  background: var(--coral-bg, rgba(239, 68, 68, 0.1));
+  color: var(--coral);
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
 .eng-diag-meta {
   display: flex;
   flex-direction: column;
@@ -9873,6 +9937,120 @@ textarea[rows="1"]::placeholder,
   border-top: 1px solid var(--border);
   font-size: 12px;
   word-break: break-all;
+}
+.eng-install-cta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px dashed var(--amber-border);
+  background: var(--amber-bg);
+}
+.eng-install-cta-text {
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.eng-install-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+  max-width: 100%;
+  overflow: hidden;
+}
+.eng-install-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.eng-install-meta-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+.eng-install-cmd-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+}
+.eng-install-cmd-line {
+  display: block;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.eng-install-inline-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.eng-install-doc-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--amber);
+  font-size: 12px;
+  text-decoration: none;
+}
+.eng-install-doc-link:hover {
+  text-decoration: underline;
+}
+.eng-install-prompt-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 200px;
+  overflow-y: auto;
+}
+.eng-install-preview-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+@media (max-width: 768px) {
+  .eng-tab-strip {
+    gap: 5px;
+  }
+  .eng-pill {
+    padding: 5px 9px;
+    font-size: 12px;
+  }
+  .eng-diag-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .eng-install-cta {
+    align-items: flex-start;
+  }
+  .eng-install-preview-actions {
+    width: 100%;
+  }
 }
 .eng-toggle-row {
   display: flex;

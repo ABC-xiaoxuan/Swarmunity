@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import DATA_DIR, JOURNAL_PATH, STATE_PATH, ensure_data_dirs
+from .engine_base import is_valid_engine_id
 from .models import IdeaItem, ManagedRecord
 
 MANAGED_DIR = DATA_DIR / "managed"
@@ -236,9 +237,10 @@ class ManagedStore:
                 return existing.model_copy(deep=True)
 
             clean_ssh = ssh_host.strip().lower()
+            clean_src = str(source_type or "agy").strip().lower()
             rec = ManagedRecord(
                 work_id=work_id,
-                source_type=source_type if source_type in ("agy", "codex", "opencode", "kiro", "manual") else "agy",
+                source_type=clean_src if (clean_src == "manual" or is_valid_engine_id(clean_src)) else "agy",
                 title=title.strip() or f"会话 {work_id[:8]}",
                 project=project.strip() or _project_from_cwd(cwd),
                 cwd=cwd.strip(),

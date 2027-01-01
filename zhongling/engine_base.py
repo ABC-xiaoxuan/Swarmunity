@@ -29,9 +29,9 @@ from .models import ChatMessage, ManagedRecord, SwarmWorkerState
 
 SteerMode = Literal["native_rpc", "concurrent_prompt", "cancel_and_resume", "none"]
 RollbackMode = Literal["native_turn_fork", "handoff_replay", "none"]
-EngineProtocol = Literal["acp", "codex_app_server"]
+EngineProtocol = Literal["acp", "codex_app_server", "claude_code"]
 
-ALL_ENGINE_NAMES: tuple[str, ...] = ("agy", "codex", "opencode", "kiro")
+ALL_ENGINE_NAMES: tuple[str, ...] = ("agy", "codex", "opencode", "kiro", "claude", "gemini", "qwen")
 
 # Keys that MUST NEVER be accepted via Web/JSON engine settings (anti-RCE whitelist enforcement).
 FORBIDDEN_COMMAND_OVERRIDE_KEYS: frozenset[str] = frozenset(
@@ -204,6 +204,51 @@ _ENGINE_SPECS: dict[str, EngineSpec] = {
         auto_discover_on_all=False,
         requires_installed_for_picker=True,
     ),
+    "claude": EngineSpec(
+        id="claude",
+        name="Claude Code",
+        protocol="claude_code",
+        cli_binaries=("claude",),
+        process_names=("claude.exe", "claude"),
+        default_mode="auto",
+        icon="terminal",
+        desc_zh="Anthropic Claude Code 原生 stream-json 引擎，支持思考/工具流式输出、审批交互与 --resume 多轮续聊",
+        desc_en="Anthropic Claude Code native stream-json engine with tool approvals & --resume",
+        supports_assistant=False,
+        supports_usage_monitor=False,
+        auto_discover_on_all=False,
+        requires_installed_for_picker=True,
+    ),
+    "gemini": EngineSpec(
+        id="gemini",
+        name="Gemini CLI",
+        protocol="acp",
+        cli_binaries=("gemini",),
+        process_names=("gemini.exe", "gemini"),
+        default_mode="default",
+        icon="orb",
+        desc_zh="Google Gemini CLI 标准 ACP 引擎（检测到本机安装后自动启用）",
+        desc_en="Google Gemini CLI standard ACP engine (auto-enabled when installed locally)",
+        supports_assistant=False,
+        supports_usage_monitor=False,
+        auto_discover_on_all=False,
+        requires_installed_for_picker=True,
+    ),
+    "qwen": EngineSpec(
+        id="qwen",
+        name="Qwen Code",
+        protocol="acp",
+        cli_binaries=("qwen",),
+        process_names=("qwen.exe", "qwen"),
+        default_mode="default",
+        icon="layers",
+        desc_zh="Qwen Code 标准 ACP 引擎（检测到本机安装后自动启用）",
+        desc_en="Qwen Code standard ACP engine (auto-enabled when installed locally)",
+        supports_assistant=False,
+        supports_usage_monitor=False,
+        auto_discover_on_all=False,
+        requires_installed_for_picker=True,
+    ),
 }
 
 # Explicit role-scope projections so callers never conflate work-session engines
@@ -322,7 +367,294 @@ _ENGINE_CAPABILITIES: dict[str, EngineCapabilities] = {
             "Original session stays in local history.",
         ),
     ),
+    "claude": EngineCapabilities(
+        engine="claude",
+        label="Claude Code",
+        steer_mode="cancel_and_resume",
+        rollback_mode="handoff_replay",
+        supports_rollback=True,
+        supports_fork=True,
+        supports_goal=False,
+        supports_effort=True,
+        supports_fast_mode=False,
+        supports_ssh_remote=False,
+        rollback_badge_zh="上下文软回滚",
+        rollback_badge_en="Context Rollback",
+        rollback_summary_zh="新开 Claude Code 会话并在下条消息时带入截断历史；仅撤回对话不改本地文件，原会话保留在历史中。",
+        rollback_summary_en="Opens a fresh Claude Code session and replays truncated history on your next message. Local files untouched.",
+        rollback_details_zh=(
+            "新开 Claude Code 会话，发送下条消息时带入截断历史；",
+            "仅撤回对话上下文，不撤销本地文件修改；",
+            "原完整会话保留在本地历史中。",
+        ),
+        rollback_details_en=(
+            "Opens a fresh Claude Code session and injects truncated history on your next message.",
+            "Conversation context only; local file edits are not reverted.",
+            "Original session stays in local history.",
+        ),
+    ),
+    "gemini": EngineCapabilities(
+        engine="gemini",
+        label="Gemini CLI",
+        steer_mode="cancel_and_resume",
+        rollback_mode="handoff_replay",
+        supports_rollback=True,
+        supports_fork=True,
+        supports_goal=False,
+        supports_effort=False,
+        supports_fast_mode=False,
+        supports_ssh_remote=False,
+        rollback_badge_zh="上下文软回滚",
+        rollback_badge_en="Context Rollback",
+        rollback_summary_zh="新开 Gemini CLI 会话并在下条消息时带入截断历史；仅撤回对话不改本地文件，原会话保留在历史中。",
+        rollback_summary_en="Opens a fresh Gemini CLI session and replays truncated history on your next message. Local files untouched.",
+        rollback_details_zh=(
+            "新开 Gemini CLI 会话，发送下条消息时带入截断历史；",
+            "仅撤回对话上下文，不撤销本地文件修改；",
+            "原完整会话保留在本地历史中。",
+        ),
+        rollback_details_en=(
+            "Opens a fresh Gemini CLI session and injects truncated history on your next message.",
+            "Conversation context only; local file edits are not reverted.",
+            "Original session stays in local history.",
+        ),
+    ),
+    "qwen": EngineCapabilities(
+        engine="qwen",
+        label="Qwen Code",
+        steer_mode="cancel_and_resume",
+        rollback_mode="handoff_replay",
+        supports_rollback=True,
+        supports_fork=True,
+        supports_goal=False,
+        supports_effort=False,
+        supports_fast_mode=False,
+        supports_ssh_remote=False,
+        rollback_badge_zh="上下文软回滚",
+        rollback_badge_en="Context Rollback",
+        rollback_summary_zh="新开 Qwen Code 会话并在下条消息时带入截断历史；仅撤回对话不改本地文件，原会话保留在历史中。",
+        rollback_summary_en="Opens a fresh Qwen Code session and replays truncated history on your next message. Local files untouched.",
+        rollback_details_zh=(
+            "新开 Qwen Code 会话，发送下条消息时带入截断历史；",
+            "仅撤回对话上下文，不撤销本地文件修改；",
+            "原完整会话保留在本地历史中。",
+        ),
+        rollback_details_en=(
+            "Opens a fresh Qwen Code session and injects truncated history on your next message.",
+            "Conversation context only; local file edits are not reverted.",
+            "Original session stays in local history.",
+        ),
+    ),
 }
+
+
+@dataclass(frozen=True)
+class EngineInstallGuide:
+    """Code-defined official install manifest for a whitelisted engine (strictly anti-RCE)."""
+
+    engine_id: str
+    package_name: str
+    docs_url: str
+    verify_command: str
+    install_commands_macos: tuple[str, ...]
+    install_commands_linux: tuple[str, ...]
+    install_commands_windows: tuple[str, ...]
+    auth_hint_zh: str
+    auth_hint_en: str
+    notes_zh: str = ""
+    notes_en: str = ""
+
+
+_ENGINE_INSTALL_GUIDES: dict[str, EngineInstallGuide] = {
+    "agy": EngineInstallGuide(
+        engine_id="agy",
+        package_name="Antigravity CLI (agy)",
+        docs_url="https://antigravity.google/docs",
+        verify_command="agy --version",
+        install_commands_macos=("请按官方文档安装 Antigravity 应用/CLI，并确认 agy 已加入 PATH",),
+        install_commands_linux=("请按官方文档安装 Antigravity CLI，并确认 agy 已加入 PATH",),
+        install_commands_windows=("请按官方文档安装 Antigravity CLI，并确认 agy.exe 已加入 PATH",),
+        auth_hint_zh="安装后执行 `agy` 完成账号登录认证。",
+        auth_hint_en="Run `agy` after installation to complete account sign-in.",
+        notes_zh="建议使用官方发行安装包，无需手动拼接下载脚本。",
+        notes_en="Install via the official Antigravity distribution.",
+    ),
+    "codex": EngineInstallGuide(
+        engine_id="codex",
+        package_name="@openai/codex",
+        docs_url="https://github.com/openai/codex",
+        verify_command="codex --version",
+        install_commands_macos=("npm install -g @openai/codex", "brew install --cask codex  # 可选：Homebrew"),
+        install_commands_linux=("npm install -g @openai/codex",),
+        install_commands_windows=("npm install -g @openai/codex",),
+        auth_hint_zh="安装后在终端执行 `codex` 登录 OpenAI 账号或配置 OPENAI_API_KEY。",
+        auth_hint_en="Run `codex` in a terminal to sign in or configure OPENAI_API_KEY.",
+        notes_zh="需要 Node.js 18+（npm 全局安装）或官方客户端。",
+        notes_en="Requires Node.js 18+ (global npm install) or official app.",
+    ),
+    "opencode": EngineInstallGuide(
+        engine_id="opencode",
+        package_name="opencode-ai",
+        docs_url="https://opencode.ai/docs",
+        verify_command="opencode --version",
+        install_commands_macos=("brew install anomalyco/tap/opencode", "npm install -g opencode-ai"),
+        install_commands_linux=("npm install -g opencode-ai",),
+        install_commands_windows=("npm install -g opencode-ai",),
+        auth_hint_zh="安装后执行 `opencode auth login` 或配置对应模型厂商 API Key。",
+        auth_hint_en="Run `opencode auth login` or configure your provider API key after install.",
+        notes_zh="支持多模型厂商，安装完成后在设置页点击「刷新模型」即可加载目录。",
+        notes_en="Supports multiple providers; click Refresh Models after installation.",
+    ),
+    "kiro": EngineInstallGuide(
+        engine_id="kiro",
+        package_name="kiro-cli",
+        docs_url="https://kiro.dev/docs/cli/",
+        verify_command="kiro-cli --version",
+        install_commands_macos=("brew install --cask kiro-cli",),
+        install_commands_linux=("请参考官方文档 https://kiro.dev/docs/cli/ 安装 kiro-cli 并加入 PATH",),
+        install_commands_windows=("请参考官方文档 https://kiro.dev/docs/cli/ 安装 kiro-cli 并加入 PATH",),
+        auth_hint_zh="安装后执行 `kiro-cli login` 完成登录。",
+        auth_hint_en="Run `kiro-cli login` after installation to sign in.",
+        notes_zh="检测到本机 `kiro-cli` 后会自动在新建会话引擎列表中可用。",
+        notes_en="Automatically becomes selectable once `kiro-cli` is detected on PATH.",
+    ),
+    "claude": EngineInstallGuide(
+        engine_id="claude",
+        package_name="@anthropic-ai/claude-code",
+        docs_url="https://docs.anthropic.com/en/docs/claude-code/overview",
+        verify_command="claude --version",
+        install_commands_macos=("npm install -g @anthropic-ai/claude-code",),
+        install_commands_linux=("npm install -g @anthropic-ai/claude-code",),
+        install_commands_windows=("npm install -g @anthropic-ai/claude-code",),
+        auth_hint_zh="安装后在终端运行一次 `claude` 完成 Anthropic 账号登录或配置 ANTHROPIC_API_KEY。",
+        auth_hint_en="Run `claude` once in a terminal to sign in or configure ANTHROPIC_API_KEY.",
+        notes_zh="需要 Node.js 18+（建议 npm 全局安装官方包 @anthropic-ai/claude-code）。",
+        notes_en="Requires Node.js 18+ (official npm package @anthropic-ai/claude-code).",
+    ),
+    "gemini": EngineInstallGuide(
+        engine_id="gemini",
+        package_name="@google/gemini-cli",
+        docs_url="https://github.com/google-gemini/gemini-cli",
+        verify_command="gemini --version",
+        install_commands_macos=("npm install -g @google/gemini-cli", "brew install gemini-cli  # 可选：Homebrew"),
+        install_commands_linux=("npm install -g @google/gemini-cli",),
+        install_commands_windows=("npm install -g @google/gemini-cli",),
+        auth_hint_zh="安装后在终端运行 `gemini` 登录 Google 账号或配置 GEMINI_API_KEY。",
+        auth_hint_en="Run `gemini` in a terminal to sign in with Google or configure GEMINI_API_KEY.",
+        notes_zh="需要 Node.js 20+，通过标准 ACP (`gemini --acp`) 协议接入。",
+        notes_en="Requires Node.js 20+; integrates via standard ACP (`gemini --acp`).",
+    ),
+    "qwen": EngineInstallGuide(
+        engine_id="qwen",
+        package_name="@qwen-code/qwen-code",
+        docs_url="https://github.com/QwenLM/qwen-code",
+        verify_command="qwen --version",
+        install_commands_macos=("npm install -g @qwen-code/qwen-code",),
+        install_commands_linux=("npm install -g @qwen-code/qwen-code",),
+        install_commands_windows=("npm install -g @qwen-code/qwen-code",),
+        auth_hint_zh="安装后在终端运行 `qwen` 完成 Qwen OAuth 登录或配置 API Key。",
+        auth_hint_en="Run `qwen` in a terminal to complete Qwen OAuth or configure API key.",
+        notes_zh="需要 Node.js 20+，通过标准 ACP (`qwen --acp`) 协议接入。",
+        notes_en="Requires Node.js 20+; integrates via standard ACP (`qwen --acp`).",
+    ),
+}
+
+
+def _detect_host_os_key(platform_name: str | None = None) -> str:
+    raw = str(platform_name or "").strip().lower()
+    if not raw:
+        import sys
+
+        raw = sys.platform.lower()
+    if raw.startswith("darwin") or raw in ("mac", "macos", "osx"):
+        return "macos"
+    if raw.startswith("win") or raw == "nt":
+        return "windows"
+    return "linux"
+
+
+def get_engine_install_guide(
+    engine_id: str,
+    *,
+    platform_name: str | None = None,
+    lang: str = "zh",
+) -> dict[str, Any]:
+    """Return the strictly code-whitelisted install guide & assistant prompt for `engine_id`.
+
+    Never accepts custom commands or arbitrary parameters from callers (anti-RCE).
+    """
+    eng = validate_engine_id(engine_id)
+    guide = _ENGINE_INSTALL_GUIDES.get(eng)
+    if guide is None:
+        raise ValueError(f"引擎 {eng} 暂无白名单安装指引")
+    spec = _ENGINE_SPECS[eng]
+    os_key = _detect_host_os_key(platform_name)
+    is_en = str(lang or "zh").strip().lower().startswith("en")
+
+    os_labels = {
+        "macos": ("macOS", "macOS"),
+        "windows": ("Windows", "Windows"),
+        "linux": ("Linux", "Linux"),
+    }
+    os_label = os_labels[os_key][1 if is_en else 0]
+    if os_key == "macos":
+        cmds = list(guide.install_commands_macos)
+    elif os_key == "windows":
+        cmds = list(guide.install_commands_windows)
+    else:
+        cmds = list(guide.install_commands_linux)
+
+    primary_cmd = cmds[0] if cmds else ""
+    if is_en:
+        cmd_lines = "\n".join(f"- `{c}`" for c in cmds)
+        assistant_prompt = (
+            f"Please help me install the official CLI for Swarmunity engine **{spec.name}** (`{eng}`) on {os_label}.\n\n"
+            f"Strict requirements:\n"
+            f"1. Use ONLY the official whitelisted package/install method below (do NOT run unverified `curl | sh` scripts):\n"
+            f"   - Official package: `{guide.package_name}`\n"
+            f"   - Official docs: {guide.docs_url}\n"
+            f"{cmd_lines}\n"
+            f"2. First check prerequisites (e.g. `node -v` / `npm -v` or `brew --version` if applicable) and whether `{spec.cli_binaries[0]}` is already on PATH.\n"
+            f"3. After installation, verify with `{guide.verify_command}` and confirm the resolved executable path.\n"
+            f"4. Report the installed version and any required sign-in step ({guide.auth_hint_en}). "
+            f"Once done, I will click Re-probe in Settings → Engines."
+        )
+    else:
+        cmd_lines = "\n".join(f"- `{c}`" for c in cmds)
+        assistant_prompt = (
+            f"请帮我在本机（{os_label}）安装 Swarmunity 引擎 **{spec.name}**（`{eng}`）的官方 CLI。\n\n"
+            f"请严格按以下官方白名单步骤执行（禁止使用未经核验的 `curl | sh` 第三方脚本）：\n"
+            f"1. 先检查本机环境依赖（如 `node -v` / `npm -v` 或 `brew --version`）以及 PATH 中是否已有 `{spec.cli_binaries[0]}`。\n"
+            f"2. 使用官方受控渠道安装：\n"
+            f"   - 官方包名：`{guide.package_name}`\n"
+            f"   - 官方文档：{guide.docs_url}\n"
+            f"{cmd_lines}\n"
+            f"3. 安装完成后执行验证命令：`{guide.verify_command}`，确认版本号和可执行文件路径。\n"
+            f"4. 汇报安装结果与后续登录步骤（{guide.auth_hint_zh}）；装完后我会在「设置 → 引擎」点击「重测本机」刷新状态。"
+        )
+
+    return {
+        "engine_id": eng,
+        "engine_name": spec.name,
+        "protocol": spec.protocol,
+        "os": os_key,
+        "os_label": os_label,
+        "package_name": guide.package_name,
+        "docs_url": guide.docs_url,
+        "verify_command": guide.verify_command,
+        "install_commands": cmds,
+        "primary_command": primary_cmd,
+        "commands_by_os": {
+            "macos": list(guide.install_commands_macos),
+            "linux": list(guide.install_commands_linux),
+            "windows": list(guide.install_commands_windows),
+        },
+        "auth_hint_zh": guide.auth_hint_zh,
+        "auth_hint_en": guide.auth_hint_en,
+        "notes_zh": guide.notes_zh,
+        "notes_en": guide.notes_en,
+        "assistant_prompt": assistant_prompt,
+    }
 
 
 def registered_engine_ids() -> tuple[str, ...]:

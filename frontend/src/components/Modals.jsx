@@ -1156,8 +1156,9 @@ export function NewSessionModal({
               ) : (
                 <>
                   <div className="card-meta-tags">
-                    <span className={`tag-chip ${previewData.engine === "codex" ? "engine-codex" : previewData.engine === "opencode" ? "engine-opencode" : previewData.engine === "kiro" ? "engine-kiro" : "engine-agy"}`}>
-                      {previewData.engine === "codex" ? <><Icon name="bolt" size={12} /> Codex</> : previewData.engine === "opencode" ? <><Icon name="plug" size={12} /> OpenCode</> : previewData.engine === "kiro" ? <><Icon name="ghost" size={12} /> Kiro</> : <><Icon name="swarm" size={12} /> agy</>}
+                    <span className={`tag-chip engine-${String(previewData.engine || "agy").toLowerCase()}`}>
+                      <Icon name={engineIconName(previewData.engine, snapshot)} size={12} />{" "}
+                      {engineDisplayName(previewData.engine, snapshot)}
                     </span>
                     {previewData.is_subagent ? <span className="tag-chip"><Icon name="bot" size={14} /> {tr("子Agent", " Subagent")}</span> : null}
                     <span className="tag-chip">{previewData.project || tr("未归类", "Uncategorized")}</span>
@@ -1302,6 +1303,7 @@ export function SettingsModal({
   engineSettingsLoading = false,
   onRefreshEngineSettings,
   onUpdateEngineSettings,
+  onInstallAssistDispatched,
   sshHosts = [],
   onRefreshSshHosts,
   assistantEngineCfg,
@@ -2237,6 +2239,7 @@ export function SettingsModal({
               onRefreshOpenCodeModels={onRefreshOpenCodeModels}
               onRefreshProbe={onRefreshEngineSettings}
               onUpdateEngine={onUpdateEngineSettings}
+              onInstallAssistDispatched={onInstallAssistDispatched}
               sshHosts={sshHosts}
               onRefreshSshHosts={onRefreshSshHosts}
             />

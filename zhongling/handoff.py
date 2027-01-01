@@ -438,6 +438,7 @@ def classify_bloated_sessions(
 from .engine_base import (
     ALL_ENGINE_NAMES,
     default_mode_for_engine as _base_default_mode_for_engine,
+    engine_capabilities_for,
     engine_display_name as _base_engine_display_name,
     is_valid_engine_id,
     registered_engine_ids,
@@ -1404,10 +1405,10 @@ class HandoffManager:
             return api_msgs
 
         eng = str(source_engine or "agy").strip().lower()
-        if eng == "kiro":
+        if eng not in ("agy", "codex", "opencode"):
             try:
                 pr = client.get(
-                    f"{self._base_url()}/api/sessions/{work_id}/preview?engine=kiro&limit={limit}",
+                    f"{self._base_url()}/api/sessions/{work_id}/preview?engine={eng}&limit={limit}",
                     timeout=20.0,
                 )
                 if pr.status_code == 200:
@@ -1486,8 +1487,9 @@ class HandoffManager:
         else:
             resolved_target_ssh_host = str(target_ssh_host).strip()
 
-        if resolved_target_ssh_host and resolved_target_engine == "kiro":
-            raise ValueError("Kiro 暂不支持在远程 SSH 主机上运行，请改用 Codex / OpenCode / agy 或切回本机")
+        if resolved_target_ssh_host and not engine_capabilities_for(resolved_target_engine).supports_ssh_remote:
+            eng_name = _base_engine_display_name(resolved_target_engine)
+            raise ValueError(f"{eng_name} 暂不支持在远程 SSH 主机上运行，请改用 Codex / OpenCode / agy 或切回本机")
 
         source_cwd = str(item.get("cwd") or "").strip()
         req_cwd = str(target_cwd or "").strip()
