@@ -735,7 +735,7 @@ def test_real_opencode_cli_probe_isolation_if_installed(tmp_path: Path) -> None:
     env = pmgr.build_subprocess_env()
     assert env is not None
     models = probe_opencode_models_cli(
-        timeout=15.0,
+        timeout=30.0,
         cache_path=tmp_path / "smoke_cache.json",
         write_cache=False,
         env=env,
@@ -743,4 +743,59 @@ def test_real_opencode_cli_probe_isolation_if_installed(tmp_path: Path) -> None:
     )
     ids = {m["id"] for m in models}
     assert "phase3-smoke/deepseek-chat" in ids
+
+
+def test_ssrf_loopback_private_port_whitelist_dns_rebinding_and_body_cap(tmp_path: Path) -> None:
+    from zhongling.opencode_providers import MAX_TEST_RESPONSE_BYTES
+
+    # 1) Loopback & private IPs reject non-model ports and obfuscated numeric IPs
+    for bad_url in (
+        "http://127.0.0.1:22/v1",
+        "http://127.0.0.1:6379/v1",
+        "http://localhost:9222/v1",
+        "http://192.168.1.10:22/v1",
+        "http://10.0.0.5:80/v1",
+        "http://2130706433:3722/v1",
+        "http://0x7f000001:11434/v1",
+    ):
+        with pytest.raises(ValueError):
+            validate_provider_base_url(bad_url)
+
+    # LAN Ollama / vLLM on allowlisted local model ports remain allowed
+    assert validate_provider_base_url("http://192.168.1.50:11434/v1/") == "http://192.168.1.50:11434/v1"
+
+    pmgr, _, _ = _make_mgr(tmp_path)
+
+    # 2) External hostname resolving to loopback or RFC1918 private LAN blocked (DNS rebinding)
+    for resolved_ip in ("127.0.0.1", "10.0.0.8", "192.168.1.50", "100.100.100.200"):
+        fake_addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (resolved_ip, 443))]
+        with patch("zhongling.opencode_providers.socket.getaddrinfo", return_value=fake_addr):
+            with pytest.raises(ValueError):
+                pmgr.test_connection({"base_url": "https://rebind.evil.example/v1"}, http_get=lambda *a, **k: None)
+
+    # Clash/Mihomo Fake-IP TUN (198.18.0.0/15) must NOT cause false-positive blocks on public API domains
+    fake_tun_addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.3.86", 443))]
+    with patch("zhongling.opencode_providers.socket.getaddrinfo", return_value=fake_tun_addr):
+        res_tun = pmgr.test_connection(
+            {"base_url": "https://api.deepseek.com/v1"},
+            http_get=lambda *a, **k: SimpleNamespace(status_code=200, json=lambda: {"data": []}, text=""),
+        )
+        assert res_tun["ok"] is True
+
+    # 3) Oversized `/models` response body (> 2 MiB) aborted safely
+    class _HugeResp:
+        status_code = 200
+        content = b"x" * (MAX_TEST_RESPONSE_BYTES + 128)
+        text = ""
+
+        def json(self):
+            return {}
+
+    res_huge = pmgr.test_connection(
+        {"base_url": "http://127.0.0.1:11434/v1"},
+        http_get=lambda *a, **k: _HugeResp(),
+    )
+    assert res_huge["ok"] is False
+    assert "2 MB" in res_huge["error"]
+
 

@@ -751,6 +751,7 @@ def probe_opencode_models_cli(
         return []
     use_standalone = bool(prefer_standalone or (env and env.get("OPENCODE_CONFIG_CONTENT")))
     arg_sets: list[tuple[str, ...]] = [("models", "--standalone"), ("models",)] if use_standalone else [("models",)]
+    eff_timeout = max(15.0, float(timeout or 8.0)) if use_standalone else max(1.0, float(timeout or 8.0))
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "capture_output": True,
@@ -758,7 +759,7 @@ def probe_opencode_models_cli(
         "encoding": "utf-8",
         "errors": "replace",
         "cwd": str(get_neutral_worker_cwd()),
-        "timeout": max(1.0, float(timeout or 8.0)),
+        "timeout": eff_timeout,
     }
     if env is not None:
         kwargs["env"] = env

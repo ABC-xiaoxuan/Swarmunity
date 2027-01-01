@@ -389,6 +389,48 @@ def _is_loopback_hostname(host: str) -> bool:
         return False
 
 
+# Expected local/LAN model-serving ports allowed on loopback/private IPs (anti-SSRF port whitelist)
+ALLOWED_LOCAL_MODEL_PORTS: frozenset[int] = frozenset(
+    {11434, 11435, 1234, 3000, 4000, 5000, 5001, 8000, 8001, 8080, 8081, 8888, 30000}
+)
+# Hard cap on `/models` probe response body to prevent memory exhaustion on 3721
+MAX_TEST_RESPONSE_BYTES: int = 2 * 1024 * 1024
+
+
+def _is_obfuscated_numeric_ip(hostname: str) -> bool:
+    """Detect decimal/hex/octal IPv4 encodings like `2130706433`, `0x7f000001`, or `0177.0.0.1`."""
+    parts = hostname.split(".")
+    if not parts or len(parts) > 4:
+        return False
+    for p in parts:
+        if not p:
+            return False
+        if p.isdigit():
+            continue
+        if p.startswith(("0x", "0X")) and len(p) > 2 and all(c in "0123456789abcdefABCDEF" for c in p[2:]):
+            continue
+        return False
+    return True
+
+
+# True RFC1918 / IPv6-ULA private LAN ranges (explicitly excludes 198.18.0.0/15 Fake-IP TUN & 100.64.0.0/10 Tailscale,
+# while 100.100.100.200/32 Alibaba Cloud metadata stays unconditionally blocked in _BLOCKED_METADATA_NETWORKS).
+_PRIVATE_LAN_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _is_private_lan_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    ip = _unwrap_ip(ip_obj)
+    for net in _PRIVATE_LAN_NETWORKS:
+        if ip.version == net.version and ip in net:
+            return True
+    return False
+
+
 def validate_provider_base_url(
     base_url: str,
     *,
@@ -451,6 +493,7 @@ def validate_provider_base_url(
         raise ValueError(f"安全拦截：禁止访问云元数据内网地址（{hostname}）")
 
     local_blocked_ports = _swarmunity_blocked_ports(blocked_ports)
+    allowed_local_ports = ALLOWED_LOCAL_MODEL_PORTS - local_blocked_ports
 
     # Check IP literals (including IPv4-mapped IPv6 like ::ffff:169.254.169.254 or ::ffff:127.0.0.1)
     ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
@@ -462,17 +505,34 @@ def validate_provider_base_url(
     if ip_obj is not None:
         if ip_obj.is_unspecified:
             raise ValueError(f"安全拦截：禁止使用未指定监听地址（{hostname}），本地服务请使用 127.0.0.1")
-        if _is_blocked_metadata_ip(ip_obj):
+        if _is_blocked_metadata_ip(ip_obj) or ip_obj.is_reserved:
             raise ValueError(f"安全拦截：禁止访问云元数据或链路本地地址（{hostname}）")
-        if ip_obj.is_loopback and effective_port in local_blocked_ports:
-            raise ValueError(
-                f"安全拦截：禁止回打 Swarmunity 本机服务端口（{hostname}:{effective_port}）"
-            )
+        if ip_obj.is_loopback:
+            if effective_port in local_blocked_ports:
+                raise ValueError(
+                    f"安全拦截：禁止回打 Swarmunity 本机服务端口（{hostname}:{effective_port}）"
+                )
+            if effective_port not in allowed_local_ports:
+                raise ValueError(
+                    f"安全拦截：本机回环地址仅允许本地模型服务白名单端口（如 11434 / 1234 / 8000 / 8080），已拦截端口 {effective_port}"
+                )
+        elif _is_private_lan_ip(ip_obj):
+            if effective_port in local_blocked_ports or effective_port not in allowed_local_ports:
+                raise ValueError(
+                    f"安全拦截：内网私有 IP 仅允许本地模型服务白名单端口（如 11434 / 1234 / 8000 / 8080），已拦截 {hostname}:{effective_port}"
+                )
     else:
-        if _is_loopback_hostname(hostname) and effective_port in local_blocked_ports:
-            raise ValueError(
-                f"安全拦截：禁止回打 Swarmunity 本机服务端口（{hostname}:{effective_port}）"
-            )
+        if _is_obfuscated_numeric_ip(hostname):
+            raise ValueError(f"安全拦截：禁止使用非规范整数/进制编码 IP 主机名（{hostname}）")
+        if _is_loopback_hostname(hostname):
+            if effective_port in local_blocked_ports:
+                raise ValueError(
+                    f"安全拦截：禁止回打 Swarmunity 本机服务端口（{hostname}:{effective_port}）"
+                )
+            if effective_port not in allowed_local_ports:
+                raise ValueError(
+                    f"安全拦截：本机回环地址仅允许本地模型服务白名单端口（如 11434 / 1234 / 8000 / 8080），已拦截端口 {effective_port}"
+                )
 
     # Rebuild clean normalized URL without trailing slash
     netloc_host = f"[{hostname}]" if (":" in hostname and not hostname.startswith("[")) else hostname
@@ -500,7 +560,6 @@ def _check_resolved_ips_safe(
         return  # Loopback port already checked in validate_provider_base_url
 
     port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
-    local_blocked_ports = _swarmunity_blocked_ports(blocked_ports)
     try:
         infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     except OSError:
@@ -514,10 +573,12 @@ def _check_resolved_ips_safe(
             ip = _unwrap_ip(ipaddress.ip_address(addr))
         except ValueError:
             continue
-        if ip.is_unspecified or _is_blocked_metadata_ip(ip):
+        if ip.is_unspecified or ip.is_reserved or _is_blocked_metadata_ip(ip):
             raise ValueError(f"安全拦截：域名 {hostname} 解析到了受限元数据/链路本地地址")
-        if ip.is_loopback and port in local_blocked_ports:
-            raise ValueError(f"安全拦截：域名 {hostname} 解析到了 Swarmunity 本机服务端口（{port}）")
+        if ip.is_loopback:
+            raise ValueError(f"安全拦截：外部域名 {hostname} 解析到了本机回环地址（防 DNS Rebinding）")
+        if _is_private_lan_ip(ip):
+            raise ValueError(f"安全拦截：外部域名 {hostname} 解析到了私有内网地址（防 DNS Rebinding / 内网探测）")
 
 
 def sanitize_secret_text(text: str, secrets: Iterable[str | None]) -> str:
@@ -869,22 +930,52 @@ class OpenCodeProviderManager:
             headers["Authorization"] = f"Bearer {api_key}"
 
         t0 = time.monotonic()
+        status_code = 0
+        raw_body_bytes: bytes | None = None
+        resp_obj: Any = None
+        parsed_target = urlsplit(safe_base_url)
+        is_loopback_target = _is_loopback_hostname(str(parsed_target.hostname or ""))
+        eff_timeout = max(1.0, min(float(timeout), 15.0))
         try:
             if http_get is not None:
-                resp = http_get(models_url, headers=headers, timeout=max(1.0, min(float(timeout), 15.0)))
+                resp_obj = http_get(models_url, headers=headers, timeout=eff_timeout)
+                status_code = int(getattr(resp_obj, "status_code", 0) or 0)
+                raw_content = getattr(resp_obj, "content", None)
+                if isinstance(raw_content, (bytes, bytearray)):
+                    if len(raw_content) > MAX_TEST_RESPONSE_BYTES:
+                        raise ValueError("响应体超过 2 MB 安全上限")
+                    raw_body_bytes = bytes(raw_content)
+                else:
+                    raw_text = str(getattr(resp_obj, "text", "") or "")
+                    if len(raw_text.encode("utf-8", errors="ignore")) > MAX_TEST_RESPONSE_BYTES:
+                        raise ValueError("响应体超过 2 MB 安全上限")
             else:
                 with httpx.Client(
-                    timeout=max(1.0, min(float(timeout), 15.0)),
+                    timeout=eff_timeout,
                     follow_redirects=False,  # Prevent redirect-based SSRF bypass
+                    trust_env=not is_loopback_target,
                 ) as client:
-                    resp = client.get(models_url, headers=headers)
+                    with client.stream("GET", models_url, headers=headers) as stream_resp:
+                        status_code = int(getattr(stream_resp, "status_code", 0) or 0)
+                        if not (300 <= status_code < 400):
+                            cl_hdr = str(stream_resp.headers.get("content-length") or "").strip()
+                            if cl_hdr.isdigit() and int(cl_hdr) > MAX_TEST_RESPONSE_BYTES:
+                                raise ValueError("响应体超过 2 MB 安全上限")
+                            chunks: list[bytes] = []
+                            total_read = 0
+                            for chunk in stream_resp.iter_bytes(chunk_size=16384):
+                                total_read += len(chunk)
+                                if total_read > MAX_TEST_RESPONSE_BYTES:
+                                    raise ValueError("响应体超过 2 MB 安全上限")
+                                chunks.append(chunk)
+                            raw_body_bytes = b"".join(chunks)
         except Exception as exc:
             latency_ms = int((time.monotonic() - t0) * 1000)
             clean_err = sanitize_secret_text(str(exc), [api_key])[:240]
             return {
                 "ok": False,
                 "base_url": safe_base_url,
-                "status_code": 0,
+                "status_code": status_code,
                 "latency_ms": latency_ms,
                 "models_preview": [],
                 "models_count": 0,
@@ -892,7 +983,6 @@ class OpenCodeProviderManager:
             }
 
         latency_ms = int((time.monotonic() - t0) * 1000)
-        status_code = int(getattr(resp, "status_code", 0) or 0)
         if 300 <= status_code < 400:
             return {
                 "ok": False,
@@ -904,20 +994,35 @@ class OpenCodeProviderManager:
                 "error": f"接口返回重定向（HTTP {status_code}），为防 SSRF 已拒绝自动跟随，请填写最终规范 Base URL",
             }
 
+        def _read_resp_json_and_text() -> tuple[Any, str]:
+            if raw_body_bytes is not None:
+                txt = raw_body_bytes.decode("utf-8", errors="replace")
+                try:
+                    return json.loads(txt), txt
+                except Exception:
+                    return None, txt
+            if resp_obj is not None:
+                txt = str(getattr(resp_obj, "text", "") or "")
+                try:
+                    return resp_obj.json(), txt
+                except Exception:
+                    return None, txt
+            return None, ""
+
+        parsed_json, raw_resp_text = _read_resp_json_and_text()
+
         if status_code >= 400:
             body_preview = ""
-            try:
-                body_json = resp.json()
-                if isinstance(body_json, dict):
-                    err_obj = body_json.get("error")
-                    if isinstance(err_obj, dict) and err_obj.get("message"):
-                        body_preview = str(err_obj["message"])
-                    elif isinstance(err_obj, str):
-                        body_preview = err_obj
-                    elif body_json.get("message"):
-                        body_preview = str(body_json["message"])
-            except Exception:
-                body_preview = str(getattr(resp, "text", "") or "")
+            if isinstance(parsed_json, dict):
+                err_obj = parsed_json.get("error")
+                if isinstance(err_obj, dict) and err_obj.get("message"):
+                    body_preview = str(err_obj["message"])
+                elif isinstance(err_obj, str):
+                    body_preview = err_obj
+                elif parsed_json.get("message"):
+                    body_preview = str(parsed_json["message"])
+            if not body_preview:
+                body_preview = raw_resp_text
             body_preview = sanitize_secret_text(body_preview, [api_key]).strip()[:200]
             hint = f"：{body_preview}" if body_preview else ""
             return {
@@ -932,7 +1037,7 @@ class OpenCodeProviderManager:
 
         discovered: list[str] = []
         try:
-            data = resp.json()
+            data = parsed_json
             raw_list: list[Any] = []
             if isinstance(data, dict):
                 if isinstance(data.get("data"), list):
