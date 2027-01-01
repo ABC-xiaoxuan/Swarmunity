@@ -33,6 +33,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import __version__
+from .claude_code_backend import ClaudeCodeDriver
 from .codex_backend import CodexSwarmBackend
 from .engine_base import (
     EngineCapabilities,
@@ -49,7 +50,15 @@ from .config import DAEMON_HOST, DAEMON_PORT, DATA_DIR, ensure_data_dirs, image_
 from .media_viewer import RangeNotSatisfiableError, read_raw_media_range
 from .models import DashboardSnapshot, ManagedWorkSnapshot, WorkState
 from .store import ManagedStore
-from .swarm import KiroSwarmBackend, OpenCodeSwarmBackend, SwarmManager, discover_existing_sessions, preview_agy_session
+from .swarm import (
+    GeminiSwarmBackend,
+    KiroSwarmBackend,
+    OpenCodeSwarmBackend,
+    QwenSwarmBackend,
+    SwarmManager,
+    discover_existing_sessions,
+    preview_agy_session,
+)
 from .uploads import (
     MAX_UPLOAD_BYTES,
     InvalidUploadError,
@@ -281,12 +290,33 @@ class DaemonRuntime:
             on_alert=self._push_alert,
             secret_store=self.secret_store,
         )
+        self.claude = ClaudeCodeDriver(
+            self.store,
+            on_update=self.schedule_broadcast,
+            on_alert=self._push_alert,
+            secret_store=self.secret_store,
+        )
+        self.gemini = GeminiSwarmBackend(
+            self.store,
+            on_update=self.schedule_broadcast,
+            on_alert=self._push_alert,
+            secret_store=self.secret_store,
+        )
+        self.qwen = QwenSwarmBackend(
+            self.store,
+            on_update=self.schedule_broadcast,
+            on_alert=self._push_alert,
+            secret_store=self.secret_store,
+        )
         self.engines = EngineRegistry(
             local_backends={
                 "agy": lambda: self.swarm,
                 "codex": lambda: self.codex,
                 "opencode": lambda: self.opencode,
                 "kiro": lambda: self.kiro,
+                "claude": lambda: self.claude,
+                "gemini": lambda: self.gemini,
+                "qwen": lambda: self.qwen,
             },
             remote_factories=self._build_remote_factories(),
             remote_factory=self._create_remote_backend,
@@ -320,6 +350,18 @@ class DaemonRuntime:
                 on_alert=self._push_alert,
                 ssh_host_cfg=host_cfg,
             ),
+            "gemini": lambda host_cfg: GeminiSwarmBackend(
+                self.store,
+                on_update=self.schedule_broadcast,
+                on_alert=self._push_alert,
+                ssh_host_cfg=host_cfg,
+            ),
+            "qwen": lambda host_cfg: QwenSwarmBackend(
+                self.store,
+                on_update=self.schedule_broadcast,
+                on_alert=self._push_alert,
+                ssh_host_cfg=host_cfg,
+            ),
         }
 
     def _create_remote_backend(self, eng: str, host_cfg: dict[str, Any]):
@@ -336,6 +378,9 @@ class DaemonRuntime:
                     "codex": lambda: getattr(self, "codex", None),
                     "opencode": lambda: getattr(self, "opencode", None),
                     "kiro": lambda: getattr(self, "kiro", None),
+                    "claude": lambda: getattr(self, "claude", None),
+                    "gemini": lambda: getattr(self, "gemini", None),
+                    "qwen": lambda: getattr(self, "qwen", None),
                 },
                 remote_factories=self._build_remote_factories(),
                 remote_factory=self._create_remote_backend,

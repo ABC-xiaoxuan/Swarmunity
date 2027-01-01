@@ -1868,10 +1868,64 @@ class KiroACPDriver(ACPBaseDriver):
         super().apply_model_rpc(manager, w, target_model or w.model, valid_models)
 
 
+class GeminiACPDriver(ACPBaseDriver):
+    """Standard ACP driver for Google Gemini CLI (`@google/gemini-cli`, `gemini --acp`)."""
+
+    engine_id = "gemini"
+    acp_args = ("--acp",)
+    default_modes = (
+        {"id": "default", "name": "Default"},
+        {"id": "autoEdit", "name": "Auto Edit"},
+        {"id": "yolo", "name": "YOLO"},
+        {"id": "plan", "name": "Plan"},
+    )
+    override_model_on_init = True
+    override_mode_on_init = True
+
+    def normalize_mode_for_apply(self, mode: str | None, available_mode_ids: set[str]) -> str | None:
+        m = str(mode or "").strip()
+        if m == "auto":
+            if "yolo" in available_mode_ids:
+                return "yolo"
+            if not available_mode_ids or "default" in available_mode_ids:
+                return "default"
+        elif m == "read-only" and (not available_mode_ids or "plan" in available_mode_ids):
+            return "plan"
+        return mode
+
+
+class QwenACPDriver(ACPBaseDriver):
+    """Standard ACP driver for Qwen Code (`@qwen-code/qwen-code`, `qwen --acp`)."""
+
+    engine_id = "qwen"
+    acp_args = ("--acp",)
+    default_modes = (
+        {"id": "default", "name": "Default"},
+        {"id": "auto-edit", "name": "Auto Edit"},
+        {"id": "yolo", "name": "YOLO"},
+        {"id": "plan", "name": "Plan"},
+    )
+    override_model_on_init = True
+    override_mode_on_init = True
+
+    def normalize_mode_for_apply(self, mode: str | None, available_mode_ids: set[str]) -> str | None:
+        m = str(mode or "").strip()
+        if m == "auto":
+            if "yolo" in available_mode_ids:
+                return "yolo"
+            if not available_mode_ids or "default" in available_mode_ids:
+                return "default"
+        elif m == "read-only" and (not available_mode_ids or "plan" in available_mode_ids):
+            return "plan"
+        return mode
+
+
 _ACP_DRIVERS: dict[str, ACPBaseDriver] = {
     "agy": AgyACPDriver(),
     "opencode": OpenCodeACPDriver(),
     "kiro": KiroACPDriver(),
+    "gemini": GeminiACPDriver(),
+    "qwen": QwenACPDriver(),
 }
 
 
@@ -4765,3 +4819,201 @@ class KiroSwarmBackend(SwarmManager):
         return {"deleted": True, "session_id": sid, "managed_removed": removed, "result": result}
 
     delete_session = delete_session_permanently
+
+
+class StandardACPSwarmBackend(SwarmManager):
+    """Lightweight backend for standard ACP stdio CLIs (e.g. Gemini CLI, Qwen Code).
+
+    Guarantees 100% passive zero-overhead behavior when the CLI is not installed:
+    no background threads, no subprocess spawns, no startup errors.
+    """
+
+    def __init__(
+        self,
+        store: ManagedStore,
+        on_update: Callable[[], None] | None = None,
+        on_alert: Callable[[str, str, str, str], None] | None = None,
+        *,
+        engine: str,
+        driver: ACPBaseDriver | None = None,
+        ssh_host_cfg: dict[str, Any] | None = None,
+        secret_store: EngineSecretStore | None = None,
+    ) -> None:
+        super().__init__(
+            store,
+            on_update=on_update,
+            on_alert=on_alert,
+            engine=engine,
+            driver=driver,
+            ssh_host_cfg=ssh_host_cfg,
+            secret_store=secret_store,
+        )
+
+    def _resume_session_rpc(self, session_id: str, run_cwd: str) -> dict[str, Any]:
+        last_err: Exception | None = None
+        for method in ("session/load", "session/resume"):
+            try:
+                res = self._rpc_call(
+                    method,
+                    {"sessionId": session_id, "cwd": run_cwd, "mcpServers": []},
+                    timeout=35.0,
+                )
+                with self._lock:
+                    w = self._workers.get(session_id)
+                    if w is not None:
+                        if w.streaming_message is not None:
+                            w.streaming_message.streaming = False
+                            if w.streaming_message.text or w.streaming_message.tools:
+                                w.messages.append(w.streaming_message)
+                            w.streaming_message = None
+                        w.messages = expand_rollback_context_messages(w.messages)
+                return res
+            except Exception as exc:
+                last_err = exc
+        raise RuntimeError(f"恢复 {self.engine} 会话失败：{last_err}")
+
+    def discover_sessions(
+        self,
+        managed_ids: set[str] | None = None,
+        limit: int = 60,
+        hidden_ids: set[str] | None = None,
+    ) -> list[DiscoveredSession]:
+        if not self.is_available():
+            return []
+        managed = managed_ids or set()
+        hidden = hidden_ids or set()
+        try:
+            self.ensure_started()
+            result = self._rpc_call("session/list", {}, timeout=15.0)
+        except Exception:
+            return []
+
+        found: list[DiscoveredSession] = []
+        for raw in result.get("sessions") or []:
+            if not isinstance(raw, dict):
+                continue
+            sid = str(raw.get("sessionId") or raw.get("id") or "").strip()
+            if not sid or sid in hidden:
+                continue
+            cwd = str(raw.get("cwd") or raw.get("directory") or "")
+            updated = raw.get("updatedAt") or raw.get("updated_at") or ""
+            if isinstance(updated, (int, float)):
+                updated = _ts_to_iso(float(updated) / 1000 if updated > 1e12 else float(updated))
+            raw_title = str(raw.get("title") or "").strip()
+            found.append(
+                DiscoveredSession(
+                    session_id=sid,
+                    engine=self.engine,
+                    title=raw_title or sid[:12],
+                    project=Path(cwd).name if cwd else "",
+                    cwd=cwd,
+                    updated_at=str(updated),
+                    is_subagent=bool(raw.get("parentID") or raw.get("parentId")),
+                    already_managed=sid in managed,
+                )
+            )
+            if len(found) >= max(1, int(limit)):
+                break
+        return found
+
+    def preview_session(self, session_id: str, limit: int = 30) -> dict[str, Any]:
+        rec = self._store.get(session_id)
+        if rec is not None and rec.source_type != self.engine:
+            raise FileNotFoundError(f"{self.engine} session not found: {session_id}")
+        if rec is None:
+            if not self.is_available():
+                raise FileNotFoundError(f"{self.engine} CLI not installed: {session_id}")
+            self.ensure_started()
+            result = self._rpc_call("session/list", {}, timeout=15.0)
+            details = next(
+                (
+                    item
+                    for item in result.get("sessions") or []
+                    if isinstance(item, dict)
+                    and str(item.get("sessionId") or item.get("id") or "") == session_id
+                ),
+                None,
+            )
+            if details is None:
+                raise FileNotFoundError(f"{self.engine} session not found: {session_id}")
+            cwd = str(details.get("cwd") or details.get("directory") or Path.home())
+            rec = ManagedRecord(
+                work_id=session_id,
+                source_type=self.engine,
+                title=str(details.get("title") or session_id[:12]),
+                cwd=cwd,
+                project=Path(cwd).name if cwd else "",
+            )
+            messages: list[ChatMessage] = []
+        else:
+            messages = self.get_messages(session_id)
+        tail = messages[-max(1, int(limit or 30)) :]
+        return {
+            "session_id": session_id,
+            "engine": self.engine,
+            "title": rec.title,
+            "project": rec.project,
+            "cwd": rec.cwd,
+            "messages": [m.model_dump() for m in tail],
+            "message_count": len(messages),
+            "preview": next((m.text[:240] for m in reversed(messages) if m.text), ""),
+        }
+
+    def delete_session_permanently(self, session_id: str) -> dict[str, Any]:
+        sid = session_id.strip()
+        if not sid or "/" in sid or "\\" in sid or ".." in sid:
+            raise ValueError("invalid session_id")
+        self.remove_worker(sid)
+        result: dict[str, Any] = {}
+        if self.is_available() and self.is_alive():
+            try:
+                result = self._rpc_call("session/delete", {"sessionId": sid}, timeout=15.0)
+            except Exception:
+                result = {}
+        removed = self._store.remove_managed(sid)
+        self._notify(force=True)
+        return {"deleted": True, "session_id": sid, "managed_removed": removed, "result": result}
+
+
+class GeminiSwarmBackend(StandardACPSwarmBackend):
+    """ACP-backed Google Gemini CLI sessions."""
+
+    def __init__(
+        self,
+        store: ManagedStore,
+        on_update: Callable[[], None] | None = None,
+        on_alert: Callable[[str, str, str, str], None] | None = None,
+        *,
+        ssh_host_cfg: dict[str, Any] | None = None,
+        secret_store: EngineSecretStore | None = None,
+    ) -> None:
+        super().__init__(
+            store,
+            on_update=on_update,
+            on_alert=on_alert,
+            engine="gemini",
+            ssh_host_cfg=ssh_host_cfg,
+            secret_store=secret_store,
+        )
+
+
+class QwenSwarmBackend(StandardACPSwarmBackend):
+    """ACP-backed Qwen Code sessions."""
+
+    def __init__(
+        self,
+        store: ManagedStore,
+        on_update: Callable[[], None] | None = None,
+        on_alert: Callable[[str, str, str, str], None] | None = None,
+        *,
+        ssh_host_cfg: dict[str, Any] | None = None,
+        secret_store: EngineSecretStore | None = None,
+    ) -> None:
+        super().__init__(
+            store,
+            on_update=on_update,
+            on_alert=on_alert,
+            engine="qwen",
+            ssh_host_cfg=ssh_host_cfg,
+            secret_store=secret_store,
+        )

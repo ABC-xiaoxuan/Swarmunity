@@ -167,6 +167,14 @@ def build_remote_engine_command(host_cfg: dict[str, Any], engine: str) -> list[s
     elif eng == "kiro":
         bin_name = custom_bin or "kiro-cli"
         remote_args = [bin_name, "acp"]
+    elif eng == "gemini":
+        bin_name = custom_bin or "gemini"
+        remote_args = [bin_name, "--acp"]
+    elif eng == "qwen":
+        bin_name = custom_bin or "qwen"
+        remote_args = [bin_name, "--acp"]
+    elif eng == "claude":
+        raise ValueError("Claude Code 引擎当前仅支持本机托管，暂不支持 Remote-SSH 启动")
     else:
         bin_name = custom_bin or "agy"
         remote_args = [bin_name, "acp", "--stdio", "--process-per-session", "--dangerously-skip-permissions"]

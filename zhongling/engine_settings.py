@@ -34,6 +34,7 @@ from .engine_base import (
     FORBIDDEN_COMMAND_OVERRIDE_KEYS,
     default_mode_for_engine,
     engine_spec_for,
+    get_engine_install_guide,
     registered_engine_ids,
     validate_cli_binary,
     validate_engine_id,
@@ -463,8 +464,10 @@ class EngineSettingsManager:
                 else int(legacy_models_cnt.get(e, 0))
             )
             err = str(se.get("error") or base[e].get("error") or "") if se is not None else str(base[e].get("error") or "")
+            spec = engine_spec_for(e)
             base[e].update(
                 {
+                    "protocol": spec.protocol if spec else "acp",
                     "enabled": self.is_enabled(e),
                     "alive": alive,
                     "pid": pid,
@@ -476,3 +479,7 @@ class EngineSettingsManager:
                 }
             )
         return base
+
+    def get_install_guide(self, engine_id: str, *, lang: str = "zh") -> dict[str, Any]:
+        """Return the code-whitelisted official install guide for `engine_id`."""
+        return get_engine_install_guide(engine_id, lang=lang)

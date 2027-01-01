@@ -4718,6 +4718,92 @@ async def api_patch_engine_settings(body: dict[str, Any]):
     return out
 
 
+_INSTALL_ASSIST_ALLOWED_KEYS: frozenset[str] = frozenset({"engine_id", "lang", "confirm"})
+
+
+@app.get("/api/engines/{engine_id}/install-guide")
+async def api_get_engine_install_guide(engine_id: str, lang: str = "zh"):
+    """Return the strictly code-whitelisted official install guide for `engine_id`."""
+    mgr = _get_engine_settings_mgr()
+    clean_lang = "en" if str(lang or "zh").strip().lower().startswith("en") else "zh"
+    try:
+        guide = mgr.get_install_guide(engine_id, lang=clean_lang)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, **guide}
+
+
+@app.post("/api/engines/install-assist")
+async def api_dispatch_engine_install_assist(body: dict[str, Any]):
+    """Send a strictly code-whitelisted installation prompt to the persistent assistant.
+
+    Security boundaries (anti-RCE):
+    - Rejects any field outside `{"engine_id", "lang", "confirm"}` with HTTP 400.
+    - Never accepts custom commands, URLs, prompts, or shell arguments from clients.
+    - Requires explicit `confirm: true` from the user preview dialog.
+    - Never executes shell/install scripts silently in the background; delegates purely
+      through the visible persistent assistant conversation.
+    """
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="请求格式无效")
+
+    extra_keys = sorted(str(k) for k in body.keys() if str(k) not in _INSTALL_ASSIST_ALLOWED_KEYS)
+    if extra_keys:
+        raise HTTPException(
+            status_code=400,
+            detail=f"安全拦截：安装指引接口仅接受白名单 engine_id，拒绝未授权参数（{', '.join(extra_keys)}）",
+        )
+
+    raw_engine = body.get("engine_id")
+    if not isinstance(raw_engine, str) or not raw_engine.strip():
+        raise HTTPException(status_code=400, detail="缺少有效的 engine_id")
+
+    if body.get("confirm") is not True:
+        raise HTTPException(status_code=400, detail="请先在预览框中确认安装指令后再发送给助理")
+
+    raw_lang = body.get("lang", "zh")
+    if not isinstance(raw_lang, str):
+        raise HTTPException(status_code=400, detail="lang 参数格式无效")
+    clean_lang = "en" if raw_lang.strip().lower().startswith("en") else "zh"
+
+    mgr = _get_engine_settings_mgr()
+    try:
+        guide = mgr.get_install_guide(raw_engine, lang=clean_lang)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    prompt_text = str(guide.get("assistant_prompt") or "").strip()
+    if assistant_mgr is None:
+        raise HTTPException(status_code=503, detail="常驻助理当前未就绪，请复制提示词后手动发送")
+
+    model = await _resolve_agentic_model(None)
+    try:
+        st = await asyncio.to_thread(
+            assistant_mgr.send_message,
+            prompt_text,
+            [],
+            model,
+            False,
+            False,
+            "",
+            None,
+            False,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"派发给常驻助理失败：{exc}") from exc
+
+    return {
+        "ok": True,
+        "engine_id": guide["engine_id"],
+        "dispatched": True,
+        "prompt": prompt_text,
+        "guide": guide,
+        "chat": st,
+    }
+
+
 @app.get("/api/ssh/hosts")
 async def api_list_ssh_hosts():
     from .ssh_hosts import get_ssh_hosts_manager

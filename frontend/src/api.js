@@ -283,6 +283,7 @@ const DEFAULT_ENGINE_META = {
   agy: {
     id: "agy",
     name: "agy",
+    protocol: "acp",
     icon: "sparkle",
     default_mode: "auto",
     desc_zh: "Antigravity ACP 常驻引擎，支持多模态与直传音频",
@@ -295,6 +296,7 @@ const DEFAULT_ENGINE_META = {
   codex: {
     id: "codex",
     name: "Codex",
+    protocol: "codex_app_server",
     icon: "bolt",
     default_mode: "auto",
     desc_zh: "OpenAI Codex app-server，支持精细推理强度、Fast、Goal 与原生 thread/fork",
@@ -307,6 +309,7 @@ const DEFAULT_ENGINE_META = {
   opencode: {
     id: "opencode",
     name: "OpenCode",
+    protocol: "acp",
     icon: "plug",
     default_mode: "build",
     desc_zh: "OpenCode ACP 引擎，接入多厂商模型生态",
@@ -319,6 +322,7 @@ const DEFAULT_ENGINE_META = {
   kiro: {
     id: "kiro",
     name: "Kiro",
+    protocol: "acp",
     icon: "ghost",
     default_mode: "vibe",
     desc_zh: "Kiro CLI ACP 引擎（检测到本机安装后自动启用）",
@@ -328,7 +332,53 @@ const DEFAULT_ENGINE_META = {
     supports_usage_monitor: false,
     requires_installed_for_picker: true,
   },
+  claude: {
+    id: "claude",
+    name: "Claude Code",
+    protocol: "claude_code",
+    icon: "terminal",
+    default_mode: "auto",
+    desc_zh: "Anthropic Claude Code 原生 stream-json 引擎，支持思考/工具流式输出、审批交互与 --resume 多轮续聊",
+    desc_en: "Anthropic Claude Code native stream-json engine with tool approvals & --resume",
+    supports_work_session: true,
+    supports_assistant: false,
+    supports_usage_monitor: false,
+    requires_installed_for_picker: true,
+  },
+  gemini: {
+    id: "gemini",
+    name: "Gemini CLI",
+    protocol: "acp",
+    icon: "orb",
+    default_mode: "default",
+    desc_zh: "Google Gemini CLI 标准 ACP 引擎（检测到本机安装后自动启用）",
+    desc_en: "Google Gemini CLI standard ACP engine (auto-enabled when installed locally)",
+    supports_work_session: true,
+    supports_assistant: false,
+    supports_usage_monitor: false,
+    requires_installed_for_picker: true,
+  },
+  qwen: {
+    id: "qwen",
+    name: "Qwen Code",
+    protocol: "acp",
+    icon: "layers",
+    default_mode: "default",
+    desc_zh: "Qwen Code 标准 ACP 引擎（检测到本机安装后自动启用）",
+    desc_en: "Qwen Code standard ACP engine (auto-enabled when installed locally)",
+    supports_work_session: true,
+    supports_assistant: false,
+    supports_usage_monitor: false,
+    requires_installed_for_picker: true,
+  },
 };
+
+export function engineProtocolLabel(protocol) {
+  const p = String(protocol || "acp").trim().toLowerCase();
+  if (p === "codex_app_server") return "Codex";
+  if (p === "claude_code") return "Claude Code";
+  return "ACP";
+}
 
 export function isAgentSource(it) {
   if (!it || !it.source_type) return false;
@@ -420,6 +470,42 @@ export function getSnapshotEngines(snap = null) {
       modes: snap?.kiro_modes || [],
       efforts: snap?.kiro_efforts || [],
       capabilities: snap?.engine_capabilities?.kiro || {},
+    },
+    {
+      ...DEFAULT_ENGINE_META.claude,
+      enabled: true,
+      installed: false,
+      available: false,
+      alive: false,
+      pid: null,
+      models: [],
+      modes: [],
+      efforts: [],
+      capabilities: snap?.engine_capabilities?.claude || {},
+    },
+    {
+      ...DEFAULT_ENGINE_META.gemini,
+      enabled: true,
+      installed: false,
+      available: false,
+      alive: false,
+      pid: null,
+      models: [],
+      modes: [],
+      efforts: [],
+      capabilities: snap?.engine_capabilities?.gemini || {},
+    },
+    {
+      ...DEFAULT_ENGINE_META.qwen,
+      enabled: true,
+      installed: false,
+      available: false,
+      alive: false,
+      pid: null,
+      models: [],
+      modes: [],
+      efforts: [],
+      capabilities: snap?.engine_capabilities?.qwen || {},
     },
   ];
 }
@@ -595,6 +681,30 @@ export function getEngineModes(snap, engine) {
           { id: "workspace-write", name: tr("仅改工作区", "Workspace Write") },
           { id: "read-only", name: tr("只读模式", "Read-Only") },
         ];
+  }
+  if (eng === "claude") {
+    return [
+      { id: "auto", name: tr("全自动执行 (Bypass Permissions)", "Full Auto (Bypass)") },
+      { id: "acceptEdits", name: tr("自动允许编辑 (Accept Edits)", "Accept Edits") },
+      { id: "manual", name: tr("逐步审批 (Manual Approval)", "Manual Approval") },
+      { id: "plan", name: tr("只读规划 (Plan)", "Plan (Read-Only)") },
+    ];
+  }
+  if (eng === "gemini") {
+    return [
+      { id: "default", name: "Default" },
+      { id: "autoEdit", name: "Auto Edit" },
+      { id: "yolo", name: "YOLO" },
+      { id: "plan", name: "Plan" },
+    ];
+  }
+  if (eng === "qwen") {
+    return [
+      { id: "default", name: "Default" },
+      { id: "auto-edit", name: "Auto Edit" },
+      { id: "yolo", name: "YOLO" },
+      { id: "plan", name: "Plan" },
+    ];
   }
   return snap?.available_modes?.length
     ? snap.available_modes

@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from zhongling import daemon as daemon_mod
+from zhongling.claude_code_backend import ClaudeCodeDriver
 from zhongling.codex_backend import CodexSwarmBackend, _CodexWorkerRuntime, _turns_to_messages
 from zhongling.engine_base import (
     ALL_ENGINE_NAMES,
@@ -18,7 +19,14 @@ from zhongling.engine_base import (
 from zhongling.group_turns import WorkerBusy
 from zhongling.models import ChatMessage
 from zhongling.store import ManagedStore
-from zhongling.swarm import KiroSwarmBackend, OpenCodeSwarmBackend, SwarmManager, _WorkerRuntime
+from zhongling.swarm import (
+    GeminiSwarmBackend,
+    KiroSwarmBackend,
+    OpenCodeSwarmBackend,
+    QwenSwarmBackend,
+    SwarmManager,
+    _WorkerRuntime,
+)
 
 
 def _make_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ManagedStore:
@@ -38,6 +46,9 @@ def test_all_four_backends_satisfy_engine_contract(tmp_path: Path, monkeypatch: 
         "codex": CodexSwarmBackend(store),
         "opencode": OpenCodeSwarmBackend(store),
         "kiro": KiroSwarmBackend(store),
+        "claude": ClaudeCodeDriver(store),
+        "gemini": GeminiSwarmBackend(store),
+        "qwen": QwenSwarmBackend(store),
     }
 
     required_param_subsets = {
