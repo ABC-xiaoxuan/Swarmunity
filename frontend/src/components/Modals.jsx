@@ -1894,7 +1894,7 @@ export function SettingsModal({
   const availEng = assistantEngineCfg?.available_engines || {};
   return (
     <div className="modal-backdrop" {...settingsBackdrop}>
-      <div className="modal modal-settings">
+      <div className={`modal modal-settings ${activeTab === "engines" ? "is-engines-tab" : ""}`}>
         <div className="modal-head">
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
             <h3><Icon name="settings" size={13} /> {tr(`${brand.name}设置`, ` ${brand.name} Settings`)}</h3>
