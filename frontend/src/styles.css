@@ -3220,6 +3220,38 @@ select:focus {
   flex: 1;
   overflow: hidden;
 }
+.m-brand-avatar-wrap {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+.m-avatar-conn-dot {
+  display: none;
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  border: 2px solid var(--bg-elev);
+  box-sizing: border-box;
+}
+.m-avatar-conn-dot.online {
+  background: var(--jade);
+}
+@media (max-width: 520px) {
+  .m-brand.is-home-brand {
+    flex: 0 0 auto;
+    overflow: visible;
+  }
+  .m-brand.is-home-brand .m-brand-text {
+    display: none;
+  }
+  .m-brand.is-home-brand .m-avatar-conn-dot {
+    display: block;
+  }
+}
 .m-brand-text {
   min-width: 0;
   flex: 1;

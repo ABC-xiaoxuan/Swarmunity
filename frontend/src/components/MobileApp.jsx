@@ -1983,8 +1983,14 @@ export function MobileApp({
   return (
     <div className="m-screen">
       <header className="m-topbar">
-        <div className="m-brand">
-          <img src={brand.avatar} alt={brand.name} className="brand-avatar sm" />
+        <div
+          className="m-brand is-home-brand"
+          title={`${brand.name}${appVersion ? ` · ${appVersion}` : ""} · ${syncText}`}
+        >
+          <span className="m-brand-avatar-wrap">
+            <img src={brand.avatar} alt={brand.name} className="brand-avatar sm" />
+            <span className={`m-avatar-conn-dot ${connected ? "online" : ""}`} aria-hidden="true" />
+          </span>
           <div className="m-brand-text">
             <div className="m-brand-name">
               <span className="m-brand-title">{brand.name}</span>
