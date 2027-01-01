@@ -269,7 +269,13 @@ def test_inspect_agy_turn_transcript_and_watchdog(tmp_path):
             w.status_detail = "正在流式回复中…"
             w._in_prompt_turn = True
             w._last_stream_mono = now_mono - idle
-            w.streaming_message = ChatMessage(id="a1", role="assistant", text="Done", streaming=True)
+            # Simulate an orphaned background tool left `in_progress` on sid_zombie & sid_active
+            tools = (
+                [{"id": "t-bg", "title": "ssh remote", "status": "in_progress"}]
+                if sid in (sid_active, sid_zombie)
+                else []
+            )
+            w.streaming_message = ChatMessage(id="a1", role="assistant", text="Done", tools=tools, streaming=True)
             mgr._workers[sid] = w
 
         reconciled = mgr._reconcile_stale_running_workers_once(now_mono=now_mono, now_ts=now_ts, brain_dir=tmp_path)

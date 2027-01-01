@@ -1832,7 +1832,7 @@ class SwarmManager:
         if self.engine != "agy":
             return []
         cur_mono = time.monotonic() if now_mono is None else float(now_mono)
-        candidates: list[tuple[str, float]] = []
+        candidates: list[tuple[str, float, bool]] = []
         with self._lock:
             if not self.is_alive():
                 return []
@@ -1849,18 +1849,22 @@ class SwarmManager:
                 sm = w.streaming_message
                 if sm is None or not str(sm.text or "").strip():
                     continue
-                if any(str(t.get("status") or "").lower() == "in_progress" for t in (sm.tools or [])):
-                    continue
+                # Do NOT skip workers with lingering `in_progress` tools: orphaned background
+                # commands often never emit `tool_call_update(completed)` and are the exact
+                # reason `session/prompt` stays hung after the final PLANNER_RESPONSE finishes.
+                has_in_progress_tool = any(
+                    str(t.get("status") or "").lower() == "in_progress" for t in (sm.tools or [])
+                )
                 last_m = w._last_stream_mono
                 if last_m <= 0:
                     continue
                 idle_mono = max(0.0, cur_mono - last_m)
                 if idle_mono >= 20.0:
-                    candidates.append((sid, idle_mono))
+                    candidates.append((sid, idle_mono, has_in_progress_tool))
 
         reconciled: list[str] = []
         any_changed = False
-        for sid, idle_mono in candidates:
+        for sid, idle_mono, has_in_progress_tool in candidates:
             info = _inspect_agy_turn_transcript(sid, brain_dir=brain_dir, now_ts=now_ts)
             if not info.get("last_step_is_final_done") or float(info.get("transcript_idle_sec") or 0.0) < 20.0:
                 continue
@@ -1884,7 +1888,8 @@ class SwarmManager:
             elif cur_tasks:
                 new_detail = "等待后台任务/定时器回调…"
             elif not stale_tasks:
-                if idle_mono >= 25.0 and t_idle >= 25.0:
+                min_idle = 90.0 if has_in_progress_tool else 25.0
+                if idle_mono >= min_idle and t_idle >= min_idle:
                     should_cancel = True
                     reconcile_reason = "已回复完成（自动同步结束状态）"
             else:
@@ -3793,6 +3798,10 @@ class SwarmManager:
                     w._last_stream_mono = 0.0
                     if w.streaming_message is not None:
                         w.streaming_message.streaming = False
+                        settled_tool_st = "cancelled" if stop_reason == "cancelled" else "completed"
+                        for t in (w.streaming_message.tools or []):
+                            if isinstance(t, dict) and str(t.get("status") or "").lower() == "in_progress":
+                                t["status"] = settled_tool_st
                         if w.streaming_message.text or w.streaming_message.tools:
                             w.messages.append(w.streaming_message)
                         w.streaming_message = None
@@ -3865,6 +3874,9 @@ class SwarmManager:
                     w._pending_steer = None
                     if w.streaming_message is not None:
                         w.streaming_message.streaming = False
+                        for t in (w.streaming_message.tools or []):
+                            if isinstance(t, dict) and str(t.get("status") or "").lower() == "in_progress":
+                                t["status"] = "failed"
                         if w.streaming_message.text or w.streaming_message.tools:
                             w.messages.append(w.streaming_message)
                         w.streaming_message = None
