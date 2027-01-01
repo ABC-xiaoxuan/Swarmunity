@@ -999,6 +999,55 @@ class _RelayState:
         except Exception:
             return None
 
+    def sign_media_site_cap(
+        self,
+        node_id: str,
+        site_token: str,
+        *,
+        ttl_sec: int = 7200,
+        issued_at: int | None = None,
+    ) -> str:
+        """Mint a short-lived read-only capability token bound to one node + one HTML preview site token."""
+        clean_tok = str(site_token or "").strip()
+        if not clean_tok or len(clean_tok) < 16 or len(clean_tok) > 128 or not re.fullmatch(r"[A-Za-z0-9_-]+", clean_tok):
+            raise ValueError("invalid site_token")
+        base_ts = int(issued_at) if issued_at is not None else int(time.time())
+        cred = self.nodes.get(node_id)
+        epoch = int(cred.password_updated_at) if cred is not None else 0
+        exp = base_ts + max(60, int(ttl_sec))
+        payload = f"sitecap1|{node_id}|{clean_tok}|{exp}|{epoch}"
+        sig = hmac.new(self.cookie_secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        raw = f"{payload}|{sig}".encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    def verify_media_site_cap(self, cap_token: str | None, expected_site_token: str) -> str | None:
+        if not cap_token or not expected_site_token:
+            return None
+        try:
+            pad = "=" * (-len(cap_token) % 4)
+            decoded = base64.urlsafe_b64decode((cap_token + pad).encode("ascii")).decode("utf-8")
+            version, node_id, bound_site_token, exp_s, epoch_s, sig = decoded.split("|")
+            exp = int(exp_s)
+            if version != "sitecap1" or exp <= int(time.time()):
+                return None
+            if not hmac.compare_digest(bound_site_token, str(expected_site_token)):
+                return None
+            cred = self.nodes.get(node_id)
+            if cred is None:
+                return None
+            expected = hmac.new(
+                self.cookie_secret,
+                f"{version}|{node_id}|{bound_site_token}|{exp}|{epoch_s}".encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            if not hmac.compare_digest(expected, sig):
+                return None
+            if int(epoch_s) != int(cred.password_updated_at):
+                return None
+            return node_id
+        except Exception:
+            return None
+
     def verify_session_token(self, token: str | None) -> str | None:
         if not token:
             return None
@@ -4822,6 +4871,8 @@ async def _read_bounded_e2ee_rpc_body(request: Request) -> bytes:
 _RELAY_PASSTHROUGH_HEADERS = (
     "content-type",
     "content-disposition",
+    "content-security-policy",
+    "x-content-type-options",
     "accept-ranges",
     "content-range",
     "cache-control",
@@ -4832,6 +4883,65 @@ _RELAY_PASSTHROUGH_HEADERS = (
     "x-swarmunity-media-cache",
     "x-swarmunity-e2ee",
 )
+
+_MEDIA_SITE_FALLBACK_CSP = (
+    "sandbox allow-scripts; default-src 'self'; script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+    "font-src 'self' data:; connect-src 'none'; object-src 'none'; "
+    "form-action 'none'; base-uri 'none'; frame-ancestors 'self'"
+)
+_MEDIA_SITE_URL_RE = re.compile(r"^/api/media/site/([A-Za-z0-9_-]{16,128})/(.+)$")
+
+
+def _ensure_site_preview_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Guarantee isolated opaque-origin sandbox CSP (never allow-same-origin) on HTML site previews."""
+    csp = ""
+    out: dict[str, str] = {}
+    for k, v in headers.items():
+        kl = k.lower()
+        if kl == "content-security-policy":
+            csp = str(v or "")
+            continue
+        if kl in ("x-content-type-options", "cache-control"):
+            continue
+        out[k] = v
+    csp_low = csp.lower()
+    if "sandbox" not in csp_low or "allow-same-origin" in csp_low:
+        out["content-security-policy"] = _MEDIA_SITE_FALLBACK_CSP
+    else:
+        out["content-security-policy"] = csp
+    out["x-content-type-options"] = "nosniff"
+    out["cache-control"] = "private, no-store"
+    return out
+
+
+def _rewrite_media_inspect_site_url(node_id: str, resp_body: bytes) -> bytes:
+    """Rewrite `/api/media/site/{tok}/{path}` in `/api/media/inspect` to a read-only signed capability URL.
+
+    Sandboxed HTML previews run in an opaque (`null`) origin without `allow-same-origin`, so browsers
+    treat subresource fetches (`css/`, `js/`, `data/`) as cross-site and strip `SameSite=Lax` cookies.
+    A short-lived HMAC capability prefix bound to `node_id + site_token + password_epoch` lets the
+    sandboxed report load its own directory assets while keeping strict opaque-origin isolation.
+    """
+    if not resp_body or b'"site_url"' not in resp_body:
+        return resp_body
+    try:
+        data = json.loads(resp_body.decode("utf-8"))
+    except Exception:
+        return resp_body
+    if not isinstance(data, dict):
+        return resp_body
+    raw_site_url = str(data.get("site_url") or "")
+    m = _MEDIA_SITE_URL_RE.match(raw_site_url)
+    if not m:
+        return resp_body
+    site_token, rel_tail = m.group(1), m.group(2)
+    try:
+        cap = relay_state.sign_media_site_cap(node_id, site_token)
+    except Exception:
+        return resp_body
+    data["site_url"] = f"/api/media/site-cap/{cap}/{site_token}/{rel_tail}"
+    return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
 
 def _is_cacheable_media_request(method: str, path: str, query: str) -> bool:
@@ -5078,8 +5188,78 @@ def _extract_upload_start_size(request: Request, body: bytes) -> int:
     return 0
 
 
+@app.api_route("/api/media/site-cap/{cap_token}/{site_token}/{rel_path:path}", methods=["GET", "HEAD"])
+async def relay_media_site_cap(request: Request, cap_token: str, site_token: str, rel_path: str):
+    """Serve isolated local HTML preview assets via a short-lived, read-only, directory-scoped capability URL."""
+    nid = relay_state.verify_media_site_cap(cap_token, site_token)
+    if not nid:
+        raise HTTPException(status_code=401, detail="HTML 预览令牌无效或已过期，请刷新后重新打开")
+
+    # Preserve raw percent-encoded relative tail from request.url.path while blocking traversal
+    raw_url_path = request.url.path
+    marker = f"/{site_token}/"
+    idx = raw_url_path.find(marker)
+    raw_tail = raw_url_path[idx + len(marker) :] if idx >= 0 else rel_path.lstrip("/")
+    if not raw_tail or any(seg == ".." for seg in rel_path.replace("\\", "/").split("/")):
+        raise HTTPException(status_code=400, detail="无效的预览资源路径")
+
+    upstream_path = f"/api/media/site/{site_token}/{raw_tail}"
+    fwd_headers: dict[str, str] = {}
+    for hname in ("range", "if-range", "if-none-match", "if-modified-since"):
+        if hname in request.headers:
+            fwd_headers[hname] = request.headers[hname]
+
+    tunnel = relay_state.tunnels.get(nid)
+    bridge_supports_stream = bool(tunnel and "http_stream_bin" in tunnel.capabilities)
+
+    if bridge_supports_stream and request.method == "GET":
+        s_status, s_headers, s_iter = await _forward_http_stream_via_tunnel(
+            node_id=nid,
+            method="GET",
+            path=upstream_path,
+            query=request.url.query,
+            headers=fwd_headers,
+            request=request,
+            cache_key=None,
+        )
+        out_headers: dict[str, str] = {"X-Accel-Buffering": "no"}
+        for hname in _RELAY_PASSTHROUGH_HEADERS:
+            if hname in s_headers:
+                out_headers[hname] = s_headers[hname]
+        if "content-length" in s_headers:
+            out_headers["content-length"] = s_headers["content-length"]
+        out_headers = _ensure_site_preview_headers(out_headers)
+        media_type = out_headers.pop("content-type", None) or "application/octet-stream"
+        return StreamingResponse(
+            s_iter,
+            status_code=s_status,
+            media_type=media_type,
+            headers=out_headers,
+        )
+
+    status, resp_headers, resp_body = await _forward_http_via_tunnel(
+        node_id=nid,
+        method=request.method,
+        path=upstream_path,
+        query=request.url.query,
+        headers=fwd_headers,
+        body=b"",
+        timeout=180.0,
+    )
+    out_headers = {}
+    for hname in _RELAY_PASSTHROUGH_HEADERS:
+        if hname in resp_headers:
+            out_headers[hname] = resp_headers[hname]
+    out_headers = _ensure_site_preview_headers(out_headers)
+    if request.method == "HEAD" and "content-length" in resp_headers:
+        out_headers["content-length"] = resp_headers["content-length"]
+    return Response(content=b"" if request.method == "HEAD" else resp_body, status_code=status, headers=out_headers)
+
+
 @app.api_route("/api/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"])
 async def relay_api_proxy(request: Request, path: str):
+    if path.lstrip("/").startswith("media/site-cap/"):
+        raise HTTPException(status_code=405, detail="Method Not Allowed")
     nid = _require_authed_node(request)
     t_req0 = time.perf_counter()
     if request.method in ("GET", "HEAD"):
@@ -5187,6 +5367,8 @@ async def relay_api_proxy(request: Request, path: str):
                 out_headers[hname] = s_headers[hname]
         if "content-length" in s_headers:
             out_headers["content-length"] = s_headers["content-length"]
+        if norm_path.startswith("media/site/"):
+            out_headers = _ensure_site_preview_headers(out_headers)
         if cacheable and "x-swarmunity-media-cache" not in out_headers:
             out_headers["x-swarmunity-media-cache"] = "miss"
         media_type = out_headers.pop("content-type", None) or "application/octet-stream"
@@ -5258,6 +5440,8 @@ async def relay_api_proxy(request: Request, path: str):
             }
             if h_headers.get("content-disposition"):
                 stream_headers["Content-Disposition"] = h_headers["content-disposition"]
+            if norm_path.startswith("media/site/"):
+                stream_headers = _ensure_site_preview_headers(stream_headers)
 
             async def _range_chunk_stream():
                 try:
@@ -5340,6 +5524,11 @@ async def relay_api_proxy(request: Request, path: str):
     for hname in _RELAY_PASSTHROUGH_HEADERS:
         if hname in resp_headers:
             out_headers[hname] = resp_headers[hname]
+    if norm_path.startswith("media/site/"):
+        out_headers = _ensure_site_preview_headers(out_headers)
+    if request.method == "GET" and norm_path == "media/inspect" and status == 200 and resp_body:
+        resp_body = _rewrite_media_inspect_site_url(nid, resp_body)
+        out_headers.pop("content-length", None)
     if cacheable and "x-swarmunity-media-cache" not in out_headers:
         out_headers["x-swarmunity-media-cache"] = "miss"
     if request.method == "HEAD" and "content-length" in resp_headers:
