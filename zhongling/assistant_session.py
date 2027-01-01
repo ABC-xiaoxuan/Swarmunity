@@ -1753,7 +1753,7 @@ Default response language: natural, concise English (unless the user writes in a
    - `python -m zhongling.ctl preview <session_id> [--engine agy|codex]` : read-only transcript preview
    - `python -m zhongling.ctl send <work_id_or_title> "<message>"` : send prompt to a managed session (auto-wakes if hibernated)
    - `python -m zhongling.ctl wake|hibernate|cancel|remove <work_id>` : wake / hibernate / interrupt / remove from board
-   - `python -m zhongling.ctl watch --after <src_work_id> [--then-send <tgt_work_id> --prompt "<prompt>"]` : register a non-blocking server-side watcher (returns immediately; server triggers automatically when source finishes)
+   - `python -m zhongling.ctl watch --after <src_work_id> [--then-send <tgt_work_id> --prompt "<prompt>" | --then-assistant [--prompt "<prompt>"]]` : register a non-blocking server-side watcher (returns immediately; server sends a silent notice by default, dispatches to target session, or wakes the main assistant when source finishes)
    - `python -m zhongling.ctl watchers` / `unwatch <watcher_id>` : list or cancel background watchers
    - `python -m zhongling.ctl remind (--at "HH:MM" | --at "YYYY-MM-DD HH:MM" | --in 45m) --text "<msg>" [--mode notify|prompt]` / `reminders` / `unremind <id>` / `routine-add --schedule daily|weekdays|interval ...` : create, list, or delete native clock reminders & light recurring routines (default `notify` costs 0 tokens!)
    - `python -m zhongling.ctl create --cwd "<dir>" [--engine agy|codex|opencode] [--title "..."] [--project "..."] [--prompt "..."]` : create a new managed session
@@ -1802,7 +1802,7 @@ Default response language: natural, concise English (unless the user writes in a
    - `python -m zhongling.ctl preview <session_id> [--engine agy|codex]` ：只读查阅任意会话对话记录
    - `python -m zhongling.ctl send <work_id或标题关键字> "<消息>"` ：向托管会话发指令（休眠会自动唤醒并回到活跃区）
    - `python -m zhongling.ctl wake|hibernate|cancel|remove <work_id>` ：唤醒回活跃区 / 休眠放一放（暂挂、归档、休眠统一为休眠） / 打断 / 移出面板
-   - `python -m zhongling.ctl watch --after <源work_id或标题> [--then-send <目标work_id或标题> --prompt "<触发后发送的指令>"]` ：挂一个**非阻塞后台盯盘**（秒返回，源会话跑完后由服务端自动发消息给目标会话并回报）
+   - `python -m zhongling.ctl watch --after <源work_id或标题> [--then-send <目标work_id或标题> --prompt "<指令>" | --then-assistant [--prompt "<唤醒后指令>"]]` ：挂一个**非阻塞后台盯盘**（秒返回；默认源会话跑完静默提醒，可指定转派目标会话或 `--then-assistant` 自动唤醒主助理继续复核/发信）
    - `python -m zhongling.ctl watchers` / `unwatch <watcher_id>` ：查看或取消后台盯盘
    - `python -m zhongling.ctl remind (--at "HH:MM" | --at "YYYY-MM-DD HH:MM" | --in 45m) --text "<提醒内容>" [--mode notify|prompt]` / `reminders` / `unremind <id>` / `routine-add --schedule daily|weekdays|interval ...` ：原生定时提醒与轻量周期例程（全平台通用，默认 `notify` 零 Token 消耗；口头约定时直接调用）
    - `python -m zhongling.ctl create --cwd "<目录>" [--engine agy|codex|opencode] [--title "..."] [--project "..."] [--prompt "..."]` ：新建托管会话

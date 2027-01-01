@@ -231,6 +231,7 @@ class VoiceConfigPatchReq(BaseModel):
 class WatcherCreateReq(BaseModel):
     source_work_id: str = Field(min_length=1)
     target_work_id: str = ""
+    notify_assistant: bool = False
     prompt: str = ""
     note: str = ""
 
@@ -967,6 +968,12 @@ async def lifespan(_app: FastAPI):
     watcher_mgr = WatcherManager(
         daemon_url_fn=_get_daemon_url,
         notify_cb=lambda txt: assistant_mgr.append_system_notice(txt) if assistant_mgr else None,
+        assistant_prompt_cb=lambda wrapped, disp: assistant_mgr.send_message(
+            message=wrapped,
+            display_content=disp,
+        )
+        if assistant_mgr
+        else None,
     )
     routine_mgr = RoutineManager(
         notify_cb=lambda txt: assistant_mgr.append_system_notice(txt) if assistant_mgr else None,
@@ -2916,6 +2923,7 @@ async def api_create_watcher(body: WatcherCreateReq):
             body.target_work_id,
             body.prompt,
             body.note,
+            body.notify_assistant,
         )
         return {"ok": True, "watcher": w}
     except ValueError as exc:

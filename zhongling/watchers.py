@@ -214,6 +214,50 @@ def _format_watcher_preview(raw_preview: str, max_chars: int = 200) -> str:
     return f"{candidate}…"
 
 
+def _wrap_watcher_assistant_prompt(
+    *,
+    src_title: str,
+    src_work_id: str,
+    src_state: str,
+    src_preview: str,
+    instruction: str,
+    en: bool,
+) -> tuple[str, str]:
+    """Build (engine_prompt, display_content) when a watcher wakes the resident assistant."""
+    clean_instr = str(instruction or "").strip()
+    if en:
+        effective_instr = clean_instr or (
+            "Review the latest outcome of this session and concisely report back to the user."
+        )
+        preview_block = f"\n- Latest output summary: {src_preview}" if src_preview else ""
+        wrapped = (
+            "[BACKGROUND WATCHER WAKEUP — Single-shot Local Trigger]\n"
+            f"- Source session: `{src_title}` (`{src_work_id}`)\n"
+            f"- Current state: `{src_state}`{preview_block}\n"
+            f"- Follow-up instruction: {effective_instr}\n"
+            "- Note: This is a one-shot local watcher trigger. Inspect details via "
+            "`python -m zhongling.ctl preview` or `status` if needed, execute the follow-up cleanly, "
+            "and report concisely to the user."
+        )
+        disp = f"⚡ [Watcher Wakeup: {src_title}] {effective_instr[:160]}"
+    else:
+        effective_instr = clean_instr or (
+            "请查收该会话的最新结果并简明向用户汇报，如有约定好的后续动作请直接推进。"
+        )
+        preview_block = f"\n- 最新收尾摘要：{src_preview}" if src_preview else ""
+        wrapped = (
+            "[后台盯盘自动唤醒 — 本机单次触发]\n"
+            f"- 源会话：`{src_title}`（`{src_work_id}`）\n"
+            f"- 当前状态：`{src_state}`{preview_block}\n"
+            f"- 预设后续指令：{effective_instr}\n"
+            "- 说明：本次为单次后台盯盘触发（已自动置为 triggered，不会重复循环）。"
+            "如需查看源会话完整输出可用 `python -m zhongling.ctl preview` 或 `status`，"
+            "请按预设指令继续复核、处理或向用户汇报。"
+        )
+        disp = f"⚡ [盯盘唤醒 · {src_title}] {effective_instr[:160]}"
+    return wrapped, disp
+
+
 class WatcherManager:
     """Watches managed session completion in the background and dispatches handoff prompts."""
 
@@ -223,9 +267,11 @@ class WatcherManager:
         notify_cb: Callable[[str], None] | None = None,
         store_path: Path | None = None,
         poll_interval_sec: float = 5.0,
+        assistant_prompt_cb: Callable[[str, str], Any] | None = None,
     ) -> None:
         self._daemon_url_fn = daemon_url_fn
         self._notify_cb = notify_cb
+        self._assistant_prompt_cb = assistant_prompt_cb
         self._path = store_path or WATCHERS_FILE
         self._poll_sec = max(1.0, float(poll_interval_sec))
         self._lock = threading.RLock()
@@ -258,9 +304,23 @@ class WatcherManager:
     def shutdown(self) -> None:
         self._stop_evt.set()
 
+    @staticmethod
+    def _normalize_entry(w: dict[str, Any]) -> dict[str, Any]:
+        item = dict(w)
+        notify_asst = bool(item.get("notify_assistant") or item.get("target_kind") == "assistant")
+        tgt_id = str(item.get("target_work_id") or "").strip()
+        item["notify_assistant"] = notify_asst
+        if notify_asst:
+            item["target_kind"] = "assistant"
+        elif tgt_id:
+            item["target_kind"] = "session"
+        else:
+            item["target_kind"] = "notice"
+        return item
+
     def list_watchers(self, include_done: bool = False) -> list[dict[str, Any]]:
         with self._lock:
-            items = [dict(w) for w in self._watchers]
+            items = [self._normalize_entry(w) for w in self._watchers]
         if not include_done:
             items = [w for w in items if w.get("status") == "watching"]
         return items
@@ -271,18 +331,22 @@ class WatcherManager:
         target_work_id: str = "",
         prompt: str = "",
         note: str = "",
+        notify_assistant: bool = False,
     ) -> dict[str, Any]:
         src_id = str(source_work_id or "").strip()
         tgt_id = str(target_work_id or "").strip()
         clean_prompt = str(prompt or "").strip()
+        wake_asst = bool(notify_assistant)
         if not src_id:
             raise ValueError("必须指定要盯盘的源会话 source_work_id")
+        if tgt_id and wake_asst:
+            raise ValueError("不能同时指定目标工作会话（--then-send）与唤醒主助理（--then-assistant）")
         if tgt_id and not clean_prompt:
             raise ValueError("指定了目标会话时必须提供触发后要发送的 prompt")
 
         base = self._daemon_url_fn().rstrip("/")
         src_title = src_id[:8]
-        tgt_title = tgt_id[:8] if tgt_id else ""
+        tgt_title = "assistant" if wake_asst else (tgt_id[:8] if tgt_id else "")
         src_running_now = False
         try:
             with httpx.Client(base_url=base, timeout=5.0, trust_env=False) as c:
@@ -305,6 +369,8 @@ class WatcherManager:
             "id": f"w-{uuid.uuid4().hex[:8]}",
             "source_work_id": src_id,
             "source_title": src_title,
+            "target_kind": "assistant" if wake_asst else ("session" if tgt_id else "notice"),
+            "notify_assistant": wake_asst,
             "target_work_id": tgt_id,
             "target_title": tgt_title,
             "prompt": clean_prompt,
@@ -393,18 +459,81 @@ class WatcherManager:
 
     def _execute_trigger(self, w: dict[str, Any], by_id: dict[str, Any]) -> None:
         base = self._daemon_url_fn().rstrip("/")
-        src_title = str(w.get("source_title") or w.get("source_work_id", "")[:8])
+        src_work_id = str(w.get("source_work_id") or "")
+        src_title = str(w.get("source_title") or src_work_id[:8])
         tgt_id = str(w.get("target_work_id") or "")
         tgt_title = str(w.get("target_title") or tgt_id[:8])
+        notify_assistant = bool(w.get("notify_assistant") or w.get("target_kind") == "assistant")
         prompt = str(w.get("prompt") or "").strip()
-        src_item = by_id.get(str(w.get("source_work_id") or "")) or {}
-        src_preview = _format_watcher_preview(str(src_item.get("last_agent_preview") or ""))
+        src_item = by_id.get(src_work_id) or {}
+        raw_preview = str(src_item.get("last_agent_preview") or "")
+        src_preview = _format_watcher_preview(raw_preview)
         src_state = str(src_item.get("state") or "waiting_input")
 
         en = is_english()
         detail = ""
         ok = True
-        if tgt_id and prompt:
+        notified_already = False
+
+        if notify_assistant:
+            # Emit a concise top notice first so the wakeup stays transparent in chat history
+            if self._notify_cb:
+                if en:
+                    pre_lines = [f"⚡ **Background Watcher Triggered**: **`{src_title}`** finished its turn (`{src_state}`)."]
+                    pre_lines.append("- Waking main assistant for follow-up…")
+                    if src_preview:
+                        pre_lines.append(f"- Latest summary: {src_preview}")
+                else:
+                    pre_lines = [f"⚡ **后台盯盘触发**：**`{src_title}`** 已结束本轮（`{src_state}`）。"]
+                    pre_lines.append("- 正在自动唤醒主助理继续处理…")
+                    if src_preview:
+                        pre_lines.append(f"- 最新收尾摘要：{src_preview}")
+                try:
+                    self._notify_cb("\n".join(pre_lines))
+                    notified_already = True
+                except Exception:
+                    pass
+
+            if self._assistant_prompt_cb is None:
+                ok = False
+                detail = (
+                    "Main assistant wakeup callback is unavailable"
+                    if en
+                    else "主助理唤醒回调未就绪，无法自动唤醒"
+                )
+            else:
+                try:
+                    rich_preview = _format_watcher_preview(raw_preview, max_chars=600)
+                    wrapped, disp = _wrap_watcher_assistant_prompt(
+                        src_title=src_title,
+                        src_work_id=src_work_id,
+                        src_state=src_state,
+                        src_preview=rich_preview,
+                        instruction=prompt,
+                        en=en,
+                    )
+                    res = self._assistant_prompt_cb(wrapped, disp)
+                    if isinstance(res, dict) and res.get("queued"):
+                        qpos = int(res.get("queue_pos") or res.get("queue_position") or 1)
+                        detail = (
+                            f"Queued wakeup for main assistant (queue #{qpos})"
+                            if en
+                            else f"已排队唤醒主助理（当前忙，排在第 {qpos} 位）"
+                        )
+                    else:
+                        detail = (
+                            "Woke main assistant for follow-up"
+                            if en
+                            else "已自动唤醒主助理继续处理"
+                        )
+                except Exception as exc:
+                    ok = False
+                    detail = (
+                        f"Failed to wake main assistant: {exc}"
+                        if en
+                        else f"自动唤醒主助理失败：{exc}"
+                    )
+        elif tgt_id and prompt:
             tgt_item = by_id.get(tgt_id) or {}
             tgt_running = bool(
                 tgt_item.get("state") == "running" or (tgt_item.get("worker") or {}).get("status") == "running"
@@ -458,7 +587,18 @@ class WatcherManager:
                     break
             self._save_locked()
 
-        if self._notify_cb:
+        if self._notify_cb and (not notified_already or not ok):
+            if notified_already and not ok:
+                fail_msg = (
+                    f"⚠️ **Background Watcher Wakeup Failed** (`{src_title}`): {detail}"
+                    if en
+                    else f"⚠️ **后台盯盘唤醒失败**（`{src_title}`）：{detail}"
+                )
+                try:
+                    self._notify_cb(fail_msg)
+                except Exception:
+                    pass
+                return
             if en:
                 lines = [f"⚡ **Background Watcher Triggered**: **`{src_title}`** finished its turn (`{src_state}`)."]
                 if detail:

@@ -504,8 +504,23 @@ def _cmd_persona(args: argparse.Namespace) -> None:
 def _cmd_watchers(args: argparse.Namespace) -> None:
     if args.cmd == "watchers":
         res = _req("GET", f"/api/watchers?include_done={'true' if args.all else 'false'}")
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        enriched: list[dict[str, Any]] = []
+        for w in res.get("watchers") or []:
+            item = dict(w)
+            if item.get("notify_assistant") or item.get("target_kind") == "assistant":
+                item["target_kind"] = "assistant"
+                item["target_display"] = "assistant"
+            elif item.get("target_work_id"):
+                item["target_kind"] = "session"
+                item["target_display"] = str(item.get("target_title") or item.get("target_work_id"))
+            else:
+                item["target_kind"] = "notice"
+                item["target_display"] = "notice"
+            enriched.append(item)
+        print(json.dumps({**res, "watchers": enriched}, ensure_ascii=False, indent=2))
     elif args.cmd == "watch":
+        if args.then_send and args.then_assistant:
+            raise ValueError("--then-send 与 --then-assistant 互斥，不能同时指定")
         snap = _req("GET", "/api/snapshot")
         items = snap.get("items") or []
         src = _resolve_work_id(args.after, items)
@@ -516,6 +531,7 @@ def _cmd_watchers(args: argparse.Namespace) -> None:
             {
                 "source_work_id": src,
                 "target_work_id": tgt,
+                "notify_assistant": bool(args.then_assistant),
                 "prompt": args.prompt or "",
                 "note": args.note or "",
             },
@@ -1538,8 +1554,10 @@ def main() -> None:
 
     wt = sub.add_parser("watch")
     wt.add_argument("--after", required=True, help="源会话 work_id 或标题关键字")
-    wt.add_argument("--then-send", default="", help="可选：源会话结束后要通知的目标会话 work_id 或标题关键字")
-    wt.add_argument("--prompt", default="", help="可选：发给目标会话的指令内容")
+    wt_tgt = wt.add_mutually_exclusive_group()
+    wt_tgt.add_argument("--then-send", default="", help="可选：源会话结束后要通知的目标会话 work_id 或标题关键字（与 --then-assistant 互斥）")
+    wt_tgt.add_argument("--then-assistant", action="store_true", help="可选：源会话结束后自动唤醒常驻主助理继续处理（与 --then-send 互斥）")
+    wt.add_argument("--prompt", default="", help="可选：发给目标会话或唤醒主助理后执行的指令内容")
     wt.add_argument("--note", default="", help="可选备注")
     wt.set_defaults(func=_cmd_watchers)
 

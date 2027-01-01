@@ -185,3 +185,303 @@ def test_execute_trigger_notification_uses_formatted_preview(
     assert summary_body.endswith("…")
     assert len(summary_body) <= 200
     assert summary_body.count("`") % 2 == 0
+
+
+def test_notify_assistant_create_persist_and_mutual_exclusion(tmp_path: Path) -> None:
+    store = tmp_path / "watchers.json"
+    mgr = WatcherManager(
+        daemon_url_fn=lambda: "http://127.0.0.1:9",
+        notify_cb=lambda _txt: None,
+        store_path=store,
+        poll_interval_sec=60.0,
+    )
+    try:
+        # Mutual exclusion between target_work_id and notify_assistant
+        with pytest.raises(ValueError, match="不能同时指定"):
+            mgr.add_watcher(
+                source_work_id="src-1",
+                target_work_id="tgt-1",
+                prompt="go",
+                notify_assistant=True,
+            )
+
+        # Create assistant-wakeup watcher and verify fields
+        w = mgr.add_watcher(
+            source_work_id="src-1",
+            prompt="复核结果并发站内信汇报",
+            note="等跑完自动处理",
+            notify_assistant=True,
+        )
+        assert w["notify_assistant"] is True
+        assert w["target_kind"] == "assistant"
+        assert w["target_work_id"] == ""
+        assert w["prompt"] == "复核结果并发站内信汇报"
+        assert w["status"] == "watching"
+
+        # Default silent watcher still works and defaults to notice
+        w_silent = mgr.add_watcher(source_work_id="src-2")
+        assert w_silent["notify_assistant"] is False
+        assert w_silent["target_kind"] == "notice"
+    finally:
+        mgr.shutdown()
+
+    # Reload from disk preserves notify_assistant and target_kind
+    mgr2 = WatcherManager(
+        daemon_url_fn=lambda: "http://127.0.0.1:9",
+        store_path=store,
+        poll_interval_sec=60.0,
+    )
+    try:
+        items = mgr2.list_watchers(include_done=True)
+        by_src = {it["source_work_id"]: it for it in items}
+        assert by_src["src-1"]["notify_assistant"] is True
+        assert by_src["src-1"]["target_kind"] == "assistant"
+        assert by_src["src-1"]["prompt"] == "复核结果并发站内信汇报"
+        assert by_src["src-2"]["notify_assistant"] is False
+        assert by_src["src-2"]["target_kind"] == "notice"
+    finally:
+        mgr2.shutdown()
+
+
+def test_notify_assistant_trigger_wakes_once_and_queues_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(watchers_mod, "is_english", lambda: False)
+    notices: list[str] = []
+    wakeups: list[tuple[str, str]] = []
+
+    def fake_assistant_cb(wrapped: str, disp: str) -> dict:
+        wakeups.append((wrapped, disp))
+        return {"ok": True, "queued": True, "queue_pos": 2}
+
+    mgr = WatcherManager(
+        daemon_url_fn=lambda: "http://127.0.0.1:9",
+        notify_cb=notices.append,
+        assistant_prompt_cb=fake_assistant_cb,
+        store_path=tmp_path / "watchers.json",
+        poll_interval_sec=60.0,
+    )
+    try:
+        w = mgr.add_watcher(
+            source_work_id="src-42",
+            prompt="检查测试是否全绿，如果全绿就给对方发站内信",
+            notify_assistant=True,
+        )
+        # Simulate two consecutive idle ticks via _tick_once monkeypatched snapshot
+        class _FakeResp:
+            status_code = 200
+
+            @staticmethod
+            def json() -> dict:
+                return {
+                    "items": [
+                        {
+                            "work_id": "src-42",
+                            "title": "Build Pipeline",
+                            "state": "waiting_input",
+                            "last_agent_preview": "全部 42 项单测通过，产物已生成。",
+                        }
+                    ]
+                }
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, path: str):
+                assert path == "/api/snapshot"
+                return _FakeResp()
+
+        monkeypatch.setattr(watchers_mod.httpx, "Client", _FakeClient)
+
+        # Tick 1: idle_streak becomes 1 (does not fire yet)
+        mgr._tick_once()
+        assert len(wakeups) == 0
+        assert len(notices) == 0
+
+        # Tick 2: idle_streak reaches 2 -> fires once!
+        mgr._tick_once()
+        assert len(notices) == 1
+        assert len(wakeups) == 1
+        wrapped, disp = wakeups[0]
+        assert "src-42" in wrapped
+        assert "waiting_input" in wrapped
+        assert "全部 42 项单测通过" in wrapped
+        assert "检查测试是否全绿，如果全绿就给对方发站内信" in wrapped
+        assert "盯盘唤醒" in disp
+
+        # Watcher is now triggered with queued detail
+        done_items = mgr.list_watchers(include_done=True)
+        entry = next(x for x in done_items if x["id"] == w["id"])
+        assert entry["status"] == "triggered"
+        assert "第 2 位" in entry["result_detail"]
+
+        # Tick 3 & 4: must NOT re-trigger (single-shot)
+        mgr._tick_once()
+        mgr._tick_once()
+        assert len(wakeups) == 1
+        assert len(notices) == 1
+    finally:
+        mgr.shutdown()
+
+
+def test_notify_assistant_default_prompt_and_failure_marks_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(watchers_mod, "is_english", lambda: False)
+    notices: list[str] = []
+    wakeups: list[tuple[str, str]] = []
+
+    # Case 1: empty prompt still wakes assistant with sensible default instruction
+    mgr_ok = WatcherManager(
+        daemon_url_fn=lambda: "http://127.0.0.1:9",
+        notify_cb=notices.append,
+        assistant_prompt_cb=lambda w, d: wakeups.append((w, d)) or {"ok": True, "queued": False},
+        store_path=tmp_path / "watchers_ok.json",
+        poll_interval_sec=60.0,
+    )
+    try:
+        w = mgr_ok.add_watcher(source_work_id="src-default", notify_assistant=True)
+        mgr_ok._execute_trigger(w, {"src-default": {"state": "waiting_input", "last_agent_preview": "done"}})
+        assert len(wakeups) == 1
+        assert "向用户汇报" in wakeups[0][0]
+        entry = mgr_ok.list_watchers(include_done=True)[0]
+        assert entry["status"] == "triggered"
+    finally:
+        mgr_ok.shutdown()
+
+    # Case 2: wakeup callback failure marks status=failed and emits failure notice
+    fail_notices: list[str] = []
+
+    def boom(_w: str, _d: str) -> None:
+        raise RuntimeError("queue full (20)")
+
+    mgr_fail = WatcherManager(
+        daemon_url_fn=lambda: "http://127.0.0.1:9",
+        notify_cb=fail_notices.append,
+        assistant_prompt_cb=boom,
+        store_path=tmp_path / "watchers_fail.json",
+        poll_interval_sec=60.0,
+    )
+    try:
+        w = mgr_fail.add_watcher(source_work_id="src-err", prompt="继续", notify_assistant=True)
+        mgr_fail._execute_trigger(w, {"src-err": {"state": "waiting_input", "last_agent_preview": "ok"}})
+        entry = mgr_fail.list_watchers(include_done=True)[0]
+        assert entry["status"] == "failed"
+        assert "queue full (20)" in entry["result_detail"]
+        assert any("唤醒失败" in n for n in fail_notices)
+    finally:
+        mgr_fail.shutdown()
+
+
+def test_default_silent_watcher_never_wakes_assistant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(watchers_mod, "is_english", lambda: False)
+    notices: list[str] = []
+    wakeups: list[tuple[str, str]] = []
+
+    mgr = WatcherManager(
+        daemon_url_fn=lambda: "http://127.0.0.1:9",
+        notify_cb=notices.append,
+        assistant_prompt_cb=lambda w, d: wakeups.append((w, d)),
+        store_path=tmp_path / "watchers_silent.json",
+        poll_interval_sec=60.0,
+    )
+    try:
+        w = mgr.add_watcher(source_work_id="src-quiet")
+        mgr._execute_trigger(w, {"src-quiet": {"state": "waiting_input", "last_agent_preview": "finished"}})
+        assert len(notices) == 1
+        assert len(wakeups) == 0
+        entry = mgr.list_watchers(include_done=True)[0]
+        assert entry["status"] == "triggered"
+        assert entry["target_kind"] == "notice"
+    finally:
+        mgr.shutdown()
+
+
+def test_ctl_watch_then_assistant_and_mutual_exclusion(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    import json
+    import sys
+    from zhongling import ctl
+
+    captured: list[tuple[str, str, dict | None]] = []
+
+    def fake_req(method: str, path: str, body=None, timeout: float = 15.0):
+        captured.append((method, path, body))
+        if path == "/api/snapshot":
+            return {"items": [{"work_id": "w-src-1234", "title": "PaperBuild"}]}
+        if path == "/api/watchers" and method == "POST":
+            return {
+                "ok": True,
+                "watcher": {
+                    "id": "w-abc",
+                    "source_work_id": body["source_work_id"],
+                    "notify_assistant": body["notify_assistant"],
+                    "target_kind": "assistant" if body["notify_assistant"] else "notice",
+                    "prompt": body["prompt"],
+                },
+            }
+        if path.startswith("/api/watchers") and method == "GET":
+            return {
+                "watchers": [
+                    {
+                        "id": "w-abc",
+                        "source_work_id": "w-src-1234",
+                        "notify_assistant": True,
+                        "target_work_id": "",
+                        "target_title": "assistant",
+                    },
+                    {
+                        "id": "w-def",
+                        "source_work_id": "w-src-1234",
+                        "notify_assistant": False,
+                        "target_work_id": "w-tgt-9999",
+                        "target_title": "ReviewSession",
+                    },
+                ]
+            }
+        return {"ok": True}
+
+    monkeypatch.setattr(ctl, "_req", fake_req)
+
+    # 1. Valid --then-assistant call
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["ctl", "watch", "--after", "PaperBuild", "--then-assistant", "--prompt", "跑完立刻汇报"],
+    )
+    ctl.main()
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    post_call = next(c for c in captured if c[0] == "POST" and c[1] == "/api/watchers")
+    assert post_call[2]["source_work_id"] == "w-src-1234"
+    assert post_call[2]["notify_assistant"] is True
+    assert post_call[2]["target_work_id"] == ""
+    assert post_call[2]["prompt"] == "跑完立刻汇报"
+
+    # 2. watchers list shows clear target_kind & target_display
+    monkeypatch.setattr(sys, "argv", ["ctl", "watchers"])
+    ctl.main()
+    listed = json.loads(capsys.readouterr().out)["watchers"]
+    assert listed[0]["target_kind"] == "assistant"
+    assert listed[0]["target_display"] == "assistant"
+    assert listed[1]["target_kind"] == "session"
+    assert listed[1]["target_display"] == "ReviewSession"
+
+    # 3. Mutual exclusion between --then-send and --then-assistant fails argparse cleanly
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["ctl", "watch", "--after", "PaperBuild", "--then-send", "Other", "--then-assistant"],
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        ctl.main()
+    assert excinfo.value.code == 2
+
