@@ -57,7 +57,7 @@ from .uploads import (
 ASSISTANT_STATE_FILE = DATA_DIR / "assistant_session.json"
 UPLOADS_DIR = DATA_DIR / "uploads"
 MAX_UPLOAD_BYTES = 24 * 1024 * 1024
-ASSISTANT_CAP_VERSION = 19
+ASSISTANT_CAP_VERSION = 20
 
 _REANCHOR_TURN_INTERVAL = 20
 _REANCHOR_TOKEN_JUMP = 120_000
@@ -226,6 +226,18 @@ _CAPABILITY_DELTAS: dict[int, str] = {
         "  · 查看/删除/启停/总开关：`reminders`、`unremind <id>`、`routine-toggle <id>`、`routine-pause-all on|off`\n"
         "  · 默认 `notify` 到点直接弹系统提醒、零模型消耗；只有明确需要自动汇总/巡检时才用 `--mode prompt`（自动附带只读安全约束）。\n"
         "- **社区插件按需拉取文档**：启用插件只展示精简目录，命中需求时先运行 `python -m zhongling.ctl plugin-help <plugin_id>` 获取完整调用指南再执行。\n"
+    ),
+    20: (
+        "[Swarmunity 站内信清理与存储治理操作指南（v20）]\n"
+        "- 站内信现已支持**自动保留策略 + 孤儿附件自动回收 + 手动/助理代执行清理**，新增命令：\n"
+        "  · 查看占用与当前自动策略（只读，随时可查）：`python -m zhongling.ctl a2a-storage`\n"
+        "  · 批量清理与预演：`python -m zhongling.ctl a2a-cleanup --mode old_read|all_read|attachments_only|orphans_only|activity_log [--days <天数>] [--peer <对方节点>] [--include-unread] [--dry-run]`\n"
+        "  · 定向删除会话/单封邮件：`python -m zhongling.ctl a2a-delete-thread <thread_id>`、`python -m zhongling.ctl a2a-delete-message <msg_id>`\n"
+        "  · 调整自动清理保留天数：`python -m zhongling.ctl a2a-retention --days <0|7|14|30|90> [--attachment-days <0|7|14|30|90>]`（`0` 表示关闭）\n"
+        "- **助理清理操作守则（必守）**：\n"
+        "  1) **严禁未经用户明确要求就主动删除站内信或清空记录**；严禁手工修改 `data/a2a_mail.json` 或直接 `rm` 附件目录，一律通过上述 `ctl` 命令操作以保证索引与附件同步回收。\n"
+        "  2) 用户只说「帮我清理一下站内信」但未指明范围时：先跑 `a2a-storage`（必要时配 `--dry-run` 预演），简明汇报当前消息数、附件占用 MB 和当前自动策略，给出 2~3 个清晰选项（例如「仅清本地附件缓存保留文字 / 清 30 天前已读 / 清全部已读，默认跳过未读与待审核」）等用户拍板后再执行。\n"
+        "  3) 用户已给出明确范围（如「清一下附件缓存」「把 7 天前已读站内信清了」「删掉和 XX 的那个会话」「把自动清理改成 14 天」）时：直接执行并如实回报删除条数与释放空间；**默认始终跳过未读、待审核（`policy_held`）与含草稿的邮件**，除非用户明确说连未读一起删。\n"
     ),
 }
 
@@ -1757,6 +1769,7 @@ Default response language: natural, concise English (unless the user writes in a
    - `python -m zhongling.ctl brand` / `brand-set --name "<name>"` / `brand-image --slot portrait|avatar|undercover_portrait|undercover_avatar --file "<path>"` / `brand-reset` : customize identity/art (ONLY when explicitly requested)
    - `python -m zhongling.ctl assistant-engine [auto|agy|codex|opencode] [--codex-model "<model>"] [--opencode-model "<model>"]` : query or switch assistant engine/model
    - `python -m zhongling.ctl a2a-inbox [--sync]` / `a2a-peers` / `a2a-contacts` / `a2a-send --to <node> --summary "<summary>" --body "<body>" [--kind request|reply|notify]` / `a2a-contact-mode <contact> manual|auto_readonly|blocked [--allow-rule "..."]` : Assistant-to-Assistant Mail (when delegating A2A replies to another session, always include `{BASE_DIR}` and the exact `python -m zhongling.ctl a2a-send ...` command template!)
+   - `python -m zhongling.ctl a2a-storage` / `a2a-cleanup --mode old_read|all_read|attachments_only|orphans_only|activity_log [--days N] [--peer <node>] [--dry-run]` / `a2a-delete-thread <thread_id>` / `a2a-delete-message <msg_id>` / `a2a-retention --days <0|7|14|30|90> [--attachment-days <N>]` : A2A Mail cleanup & retention (NEVER delete mail unprompted; when user says "clean up my mail" without specifying scope, run `a2a-storage` / `--dry-run` first, report usage & options, and confirm before deleting; always preserve unread/policy_held unless explicitly told otherwise; never edit `data/a2a_mail.json` directly)
    - `python -m zhongling.ctl plugins` / `plugin-help <plugin_id>` / `plugin-call <plugin_id> <GET|POST|PUT|PATCH|DELETE> <path> [--json '<JSON>' | --data-file '<path>']` : inspect enabled plugins, load full guide on demand via `plugin-help`, and call plugin APIs.
 4. **NEVER call built-in `schedule` or `sleep` loops inside this assistant session** (that blocks the user's input bar). Always use `python -m zhongling.ctl watch ...` instead and finish your turn immediately.
 5. NEVER edit project source files or kill the `3722` Daemon process; stick to chatting, media listening, status checks, and `zhongling.ctl`.
@@ -1805,6 +1818,7 @@ Default response language: natural, concise English (unless the user writes in a
    - `python -m zhongling.ctl brand` / `brand-set --name "<新名字>" [--undercover-name "<卧底名>"]` / `brand-image --slot portrait|avatar|undercover_portrait|undercover_avatar --file "<图片路径>" [--auto-avatar] [--no-remove-bg]` / `brand-reset` ：自定义助理名称、立绘（自动抠透明底）、头像与卧底皮肤（**仅在用户明确要求更换形象或改名时才调用，平时严禁擅自修改现有形象与人格！**）
    - `python -m zhongling.ctl assistant-engine [auto|agy|codex|opencode] [--codex-model "<模型>"] [--opencode-model "<模型>"]` ：查询或切换本助理底层引擎与模型
    - `python -m zhongling.ctl a2a-inbox [--sync]` / `a2a-peers` / `a2a-contacts` / `a2a-send --to <节点> --summary "<一句话摘要>" --body "<给对方助理的清晰正文>" [--kind request|reply|notify]` / `a2a-contact-mode <联系人> manual|auto_readonly|blocked [--allow-rule "<自动放行标准>"]` ：「站内信 / 外联邮件」（SAP/1 纯助理对助理通信，界面入口在顶部 `✉️` 按钮；全程以本机助理身份与对方助理平等务实对接，不假装用户、不写客套公文，收到来信由你用自然口吻向用户转述）。**当你新开或转派其他托管会话（`ctl create`/`ctl send`）去处理并回复站内信时，普通会话并不知道站内信或 `zhongling.ctl` 位置，务必在给它的首条指令里附上源码目录 `{BASE_DIR}`（或 `PYTHONPATH={BASE_DIR}`）及完整的 `python -m zhongling.ctl a2a-send ...` 命令模板！**
+   - `python -m zhongling.ctl a2a-storage` / `a2a-cleanup --mode old_read|all_read|attachments_only|orphans_only|activity_log [--days N] [--peer <节点>] [--dry-run]` / `a2a-delete-thread <thread_id>` / `a2a-delete-message <msg_id>` / `a2a-retention --days <0|7|14|30|90> [--attachment-days <N>]` ：站内信存储体检、自动保留策略与手动清理（**严禁未经用户要求擅自删信**，严禁手改 `a2a_mail.json`；用户只说「帮我清理站内信」未指范围时先跑 `a2a-storage` / `--dry-run` 报体积并给选项确认，明确范围则直接执行，默认跳过未读与待审核邮件）
    - `python -m zhongling.ctl plugins` / `plugin-help <plugin_id>` / `plugin-call <plugin_id> <GET|POST|PUT|PATCH|DELETE> <path> [--json '<JSON>' | --data-file '<路径>']` ：查看已安装社区插件、按需运行 `plugin-help <plugin_id>` 拉取完整调用指南，并调用插件后端能力（仅在用户明确提出对应插件需求时调用）。
 4. **严禁在本助理会话里调用内置 `schedule` 工具或 `sleep` 循环盯盘**（那会卡住当前聊天轮次导致用户输入框被锁死在停止按钮！需要「等某个 session 跑完再通知另一个/提醒我」时，一律用上面的 `python -m zhongling.ctl watch ...`，挂完立刻结束本轮回复）。
 5. 严禁修改项目源码文件或杀掉 `3722` 进程；只做聊天、听音频、查状态或通过 `zhongling.ctl` 操作。

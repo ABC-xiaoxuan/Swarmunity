@@ -12,11 +12,13 @@ Design invariants:
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
 import mimetypes
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -68,6 +70,12 @@ MAX_AVATAR_UPLOAD_BYTES = 5 * 1024 * 1024
 VALID_CONTACT_MODES = ("manual", "auto_readonly", "blocked")
 LOCAL_HARD_MAX_HOPS = 6
 MAX_STORED_MESSAGES = 500
+DEFAULT_AUTO_CLEANUP_DAYS = 30
+DEFAULT_ATTACHMENT_RETENTION_DAYS = 30
+MAX_RETENTION_DAYS = 3650
+STAGED_ATTACHMENT_TTL_SEC = 24 * 3600
+AUTO_CLEANUP_INTERVAL_SEC = 1800.0
+VALID_CLEANUP_MODES = ("old_read", "all_read", "attachments_only", "orphans_only", "activity_log", "all")
 THREAD_AUTO_REPLY_COOLDOWN_SEC = 5.0
 OUTBOUND_PEER_BURST_WINDOW_SEC = 60.0
 OUTBOUND_PEER_BURST_MAX = 3
@@ -376,12 +384,18 @@ class A2AManager:
         self._contacts: dict[str, dict[str, Any]] = {}
         self._messages: list[dict[str, Any]] = []
         self._activity_log: list[dict[str, Any]] = []
+        self._retention: dict[str, Any] = {
+            "auto_cleanup_days": DEFAULT_AUTO_CLEANUP_DAYS,
+            "attachment_retention_days": DEFAULT_ATTACHMENT_RETENTION_DAYS,
+            "last_auto_cleanup_at": "",
+        }
         self._thread_last_auto: dict[str, float] = {}
         self._outbound_peer_times: dict[str, list[float]] = {}
         self._replied_msg_ids: set[str] = set()
         self._last_sync_at: str = ""
         self._last_sync_error: str = ""
         self._relay_public_host: str = ""
+        self._last_auto_cleanup_mono: float = 0.0
 
         self._load_disk()
 
@@ -456,6 +470,17 @@ class A2AManager:
                 act = raw.get("activity_log")
                 if isinstance(act, list):
                     self._activity_log = [a for a in act if isinstance(a, dict)][-300:]
+                ret = raw.get("retention")
+                if isinstance(ret, dict):
+                    self._retention = {
+                        "auto_cleanup_days": self._clamp_retention_days(
+                            ret.get("auto_cleanup_days"), DEFAULT_AUTO_CLEANUP_DAYS
+                        ),
+                        "attachment_retention_days": self._clamp_retention_days(
+                            ret.get("attachment_retention_days"), DEFAULT_ATTACHMENT_RETENTION_DAYS
+                        ),
+                        "last_auto_cleanup_at": str(ret.get("last_auto_cleanup_at") or ""),
+                    }
             except Exception:
                 pass
 
@@ -466,12 +491,180 @@ class A2AManager:
                 "contacts": self._contacts,
                 "messages": self._messages[-MAX_STORED_MESSAGES:],
                 "activity_log": self._activity_log[-300:],
+                "retention": dict(self._retention),
             }
             tmp = self._store_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(self._store_path)
         except Exception:
             pass
+
+    @staticmethod
+    def _clamp_retention_days(val: Any, default: int) -> int:
+        if val is None or val == "":
+            return default
+        try:
+            n = int(val)
+        except (TypeError, ValueError):
+            return default
+        return max(0, min(n, MAX_RETENTION_DAYS))
+
+    @staticmethod
+    def _parse_iso_epoch(ts: Any) -> float | None:
+        s = str(ts or "").strip()
+        if not s:
+            return None
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            return None
+
+    def _message_epoch(self, m: dict[str, Any]) -> float | None:
+        env = m.get("envelope") or {}
+        return self._parse_iso_epoch(m.get("received_at") or env.get("ts"))
+
+    @staticmethod
+    def _is_protected_from_auto_cleanup(m: dict[str, Any]) -> bool:
+        """Unread inbound messages, policy-held items, and pending drafts are never auto-deleted."""
+        if m.get("local_status") == "policy_held":
+            return True
+        if m.get("draft"):
+            return True
+        if m.get("direction") == "in" and not m.get("read") and m.get("local_status") != "blocked":
+            return True
+        return False
+
+    def _msg_att_dir(self, msg_id: str) -> Path | None:
+        safe_mid = sanitize_attachment_filename(msg_id, fallback="")
+        if not safe_mid or safe_mid == "_staged":
+            return None
+        base = self._attachments_dir.resolve()
+        target = (self._attachments_dir / safe_mid).resolve()
+        try:
+            target.relative_to(base)
+        except ValueError:
+            return None
+        if target == base:
+            return None
+        return target
+
+    @staticmethod
+    def _dir_file_stats(path: Path) -> tuple[int, int]:
+        if not path.exists():
+            return 0, 0
+        if path.is_file():
+            try:
+                return 1, int(path.stat().st_size)
+            except OSError:
+                return 1, 0
+        files = 0
+        total = 0
+        try:
+            for p in path.rglob("*"):
+                if p.is_file():
+                    files += 1
+                    try:
+                        total += int(p.stat().st_size)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return files, total
+
+    def _remove_message_attachments(self, msg_id: str) -> tuple[int, int]:
+        d = self._msg_att_dir(msg_id)
+        if d is None or not d.exists():
+            return 0, 0
+        files, total = self._dir_file_stats(d)
+        try:
+            shutil.rmtree(d, ignore_errors=False)
+        except OSError:
+            shutil.rmtree(d, ignore_errors=True)
+        return files, total
+
+    def _prune_orphan_attachments_locked(
+        self,
+        *,
+        staged_max_age_sec: float = STAGED_ATTACHMENT_TTL_SEC,
+        dry_run: bool = False,
+    ) -> tuple[int, int]:
+        """Delete attachment directories not referenced by any surviving message, plus expired _staged files."""
+        att_root = self._attachments_dir
+        if not att_root.is_dir():
+            return 0, 0
+        active_dirs = {
+            sanitize_attachment_filename(str(m.get("id") or ""), fallback="")
+            for m in self._messages
+        }
+        active_dirs.discard("")
+        now = time.time()
+        freed_files = 0
+        freed_bytes = 0
+        try:
+            entries = list(att_root.iterdir())
+        except OSError:
+            return 0, 0
+        for entry in entries:
+            name = entry.name
+            if name == "_staged":
+                if not entry.is_dir():
+                    continue
+                try:
+                    staged_items = list(entry.iterdir())
+                except OSError:
+                    continue
+                for sf in staged_items:
+                    if not sf.is_file():
+                        continue
+                    try:
+                        st = sf.stat()
+                    except OSError:
+                        continue
+                    if staged_max_age_sec <= 0 or (now - st.st_mtime) >= staged_max_age_sec:
+                        freed_files += 1
+                        freed_bytes += int(st.st_size)
+                        if not dry_run:
+                            try:
+                                sf.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                continue
+            if name not in active_dirs:
+                f_cnt, b_cnt = self._dir_file_stats(entry)
+                freed_files += f_cnt
+                freed_bytes += b_cnt
+                if not dry_run:
+                    try:
+                        if entry.is_dir():
+                            shutil.rmtree(entry, ignore_errors=True)
+                        else:
+                            entry.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        return freed_files, freed_bytes
+
+    def _trim_messages_locked(self) -> tuple[int, int]:
+        """Enforce MAX_STORED_MESSAGES and immediately remove attachment dirs of evicted messages."""
+        if len(self._messages) <= MAX_STORED_MESSAGES:
+            return 0, 0
+        overflow = len(self._messages) - MAX_STORED_MESSAGES
+        evicted = self._messages[:overflow]
+        self._messages = self._messages[overflow:]
+        freed_files = 0
+        freed_bytes = 0
+        for m in evicted:
+            mid = str(m.get("id") or "")
+            if mid:
+                self._replied_msg_ids.discard(mid)
+                f_cnt, b_cnt = self._remove_message_attachments(mid)
+                freed_files += f_cnt
+                freed_bytes += b_cnt
+        return freed_files, freed_bytes
 
     # --- Own Business Card Profile (`data/a2a_profile.json` & `data/a2a_avatars/`) ---
 
@@ -1153,6 +1346,16 @@ class A2AManager:
                 self.sync_from_relay()
             except Exception:
                 pass
+            try:
+                now_mono = time.monotonic()
+                if (
+                    self._last_auto_cleanup_mono <= 0.0
+                    or (now_mono - self._last_auto_cleanup_mono) >= AUTO_CLEANUP_INTERVAL_SEC
+                ):
+                    self._last_auto_cleanup_mono = now_mono
+                    self.run_auto_cleanup()
+            except Exception:
+                pass
             if self._stop_evt.wait(25.0):
                 break
 
@@ -1302,8 +1505,7 @@ class A2AManager:
                 "envelope": envelope,
             }
             self._messages.append(record)
-            if len(self._messages) > MAX_STORED_MESSAGES:
-                self._messages = self._messages[-MAX_STORED_MESSAGES:]
+            self._trim_messages_locked()
             self._record_activity_locked(
                 actor="peer",
                 action="blocked" if blocked else "received",
@@ -1613,8 +1815,7 @@ class A2AManager:
         action_name = "auto_replied" if source == "auto_assistant" else ("error" if kind == "error" else "sent")
         with self._lock:
             self._messages.append(record)
-            if len(self._messages) > MAX_STORED_MESSAGES:
-                self._messages = self._messages[-MAX_STORED_MESSAGES:]
+            self._trim_messages_locked()
             if reply_to:
                 self._replied_msg_ids.add(reply_to)
                 for m in self._messages:
@@ -2291,6 +2492,430 @@ class A2AManager:
             if changed:
                 self._save_disk_locked()
         return changed
+
+    # --- Storage Stats, Retention & Cleanup (Auto + Manual) ---
+
+    @staticmethod
+    def _thread_id_of(m: dict[str, Any]) -> str:
+        env = m.get("envelope") or {}
+        return str(env.get("thread_id") or m.get("id") or "").strip()
+
+    @staticmethod
+    def _peer_key_of(m: dict[str, Any]) -> str:
+        ck = str(m.get("contact_key") or "").strip().lower()
+        if ck:
+            return ck
+        env = m.get("envelope") or {}
+        raw_peer = str(env.get("from") if m.get("direction") == "in" else env.get("to") or "")
+        return normalize_node_id(raw_peer).lower()
+
+    def get_storage_stats(self) -> dict[str, Any]:
+        with self._lock:
+            msgs = list(self._messages)
+            act_count = len(self._activity_log)
+            retention = dict(self._retention)
+
+        thread_ids: set[str] = set()
+        active_dirs: set[str] = set()
+        unread_count = 0
+        protected_count = 0
+        for m in msgs:
+            tid = self._thread_id_of(m)
+            if tid:
+                thread_ids.add(tid)
+            mid = sanitize_attachment_filename(str(m.get("id") or ""), fallback="")
+            if mid:
+                active_dirs.add(mid)
+            if m.get("direction") == "in" and not m.get("read") and m.get("local_status") != "blocked":
+                unread_count += 1
+            if self._is_protected_from_auto_cleanup(m):
+                protected_count += 1
+
+        store_bytes = 0
+        try:
+            if self._store_path.is_file():
+                store_bytes = int(self._store_path.stat().st_size)
+        except OSError:
+            pass
+
+        att_files = 0
+        att_bytes = 0
+        orphan_files = 0
+        orphan_bytes = 0
+        staged_files = 0
+        staged_bytes = 0
+        att_root = self._attachments_dir
+        if att_root.is_dir():
+            try:
+                for entry in att_root.iterdir():
+                    if entry.name == "_staged":
+                        sf, sb = self._dir_file_stats(entry)
+                        staged_files += sf
+                        staged_bytes += sb
+                        continue
+                    f_cnt, b_cnt = self._dir_file_stats(entry)
+                    att_files += f_cnt
+                    att_bytes += b_cnt
+                    if entry.name not in active_dirs:
+                        orphan_files += f_cnt
+                        orphan_bytes += b_cnt
+            except OSError:
+                pass
+
+        return {
+            "ok": True,
+            "message_count": len(msgs),
+            "max_messages": MAX_STORED_MESSAGES,
+            "thread_count": len(thread_ids),
+            "unread_count": unread_count,
+            "protected_count": protected_count,
+            "activity_count": act_count,
+            "store_bytes": store_bytes,
+            "attachment_files": att_files,
+            "attachment_bytes": att_bytes,
+            "orphan_attachment_files": orphan_files,
+            "orphan_attachment_bytes": orphan_bytes,
+            "staged_files": staged_files,
+            "staged_bytes": staged_bytes,
+            "total_bytes": store_bytes + att_bytes + staged_bytes,
+            "retention": retention,
+        }
+
+    def update_retention(
+        self,
+        *,
+        auto_cleanup_days: int | None = None,
+        attachment_retention_days: int | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if auto_cleanup_days is not None:
+                try:
+                    n = int(auto_cleanup_days)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("auto_cleanup_days 必须为整数（0 表示关闭）") from exc
+                if n < 0 or n > MAX_RETENTION_DAYS:
+                    raise ValueError(f"auto_cleanup_days 必须在 0 ~ {MAX_RETENTION_DAYS} 之间")
+                self._retention["auto_cleanup_days"] = n
+            if attachment_retention_days is not None:
+                try:
+                    n = int(attachment_retention_days)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("attachment_retention_days 必须为整数（0 表示跟随邮件生命周期）") from exc
+                if n < 0 or n > MAX_RETENTION_DAYS:
+                    raise ValueError(f"attachment_retention_days 必须在 0 ~ {MAX_RETENTION_DAYS} 之间")
+                self._retention["attachment_retention_days"] = n
+            self._save_disk_locked()
+            return {"ok": True, "retention": dict(self._retention)}
+
+    def delete_thread(self, thread_id: str) -> dict[str, Any]:
+        tid = str(thread_id or "").strip()
+        if not tid:
+            raise ValueError("缺少 thread_id")
+        with self._lock:
+            to_delete = [m for m in self._messages if self._thread_id_of(m) == tid]
+            if not to_delete:
+                raise KeyError(f"未找到会话：{tid}")
+            del_ids = {str(m.get("id") or "") for m in to_delete}
+            self._messages = [m for m in self._messages if str(m.get("id") or "") not in del_ids]
+            freed_files = 0
+            freed_bytes = 0
+            for mid in del_ids:
+                if mid:
+                    self._replied_msg_ids.discard(mid)
+                    f_cnt, b_cnt = self._remove_message_attachments(mid)
+                    freed_files += f_cnt
+                    freed_bytes += b_cnt
+            self._thread_last_auto.pop(tid, None)
+            self._save_disk_locked()
+        return {
+            "ok": True,
+            "thread_id": tid,
+            "deleted_messages": len(to_delete),
+            "freed_files": freed_files,
+            "freed_bytes": freed_bytes,
+        }
+
+    def delete_message(self, msg_id: str) -> dict[str, Any]:
+        mid = str(msg_id or "").strip()
+        if not mid:
+            raise ValueError("缺少 msg_id")
+        with self._lock:
+            target = next((m for m in self._messages if str(m.get("id") or "") == mid), None)
+            if target is None:
+                raise KeyError(f"未找到邮件：{mid}")
+            tid = self._thread_id_of(target)
+            self._messages = [m for m in self._messages if str(m.get("id") or "") != mid]
+            self._replied_msg_ids.discard(mid)
+            freed_files, freed_bytes = self._remove_message_attachments(mid)
+            self._save_disk_locked()
+        return {
+            "ok": True,
+            "msg_id": mid,
+            "thread_id": tid,
+            "deleted_messages": 1,
+            "freed_files": freed_files,
+            "freed_bytes": freed_bytes,
+        }
+
+    def cleanup_mail(
+        self,
+        *,
+        mode: str = "old_read",
+        older_than_days: int | None = None,
+        peer: str = "",
+        include_unread: bool = False,
+        dry_run: bool = False,
+        actor: str = "user",
+    ) -> dict[str, Any]:
+        clean_mode = str(mode or "old_read").strip().lower()
+        if clean_mode not in VALID_CLEANUP_MODES:
+            raise ValueError(f"无效的清理模式：{clean_mode}（允许：{', '.join(VALID_CLEANUP_MODES)}）")
+
+        peer_filter = normalize_node_id(peer).lower() if str(peer or "").strip() else ""
+        days_val: int | None = None
+        if older_than_days is not None and older_than_days != "":
+            try:
+                days_val = int(older_than_days)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("older_than_days 必须为整数") from exc
+            if days_val < 0 or days_val > MAX_RETENTION_DAYS:
+                raise ValueError(f"older_than_days 必须在 0 ~ {MAX_RETENTION_DAYS} 之间")
+
+        if clean_mode == "old_read":
+            eff_days = days_val if (days_val is not None and days_val > 0) else (
+                int(self._retention.get("auto_cleanup_days") or 0) or DEFAULT_AUTO_CLEANUP_DAYS
+            )
+        else:
+            eff_days = days_val if days_val is not None else 0
+
+        now_ts = time.time()
+        cutoff_ts = (now_ts - eff_days * 86400.0) if eff_days > 0 else None
+
+        with self._lock:
+            if clean_mode == "activity_log":
+                del_act = len(self._activity_log)
+                if not dry_run and del_act > 0:
+                    self._activity_log = []
+                    self._save_disk_locked()
+                return {
+                    "ok": True,
+                    "mode": clean_mode,
+                    "dry_run": bool(dry_run),
+                    "deleted_messages": 0,
+                    "deleted_threads": 0,
+                    "deleted_activity": del_act,
+                    "freed_files": 0,
+                    "freed_bytes": 0,
+                    "skipped_protected": 0,
+                }
+
+            if clean_mode == "orphans_only":
+                freed_files, freed_bytes = self._prune_orphan_attachments_locked(dry_run=dry_run)
+                return {
+                    "ok": True,
+                    "mode": clean_mode,
+                    "dry_run": bool(dry_run),
+                    "deleted_messages": 0,
+                    "deleted_threads": 0,
+                    "deleted_activity": 0,
+                    "freed_files": freed_files,
+                    "freed_bytes": freed_bytes,
+                    "skipped_protected": 0,
+                }
+
+            if clean_mode == "attachments_only":
+                freed_files = 0
+                freed_bytes = 0
+                touched_msgs = 0
+                for m in self._messages:
+                    if peer_filter and self._peer_key_of(m) != peer_filter:
+                        continue
+                    if cutoff_ts is not None:
+                        ep = self._message_epoch(m)
+                        if ep is None or ep > cutoff_ts:
+                            continue
+                    mid = str(m.get("id") or "")
+                    d = self._msg_att_dir(mid)
+                    if d is None or not d.exists():
+                        continue
+                    f_cnt, b_cnt = self._dir_file_stats(d)
+                    if f_cnt > 0 or b_cnt > 0:
+                        touched_msgs += 1
+                        if dry_run:
+                            freed_files += f_cnt
+                            freed_bytes += b_cnt
+                        else:
+                            rf, rb = self._remove_message_attachments(mid)
+                            freed_files += rf
+                            freed_bytes += rb
+                if not peer_filter:
+                    of, ob = self._prune_orphan_attachments_locked(
+                        staged_max_age_sec=0.0 if cutoff_ts is None else STAGED_ATTACHMENT_TTL_SEC,
+                        dry_run=dry_run,
+                    )
+                    freed_files += of
+                    freed_bytes += ob
+                if not dry_run and (freed_files > 0 or freed_bytes > 0):
+                    self._record_activity_locked(
+                        actor=actor,
+                        action="cleanup",
+                        peer=peer_filter or "mailbox",
+                        thread_id="",
+                        msg_id="",
+                        status="attachments_only",
+                        summary=f"清理本地附件缓存：移除 {freed_files} 个文件（释放 {freed_bytes / (1024 * 1024):.1f} MB），保留全部文字记录",
+                    )
+                    self._save_disk_locked()
+                return {
+                    "ok": True,
+                    "mode": clean_mode,
+                    "older_than_days": eff_days,
+                    "peer": peer_filter,
+                    "dry_run": bool(dry_run),
+                    "deleted_messages": 0,
+                    "deleted_threads": 0,
+                    "touched_messages": touched_msgs,
+                    "deleted_activity": 0,
+                    "freed_files": freed_files,
+                    "freed_bytes": freed_bytes,
+                    "skipped_protected": 0,
+                }
+
+            # Message deletion modes: old_read | all_read | all
+            before_threads = {self._thread_id_of(m) for m in self._messages if self._thread_id_of(m)}
+            kept: list[dict[str, Any]] = []
+            removed: list[dict[str, Any]] = []
+            skipped_protected = 0
+
+            for m in self._messages:
+                if peer_filter and self._peer_key_of(m) != peer_filter:
+                    kept.append(m)
+                    continue
+                if clean_mode == "old_read":
+                    ep = self._message_epoch(m)
+                    if ep is None or (cutoff_ts is not None and ep > cutoff_ts):
+                        kept.append(m)
+                        continue
+                if clean_mode != "all" and not include_unread and self._is_protected_from_auto_cleanup(m):
+                    skipped_protected += 1
+                    kept.append(m)
+                    continue
+                removed.append(m)
+
+            after_threads = {self._thread_id_of(m) for m in kept if self._thread_id_of(m)}
+            deleted_threads = len(before_threads - after_threads)
+
+            freed_files = 0
+            freed_bytes = 0
+            for m in removed:
+                mid = str(m.get("id") or "")
+                d = self._msg_att_dir(mid)
+                if d is not None and d.exists():
+                    if dry_run:
+                        f_cnt, b_cnt = self._dir_file_stats(d)
+                    else:
+                        f_cnt, b_cnt = self._remove_message_attachments(mid)
+                    freed_files += f_cnt
+                    freed_bytes += b_cnt
+
+            if not dry_run:
+                for m in removed:
+                    mid = str(m.get("id") or "")
+                    if mid:
+                        self._replied_msg_ids.discard(mid)
+                self._messages = kept
+                of, ob = self._prune_orphan_attachments_locked(dry_run=False)
+                freed_files += of
+                freed_bytes += ob
+                if removed or of > 0:
+                    self._record_activity_locked(
+                        actor=actor,
+                        action="cleanup",
+                        peer=peer_filter or "mailbox",
+                        thread_id="",
+                        msg_id="",
+                        status=clean_mode,
+                        summary=(
+                            f"清理站内信（{clean_mode}）：删除 {len(removed)} 封邮件（{deleted_threads} 个会话），"
+                            f"回收 {freed_files} 个附件（{freed_bytes / (1024 * 1024):.1f} MB）"
+                        ),
+                    )
+                    self._save_disk_locked()
+            else:
+                of, ob = self._prune_orphan_attachments_locked(dry_run=True)
+                freed_files += of
+                freed_bytes += ob
+
+            return {
+                "ok": True,
+                "mode": clean_mode,
+                "older_than_days": eff_days,
+                "peer": peer_filter,
+                "include_unread": bool(include_unread or clean_mode == "all"),
+                "dry_run": bool(dry_run),
+                "deleted_messages": len(removed),
+                "deleted_threads": deleted_threads,
+                "deleted_activity": 0,
+                "freed_files": freed_files,
+                "freed_bytes": freed_bytes,
+                "skipped_protected": skipped_protected,
+            }
+
+    def run_auto_cleanup(self) -> dict[str, Any]:
+        """Background automatic sweep: always recycle orphan/stale attachments, then apply configured retention."""
+        with self._lock:
+            msg_days = int(self._retention.get("auto_cleanup_days") or 0)
+            att_days = int(self._retention.get("attachment_retention_days") or 0)
+
+        deleted_messages = 0
+        deleted_threads = 0
+        freed_files = 0
+        freed_bytes = 0
+
+        if msg_days > 0:
+            res = self.cleanup_mail(
+                mode="old_read",
+                older_than_days=msg_days,
+                include_unread=False,
+                dry_run=False,
+                actor="system",
+            )
+            deleted_messages += int(res.get("deleted_messages") or 0)
+            deleted_threads += int(res.get("deleted_threads") or 0)
+            freed_files += int(res.get("freed_files") or 0)
+            freed_bytes += int(res.get("freed_bytes") or 0)
+
+        if att_days > 0:
+            res_att = self.cleanup_mail(
+                mode="attachments_only",
+                older_than_days=att_days,
+                dry_run=False,
+                actor="system",
+            )
+            freed_files += int(res_att.get("freed_files") or 0)
+            freed_bytes += int(res_att.get("freed_bytes") or 0)
+        elif msg_days <= 0:
+            with self._lock:
+                of, ob = self._prune_orphan_attachments_locked(dry_run=False)
+                freed_files += of
+                freed_bytes += ob
+
+        now_iso = utc_now_iso()
+        with self._lock:
+            self._retention["last_auto_cleanup_at"] = now_iso
+            if deleted_messages > 0 or freed_files > 0:
+                self._save_disk_locked()
+
+        return {
+            "ok": True,
+            "ran_at": now_iso,
+            "auto_cleanup_days": msg_days,
+            "attachment_retention_days": att_days,
+            "deleted_messages": deleted_messages,
+            "deleted_threads": deleted_threads,
+            "freed_files": freed_files,
+            "freed_bytes": freed_bytes,
+        }
 
     # --- Query State for UI & ctl.py ---
 

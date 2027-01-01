@@ -358,6 +358,20 @@ class A2AContactPatchReq(BaseModel):
     alias: str | None = None
 
 
+class A2ARetentionPatchReq(BaseModel):
+    auto_cleanup_days: int | None = None
+    attachment_retention_days: int | None = None
+
+
+class A2ACleanupReq(BaseModel):
+    mode: str = Field(default="old_read", max_length=32)
+    older_than_days: int | None = None
+    peer: str = Field(default="", max_length=128)
+    include_unread: bool = False
+    dry_run: bool = False
+    actor: str = Field(default="user", max_length=32)
+
+
 _EXEC_SUFFIXES = {".bat", ".cmd", ".exe", ".msi", ".ps1", ".vbs", ".com", ".scr", ".reg"}
 _POSIX_EXEC_SUFFIXES = {".sh", ".command", ".app", ".pkg", ".dmg", ".run", ".appimage"}
 _BROWSER_SUFFIXES = {".html", ".htm"}
@@ -5293,6 +5307,64 @@ async def api_a2a_mark_read(thread_id: str):
     assert a2a_mgr is not None
     changed = await asyncio.to_thread(a2a_mgr.mark_thread_read, thread_id)
     return {"ok": True, "changed": changed}
+
+
+@app.delete("/api/a2a/threads/{thread_id}")
+async def api_a2a_delete_thread(thread_id: str):
+    assert a2a_mgr is not None
+    try:
+        return await asyncio.to_thread(a2a_mgr.delete_thread, thread_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/a2a/messages/{msg_id}")
+async def api_a2a_delete_message(msg_id: str):
+    assert a2a_mgr is not None
+    try:
+        return await asyncio.to_thread(a2a_mgr.delete_message, msg_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/a2a/storage")
+async def api_a2a_storage():
+    assert a2a_mgr is not None
+    return await asyncio.to_thread(a2a_mgr.get_storage_stats)
+
+
+@app.patch("/api/a2a/retention")
+async def api_a2a_retention(body: A2ARetentionPatchReq):
+    assert a2a_mgr is not None
+    try:
+        return await asyncio.to_thread(
+            a2a_mgr.update_retention,
+            auto_cleanup_days=body.auto_cleanup_days,
+            attachment_retention_days=body.attachment_retention_days,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/a2a/cleanup")
+async def api_a2a_cleanup(body: A2ACleanupReq):
+    assert a2a_mgr is not None
+    try:
+        return await asyncio.to_thread(
+            a2a_mgr.cleanup_mail,
+            mode=body.mode,
+            older_than_days=body.older_than_days,
+            peer=body.peer,
+            include_unread=body.include_unread,
+            dry_run=body.dry_run,
+            actor=body.actor or "user",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/a2a/attachments/stage")

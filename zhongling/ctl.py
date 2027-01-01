@@ -801,6 +801,42 @@ def _cmd_a2a(args: argparse.Namespace) -> None:
     if args.cmd == "a2a-draft":
         print(json.dumps(_req("POST", "/api/a2a/draft", {"msg_id": args.msg_id, "source": "assistant_ctl"}), ensure_ascii=False, indent=2))
         return
+    if args.cmd == "a2a-storage":
+        print(json.dumps(_req("GET", "/api/a2a/storage"), ensure_ascii=False, indent=2))
+        return
+    if args.cmd == "a2a-retention":
+        patch: dict[str, Any] = {}
+        if args.days is not None:
+            patch["auto_cleanup_days"] = args.days
+        if args.attachment_days is not None:
+            patch["attachment_retention_days"] = args.attachment_days
+        if not patch:
+            print(json.dumps(_req("GET", "/api/a2a/storage").get("retention") or {}, ensure_ascii=False, indent=2))
+            return
+        print(json.dumps(_req("PATCH", "/api/a2a/retention", patch), ensure_ascii=False, indent=2))
+        return
+    if args.cmd == "a2a-cleanup":
+        body: dict[str, Any] = {
+            "mode": args.mode,
+            "peer": args.peer or "",
+            "include_unread": bool(args.include_unread),
+            "dry_run": bool(args.dry_run),
+            "actor": "assistant_ctl",
+        }
+        if args.days is not None:
+            body["older_than_days"] = args.days
+        print(json.dumps(_req("POST", "/api/a2a/cleanup", body), ensure_ascii=False, indent=2))
+        return
+    if args.cmd == "a2a-delete-thread":
+        from urllib.parse import quote as _quote
+
+        print(json.dumps(_req("DELETE", f"/api/a2a/threads/{_quote(args.thread_id, safe='')}"), ensure_ascii=False, indent=2))
+        return
+    if args.cmd == "a2a-delete-message":
+        from urllib.parse import quote as _quote
+
+        print(json.dumps(_req("DELETE", f"/api/a2a/messages/{_quote(args.msg_id, safe='')}"), ensure_ascii=False, indent=2))
+        return
 
 
 def _cmd_plugins(args: argparse.Namespace) -> None:
@@ -1637,6 +1673,34 @@ def main() -> None:
     ad = sub.add_parser("a2a-draft")
     ad.add_argument("msg_id")
     ad.set_defaults(func=_cmd_a2a)
+
+    sub.add_parser("a2a-storage", help="Show A2A mailbox storage usage and auto-cleanup retention policy").set_defaults(func=_cmd_a2a)
+
+    aret = sub.add_parser("a2a-retention", help="View or update A2A auto-cleanup retention days (0=off)")
+    aret.add_argument("--days", type=int, default=None, help="Auto-delete read messages older than N days (0=off)")
+    aret.add_argument("--attachment-days", dest="attachment_days", type=int, default=None, help="Auto-prune local attachment cache older than N days (0=follow message)")
+    aret.set_defaults(func=_cmd_a2a)
+
+    acl = sub.add_parser("a2a-cleanup", help="Clean up A2A mailbox messages, local attachment cache, orphans, or activity log")
+    acl.add_argument(
+        "--mode",
+        default="old_read",
+        choices=["old_read", "all_read", "attachments_only", "orphans_only", "activity_log", "all"],
+        help="Cleanup scope (default: old_read)",
+    )
+    acl.add_argument("--days", type=int, default=None, help="Older than N days (for old_read or attachments_only)")
+    acl.add_argument("--peer", default="", help="Optional peer node/address filter")
+    acl.add_argument("--include-unread", dest="include_unread", action="store_true", help="Also delete unread / policy_held messages (use only when explicitly requested)")
+    acl.add_argument("--dry-run", dest="dry_run", action="store_true", help="Preview counts and freed bytes without deleting anything")
+    acl.set_defaults(func=_cmd_a2a)
+
+    adt = sub.add_parser("a2a-delete-thread", help="Delete an entire A2A mail thread and its local attachments")
+    adt.add_argument("thread_id")
+    adt.set_defaults(func=_cmd_a2a)
+
+    adm = sub.add_parser("a2a-delete-message", help="Delete a single A2A mail message and its local attachments")
+    adm.add_argument("msg_id")
+    adm.set_defaults(func=_cmd_a2a)
 
     sub.add_parser("plugins", help="List installed Swarmunity plugins and assistant capabilities").set_defaults(func=_cmd_plugins)
 

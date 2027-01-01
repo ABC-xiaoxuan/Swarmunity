@@ -34,6 +34,7 @@ const ACTIVITY_META = {
   drafted: { icon: "file-text", zh: "助理拟稿", en: "Drafted", color: "var(--indigo)" },
   received: { icon: "download", zh: "收到来信", en: "Received", color: "var(--text)" },
   blocked: { icon: "ban", zh: "已拦截", en: "Blocked", color: "var(--text-muted)" },
+  cleanup: { icon: "trash", zh: "清理存储", en: "Cleaned Up", color: "var(--text-muted)" },
   error: { icon: "alert", zh: "异常", en: "Error", color: "var(--coral)" },
 };
 
@@ -389,6 +390,17 @@ export function A2AMailModal({
   const [aliasDrafts, setAliasDrafts] = useState({});
   const [editingHeaderAlias, setEditingHeaderAlias] = useState(false);
   const [headerAliasDraft, setHeaderAliasDraft] = useState("");
+
+  // Storage & cleanup state
+  const [storageStats, setStorageStats] = useState(null);
+  const [loadingStorage, setLoadingStorage] = useState(false);
+  const [savingRetention, setSavingRetention] = useState(false);
+  const [cleanupBusy, setCleanupBusy] = useState("");
+  const [confirmCleanupKey, setConfirmCleanupKey] = useState("");
+  const [cleanupOldDays, setCleanupOldDays] = useState(30);
+  const [confirmDeleteThreadId, setConfirmDeleteThreadId] = useState("");
+  const [confirmDeleteMsgId, setConfirmDeleteMsgId] = useState("");
+  const [deletingItemKey, setDeletingItemKey] = useState("");
   const handleMailAreaClick = (e) => {
     const localLink = e.target?.closest?.("a.md-local-link");
     if (localLink) {
@@ -501,6 +513,8 @@ export function A2AMailModal({
     setExpandedBodyIds({});
     setEditingHeaderAlias(false);
     setHeaderAliasDraft(String(activeThread.peer_alias || ""));
+    setConfirmDeleteThreadId("");
+    setConfirmDeleteMsgId("");
     if (replyInputRef.current) {
       replyInputRef.current.style.height = "auto";
     }
@@ -566,6 +580,24 @@ export function A2AMailModal({
       .then(() => onRefreshA2A?.())
       .catch(() => {});
   }, [viewingActiveThread, activeThread?.thread_id, activeThread?.unread_count]);
+
+  const loadStorageStats = async () => {
+    setLoadingStorage(true);
+    try {
+      const data = await api("/api/a2a/storage");
+      setStorageStats(data);
+    } catch (_) {
+      // ignore
+    } finally {
+      setLoadingStorage(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!open || tab !== "cleanup") return;
+    setConfirmCleanupKey("");
+    loadStorageStats();
+  }, [open, tab]);
 
   if (!open) return null;
 
@@ -1074,6 +1106,131 @@ export function A2AMailModal({
     }
   };
 
+  const handleDeleteThread = async (threadId) => {
+    if (!threadId) return;
+    setDeletingItemKey(`thread:${threadId}`);
+    try {
+      const res = await api(`/api/a2a/threads/${encodeURIComponent(threadId)}`, { method: "DELETE" });
+      setConfirmDeleteThreadId("");
+      setLoadedThreadMsgs((prev) => {
+        const next = { ...prev };
+        delete next[threadId];
+        return next;
+      });
+      threadEtagMapRef.current.delete(threadId);
+      if (selectedThreadId === threadId) setSelectedThreadId("");
+      if (isCompact) setMobileDetailOpen(false);
+      await onRefreshA2A?.();
+      if (storageStats) loadStorageStats();
+      const freedTxt = res.freed_bytes > 0 ? tr(`，释放 ${fmtBytes(res.freed_bytes)}`, `, freed ${fmtBytes(res.freed_bytes)}`) : "";
+      toast?.(
+        tr(
+          `已删除会话（${res.deleted_messages || 0} 封邮件${freedTxt}）`,
+          `Deleted thread (${res.deleted_messages || 0} msgs${freedTxt})`
+        ),
+        "ok"
+      );
+    } catch (err) {
+      toast?.(tr(`删除会话失败：${err.message}`, `Failed to delete thread: ${err.message}`), "error");
+    } finally {
+      setDeletingItemKey("");
+    }
+  };
+
+  const handleDeleteMessage = async (threadId, msgId) => {
+    if (!msgId) return;
+    setDeletingItemKey(`msg:${msgId}`);
+    try {
+      const res = await api(`/api/a2a/messages/${encodeURIComponent(msgId)}`, { method: "DELETE" });
+      setConfirmDeleteMsgId("");
+      if (threadId) {
+        threadEtagMapRef.current.delete(threadId);
+        setLoadedThreadMsgs((prev) => {
+          if (!Array.isArray(prev[threadId])) return prev;
+          const remaining = prev[threadId].filter((x) => x.id !== msgId);
+          return { ...prev, [threadId]: remaining };
+        });
+      }
+      await onRefreshA2A?.();
+      if (storageStats) loadStorageStats();
+      const freedTxt = res.freed_bytes > 0 ? tr(`，释放 ${fmtBytes(res.freed_bytes)}`, `, freed ${fmtBytes(res.freed_bytes)}`) : "";
+      toast?.(tr(`已删除该封邮件${freedTxt}`, `Deleted message${freedTxt}`), "ok");
+    } catch (err) {
+      toast?.(tr(`删除邮件失败：${err.message}`, `Failed to delete message: ${err.message}`), "error");
+    } finally {
+      setDeletingItemKey("");
+    }
+  };
+
+  const handleUpdateRetention = async (patch) => {
+    setSavingRetention(true);
+    try {
+      const res = await api("/api/a2a/retention", {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+      setStorageStats((prev) => (prev ? { ...prev, retention: res.retention } : prev));
+      toast?.(tr("已保存自动清理策略", "Saved auto-cleanup policy"), "ok");
+    } catch (err) {
+      toast?.(tr(`保存策略失败：${err.message}`, `Failed to save policy: ${err.message}`), "error");
+    } finally {
+      setSavingRetention(false);
+    }
+  };
+
+  const handleRunCleanup = async (mode, extra = {}) => {
+    setCleanupBusy(mode);
+    try {
+      const res = await api("/api/a2a/cleanup", {
+        method: "POST",
+        body: JSON.stringify({ mode, ...extra }),
+      });
+      setConfirmCleanupKey("");
+      if (mode === "old_read" || mode === "all_read" || mode === "all") {
+        setLoadedThreadMsgs({});
+        threadEtagMapRef.current.clear();
+      }
+      await onRefreshA2A?.();
+      await loadStorageStats();
+      if (mode === "activity_log") {
+        toast?.(
+          res.deleted_activity > 0
+            ? tr(`已清空 ${res.deleted_activity} 条活动记录`, `Cleared ${res.deleted_activity} activity log(s)`)
+            : tr("活动记录已经是空的", "Activity log is already empty"),
+          "ok"
+        );
+      } else if (mode === "attachments_only" || mode === "orphans_only") {
+        toast?.(
+          res.freed_files > 0
+            ? tr(
+                `已清理 ${res.freed_files} 个附件文件，释放 ${fmtBytes(res.freed_bytes)}`,
+                `Removed ${res.freed_files} file(s), freed ${fmtBytes(res.freed_bytes)}`
+              )
+            : tr("没有需要清理的附件文件", "No attachment files to clean"),
+          "ok"
+        );
+      } else {
+        const skipTxt =
+          res.skipped_protected > 0
+            ? tr(`（保留 ${res.skipped_protected} 封未读/待审核）`, ` (kept ${res.skipped_protected} unread/pending)`)
+            : "";
+        toast?.(
+          res.deleted_messages > 0 || res.freed_files > 0
+            ? tr(
+                `已清理 ${res.deleted_messages} 封邮件（${res.deleted_threads} 个会话），释放 ${fmtBytes(res.freed_bytes)}${skipTxt}`,
+                `Cleaned ${res.deleted_messages} msg(s) (${res.deleted_threads} threads), freed ${fmtBytes(res.freed_bytes)}${skipTxt}`
+              )
+            : tr(`没有符合条件的邮件可清理${skipTxt}`, `No matching messages to clean${skipTxt}`),
+          "ok"
+        );
+      }
+    } catch (err) {
+      toast?.(tr(`清理失败：${err.message}`, `Cleanup failed: ${err.message}`), "error");
+    } finally {
+      setCleanupBusy("");
+    }
+  };
+
   const toggleIncludeCard = (currentVal, setter) => {
     if (!currentVal && !myProfile?.ready) {
       setTab("contacts");
@@ -1111,6 +1268,9 @@ export function A2AMailModal({
       </button>
       <button type="button" className={`a2a-tab ${tab === "activity" ? "active" : ""}`} onClick={() => setTab("activity")}>
         {tr(`记录 (${activityLog.length})`, `Activity (${activityLog.length})`)}
+      </button>
+      <button type="button" className={`a2a-tab ${tab === "cleanup" ? "active" : ""}`} onClick={() => setTab("cleanup")}>
+        {tr("清理", "Cleanup")}
       </button>
     </div>
   );
@@ -1300,29 +1460,60 @@ export function A2AMailModal({
               </span>
             )}
           </div>
-          {activeThread.contact ? (
-            <label className="a2a-policy-inline">
-              <span>{tr("策略", "Policy")}</span>
-              <select
-                value={activeThread.contact.reply_mode}
-                disabled={updatingContact === activeThread.contact.contact_key}
-                onChange={(e) => handleChangeContactMode(activeThread.contact.contact_key, e.target.value)}
+          <div className="a2a-detail-head-acts">
+            {activeThread.contact ? (
+              <label className="a2a-policy-inline">
+                <span>{tr("策略", "Policy")}</span>
+                <select
+                  value={activeThread.contact.reply_mode}
+                  disabled={updatingContact === activeThread.contact.contact_key}
+                  onChange={(e) => handleChangeContactMode(activeThread.contact.contact_key, e.target.value)}
+                >
+                  <option value="manual">{tr("先审后发", "Review First")}</option>
+                  <option value="auto_readonly">{tr("允许自动回复", "Allow Auto-Reply")}</option>
+                  <option value="blocked">{tr("拉黑拒收", "Blocked")}</option>
+                </select>
+              </label>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                disabled={updatingContact === (activeThread.peer_address || activeThread.peer_key)}
+                onClick={() => handleQuickAddFromThread(activeThread.peer_address || activeThread.peer_key)}
               >
-                <option value="manual">{tr("先审后发", "Review First")}</option>
-                <option value="auto_readonly">{tr("允许自动回复", "Allow Auto-Reply")}</option>
-                <option value="blocked">{tr("拉黑拒收", "Blocked")}</option>
-              </select>
-            </label>
-          ) : (
-            <button
-              type="button"
-              className="btn btn-xs btn-ghost"
-              disabled={updatingContact === (activeThread.peer_address || activeThread.peer_key)}
-              onClick={() => handleQuickAddFromThread(activeThread.peer_address || activeThread.peer_key)}
-            >
-              {tr("+ 加为联系人", "+ Add Contact")}
-            </button>
-          )}
+                {tr("+ 加为联系人", "+ Add Contact")}
+              </button>
+            )}
+            {confirmDeleteThreadId === activeThread.thread_id ? (
+              <div className="a2a-confirm-del">
+                <span className="a2a-sub-hint">{tr("删会话？", "Delete?")}</span>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-danger"
+                  disabled={deletingItemKey === `thread:${activeThread.thread_id}`}
+                  onClick={() => handleDeleteThread(activeThread.thread_id)}
+                >
+                  {tr("删除", "Delete")}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={() => setConfirmDeleteThreadId("")}
+                >
+                  {tr("取消", "Cancel")}
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost a2a-del-btn"
+                title={tr("删除整个会话及其本地附件", "Delete this thread and its local attachments")}
+                onClick={() => setConfirmDeleteThreadId(activeThread.thread_id)}
+              >
+                <Icon name="trash" size={14} />
+              </button>
+            )}
+          </div>
         </div>
 
         {peerCardBio && !pendingCard && (
@@ -1476,8 +1667,8 @@ export function A2AMailModal({
 
                 {m.owner_note && <div className="a2a-owner-note"><Icon name="bulb" size={14} /> {m.owner_note}</div>}
 
-                {!isOut && m.local_status !== "blocked" && (
-                  <div className="a2a-msg-actions">
+                <div className="a2a-msg-actions">
+                  {!isOut && m.local_status !== "blocked" && (
                     <button
                       type="button"
                       className={`btn btn-xs ${pinnedTargetMsgId === m.id ? "btn-accent" : "btn-ghost"} a2a-quote-trigger`}
@@ -1494,8 +1685,38 @@ export function A2AMailModal({
                         ? <><Icon name="check" size={12} /> {tr("已针对此信", "Targeted")}</>
                         : <><Icon name="pin" size={12} /> {tr("针对此信", "Target This")}</>}
                     </button>
-                  </div>
-                )}
+                  )}
+                  <span style={{ flex: 1 }} />
+                  {confirmDeleteMsgId === m.id ? (
+                    <div className="a2a-confirm-del">
+                      <span className="a2a-sub-hint">{tr("删此信？", "Delete?")}</span>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-danger"
+                        disabled={deletingItemKey === `msg:${m.id}`}
+                        onClick={() => handleDeleteMessage(activeThread.thread_id, m.id)}
+                      >
+                        {tr("删除", "Delete")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        onClick={() => setConfirmDeleteMsgId("")}
+                      >
+                        {tr("取消", "Cancel")}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost a2a-msg-del-btn"
+                      title={tr("删除这封邮件", "Delete this message")}
+                      onClick={() => setConfirmDeleteMsgId(m.id)}
+                    >
+                      <Icon name="trash" size={12} />
+                    </button>
+                  )}
+                </div>
               </div>
             );
           })}
@@ -2485,6 +2706,41 @@ export function A2AMailModal({
 
           {tab === "activity" && (
             <div className="a2a-list-stack" onClick={handleMailAreaClick}>
+              {activityLog.length > 0 && (
+                <div className="a2a-activity-bar">
+                  <span className="a2a-sub-hint">
+                    {tr(`共保留最近 ${activityLog.length} 条记录`, `Showing ${activityLog.length} recent record(s)`)}
+                  </span>
+                  {confirmCleanupKey === "activity_top" ? (
+                    <div className="a2a-confirm-del">
+                      <span className="a2a-sub-hint">{tr("确认清空？", "Clear all?")}</span>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-danger"
+                        disabled={cleanupBusy === "activity_log"}
+                        onClick={() => handleRunCleanup("activity_log")}
+                      >
+                        {tr("清空", "Clear")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        onClick={() => setConfirmCleanupKey("")}
+                      >
+                        {tr("取消", "Cancel")}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost"
+                      onClick={() => setConfirmCleanupKey("activity_top")}
+                    >
+                      <Icon name="trash" size={12} /> {tr("清空记录", "Clear Log")}
+                    </button>
+                  )}
+                </div>
+              )}
               {activityLog.length === 0 ? (
                 <div className="a2a-empty-box">{tr("暂无处理记录。", "No activity logs yet.")}</div>
               ) : (
@@ -2541,6 +2797,268 @@ export function A2AMailModal({
                   );
                 })
               )}
+            </div>
+          )}
+
+          {tab === "cleanup" && (
+            <div className="a2a-list-stack a2a-cleanup-pane">
+              <div className="a2a-cleanup-card">
+                <div className="a2a-cleanup-card-head">
+                  <strong>{tr("存储占用概览", "Storage Overview")}</strong>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost"
+                    disabled={loadingStorage}
+                    onClick={loadStorageStats}
+                  >
+                    <Icon name="refresh" size={12} /> {loadingStorage ? tr("刷新中…", "Refreshing…") : tr("刷新", "Refresh")}
+                  </button>
+                </div>
+                {storageStats ? (
+                  <div className="a2a-storage-grid">
+                    <div className="a2a-storage-tile">
+                      <span className="a2a-storage-label">{tr("邮件 / 会话", "Messages / Threads")}</span>
+                      <strong className="a2a-storage-val mono">
+                        {storageStats.message_count} / {storageStats.max_messages}
+                      </strong>
+                      <span className="a2a-storage-sub">
+                        {tr(`${storageStats.thread_count} 个会话 · ${storageStats.protected_count} 封受保护`, `${storageStats.thread_count} threads · ${storageStats.protected_count} protected`)}
+                      </span>
+                    </div>
+                    <div className="a2a-storage-tile">
+                      <span className="a2a-storage-label">{tr("本地附件缓存", "Local Attachments")}</span>
+                      <strong className="a2a-storage-val mono">{fmtBytes(storageStats.attachment_bytes)}</strong>
+                      <span className="a2a-storage-sub">
+                        {tr(`${storageStats.attachment_files} 个文件`, `${storageStats.attachment_files} file(s)`)}
+                        {storageStats.orphan_attachment_files > 0
+                          ? tr(` · 含 ${storageStats.orphan_attachment_files} 个孤儿`, ` · ${storageStats.orphan_attachment_files} orphan`)
+                          : ""}
+                      </span>
+                    </div>
+                    <div className="a2a-storage-tile">
+                      <span className="a2a-storage-label">{tr("索引与记录", "Index & Activity")}</span>
+                      <strong className="a2a-storage-val mono">{fmtBytes(storageStats.store_bytes)}</strong>
+                      <span className="a2a-storage-sub">
+                        {tr(`活动记录 ${storageStats.activity_count} 条`, `${storageStats.activity_count} activity log(s)`)}
+                      </span>
+                    </div>
+                    <div className="a2a-storage-tile">
+                      <span className="a2a-storage-label">{tr("合计占用", "Total Disk")}</span>
+                      <strong className="a2a-storage-val mono">{fmtBytes(storageStats.total_bytes)}</strong>
+                      <span className="a2a-storage-sub">
+                        {storageStats.staged_files > 0
+                          ? tr(`待发暂存 ${storageStats.staged_files} 个`, `${storageStats.staged_files} staged`)
+                          : tr("无残留暂存", "No staged leftovers")}
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="a2a-sub-hint">{tr("正在读取存储统计…", "Loading storage stats…")}</div>
+                )}
+              </div>
+
+              <div className="a2a-cleanup-card">
+                <div className="a2a-cleanup-card-head">
+                  <strong>{tr("自动清理策略", "Auto-Cleanup Policy")}</strong>
+                  {storageStats?.retention?.last_auto_cleanup_at && (
+                    <span className="a2a-sub-hint">
+                      {tr("上次巡检：", "Last sweep: ")}
+                      {fmtRelative(storageStats.retention.last_auto_cleanup_at)}
+                    </span>
+                  )}
+                </div>
+                <div className="a2a-retention-grid">
+                  <label className="a2a-retention-row">
+                    <span>{tr("自动清理过期已读邮件", "Auto-delete old read mail")}</span>
+                    <select
+                      disabled={savingRetention || !storageStats}
+                      value={String(storageStats?.retention?.auto_cleanup_days ?? 30)}
+                      onChange={(e) => handleUpdateRetention({ auto_cleanup_days: Number(e.target.value) })}
+                    >
+                      <option value="0">{tr("关闭", "Off")}</option>
+                      <option value="7">{tr("7 天前", "Older than 7 days")}</option>
+                      <option value="14">{tr("14 天前", "Older than 14 days")}</option>
+                      <option value="30">{tr("30 天前（默认）", "Older than 30 days (Default)")}</option>
+                      <option value="90">{tr("90 天前", "Older than 90 days")}</option>
+                    </select>
+                  </label>
+                  <label className="a2a-retention-row">
+                    <span>{tr("自动清理本地附件缓存", "Auto-prune local attachment cache")}</span>
+                    <select
+                      disabled={savingRetention || !storageStats}
+                      value={String(storageStats?.retention?.attachment_retention_days ?? 30)}
+                      onChange={(e) => handleUpdateRetention({ attachment_retention_days: Number(e.target.value) })}
+                    >
+                      <option value="0">{tr("跟随邮件生命周期", "Follow message lifetime")}</option>
+                      <option value="7">{tr("7 天前（保留文字）", "Older than 7 days (keep text)")}</option>
+                      <option value="14">{tr("14 天前（保留文字）", "Older than 14 days (keep text)")}</option>
+                      <option value="30">{tr("30 天前（默认）", "Older than 30 days (Default)")}</option>
+                      <option value="90">{tr("90 天前", "Older than 90 days")}</option>
+                    </select>
+                  </label>
+                </div>
+                <div className="a2a-sub-hint">
+                  {tr(
+                    `孤儿附件与超期暂存文件始终自动回收；未读、待审核（放行拦截）与含草稿的邮件永不自动删除。平时也可直接对${assistantLabel}说「帮我清理一下站内信」。`,
+                    `Orphan & expired staged attachments are always recycled automatically. Unread, policy-held, and drafted messages are never auto-deleted. You can also ask ${assistantLabel} directly to clean up your mail.`
+                  )}
+                </div>
+              </div>
+
+              <div className="a2a-cleanup-card">
+                <div className="a2a-cleanup-card-head">
+                  <strong>{tr("手动清理", "Manual Cleanup")}</strong>
+                  <span className="a2a-sub-hint">{tr("联系人与名片始终保留", "Contacts & profile are always kept")}</span>
+                </div>
+                <div className="a2a-cleanup-actions-list">
+                  <div className="a2a-cleanup-action-row">
+                    <div className="a2a-cleanup-action-info">
+                      <div className="a2a-cleanup-action-title">
+                        <span>{tr("清理过期已读邮件", "Clean old read mail")}</span>
+                        <select
+                          className="a2a-inline-days-select"
+                          value={String(cleanupOldDays)}
+                          onChange={(e) => setCleanupOldDays(Number(e.target.value))}
+                        >
+                          <option value="7">{tr("7 天前", "7d+")}</option>
+                          <option value="14">{tr("14 天前", "14d+")}</option>
+                          <option value="30">{tr("30 天前", "30d+")}</option>
+                          <option value="90">{tr("90 天前", "90d+")}</option>
+                        </select>
+                      </div>
+                      <div className="a2a-sub-hint">
+                        {tr("删除指定天数前的已读邮件及其本地附件，自动跳过未读与待审核。", "Deletes read messages older than selected days and their local attachments; keeps unread/pending.")}
+                      </div>
+                    </div>
+                    {confirmCleanupKey === "old_read" ? (
+                      <div className="a2a-confirm-del">
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-danger"
+                          disabled={Boolean(cleanupBusy)}
+                          onClick={() => handleRunCleanup("old_read", { older_than_days: cleanupOldDays })}
+                        >
+                          {cleanupBusy === "old_read" ? tr("清理中…", "Working…") : tr("确认清理", "Confirm")}
+                        </button>
+                        <button type="button" className="btn btn-xs btn-ghost" onClick={() => setConfirmCleanupKey("")}>
+                          {tr("取消", "Cancel")}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        disabled={Boolean(cleanupBusy)}
+                        onClick={() => setConfirmCleanupKey("old_read")}
+                      >
+                        {tr("立即清理", "Clean")}
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="a2a-cleanup-action-row">
+                    <div className="a2a-cleanup-action-info">
+                      <div className="a2a-cleanup-action-title">{tr("仅清理本地附件缓存", "Clear local attachment cache only")}</div>
+                      <div className="a2a-sub-hint">
+                        {tr(
+                          `保留全部邮件文字记录，仅删除本机缓存的附件文件（当前 ${fmtBytes(storageStats?.attachment_bytes || 0)}）。`,
+                          `Keeps all message texts intact and removes locally cached attachment files (${fmtBytes(storageStats?.attachment_bytes || 0)}).`
+                        )}
+                      </div>
+                    </div>
+                    {confirmCleanupKey === "attachments_only" ? (
+                      <div className="a2a-confirm-del">
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-danger"
+                          disabled={Boolean(cleanupBusy)}
+                          onClick={() => handleRunCleanup("attachments_only")}
+                        >
+                          {cleanupBusy === "attachments_only" ? tr("清理中…", "Working…") : tr("确认释放", "Confirm")}
+                        </button>
+                        <button type="button" className="btn btn-xs btn-ghost" onClick={() => setConfirmCleanupKey("")}>
+                          {tr("取消", "Cancel")}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        disabled={Boolean(cleanupBusy) || !(storageStats?.attachment_files || storageStats?.staged_files)}
+                        onClick={() => setConfirmCleanupKey("attachments_only")}
+                      >
+                        {tr("释放空间", "Free Space")}
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="a2a-cleanup-action-row">
+                    <div className="a2a-cleanup-action-info">
+                      <div className="a2a-cleanup-action-title">{tr("清空全部已读邮件", "Clear all read mail")}</div>
+                      <div className="a2a-sub-hint">
+                        {tr("清空所有已读历史邮件与对应附件；未读、待审核与含草稿邮件仍保留。", "Removes all read mail & their attachments; unread, policy-held, and drafted mail are preserved.")}
+                      </div>
+                    </div>
+                    {confirmCleanupKey === "all_read" ? (
+                      <div className="a2a-confirm-del">
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-danger"
+                          disabled={Boolean(cleanupBusy)}
+                          onClick={() => handleRunCleanup("all_read")}
+                        >
+                          {cleanupBusy === "all_read" ? tr("清理中…", "Working…") : tr("确认清空", "Confirm")}
+                        </button>
+                        <button type="button" className="btn btn-xs btn-ghost" onClick={() => setConfirmCleanupKey("")}>
+                          {tr("取消", "Cancel")}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        disabled={Boolean(cleanupBusy) || !(storageStats?.message_count)}
+                        onClick={() => setConfirmCleanupKey("all_read")}
+                      >
+                        {tr("清空已读", "Clear Read")}
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="a2a-cleanup-action-row">
+                    <div className="a2a-cleanup-action-info">
+                      <div className="a2a-cleanup-action-title">{tr("清空活动记录", "Clear activity log")}</div>
+                      <div className="a2a-sub-hint">
+                        {tr(`清除「记录」页的收发与处理流水（当前 ${storageStats?.activity_count ?? activityLog.length} 条），不影响信箱邮件。`, `Clears the Activity log (${storageStats?.activity_count ?? activityLog.length} items) without deleting mail.`)}
+                      </div>
+                    </div>
+                    {confirmCleanupKey === "activity_log" ? (
+                      <div className="a2a-confirm-del">
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-danger"
+                          disabled={Boolean(cleanupBusy)}
+                          onClick={() => handleRunCleanup("activity_log")}
+                        >
+                          {cleanupBusy === "activity_log" ? tr("清空中…", "Working…") : tr("确认清空", "Confirm")}
+                        </button>
+                        <button type="button" className="btn btn-xs btn-ghost" onClick={() => setConfirmCleanupKey("")}>
+                          {tr("取消", "Cancel")}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        disabled={Boolean(cleanupBusy) || !(storageStats?.activity_count ?? activityLog.length)}
+                        onClick={() => setConfirmCleanupKey("activity_log")}
+                      >
+                        {tr("清空记录", "Clear Log")}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
             </div>
           )}
         </div>
