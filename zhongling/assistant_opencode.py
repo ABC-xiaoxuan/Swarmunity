@@ -62,18 +62,26 @@ class AssistantOpenCodeClient:
                 raise RuntimeError("本机未检测到 OpenCode CLI，请确认 opencode 已加入 PATH")
             cmd = _build_opencode_acp_command(exe)
             no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                cwd=str(get_neutral_worker_cwd()),
-                creationflags=no_win,
-            )
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "bufsize": 1,
+                "cwd": str(get_neutral_worker_cwd()),
+                "creationflags": no_win,
+            }
+            try:
+                from .opencode_providers import OpenCodeProviderManager
+
+                provider_env = OpenCodeProviderManager().build_subprocess_env()
+                if provider_env is not None:
+                    popen_kwargs["env"] = provider_env
+            except Exception:
+                pass
+            proc = subprocess.Popen(cmd, **popen_kwargs)
             self._proc = proc
             self._initialized = False
             threading.Thread(

@@ -44,6 +44,9 @@ BRAND_TEXT_FIELDS = (
 
 SAFE_VOICE_FIELDS = ("voice", "rate", "pitch")
 
+# Secret / engine-credential filenames that MUST NEVER be exported into `.swarmpack.zip`
+FORBIDDEN_EXPORT_FILENAMES = frozenset({"engine_secrets.json", "engine_settings.json", "relay.json", "e2ee.json"})
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -142,6 +145,8 @@ def export_character_pack(
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         zf.writestr("pack.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
         for arc_path, blob in sorted(asset_blobs.items()):
+            if Path(arc_path).name.lower() in FORBIDDEN_EXPORT_FILENAMES:
+                continue
             zf.writestr(arc_path, blob)
 
     stem = _safe_filename_stem(str(brand_out.get("name") or "character"))
